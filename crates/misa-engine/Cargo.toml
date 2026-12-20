@@ -25,6 +25,7 @@ misa-a11y = { path = "../misa-a11y", features = ["db"] }
 misa-capture = { path = "../misa-capture" }
 misa-config = { path = "../misa-config" }
 misa-secrets = { path = "../misa-secrets" }
+misa-jobs = { path = "../misa-jobs" }
 
 
 # Image processing

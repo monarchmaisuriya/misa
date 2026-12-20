@@ -4,6 +4,7 @@ pub mod backup;
 pub mod db;
 pub mod doctor;
 pub mod export;
+pub mod install_skills;
 pub mod search;
 pub mod status;
 mod store_file;
@@ -162,6 +163,9 @@ pub enum Command {
 
     /// Serve search, timeline and get_note as read-only MCP tools over stdin/stdout
     Mcp(McpArgs),
+
+    /// Install the misa skill for Claude Code, Codex and OpenCode, or list or remove it
+    InstallSkills(InstallSkillsArgs),
 
     /// Audio device management commands
     Audio {
@@ -1210,6 +1214,21 @@ pub struct McpArgs {
     /// Port of the running misa. Default: `api_port` in config.toml, else 3131.
     #[arg(short = 'p', long)]
     pub port: Option<u16>,
+}
+
+#[derive(Parser, Clone, Debug)]
+pub struct InstallSkillsArgs {
+    /// Show where each agent's misa skill is and whether it is installed.
+    #[arg(long, conflicts_with = "remove")]
+    pub list: bool,
+
+    /// Delete the skill files misa wrote. Files misa did not write stay.
+    #[arg(long)]
+    pub remove: bool,
+
+    /// Only this agent. Default: all three.
+    #[arg(long, value_enum)]
+    pub agent: Option<install_skills::Agent>,
 }
 
 // =============================================================================

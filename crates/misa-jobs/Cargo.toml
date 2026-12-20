@@ -1,0 +1,22 @@
+[package]
+name = "misa-jobs"
+version = { workspace = true }
+authors = { workspace = true }
+description = "Scheduled note jobs for misa: job files, runners and the daily note"
+repository = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+
+[dependencies]
+misa-config = { path = "../misa-config" }
+anyhow = "1.0.86"
+chrono = "0.4.31"
+futures = "0.3.31"
+reqwest = { workspace = true }
+serde_json = "1.0"
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.3.0"
+tracing-subscriber = { workspace = true }

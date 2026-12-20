@@ -3755,6 +3755,7 @@ dependencies = [
  "misa-core",
  "misa-db",
  "misa-events",
+ "misa-jobs",
  "misa-redact",
  "misa-screen",
  "misa-secrets",
@@ -3805,6 +3806,22 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+]
+
+[[package]]
+name = "misa-jobs"
+version = "0.4.15"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "misa-config",
+ "reqwest 0.13.3",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

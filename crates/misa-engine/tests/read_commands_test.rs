@@ -219,6 +219,30 @@ async fn timeline_lists_moments_in_the_range_newest_first() {
     assert!(matches!(response.data[0], ContentItem::Audio(_)));
 }
 
+#[tokio::test]
+async fn daily_records_list_the_local_day_oldest_first() {
+    let dir = data_dir_with_token(TOKEN);
+    let records = misa_engine::daily_records::DailyRecords(fixture_client(dir.path()).await);
+    let day = at("2026-12-20T09:15:00Z").with_timezone(&Local).date_naive();
+    let text = records.text_for_day(day).await.unwrap();
+
+    let line_of = |rfc3339: &str| {
+        let moment = at(rfc3339).with_timezone(&Local);
+        (moment.date_naive() == day).then(|| moment.format("%Y-%m-%d %H:%M:%S").to_string())
+    };
+    let terminal = line_of("2026-12-20T09:15:00Z").expect("the first fixture moment is on that day");
+    let terminal_at = text.find(&format!("{terminal}  Terminal")).expect(&text);
+    assert!(text.contains("deploy failed"), "{text}");
+    if let Some(safari) = line_of("2026-12-20T10:00:00Z") {
+        assert!(text.find(&format!("{safari}  Safari")).expect(&text) > terminal_at, "{text}");
+    }
+    if line_of("2026-12-20T11:00:00Z").is_some() {
+        assert!(text.contains("the deploy failed again in staging"), "{text}");
+    }
+    let next_day = records.text_for_day(day.succ_opt().unwrap()).await.unwrap();
+    assert!(!next_day.contains("Terminal"), "{next_day}");
+}
+
 // ------------------------------------------------------- friendly errors
 
 #[tokio::test]

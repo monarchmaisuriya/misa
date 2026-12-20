@@ -343,6 +343,10 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             handle_mcp_command(args).await?;
             return Ok(());
         }
+        Command::InstallSkills(ref args) => {
+            misa_engine::cli::install_skills::handle_install_skills_command(args)?;
+            return Ok(());
+        }
         Command::Audio { ref subcommand } => {
             handle_audio_command(subcommand).await?;
             return Ok(());
@@ -1241,6 +1245,27 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         misa_engine::retention::RetentionLimits::from_user_config(&config.user_config);
     info!("local retention: {:?}", retention_limits);
     misa_engine::retention::start_retention(db.clone(), live_config_rx);
+
+    let notes_runner = config.user_config.notes_runner;
+    if notes_runner == misa_config::NotesRunner::None {
+        info!("note jobs: off (notes runner none)");
+    } else {
+        let records = misa_engine::daily_records::DailyRecords(
+            misa_engine::local_api_client::LocalApiClient::over_http(
+                local_data_dir.clone(),
+                config.port,
+            )?,
+        );
+        let _note_jobs = misa_jobs::start(
+            misa_jobs::JobSettings {
+                data_dir: local_data_dir.clone(),
+                config_runner: notes_runner,
+                programs: misa_jobs::RunnerPrograms::default(),
+                timeout: misa_jobs::RUNNER_TIMEOUT,
+            },
+            Arc::new(records),
+        );
+    }
 
     // Spawn the async PII reconciliation worker (issue #3185).
     // Off by default — only runs when `--async-pii-redaction` is set.

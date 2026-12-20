@@ -15,6 +15,7 @@ pub mod hd_recorder;
 pub mod high_fps_controller;
 pub mod hot_frame_cache;
 #[cfg(unix)]
+pub mod daily_records;
 pub mod data_folder;
 pub mod live_settings;
 pub mod local_api_client;
