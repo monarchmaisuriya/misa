@@ -416,7 +416,9 @@ mod timeline_performance_tests {
     /// Test with file-based SQLite - closer to real customer experience
     #[tokio::test]
     async fn test_file_based_db_performance() {
-        let db_path = "/tmp/misa_test_perf.db";
+        // The system temp folder, not a fixed /tmp path, so sandboxed runs work too.
+        let db_path = std::env::temp_dir().join("misa_test_perf.db");
+        let db_path = db_path.to_str().unwrap();
         let db = setup_file_db(db_path).await;
         let frame_count = 3000; // ~1 hour at 0.5 FPS
 

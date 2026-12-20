@@ -3,7 +3,9 @@
 //! A job runs when its time falls after the previous check and at or before
 //! the current one, so a job whose time passed while misa was off is not run
 //! late, and a restart does not run it twice. Failures are logged as
-//! `job_failed name=<job> reason=<why>` and not retried.
+//! `job_failed name=<job> reason=<why>` and not retried. Every outcome also
+//! goes to the `OutcomeReporter` the caller passes in, so the menu bar can
+//! show that the last note failed.
 
 use crate::job_file::{ensure_default_jobs, read_jobs, JobFile};
 use crate::runner::{run_runner, RunnerPrograms};
@@ -151,12 +153,23 @@ pub fn cloud_notice(runner: NotesRunner) -> Option<String> {
     }
 }
 
+/// How one job ended: the note it wrote, or why it wrote none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobOutcome {
+    Done { name: String, note: PathBuf },
+    Failed { name: String, reason: String },
+}
+
+/// Receives every job outcome, in the order they happen.
+pub type OutcomeReporter = Arc<dyn Fn(JobOutcome) + Send + Sync>;
+
 pub struct Scheduler {
     settings: JobSettings,
     clock: Arc<dyn Clock>,
     records: Arc<dyn RecordSource>,
     last_check: DateTime<Local>,
     reported_invalid: HashSet<(String, String)>,
+    report: OutcomeReporter,
 }
 
 impl Scheduler {
@@ -168,7 +181,14 @@ impl Scheduler {
             records,
             last_check,
             reported_invalid: HashSet::new(),
+            report: Arc::new(|_| {}),
         }
+    }
+
+    /// Sends every job outcome to `report` as well as to the log.
+    pub fn reporting_to(mut self, report: OutcomeReporter) -> Self {
+        self.report = report;
+        self
     }
 
     /// Logs the cloud notice once per cloud runner the enabled jobs use.
@@ -195,7 +215,9 @@ impl Scheduler {
                 Ok(job) => jobs.push(job),
                 Err((name, reason)) => {
                     if self.reported_invalid.insert((name.clone(), reason.clone())) {
-                        warn!("job_failed name={name} reason=invalid job.md: {reason}");
+                        let reason = format!("invalid job.md: {reason}");
+                        warn!("job_failed name={name} reason={reason}");
+                        (self.report)(JobOutcome::Failed { name, reason });
                     }
                 }
             }
@@ -205,9 +227,13 @@ impl Scheduler {
             match run_job(job, &self.settings, self.records.as_ref(), now.date_naive()).await {
                 Ok(note) => {
                     info!("job_done name={} note={}", job.name, note.display());
+                    (self.report)(JobOutcome::Done { name: job.name.clone(), note: note.clone() });
                     written.push(note);
                 }
-                Err(reason) => warn!("job_failed name={} reason={reason}", job.name),
+                Err(reason) => {
+                    warn!("job_failed name={} reason={reason}", job.name);
+                    (self.report)(JobOutcome::Failed { name: job.name.clone(), reason });
+                }
             }
         }
         self.last_check = now;
@@ -217,17 +243,21 @@ impl Scheduler {
 
 /// Starts the scheduler, unless `[notes] runner` is `none`: then nothing
 /// starts and `None` comes back. Writes the default daily-note job if missing.
+/// Every job outcome goes to `report`.
 pub fn start(
     settings: JobSettings,
     records: Arc<dyn RecordSource>,
+    report: OutcomeReporter,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if settings.config_runner == NotesRunner::None {
         return None;
     }
     if let Err(e) = ensure_default_jobs(&settings.jobs_dir()) {
-        warn!("job_failed name=daily-note reason=could not write the default job.md: {e}");
+        let reason = format!("could not write the default job.md: {e}");
+        warn!("job_failed name=daily-note reason={reason}");
+        report(JobOutcome::Failed { name: "daily-note".into(), reason });
     }
-    let mut scheduler = Scheduler::new(settings, Arc::new(SystemClock), records);
+    let mut scheduler = Scheduler::new(settings, Arc::new(SystemClock), records).reporting_to(report);
     scheduler.log_start_notices();
     info!("note jobs: checking {} every {}s", scheduler.settings.jobs_dir().display(), CHECK_INTERVAL.as_secs());
     Some(tokio::spawn(async move {
@@ -430,6 +460,47 @@ mod tests {
     }
 
     #[test]
+    fn every_job_outcome_reaches_the_reporter() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let failing = write_script(bin.path(), "failing", "#!/bin/sh\nexit 3\n");
+        let working = fake_runner(bin.path(), "a note");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        write_job(data.path(), "weekly", "---\nschedule: noon\nenabled: true\n---\nx\n");
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let sink = outcomes.clone();
+        let report: OutcomeReporter = Arc::new(move |outcome| sink.lock().unwrap().push(outcome));
+
+        let clock = FakeClock::at("2026-12-21 17:59");
+        let mut scheduler = Scheduler::new(
+            settings(data.path(), NotesRunner::Codex, all_fake(&failing)),
+            clock.clone(),
+            fixture_records(),
+        )
+        .reporting_to(report.clone());
+        clock.set("2026-12-21 18:00");
+        block_on(scheduler.tick());
+        let seen = outcomes.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(&seen[0], JobOutcome::Failed { name, reason } if name == "weekly" && reason.starts_with("invalid job.md")), "{seen:?}");
+        assert!(matches!(&seen[1], JobOutcome::Failed { name, .. } if name == "daily-note"), "{seen:?}");
+
+        outcomes.lock().unwrap().clear();
+        let clock = FakeClock::at("2026-12-22 17:59");
+        let mut scheduler = Scheduler::new(
+            settings(data.path(), NotesRunner::Codex, all_fake(&working)),
+            clock.clone(),
+            fixture_records(),
+        )
+        .reporting_to(report);
+        clock.set("2026-12-22 18:00");
+        block_on(scheduler.tick());
+        let note = data.path().join("notes/daily/2026-12-22.md");
+        let seen = outcomes.lock().unwrap().clone();
+        assert!(seen.contains(&JobOutcome::Done { name: "daily-note".into(), note }), "{seen:?}");
+    }
+
+    #[test]
     fn an_invalid_job_file_is_reported_once() {
         let data = tempfile::tempdir().unwrap();
         write_job(data.path(), "weekly", "---\nschedule: noon\nenabled: true\n---\nx\n");
@@ -445,7 +516,7 @@ mod tests {
     fn notes_runner_none_starts_nothing() {
         let data = tempfile::tempdir().unwrap();
         let started = block_on(async {
-            start(settings(data.path(), NotesRunner::None, RunnerPrograms::default()), fixture_records()).is_some()
+            start(settings(data.path(), NotesRunner::None, RunnerPrograms::default()), fixture_records(), Arc::new(|_| {})).is_some()
         });
         assert!(!started);
         assert!(!data.path().join("jobs").exists(), "default job written with notes off");

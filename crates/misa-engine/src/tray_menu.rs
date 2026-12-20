@@ -96,14 +96,23 @@ pub enum MenuEntry {
 }
 
 /// The whole menu. The settings submenus appear once the recorder has
-/// published its config.
-pub fn menu_entries(status: &TrayStatus, paused: bool, config: Option<&UserConfig>) -> Vec<MenuEntry> {
-    let mut entries = vec![
-        MenuEntry::Label(status.status_line()),
+/// published its config. `last_note_failure` names the note job whose last
+/// run failed (see `live_settings::last_note_failure`).
+pub fn menu_entries(
+    status: &TrayStatus,
+    paused: bool,
+    config: Option<&UserConfig>,
+    last_note_failure: Option<&str>,
+) -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry::Label(status.status_line())];
+    if let Some(job) = last_note_failure {
+        entries.push(MenuEntry::Label(format!("Last note failed: {job}")));
+    }
+    entries.extend([
         MenuEntry::Separator,
         item("Pause", MenuChoice::Pause, false, !paused),
         item("Resume", MenuChoice::Resume, false, paused),
-    ];
+    ]);
     if let Some(config) = config {
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::Submenu {
@@ -341,7 +350,7 @@ mod tests {
     #[test]
     fn menu_has_every_item_with_the_current_choices_checked() {
         let config = UserConfig::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config));
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None);
         assert_eq!(entries[0], MenuEntry::Label("Recording".to_string()));
         assert!(is_enabled(find_item(&entries, "Pause")));
         assert!(!is_enabled(find_item(&entries, "Resume")));
@@ -369,7 +378,7 @@ mod tests {
     #[test]
     fn keep_choices_that_would_keep_text_shorter_than_media_are_disabled() {
         let config = UserConfig::default(); // media 14, text 90
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config));
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None);
         let media = submenu(&entries, "Keep media for");
         assert!(is_enabled(find_item(media, "90 days")));
         assert!(!is_enabled(find_item(media, "365 days")));
@@ -382,7 +391,7 @@ mod tests {
 
     #[test]
     fn paused_menu_offers_resume_and_settings_wait_for_the_recorder() {
-        let entries = menu_entries(&TrayStatus::Paused, true, None);
+        let entries = menu_entries(&TrayStatus::Paused, true, None, None);
         assert!(!is_enabled(find_item(&entries, "Pause")));
         assert!(is_enabled(find_item(&entries, "Resume")));
         assert!(!entries.iter().any(|e| matches!(e, MenuEntry::Submenu { .. })));
@@ -425,6 +434,80 @@ mod tests {
 
         apply_menu_choice(dir.path(), MenuChoice::Quit, &controls).unwrap();
         assert!(*controls.quit.borrow());
+    }
+
+    /// Records that fail to load on the first day and load on every later day.
+    struct FirstDayFails(chrono::NaiveDate);
+
+    impl misa_jobs::RecordSource for FirstDayFails {
+        fn day_records(&self, day: chrono::NaiveDate) -> futures::future::BoxFuture<'_, anyhow::Result<String>> {
+            let fail = day == self.0;
+            Box::pin(async move {
+                if fail {
+                    anyhow::bail!("misa did not answer in 10 s")
+                }
+                Ok("09:15  Terminal - deploy failed".to_string())
+            })
+        }
+    }
+
+    struct SetClock(std::sync::Mutex<chrono::DateTime<chrono::Local>>);
+
+    impl misa_jobs::Clock for SetClock {
+        fn now(&self) -> chrono::DateTime<chrono::Local> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    fn at(day: u32, hour: u32, minute: u32) -> chrono::DateTime<chrono::Local> {
+        use chrono::TimeZone;
+        chrono::Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0).earliest().unwrap()
+    }
+
+    #[test]
+    fn a_failed_note_job_shows_in_the_menu_until_a_later_note_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let runner = bin.path().join("fake-claude");
+        std::fs::write(&runner, "#!/bin/sh\ncat > /dev/null\nprintf 'a note'\n").unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        misa_jobs::ensure_default_jobs(&data.path().join("jobs")).unwrap();
+
+        let clock = Arc::new(SetClock(std::sync::Mutex::new(at(21, 17, 59))));
+        let settings = misa_jobs::JobSettings {
+            data_dir: data.path().to_path_buf(),
+            config_runner: misa_config::NotesRunner::Claude,
+            programs: misa_jobs::RunnerPrograms {
+                claude: runner.clone(),
+                codex: runner.clone(),
+                opencode: runner,
+                ollama_port: 1,
+            },
+            timeout: std::time::Duration::from_secs(10),
+        };
+        let first_day = at(21, 18, 0).date_naive();
+        let mut scheduler = misa_jobs::Scheduler::new(settings, clock.clone(), Arc::new(FirstDayFails(first_day)))
+            .reporting_to(Arc::new(crate::live_settings::record_job_outcome));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let shown = |entries: &[MenuEntry]| {
+            entries.contains(&MenuEntry::Label("Last note failed: daily-note".to_string()))
+        };
+        let menu = || {
+            let failure = crate::live_settings::last_note_failure();
+            menu_entries(&TrayStatus::Recording, false, None, failure.as_deref())
+        };
+
+        *clock.0.lock().unwrap() = at(21, 18, 0);
+        runtime.block_on(scheduler.tick());
+        let entries = menu();
+        assert!(shown(&entries), "{entries:?}");
+        assert_eq!(entries[1], MenuEntry::Label("Last note failed: daily-note".to_string()));
+
+        *clock.0.lock().unwrap() = at(22, 18, 0);
+        assert_eq!(runtime.block_on(scheduler.tick()).len(), 1);
+        assert!(!shown(&menu()), "{:?}", menu());
     }
 
     #[test]

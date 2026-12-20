@@ -5,15 +5,18 @@
 //! Pause is held here only, never in config.toml: a restart always records.
 
 use misa_config::UserConfig;
+use misa_jobs::JobOutcome;
 use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::{watch, Notify};
 
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
 static MICROPHONE_REQUIRED: AtomicBool = AtomicBool::new(true);
 static LIVE_CONFIG: OnceLock<watch::Sender<UserConfig>> = OnceLock::new();
 static QUIT: Lazy<Notify> = Lazy::new(Notify::new);
+/// Name of the note job whose last run failed; cleared by the next success.
+static LAST_NOTE_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
 /// True while the user has paused recording from the menu bar.
 pub fn user_paused() -> bool {
@@ -55,6 +58,21 @@ pub fn subscribe_config() -> Option<watch::Receiver<UserConfig>> {
 
 pub fn current_config() -> Option<UserConfig> {
     LIVE_CONFIG.get().map(|sender| sender.borrow().clone())
+}
+
+/// Keeps the latest note job outcome for the menu bar. The note scheduler
+/// calls this for every job it runs.
+pub fn record_job_outcome(outcome: JobOutcome) {
+    let mut last = LAST_NOTE_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+    *last = match outcome {
+        JobOutcome::Failed { name, .. } => Some(name),
+        JobOutcome::Done { .. } => None,
+    };
+}
+
+/// The job whose last run failed, or None when the last run wrote its note.
+pub fn last_note_failure() -> Option<String> {
+    LAST_NOTE_FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Asks the recorder to shut down as it does on Ctrl-C. A request made before

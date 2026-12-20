@@ -68,7 +68,13 @@ impl MenuTarget {
         let missing = missing_permissions(&SystemPermissions, crate::live_settings::microphone_required());
         let config = crate::live_settings::current_config();
         let status = TrayStatus::from_state(missing, crate::live_settings::recording_paused(), config.is_some());
-        let entries = menu_entries(&status, crate::live_settings::user_paused(), config.as_ref());
+        let last_note_failure = crate::live_settings::last_note_failure();
+        let entries = menu_entries(
+            &status,
+            crate::live_settings::user_paused(),
+            config.as_ref(),
+            last_note_failure.as_deref(),
+        );
 
         let mut choices = Vec::new();
         let menu = self.build_menu(mtm, &entries, &mut choices);

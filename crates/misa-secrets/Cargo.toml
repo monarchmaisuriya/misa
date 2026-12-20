@@ -2,6 +2,7 @@
 name = "misa-secrets"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 sqlx = { version = "0.7", features = ["sqlite", "runtime-tokio-rustls"] }

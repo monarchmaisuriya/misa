@@ -2227,6 +2227,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the real system clipboard (overwrites it); run with --ignored on a Mac"]
     fn test_get_clipboard_returns_option() {
         // Should not panic regardless of clipboard state
         let result = get_clipboard();
@@ -2240,6 +2241,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the real system clipboard (overwrites it); run with --ignored on a Mac"]
     fn test_get_clipboard_no_subprocess() {
         // Verify arboard doesn't spawn pbpaste by checking it completes fast.
         // pbpaste fork+exec takes >1ms; native NSPasteboard is <0.5ms.
@@ -2258,6 +2260,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the real system clipboard (overwrites it); run with --ignored on a Mac"]
     fn test_get_clipboard_set_and_read() {
         // Round-trip: set clipboard text, then read it back
         let test_text = "misa_clipboard_test_12345";
@@ -2270,6 +2273,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the real system clipboard (overwrites it); run with --ignored on a Mac"]
     fn test_get_clipboard_empty_returns_none() {
         // Set clipboard to empty string, should return None
         {
@@ -2281,6 +2285,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the real system clipboard (overwrites it); run with --ignored on a Mac"]
     fn test_get_clipboard_unicode() {
         let unicode_text = "日本語テスト 🎉 émojis ñ";
         {
@@ -2294,6 +2299,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the real system clipboard (overwrites it); run with --ignored on a Mac"]
     fn test_get_clipboard_large_content() {
         // 100KB of text — should not OOM or hang
         let large_text: String = "x".repeat(100_000);

@@ -12,4 +12,4 @@ pub mod scheduler;
 
 pub use job_file::{ensure_default_jobs, parse_job_file, JobFile, DAILY_NOTE_JOB};
 pub use runner::{RunnerPrograms, RUNNER_TIMEOUT};
-pub use scheduler::{start, Clock, JobSettings, RecordSource, Scheduler, SystemClock};
+pub use scheduler::{start, Clock, JobOutcome, JobSettings, OutcomeReporter, RecordSource, Scheduler, SystemClock};

@@ -145,16 +145,6 @@ async fn doctor_check_system_audio_capture() -> bool {
     true
 }
 
-const DISPLAY: &str = r"
-                                            _          
-   __________________  ___  ____     ____  (_____  ___ 
-  / ___/ ___/ ___/ _ \/ _ \/ __ \   / __ \/ / __ \/ _ \
- (__  / /__/ /  /  __/  __/ / / /  / /_/ / / /_/ /  __/
-/____/\___/_/   \___/\___/_/ /_/  / .___/_/ .___/\___/ 
-                                 /_/     /_/           
-
-";
-
 fn get_base_dir(custom_path: &Option<String>) -> anyhow::Result<PathBuf> {
     let default_path = paths::default_misa_data_dir();
 
@@ -991,7 +981,6 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         config.encrypt_secrets || misa_secrets::is_encryption_requested(&local_data_dir);
 
     // print misa in gradient
-    println!("\n\n{}", DISPLAY.truecolor(147, 112, 219).bold());
     println!(
         "\n{}",
         "power AI by everything you've seen, said or heard"
@@ -1264,6 +1253,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                 timeout: misa_jobs::RUNNER_TIMEOUT,
             },
             Arc::new(records),
+            Arc::new(misa_engine::live_settings::record_job_outcome),
         );
     }
 

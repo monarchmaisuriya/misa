@@ -9,7 +9,7 @@ use vad_rs::{Vad, VadStatus};
 use crate::vad::FRAME_HISTORY;
 
 use super::{
-    VadEngine, DOWNLOADING, MODEL_PATH, SILENCE_THRESHOLD, SPEECH_FRAME_THRESHOLD, SPEECH_THRESHOLD,
+    VadEngine, DOWNLOADING, LAST_DOWNLOAD_ERROR, MODEL_PATH, SILENCE_THRESHOLD, SPEECH_FRAME_THRESHOLD, SPEECH_THRESHOLD,
 };
 
 pub struct SileroVad {
@@ -95,6 +95,8 @@ impl SileroVad {
             return Ok(path);
         }
 
+        Self::take_failed_download()?;
+
         if DOWNLOADING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -107,6 +109,7 @@ impl SileroVad {
         tokio::spawn(async move {
             if let Err(e) = Self::download_model().await {
                 warn!("error downloading silero vad model: {}", e);
+                *LAST_DOWNLOAD_ERROR.lock().unwrap() = Some(e.to_string());
             }
             DOWNLOADING.store(false, Ordering::SeqCst);
         });
@@ -114,6 +117,15 @@ impl SileroVad {
         Err(anyhow::anyhow!(
             "silero vad model not available yet; download started in background"
         ))
+    }
+
+    /// Returns the last background download's failure once, as a fatal error,
+    /// so waiting callers stop. The next call after that starts a new download.
+    fn take_failed_download() -> anyhow::Result<()> {
+        match LAST_DOWNLOAD_ERROR.lock().unwrap().take() {
+            Some(e) => Err(anyhow::anyhow!("silero vad model download failed: {}", e)),
+            None => Ok(()),
+        }
     }
 
     async fn download_model() -> anyhow::Result<()> {
@@ -229,5 +241,20 @@ impl VadEngine for SileroVad {
 
     fn set_speech_threshold(&mut self, threshold: Option<f32>) {
         self.speech_threshold_override = threshold;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_download_is_reported_once_then_cleared() {
+        *LAST_DOWNLOAD_ERROR.lock().unwrap() = Some("offline".to_string());
+        let err = SileroVad::take_failed_download().unwrap_err().to_string();
+        assert!(err.contains("download failed: offline"), "{err}");
+        // Must not match the "come back later" messages, or waiters loop forever.
+        assert!(!err.contains("not available yet") && !err.contains("already in progress"));
+        assert!(SileroVad::take_failed_download().is_ok());
     }
 }

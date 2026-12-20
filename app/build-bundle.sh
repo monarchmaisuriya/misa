@@ -34,7 +34,10 @@ if [ ! -f "$binary" ]; then
   exit 1
 fi
 
-if [ "$adhoc" -eq 0 ] && ! security find-identity -v -p codesigning | grep -qF "\"$identity\""; then
+# No -v here: -v lists only identities whose certificate is trusted, and a
+# self-signed certificate is not, so -v would hide it. codesign itself fails
+# loudly if it refuses the identity.
+if [ "$adhoc" -eq 0 ] && ! security find-identity -p codesigning | grep -qF "\"$identity\""; then
   echo "error: the signing identity \"$identity\" is not in the keychain." >&2
   echo "Create a self-signed code-signing certificate with that name in Keychain Access," >&2
   echo "or pass --adhoc to sign a throwaway build (permissions will be asked for again)." >&2

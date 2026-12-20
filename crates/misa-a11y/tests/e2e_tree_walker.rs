@@ -6,8 +6,11 @@
 //! **MUST run single-threaded** (tests compete for window focus):
 //!
 //! ```sh
-//! cargo test -p misa-a11y --test e2e_tree_walker -- --test-threads=1 --nocapture
+//! cargo test -p misa-a11y --test e2e_tree_walker -- --test-threads=1 --nocapture --ignored
 //! ```
+//!
+//! All tests are `#[ignore]` by default because they open, type into and close
+//! real apps on the Mac running them.
 //!
 //! **Requirements**:
 //! - macOS with accessibility permissions granted
@@ -97,6 +100,7 @@ mod e2e {
     // Test: Open TextEdit, type text, verify capture
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_textedit_type_and_capture() {
         let walker = create_walker(5000);
 
@@ -178,6 +182,7 @@ mod e2e {
     // Test: App switching captures new window content
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_app_switch_captures_new_content() {
         let walker = create_walker(5000);
 
@@ -243,6 +248,7 @@ mod e2e {
     // Test: Cache dedup works across repeated walks of same content
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_cache_dedup_real_window() {
         let walker = create_walker(5000);
         let mut cache = TreeCache::new();
@@ -292,6 +298,7 @@ mod e2e {
     // Test: Performance — walk 50 times, measure CPU and timing
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_performance_50_walks() {
         let walker = create_walker(5000);
 
@@ -402,6 +409,7 @@ mod e2e {
     // Test: Rapid app switching stress test
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_rapid_app_switching_stress() {
         let walker = create_walker(5000);
         let mut cache = TreeCache::new();
@@ -489,6 +497,7 @@ mod e2e {
     // Test: Password field exclusion (no crash on secure elements)
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_password_fields_excluded() {
         let walker = create_walker(5000);
 
@@ -505,6 +514,7 @@ mod e2e {
     // Test: Node limit enforcement under real conditions
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_node_limit_enforcement() {
         let walker = create_walker(20);
 
@@ -533,6 +543,7 @@ mod e2e {
     // Test: Sustained walking over 10 seconds — measure CPU load
     // =========================================================================
     #[test]
+    #[ignore = "drives real apps; see the module header"]
     fn test_sustained_cpu_load() {
         let walker = create_walker(5000);
 

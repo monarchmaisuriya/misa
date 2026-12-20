@@ -69,6 +69,11 @@ static MODEL_PATH: Mutex<Option<PathBuf>> = Mutex::const_new(None);
 
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
+/// Error from the last background model download, kept until a caller reads it.
+/// Without it, a failed download looks the same as one still running, and
+/// callers that wait for the model retry forever (for example with no network).
+static LAST_DOWNLOAD_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub async fn create_vad_engine(engine: VadEngineEnum) -> anyhow::Result<Box<dyn VadEngine>> {
     match engine {
         VadEngineEnum::WebRtc => Ok(Box::new(WebRtcVad::new())),
