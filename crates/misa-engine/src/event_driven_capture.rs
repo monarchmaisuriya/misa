@@ -324,6 +324,18 @@ pub fn user_is_active(input: &impl InputActivity) -> bool {
     u128::from(input.idle_ms()) < ACTIVE_INPUT_WINDOW.as_millis()
 }
 
+/// The startup capture follows the same rule as every other capture: none
+/// without recent keyboard or mouse input, and none while the screen is
+/// locked, protected content is showing, or recording is paused.
+pub fn startup_capture_allowed(
+    input: &impl InputActivity,
+    screen_locked: bool,
+    drm_paused: bool,
+    recording_paused: bool,
+) -> bool {
+    user_is_active(input) && !screen_locked && !drm_paused && !recording_paused
+}
+
 /// Event-driven capture state machine.
 ///
 /// Decides which trigger, if any, becomes a capture: none while the user is
@@ -660,10 +672,12 @@ pub async fn event_driven_capture_loop(
     // Skip if screen is locked — avoids storing black frames from sleep/lock.
     // Pre-capture DRM gate: skip if DRM content is focused (AX-only, no SCK).
     // Skip if outside work-hours schedule.
-    if !crate::sleep_monitor::screen_is_locked()
-        && !crate::drm_detector::pre_capture_drm_check(pause_on_drm_content, None)
-        && !crate::live_settings::recording_paused()
-    {
+    if startup_capture_allowed(
+        &activity_feed,
+        crate::sleep_monitor::screen_is_locked(),
+        crate::drm_detector::pre_capture_drm_check(pause_on_drm_content, None),
+        crate::live_settings::recording_paused(),
+    ) {
         // Small delay to let the monitor settle after startup
         tokio::time::sleep(Duration::from_millis(500)).await;
         state.last_capture = Instant::now()
@@ -2408,6 +2422,20 @@ mod tests {
         let much_later = later + Duration::from_secs(60);
         assert_eq!(state.select_trigger(None, &active, much_later), None);
         assert!(state.visual_check_allowed(&active));
+    }
+
+    #[test]
+    fn startup_capture_waits_for_recent_input() {
+        let active = FakeInput(std::cell::Cell::new(5_000));
+        let idle = FakeInput(std::cell::Cell::new(61_000));
+        assert!(startup_capture_allowed(&active, false, false, false));
+        assert!(!startup_capture_allowed(&idle, false, false, false));
+        // A feed that has seen no input yet is idle, so starting misa at an
+        // unattended Mac captures nothing.
+        assert!(!startup_capture_allowed(&misa_a11y::ActivityFeed::new(), false, false, false));
+        assert!(!startup_capture_allowed(&active, true, false, false));
+        assert!(!startup_capture_allowed(&active, false, true, false));
+        assert!(!startup_capture_allowed(&active, false, false, true));
     }
 
     #[test]

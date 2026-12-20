@@ -32,7 +32,10 @@ impl ActivityFeed {
     pub fn new() -> Self {
         let now = current_time_ms();
         Self {
-            last_activity_ms: Arc::new(AtomicU64::new(now)),
+            // 0 means no input seen yet. Starting at "now" made a fresh feed
+            // report recent input, so misa captured for its first minute
+            // even when nobody was at the Mac.
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
             last_keyboard_ms: Arc::new(AtomicU64::new(0)),
             keyboard_count: Arc::new(AtomicU64::new(0)),
             last_count_reset_ms: Arc::new(AtomicU64::new(now)),
@@ -57,10 +60,13 @@ impl ActivityFeed {
         }
     }
 
-    /// Milliseconds since last activity
+    /// Milliseconds since last activity; `u64::MAX` before any input is seen.
     pub fn idle_ms(&self) -> u64 {
-        let now = current_time_ms();
         let last = self.last_activity_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return u64::MAX;
+        }
+        let now = current_time_ms();
         now.saturating_sub(last)
     }
 
@@ -172,14 +178,18 @@ mod tests {
     use std::thread::sleep;
 
     #[test]
-    fn test_activity_feed_new() {
+    fn a_new_feed_counts_as_idle_until_input_is_seen() {
         let feed = ActivityFeed::new();
-        assert!(feed.idle_ms() < 100); // Should be very recent
+        assert_eq!(feed.idle_ms(), u64::MAX);
+        assert!(!feed.is_active(60_000));
+        feed.record(ActivityKind::MouseMove);
+        assert!(feed.idle_ms() < 100);
     }
 
     #[test]
     fn test_record_activity() {
         let feed = ActivityFeed::new();
+        feed.record(ActivityKind::MouseMove);
         sleep(Duration::from_millis(50));
 
         let idle_before = feed.idle_ms();
@@ -232,11 +242,9 @@ mod tests {
     #[test]
     fn test_capture_params_idle() {
         let feed = ActivityFeed::new();
-        // Don't record any activity, let it be "idle"
-        // Note: Since we just created it, it won't be truly idle
-        // This test just verifies the method works
+        // No input recorded: the slowest (deep idle) rate.
         let params = feed.get_capture_params();
-        assert!(params.interval.as_millis() >= 100);
+        assert_eq!(params.interval, Duration::from_millis(2000));
     }
 
     #[test]
