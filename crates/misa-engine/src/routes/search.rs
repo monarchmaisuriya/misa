@@ -1,47 +1,16 @@
 use axum::{
-    extract::{FromRequestParts, Query, State},
-    http::{request::Parts, StatusCode},
+    extract::{Query, State},
+    http::StatusCode,
     response::Json as JsonResponse,
 };
 use oasgen::{oasgen, OaSchema};
-use misa_core::pipes::permissions::PipePermissions;
-
-/// Extracts an optional `Arc<PipePermissions>` from request extensions.
-/// Wrapper exists because `Option<Extension<T>>` falls back to oasgen's
-/// `impl<A: OaSchema> OaParameter for A` and `Extension<T>` is not OaSchema.
-pub(crate) struct OptionalPipePerms(Option<std::sync::Arc<PipePermissions>>);
-
-impl<S: Send + Sync> FromRequestParts<S> for OptionalPipePerms {
-    type Rejection = std::convert::Infallible;
-    fn from_request_parts<'a, 'b, 'c>(
-        parts: &'a mut Parts,
-        _state: &'b S,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Self, Self::Rejection>> + Send + 'c>,
-    >
-    where
-        'a: 'c,
-        'b: 'c,
-    {
-        Box::pin(async move {
-            Ok(OptionalPipePerms(
-                parts
-                    .extensions
-                    .get::<std::sync::Arc<PipePermissions>>()
-                    .cloned(),
-            ))
-        })
-    }
-}
-
-impl oasgen::OaParameter for OptionalPipePerms {}
 
 use chrono::{DateTime, Utc};
-use misa_db::{ContentType, DatabaseManager, Order, SearchResult};
+use misa_db::{ContentType, SearchResult};
 
 use futures::future::{try_join, try_join_all};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
@@ -52,7 +21,6 @@ use std::{
 use tokio::time::timeout;
 use tracing::{debug, error, warn};
 
-use crate::analytics;
 use crate::server::AppState;
 use crate::video_utils::extract_frame;
 
@@ -110,9 +78,6 @@ pub(crate) struct SearchQuery {
     /// Filter audio transcriptions by speaker name (case-insensitive partial match)
     #[serde(default)]
     speaker_name: Option<String>,
-    /// Include cloud-synced data in search results (requires cloud sync to be enabled)
-    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
-    include_cloud: bool,
     /// Truncate each result's text/transcription to this many characters using middle-truncation.
     /// When set, long content is replaced with first half + "...(truncated N chars)..." + last half.
     #[serde(default)]
@@ -123,12 +88,6 @@ pub(crate) struct SearchQuery {
     /// Filter results by machine identifier (UUID)
     #[serde(default)]
     machine_id: Option<String>,
-    /// Redact PII from text-bearing fields (ocr `text`, audio `transcription`,
-    /// ui `text`, input `text_content`, memory `content`) before returning.
-    /// Routed through the attested Tinfoil enclave; adds latency so leave it
-    /// off unless the caller will forward these results to an LLM.
-    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
-    filter_pii: bool,
     /// Restrict results to items carrying ALL of these tags. Comma-separated,
     /// e.g. `tags=person:ada,project:atlas`. Tags span one string namespace
     /// across three stores: screen + audio (junction tags written via
@@ -199,9 +158,6 @@ fn parse_flexible_bool(s: &str) -> Result<bool, String> {
 pub struct SearchResponse {
     pub data: Vec<ContentItem>,
     pub pagination: PaginationInfo,
-    /// Metadata about cloud search availability (only present when cloud sync is available)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cloud: Option<crate::cloud_search::CloudSearchMetadata>,
 }
 
 /// Middle-truncate a string to at most `max_chars` characters.
@@ -354,11 +310,9 @@ pub(crate) fn compute_search_cache_key(query: &SearchQuery) -> u64 {
     query.on_screen.hash(&mut hasher);
     query.browser_url.hash(&mut hasher);
     query.speaker_name.hash(&mut hasher);
-    query.include_cloud.hash(&mut hasher);
     query.max_content_length.hash(&mut hasher);
     query.device_name.hash(&mut hasher);
     query.machine_id.hash(&mut hasher);
-    query.filter_pii.hash(&mut hasher);
     // Tags change the result set materially — must be in the cache key so a
     // cached untagged response can't be served for a tag-filtered query.
     query.tags.hash(&mut hasher);
@@ -368,20 +322,85 @@ pub(crate) fn compute_search_cache_key(query: &SearchQuery) -> u64 {
 // Update the search function
 #[oasgen]
 pub(crate) async fn search(
-    Query(mut query): Query<SearchQuery>,
+    Query(query): Query<SearchQuery>,
     State(state): State<Arc<AppState>>,
-    OptionalPipePerms(pipe_perms): OptionalPipePerms,
 ) -> Result<JsonResponse<SearchResponse>, (StatusCode, JsonResponse<serde_json::Value>)> {
-    // Server-authoritative privacy filter: if the request comes from a
-    // pipe whose manifest declares `privacy_filter: true`, force PII
-    // redaction regardless of what the request payload says. The pipe's
-    // LLM agent has no schema-level way to bypass this — the permissions
-    // are looked up from the bearer token by `pipe_permissions_middleware`.
-    if let Some(perms) = &pipe_perms {
-        if perms.privacy_filter {
-            query.filter_pii = true;
+    run_search(&state, query).await.map(JsonResponse)
+}
+
+const TIMELINE_MAX_LIMIT: u32 = 200;
+
+#[derive(OaSchema, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TimelineContentType {
+    Screen,
+    Audio,
+}
+
+#[derive(OaSchema, Deserialize)]
+pub(crate) struct TimelineQuery {
+    #[serde(deserialize_with = "super::time::deserialize_flexible_datetime")]
+    start_time: DateTime<Utc>,
+    #[serde(deserialize_with = "super::time::deserialize_flexible_datetime")]
+    end_time: DateTime<Utc>,
+    #[serde(default)]
+    app_name: Option<String>,
+    #[serde(default)]
+    content_type: Option<TimelineContentType>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+}
+
+impl TimelineQuery {
+    fn into_search_query(self) -> SearchQuery {
+        SearchQuery {
+            q: None,
+            pagination: PaginationQuery {
+                limit: self.limit.min(TIMELINE_MAX_LIMIT),
+                offset: self.offset,
+            },
+            content_type: match self.content_type {
+                None => ContentType::All,
+                Some(TimelineContentType::Screen) => ContentType::OCR,
+                Some(TimelineContentType::Audio) => ContentType::Audio,
+            },
+            start_time: Some(self.start_time),
+            end_time: Some(self.end_time),
+            app_name: self.app_name,
+            window_name: None,
+            frame_name: None,
+            include_frames: false,
+            min_length: None,
+            max_length: None,
+            speaker_ids: None,
+            focused: None,
+            on_screen: None,
+            browser_url: None,
+            speaker_name: None,
+            max_content_length: None,
+            device_name: None,
+            machine_id: None,
+            tags: None,
         }
     }
+}
+
+#[oasgen]
+pub(crate) async fn timeline(
+    Query(query): Query<TimelineQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<JsonResponse<SearchResponse>, (StatusCode, JsonResponse<serde_json::Value>)> {
+    run_search(&state, query.into_search_query())
+        .await
+        .map(JsonResponse)
+}
+
+async fn run_search(
+    state: &AppState,
+    query: SearchQuery,
+) -> Result<SearchResponse, (StatusCode, JsonResponse<serde_json::Value>)> {
     debug!(
         "received search request: query='{}', content_type={:?}, limit={}, offset={}, start_time={:?}, end_time={:?}, app_name={:?}, window_name={:?}, min_length={:?}, max_length={:?}, speaker_ids={:?}, frame_name={:?}, browser_url={:?}, focused={:?}",
         query.q.as_deref().unwrap_or(""),
@@ -405,7 +424,7 @@ pub(crate) async fn search(
     if !query.include_frames {
         if let Some(cached) = state.search_cache.get(&cache_key).await {
             debug!("search cache hit for key {}", cache_key);
-            return Ok(JsonResponse((*cached).clone()));
+            return Ok((*cached).clone());
         }
     }
 
@@ -542,74 +561,6 @@ pub(crate) async fn search(
         }
     }
 
-    // Redact PII on the final item set (post-dedup, pre-frame-extract) so we
-    // don't pay for Tinfoil calls on entries we're about to discard or on
-    // binary frame data. Fail closed — return 503 rather than leak raw text.
-    if query.filter_pii {
-        let filter = crate::privacy_filter::global();
-
-        // Collect the text to filter, along with (index, kind) back-pointers
-        // so we can splice the redacted strings into the right fields.
-        #[derive(Clone, Copy)]
-        enum Field {
-            Ocr,
-            Audio,
-            Ui,
-            Input,
-            Memory,
-        }
-        let mut targets: Vec<(usize, Field)> = Vec::with_capacity(content_items.len());
-        let mut texts: Vec<String> = Vec::with_capacity(content_items.len());
-        for (i, item) in content_items.iter().enumerate() {
-            match item {
-                ContentItem::OCR(c) => {
-                    targets.push((i, Field::Ocr));
-                    texts.push(c.text.clone());
-                }
-                ContentItem::Audio(c) => {
-                    targets.push((i, Field::Audio));
-                    texts.push(c.transcription.clone());
-                }
-                ContentItem::UI(c) => {
-                    targets.push((i, Field::Ui));
-                    texts.push(c.text.clone());
-                }
-                ContentItem::Input(c) => {
-                    if let Some(t) = &c.text_content {
-                        targets.push((i, Field::Input));
-                        texts.push(t.clone());
-                    }
-                }
-                ContentItem::Memory(c) => {
-                    targets.push((i, Field::Memory));
-                    texts.push(c.content.clone());
-                }
-            }
-        }
-
-        let redacted = filter.filter_batch(texts).await.map_err(|e| {
-            error!("privacy filter failed: {}", e);
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                JsonResponse(json!({
-                    "error": "privacy_filter_unavailable",
-                    "message": format!("{}", e),
-                })),
-            )
-        })?;
-
-        for ((idx, field), new_text) in targets.into_iter().zip(redacted.into_iter()) {
-            match (field, &mut content_items[idx]) {
-                (Field::Ocr, ContentItem::OCR(c)) => c.text = new_text,
-                (Field::Audio, ContentItem::Audio(c)) => c.transcription = new_text,
-                (Field::Ui, ContentItem::UI(c)) => c.text = new_text,
-                (Field::Input, ContentItem::Input(c)) => c.text_content = Some(new_text),
-                (Field::Memory, ContentItem::Memory(c)) => c.content = new_text,
-                _ => {}
-            }
-        }
-    }
-
     if query.include_frames {
         debug!("extracting frames for ocr content");
         let frame_futures: Vec<_> = content_items
@@ -643,34 +594,6 @@ pub(crate) async fn search(
 
     debug!("search completed: found {} results", total);
 
-    // Track search analytics
-    analytics::capture_event_nonblocking(
-        "search_performed",
-        serde_json::json!({
-            "query_length": query.q.as_ref().map(|q| q.len()).unwrap_or(0),
-            "content_type": format!("{:?}", query.content_type),
-            "has_date_filter": query.start_time.is_some() || query.end_time.is_some(),
-            "has_app_filter": query.app_name.is_some(),
-            "result_count": total,
-            "limit": query.pagination.limit,
-            "offset": query.pagination.offset,
-        }),
-    );
-
-    // Get cloud search metadata
-    let time_range = match (query.start_time, query.end_time) {
-        (Some(start), Some(end)) => Some(crate::cloud_search::TimeRange { start, end }),
-        _ => None,
-    };
-    let cloud_metadata = state.cloud_search.get_metadata(query_str, time_range).await;
-
-    // Only include cloud metadata if cloud search is available or was requested
-    let cloud = if cloud_metadata.cloud_search_available || query.include_cloud {
-        Some(cloud_metadata)
-    } else {
-        None
-    };
-
     let response = SearchResponse {
         data: content_items,
         pagination: PaginationInfo {
@@ -678,7 +601,6 @@ pub(crate) async fn search(
             offset: query.pagination.offset,
             total: total as i64,
         },
-        cloud,
     };
 
     // Cache the result (only for queries without frame extraction)
@@ -689,114 +611,7 @@ pub(crate) async fn search(
             .await;
     }
 
-    Ok(JsonResponse(response))
-}
-
-#[oasgen]
-pub(crate) async fn keyword_search_handler(
-    Query(query): Query<KeywordSearchRequest>,
-    State(state): State<Arc<AppState>>,
-) -> Result<JsonResponse<Value>, (StatusCode, JsonResponse<Value>)> {
-    if query.group {
-        // Lightweight query: skips text/text_json columns (no OCR blob reads,
-        // no JSON parsing). max_per_app=30 ensures app diversity via ROW_NUMBER.
-        // FTS subquery capped at 5000 to limit scan. Typically <200ms.
-        let matches = state
-            .db
-            .search_for_grouping(
-                &query.query,
-                500,
-                0,
-                query.start_time,
-                query.end_time,
-                query.fuzzy_match,
-                query.order,
-                query.app_names,
-                Some(30),
-            )
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    JsonResponse(json!({"error": e.to_string()})),
-                )
-            })?;
-
-        let filtered: Vec<_> = matches
-            .into_iter()
-            .filter(|m| !m.app_name.to_lowercase().contains("misa"))
-            .collect();
-
-        let groups = DatabaseManager::cluster_search_matches(filtered, 120);
-
-        Ok(JsonResponse(json!(groups)))
-    } else {
-        let matches = state
-            .db
-            .search_with_text_positions(
-                &query.query,
-                query.limit,
-                query.offset,
-                query.start_time,
-                query.end_time,
-                query.fuzzy_match,
-                query.order,
-                query.app_names,
-                None, // no per-app limit for flat results
-            )
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    JsonResponse(json!({"error": e.to_string()})),
-                )
-            })?;
-
-        let filtered: Vec<_> = matches
-            .into_iter()
-            .filter(|m| !m.app_name.to_lowercase().contains("misa"))
-            .collect();
-
-        Ok(JsonResponse(json!(filtered)))
-    }
-}
-
-pub(crate) fn from_comma_separated_string<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let s: Option<String> = Option::deserialize(deserializer)?;
-    Ok(s.map(|s| s.split(',').map(String::from).collect()))
-}
-
-#[derive(OaSchema, Deserialize)]
-pub struct KeywordSearchRequest {
-    query: String,
-    #[serde(default = "default_limit")]
-    limit: u32,
-    #[serde(default)]
-    offset: u32,
-    #[serde(
-        default,
-        deserialize_with = "super::time::deserialize_flexible_datetime_option"
-    )]
-    start_time: Option<DateTime<Utc>>,
-    #[serde(
-        default,
-        deserialize_with = "super::time::deserialize_flexible_datetime_option"
-    )]
-    end_time: Option<DateTime<Utc>>,
-    #[serde(default)]
-    fuzzy_match: bool,
-    #[serde(default)]
-    order: Order,
-    #[serde(default)]
-    #[serde(deserialize_with = "from_comma_separated_string")]
-    app_names: Option<Vec<String>>,
-    #[serde(default)]
-    group: bool,
+    Ok(response)
 }
 
 // Helper functions
@@ -853,6 +668,35 @@ where
 mod tests {
     use super::*;
 
+    fn timeline_query(limit: u32, content_type: Option<TimelineContentType>) -> TimelineQuery {
+        TimelineQuery {
+            start_time: Utc::now() - chrono::Duration::hours(1),
+            end_time: Utc::now(),
+            app_name: Some("Zoom".to_string()),
+            content_type,
+            limit,
+            offset: 40,
+        }
+    }
+
+    #[test]
+    fn timeline_query_caps_limit_and_maps_content_type() {
+        let query = timeline_query(500, Some(TimelineContentType::Screen)).into_search_query();
+        assert_eq!(query.pagination.limit, TIMELINE_MAX_LIMIT);
+        assert_eq!(query.pagination.offset, 40);
+        assert_eq!(query.content_type, ContentType::OCR);
+        assert_eq!(query.q, None);
+        assert_eq!(query.app_name.as_deref(), Some("Zoom"));
+        assert!(query.start_time.is_some() && query.end_time.is_some());
+
+        let query = timeline_query(20, Some(TimelineContentType::Audio)).into_search_query();
+        assert_eq!(query.pagination.limit, 20);
+        assert_eq!(query.content_type, ContentType::Audio);
+
+        let query = timeline_query(20, None).into_search_query();
+        assert_eq!(query.content_type, ContentType::All);
+    }
+
     #[test]
     fn flexible_bool_accepts_common_truthy_falsy_values() {
         for s in ["true", "TRUE", "True", "1", "yes", "YES", "on", "  true  "] {
@@ -892,11 +736,9 @@ mod tests {
             on_screen: None,
             browser_url: None,
             speaker_name: None,
-            include_cloud: false,
             max_content_length: None,
             device_name: None,
             machine_id: None,
-            filter_pii: false,
             tags: None,
         };
 
@@ -920,11 +762,9 @@ mod tests {
             on_screen: None,
             browser_url: None,
             speaker_name: None,
-            include_cloud: false,
             max_content_length: None,
             device_name: None,
             machine_id: None,
-            filter_pii: false,
             tags: None,
         };
 
@@ -956,11 +796,9 @@ mod tests {
             on_screen: None,
             browser_url: None,
             speaker_name: None,
-            include_cloud: false,
             max_content_length: None,
             device_name: None,
             machine_id: None,
-            filter_pii: false,
             tags: None,
         };
 
@@ -984,11 +822,9 @@ mod tests {
             on_screen: None,
             browser_url: None,
             speaker_name: None,
-            include_cloud: false,
             max_content_length: None,
             device_name: None,
             machine_id: None,
-            filter_pii: false,
             tags: None,
         };
 
@@ -1027,11 +863,9 @@ mod tests {
             on_screen,
             browser_url: None,
             speaker_name: None,
-            include_cloud: false,
             max_content_length: None,
             device_name: None,
             machine_id: None,
-            filter_pii: false,
             tags: None,
         };
         let none = compute_search_cache_key(&mk(None));

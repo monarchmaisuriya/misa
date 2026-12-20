@@ -3,12 +3,10 @@
 //! Integrators embed the `misa` binary as a child process inside their
 //! own wrapper (e.g. an Electron app) and, when it dies, observe only its exit
 //! code — which doesn't say *why*. These helpers persist the panic message and
-//! backtrace to `last-panic.log` in the data dir so the parent process (and we,
-//! via Sentry) can read the cause after the child exits.
+//! backtrace to `last-panic.log` in the data dir so the parent process can
+//! read the cause after the child exits.
 //!
-//! The file is written regardless of telemetry, so it also works for customers
-//! who disable analytics — for them it's the *only* crash signal that never
-//! leaves the machine. See `bin/misa-engine.rs` for the panic hook that
+//! It is the only crash record, and it never leaves the machine. See `bin/misa-engine.rs` for the panic hook that
 //! calls into here.
 
 use std::path::Path;

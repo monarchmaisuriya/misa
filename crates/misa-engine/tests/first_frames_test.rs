@@ -302,64 +302,6 @@ async fn test_concurrent_frame_loading() -> Result<()> {
     Ok(())
 }
 
-/// Test the /frames/:id endpoint response times
-#[tokio::test]
-#[ignore = "requires running misa server, run with --ignored"]
-async fn test_frame_endpoint_response_times() -> Result<()> {
-    let db = setup_test_env().await?;
-
-    println!("\n=== Frame Endpoint Response Time Test ===\n");
-
-    // Get 5 recent frame IDs
-    let frame_ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM frames ORDER BY timestamp DESC LIMIT 5")
-            .fetch_all(&db.pool)
-            .await?;
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-
-    println!(
-        "{:<12} {:<15} {:<15} {:<15}",
-        "Frame ID", "Status", "Time (ms)", "Size (bytes)"
-    );
-    println!("{}", "-".repeat(60));
-
-    for frame_id in &frame_ids {
-        let start = Instant::now();
-        let url = format!("http://localhost:3030/frames/{}", frame_id);
-
-        match client.get(&url).send().await {
-            Ok(response) => {
-                let elapsed = start.elapsed();
-                let status = response.status();
-                let size = response.content_length().unwrap_or(0);
-
-                println!(
-                    "{:<12} {:<15} {:<15.1} {:<15}",
-                    frame_id,
-                    status.as_str(),
-                    elapsed.as_millis(),
-                    size
-                );
-            }
-            Err(e) => {
-                let elapsed = start.elapsed();
-                println!(
-                    "{:<12} {:<15} {:<15.1} ERROR: {}",
-                    frame_id,
-                    "FAILED",
-                    elapsed.as_millis(),
-                    e
-                );
-            }
-        }
-    }
-
-    Ok(())
-}
-
 /// Test to check if video files for recent frames are still being written
 #[tokio::test]
 #[ignore = "requires real misa data, run with --ignored"]

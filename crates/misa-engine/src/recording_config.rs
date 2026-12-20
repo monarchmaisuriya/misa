@@ -2,7 +2,6 @@ use misa_audio::audio_manager::builder::TranscriptionMode;
 use misa_audio::audio_manager::AudioManagerBuilder;
 use misa_audio::core::engine::AudioTranscriptionEngine;
 use misa_audio::meeting_streaming::MeetingStreamingConfig;
-use misa_audio::transcription::deepgram::DeepgramTranscriptionConfig;
 use misa_audio::transcription::VocabularyEntry;
 use misa_audio::vad::VadEngineEnum;
 use misa_config::{ChannelConfig, DbConfig};
@@ -36,16 +35,6 @@ pub struct RecordingConfig {
     /// overwrites the source columns with the redacted text. Off by
     /// default.
     pub async_pii_redaction: bool,
-    /// Async image PII redaction: runs rfdetr_v8 on each captured
-    /// frame and blacks out detected PII regions, atomically
-    /// overwriting the source JPG. Off by default. First-run
-    /// downloads ~108 MB from huggingface.co/misa/pii-image-redactor.
-    pub async_image_pii_redaction: bool,
-    /// "local" or "tinfoil" — flips both async-PII workers between
-    /// on-device ONNX and the misa-hosted Tinfoil enclave.
-    /// One toggle covers both modalities; the user-facing UI is a
-    /// single radio under the AI PII removal switch.
-    pub pii_backend: String,
     /// Which PII classes the AI redaction workers rewrite. Canonical
     /// snake_case `SpanLabel` names; defaults to `["secret"]`, with
     /// `secret` always included. Mirrors the `piiRedactionLabels`
@@ -91,25 +80,8 @@ pub struct RecordingConfig {
     pub disable_keyboard_capture: bool,
     pub languages: Vec<Language>,
 
-    // Cloud/auth
-    pub deepgram_api_key: Option<String>,
-    pub deepgram_config: Option<DeepgramTranscriptionConfig>,
-    pub user_id: Option<String>,
-
-    // OpenAI Compatible transcription
-    pub openai_compatible_endpoint: Option<String>,
-    pub openai_compatible_api_key: Option<String>,
-    pub openai_compatible_model: Option<String>,
-    pub openai_compatible_headers: Option<std::collections::HashMap<String, String>>,
-    pub openai_compatible_raw_audio: bool,
-
-    // Workflow events
-    /// Enable AI workflow event detection (cloud, requires subscription).
-    pub enable_workflow_events: bool,
-
     // Speaker identification
     /// User's display name for calendar-assisted speaker ID.
-    /// Fallback chain: settings userName → cloud auth name → cloud auth email.
     pub user_name: Option<String>,
 
     // Video
@@ -119,16 +91,9 @@ pub struct RecordingConfig {
 
     // Misc
     pub use_chinese_mirror: bool,
-    pub analytics_enabled: bool,
-    pub analytics_id: String,
 
     /// Custom vocabulary for transcription biasing and word replacement.
     pub vocabulary: Vec<VocabularyEntry>,
-
-    /// User-configurable maximum batch duration in seconds for batch transcription.
-    /// When set, overrides the engine-aware default (Deepgram=3600s, Whisper/OpenAI=600s).
-    /// None = use engine-aware defaults.
-    pub batch_max_duration_secs: Option<u64>,
 
     /// Persisted power mode preference ("auto", "performance", "battery_saver").
     /// Restored from settings on startup so the user's choice survives app restarts.
@@ -220,7 +185,6 @@ impl RecordingConfig {
     /// (enums, `Option`, `PathBuf`).
     ///
     /// `audio_engine_override`: if provided, overrides `settings.audio_transcription_engine`.
-    /// The caller is responsible for engine-fallback logic (e.g. checking subscription status).
     pub fn from_settings(
         settings: &misa_config::RecordingSettings,
         data_dir: std::path::PathBuf,
@@ -241,11 +205,8 @@ impl RecordingConfig {
             disable_timeline: settings.disable_timeline,
             use_pii_removal: settings.use_pii_removal,
             async_pii_redaction: settings.async_pii_redaction,
-            async_image_pii_redaction: settings.async_image_pii_redaction,
-            pii_backend: settings.pii_backend.clone(),
             pii_redaction_labels: settings.pii_redaction_labels.clone(),
             filter_music: settings.filter_music,
-            enable_workflow_events: settings.enable_workflow_events,
             audio_transcription_engine: engine_str
                 .parse()
                 .unwrap_or(AudioTranscriptionEngine::WhisperLargeV3Turbo),
@@ -256,12 +217,6 @@ impl RecordingConfig {
             meeting_streaming: MeetingStreamingConfig::from_settings(
                 settings.meeting_live_transcription_enabled,
                 &settings.meeting_live_transcription_provider,
-                settings.effective_user_id().map(str::to_string),
-                match settings.meeting_live_transcription_provider.as_str() {
-                    "deepgram-live" | "deepgram_live" => Some(settings.deepgram_api_key.clone()),
-                    _ => None,
-                },
-                single_language_code(&settings.languages),
                 settings.effective_user_name().map(str::to_string),
             ),
             audio_devices: settings.audio_devices.clone(),
@@ -284,27 +239,9 @@ impl RecordingConfig {
                 .filter(|s| s.as_str() != "default")
                 .filter_map(|s| s.parse().ok())
                 .collect(),
-            deepgram_api_key: settings.effective_deepgram_key().map(|s| s.to_string()),
-            deepgram_config: match engine_str {
-                "misa-cloud" => settings
-                    .effective_user_id()
-                    .map(|s| DeepgramTranscriptionConfig::misa_cloud(s.to_string())),
-                "deepgram" => settings
-                    .effective_deepgram_key()
-                    .map(|s| DeepgramTranscriptionConfig::direct(s.to_string())),
-                _ => None,
-            },
-            user_id: settings.effective_user_id().map(|s| s.to_string()),
-            openai_compatible_endpoint: settings.openai_compatible_endpoint.clone(),
-            openai_compatible_api_key: settings.openai_compatible_api_key.clone(),
-            openai_compatible_model: settings.openai_compatible_model.clone(),
-            openai_compatible_headers: settings.openai_compatible_headers.clone(),
-            openai_compatible_raw_audio: settings.openai_compatible_raw_audio,
             user_name: settings.user_name.clone(),
             video_quality: settings.video_quality.clone(),
             use_chinese_mirror: settings.use_chinese_mirror,
-            analytics_enabled: settings.analytics_enabled,
-            analytics_id: settings.analytics_id.clone(),
             vocabulary: settings
                 .vocabulary
                 .iter()
@@ -313,7 +250,6 @@ impl RecordingConfig {
                     replacement: v.replace_with.clone(),
                 })
                 .collect(),
-            batch_max_duration_secs: settings.batch_max_duration_secs.filter(|&v| v > 0),
             power_mode: settings.power_mode.clone(),
             db_config: settings
                 .device_tier
@@ -423,14 +359,12 @@ impl RecordingConfig {
             .experimental_coreaudio_system_audio(self.experimental_coreaudio_system_audio)
             .windows_input_aec_enabled(self.windows_input_aec_enabled)
             .macos_input_vpio_enabled(self.macos_input_vpio_enabled)
-            .deepgram_config(self.deepgram_config.clone())
             .output_path(output_path)
             .use_pii_removal(self.use_pii_removal)
             .filter_music(self.filter_music)
             .transcription_mode(self.transcription_mode.clone())
             .meeting_streaming(self.meeting_streaming.clone())
             .vocabulary(self.vocabulary.clone())
-            .batch_max_duration_secs(self.batch_max_duration_secs)
             .channel_config(self.channel_config.clone())
     }
 
@@ -460,24 +394,6 @@ impl RecordingConfig {
             capture_on_keystroke: Some(true),
             capture_on_clipboard: self.capture_on_clipboard,
         }
-    }
-}
-
-/// Picks the single language to force on the live meeting transcription
-/// websocket. Deepgram's streaming API either forces one language
-/// (`language=<code>`) or code-switches across many (`language=multi`); unlike
-/// the batch API there is no per-stream allow-list. So we force a language only
-/// when the user selected exactly one, and otherwise return `None` to let the
-/// live path fall back to multilingual auto-detection. Strings are canonicalized
-/// through `Language` so a settings value of either "spanish" or "es" yields "es".
-fn single_language_code(languages: &[String]) -> Option<String> {
-    let mut selected = languages
-        .iter()
-        .filter(|s| s.as_str() != "default")
-        .filter_map(|s| s.parse::<Language>().ok());
-    match (selected.next(), selected.next()) {
-        (Some(only), None) => Some(only.as_lang_code().to_string()),
-        _ => None,
     }
 }
 
@@ -645,50 +561,5 @@ mod tests {
         assert_eq!(vision.min_capture_interval_ms, Some(120));
         assert_eq!(vision.capture_on_keystroke, Some(true));
         assert_eq!(vision.capture_on_clipboard, Some(true));
-    }
-
-    fn langs(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn no_language_means_multilingual() {
-        // Empty or "default"-only selections must not force a language; the
-        // live websocket then falls back to `language=multi`.
-        assert_eq!(single_language_code(&[]), None);
-        assert_eq!(single_language_code(&langs(&["default"])), None);
-    }
-
-    #[test]
-    fn single_language_is_forced_and_canonicalized() {
-        // The user's one pick is forced, and the raw settings string is
-        // normalized to an ISO code regardless of whether it was a name or code.
-        assert_eq!(
-            single_language_code(&langs(&["spanish"])),
-            Some("es".to_string())
-        );
-        assert_eq!(
-            single_language_code(&langs(&["es"])),
-            Some("es".to_string())
-        );
-        assert_eq!(
-            single_language_code(&langs(&["default", "portuguese"])),
-            Some("pt".to_string())
-        );
-    }
-
-    #[test]
-    fn multiple_languages_mean_multilingual() {
-        // Deepgram streaming has no per-stream allow-list, so 2+ picks fall
-        // back to multilingual rather than arbitrarily forcing the first.
-        assert_eq!(
-            single_language_code(&langs(&["spanish", "portuguese"])),
-            None
-        );
-    }
-
-    #[test]
-    fn unparseable_language_means_multilingual() {
-        assert_eq!(single_language_code(&langs(&["klingon"])), None);
     }
 }

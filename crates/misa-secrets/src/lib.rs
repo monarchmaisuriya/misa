@@ -4,7 +4,7 @@
 //! `secrets` table in the main SQLite database, encrypted with AES-256-GCM.
 //! The encryption key lives in the OS keychain.
 
-mod crypto;
+pub mod crypto;
 pub mod keychain;
 mod migration;
 mod state;

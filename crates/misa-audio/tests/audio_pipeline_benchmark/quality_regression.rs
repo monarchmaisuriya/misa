@@ -26,7 +26,7 @@ async fn whisper_hallucination_on_silence() {
 
     let engine = Arc::new(AudioTranscriptionEngine::WhisperLargeV3TurboQuantized);
     let transcription_engine =
-        TranscriptionEngine::new(engine.clone(), None, None, vec![Language::English], vec![])
+        TranscriptionEngine::new(engine.clone(), vec![Language::English], vec![])
             .await
             .expect("failed to create transcription engine");
     let mut session = transcription_engine
@@ -37,7 +37,7 @@ async fn whisper_hallucination_on_silence() {
     let silence = vec![0.0f32; SAMPLE_RATE as usize * 30];
 
     let text = session
-        .transcribe(&silence, SAMPLE_RATE, "test-silence")
+        .transcribe(&silence)
         .await
         .expect("stt failed");
 
@@ -64,7 +64,7 @@ async fn whisper_hallucination_on_noise() {
 
     let engine = Arc::new(AudioTranscriptionEngine::WhisperLargeV3TurboQuantized);
     let transcription_engine =
-        TranscriptionEngine::new(engine.clone(), None, None, vec![Language::English], vec![])
+        TranscriptionEngine::new(engine.clone(), vec![Language::English], vec![])
             .await
             .expect("failed to create transcription engine");
     let mut session = transcription_engine
@@ -75,7 +75,7 @@ async fn whisper_hallucination_on_noise() {
     let noise = audio_fixtures::white_noise(0.1, 30.0);
 
     let text = session
-        .transcribe(&noise, SAMPLE_RATE, "test-noise")
+        .transcribe(&noise)
         .await
         .expect("stt failed");
 
@@ -100,7 +100,7 @@ async fn whisper_hallucination_on_ambient() {
 
     let engine = Arc::new(AudioTranscriptionEngine::WhisperLargeV3TurboQuantized);
     let transcription_engine =
-        TranscriptionEngine::new(engine.clone(), None, None, vec![Language::English], vec![])
+        TranscriptionEngine::new(engine.clone(), vec![Language::English], vec![])
             .await
             .expect("failed to create transcription engine");
     let mut session = transcription_engine
@@ -111,7 +111,7 @@ async fn whisper_hallucination_on_ambient() {
     let ambient = audio_fixtures::white_noise(0.01, 30.0);
 
     let text = session
-        .transcribe(&ambient, SAMPLE_RATE, "test-ambient")
+        .transcribe(&ambient)
         .await
         .expect("stt failed");
 
@@ -144,7 +144,7 @@ async fn whisper_real_speech_still_works() {
 
     let engine = Arc::new(AudioTranscriptionEngine::WhisperLargeV3TurboQuantized);
     let transcription_engine =
-        TranscriptionEngine::new(engine.clone(), None, None, vec![Language::English], vec![])
+        TranscriptionEngine::new(engine.clone(), vec![Language::English], vec![])
             .await
             .expect("failed to create transcription engine");
     let mut session = transcription_engine
@@ -208,7 +208,7 @@ async fn whisper_real_speech_still_works() {
             let gt_word_count = gt_combined.split_whitespace().count();
 
             let text = session
-                .transcribe(chunk, SAMPLE_RATE, "benchmark")
+                .transcribe(chunk)
                 .await
                 .expect("stt failed");
 

@@ -338,8 +338,7 @@ pub struct RedactedSpan {
     pub text: String,
 }
 
-/// Per-label policy for the text pipeline — the text-side mirror of
-/// [`crate::image::ImageRedactionPolicy`]. Backends detect every class
+/// Per-label policy for the text pipeline. Backends detect every class
 /// in the [`SpanLabel`] taxonomy; this policy decides which ones the
 /// pipeline actually rewrites.
 ///

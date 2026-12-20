@@ -1172,7 +1172,7 @@ pub async fn start_device_monitor(
                                     continue;
                                 }
                                 // SCK transiently fails during device switches ("callback never
-                                // fired") — downgrade to warn so it doesn't reach Sentry; the
+                                // fired") — downgrade to warn so it doesn't log an error; the
                                 // monitor will retry on the next 2-second tick.
                                 if e_str.contains("callback never fired") {
                                     warn!("device check transient error (will retry): {e}");
@@ -1180,8 +1180,8 @@ pub async fn start_device_monitor(
                                 }
                                 // User denied TCC (mic / screen capture / etc.) — the 2-second
                                 // monitor loop keeps trying, so without this branch every retry
-                                // hits Sentry. MISA-CLI-S8: 4 users × ~50 events/wk of
-                                // identical "declined TCCs" noise. Warn (not Sentry) and let
+                                // logs an error. MISA-CLI-S8: 4 users × ~50 events/wk of
+                                // identical "declined TCCs" noise. Warn (not error) and let
                                 // the next tick try again so we pick up the moment the user
                                 // grants permission.
                                 if e_str.contains("declined TCCs")

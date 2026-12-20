@@ -49,7 +49,7 @@ pub struct RecordingSettings {
 
     /// Audio transcription engine identifier.
     /// Values: "whisper-large-v3-turbo", "whisper-large-v3-turbo-quantized",
-    /// "deepgram", "misa-cloud", etc.
+    /// "whisper-tiny", "disabled", etc.
     #[serde(rename = "audioTranscriptionEngine")]
     pub audio_transcription_engine: String,
 
@@ -65,7 +65,7 @@ pub struct RecordingSettings {
     pub meeting_live_transcription_enabled: bool,
 
     /// Provider for manually-started live notes. Defaults to the selected audio
-    /// transcription engine so local/custom engines work without Cloud.
+    /// transcription engine.
     #[serde(rename = "meetingLiveTranscriptionProvider")]
     pub meeting_live_transcription_provider: String,
 
@@ -112,21 +112,9 @@ pub struct RecordingSettings {
     #[serde(rename = "audioChunkDuration")]
     pub audio_chunk_duration: i32,
 
-    /// Deepgram API key for cloud transcription.
-    /// Empty string or "default" means not configured.
-    /// Kept as String (not Option) to match existing store.bin schema.
-    #[serde(rename = "deepgramApiKey")]
-    pub deepgram_api_key: String,
-
     /// Filter music-dominant audio before transcription using spectral analysis.
     #[serde(rename = "filterMusic")]
     pub filter_music: bool,
-
-    /// Maximum batch duration in seconds for batch transcription.
-    /// None = use engine-aware defaults (Deepgram=5000s, OpenAI=3000s, Whisper=600s).
-    /// Also controls the max deferral cap during active meetings.
-    #[serde(rename = "batchMaxDurationSecs", default)]
-    pub batch_max_duration_secs: Option<u64>,
 
     /// Custom vocabulary for transcription biasing and word replacement.
     /// Previously stored in SettingsStore.extra["vocabularyWords"].
@@ -346,43 +334,8 @@ pub struct RecordingSettings {
     #[serde(rename = "asyncPiiRedaction", default)]
     pub async_pii_redaction: bool,
 
-    /// Enable image-PII redaction on captured screen frames. When
-    /// `true`, the `misa_redact::image::worker` runs alongside
-    /// the text reconciliation worker, scans the `frames` table, runs
-    /// the RF-DETR-Nano detector, and blacks out detected PII regions
-    /// in each JPG (atomic overwrite of the source file). Off by
-    /// default — orthogonal to `async_pii_redaction` (text path),
-    /// independently togglable. Requires the `misa-redact`
-    /// crate to be built with one of the `onnx-*` cargo features and
-    /// the `rfdetr_v8.onnx` model present at `~/.misa/models/`.
-    #[serde(rename = "asyncImagePiiRedaction", default)]
-    pub async_image_pii_redaction: bool,
-
-    /// Where the AI PII redaction actually runs. One switch flips
-    /// BOTH modalities (text + image) because the user-facing
-    /// "AI PII removal" toggle is one knob.
-    ///
-    /// - `"local"` (default): on-device ONNX models. Privacy by
-    ///   construction — pixels and text never leave the box. Slower,
-    ///   especially on weak hardware (~1-3 s per text row, ~60-180 ms
-    ///   per frame).
-    /// - `"tinfoil"`: send to the misa Tinfoil enclave (H200,
-    ///   confidential compute). Much faster (~30-100 ms per row /
-    ///   frame). Data leaves the device but is end-to-end encrypted
-    ///   into an attested confidential-compute enclave that even
-    ///   Tinfoil ops can't read into. Requires network +
-    ///   `MISA_PRIVACY_FILTER_API_KEY` (or the cloud auth key).
-    ///
-    /// Note on attestation: the proper attested-transport client
-    /// (Tinfoil's secure-client SDK) is Go/Python/JS-only at time of
-    /// writing. The Rust adapter currently uses plain HTTPS — which
-    /// gives confidentiality vs. the network but NOT vs. a malicious
-    /// Tinfoil operator. Tracked separately; structured for swap-in.
-    #[serde(rename = "piiBackend", default = "default_pii_backend")]
-    pub pii_backend: String,
-
     /// Which PII classes the AI redaction workers actually rewrite
-    /// when `asyncPiiRedaction` / `asyncImagePiiRedaction` are on.
+    /// when `asyncPiiRedaction` is on.
     /// Canonical snake_case `SpanLabel` names (e.g.
     /// `["secret", "email", "person"]`). The models detect every
     /// class but only these are removed — the rest is *value* (a
@@ -397,42 +350,10 @@ pub struct RecordingSettings {
     )]
     pub pii_redaction_labels: Vec<String>,
 
-    // ── Cloud / Auth ───────────────────────────────────────────────────
-    /// Misa cloud user ID. Empty string means not logged in.
-    /// Kept as String (not Option) to match existing store.bin schema.
-    #[serde(rename = "userId")]
-    pub user_id: String,
-
     /// Display name for speaker identification.
-    /// Fallback chain: this field → cloud auth name → cloud auth email.
     /// Previously stored in SettingsStore.extra["userName"].
     #[serde(rename = "userName", default)]
     pub user_name: Option<String>,
-
-    /// OpenAI-compatible transcription endpoint URL.
-    /// Previously stored in SettingsStore.extra["openaiCompatibleEndpoint"].
-    #[serde(rename = "openaiCompatibleEndpoint", default)]
-    pub openai_compatible_endpoint: Option<String>,
-
-    /// OpenAI-compatible transcription API key.
-    /// Previously stored in SettingsStore.extra["openaiCompatibleApiKey"].
-    #[serde(rename = "openaiCompatibleApiKey", default)]
-    pub openai_compatible_api_key: Option<String>,
-
-    /// OpenAI-compatible transcription model name.
-    /// Previously stored in SettingsStore.extra["openaiCompatibleModel"].
-    #[serde(rename = "openaiCompatibleModel", default)]
-    pub openai_compatible_model: Option<String>,
-
-    /// Custom HTTP headers for OpenAI-compatible transcription requests.
-    /// JSON object, e.g. {"X-Custom-Header": "value"}.
-    #[serde(rename = "openaiCompatibleHeaders", default)]
-    pub openai_compatible_headers: Option<std::collections::HashMap<String, String>>,
-
-    /// Send raw WAV audio instead of MP3 to OpenAI-compatible endpoint.
-    /// Some ASR providers prefer uncompressed audio for better accuracy.
-    #[serde(rename = "openaiCompatibleRawAudio", default)]
-    pub openai_compatible_raw_audio: bool,
 
     // ── System ─────────────────────────────────────────────────────────
     /// HTTP server port for the misa API.
@@ -446,19 +367,6 @@ pub struct RecordingSettings {
     /// Use Chinese mirror for Hugging Face model downloads.
     #[serde(rename = "useChineseMirror")]
     pub use_chinese_mirror: bool,
-
-    /// Enable anonymous analytics (PostHog).
-    #[serde(rename = "analyticsEnabled")]
-    pub analytics_enabled: bool,
-
-    /// Persistent analytics ID (UUID, stable across sessions).
-    #[serde(rename = "analyticsId")]
-    pub analytics_id: String,
-
-    /// Enable AI workflow event detection (cloud feature, requires subscription).
-    /// When enabled, classifies desktop activity and triggers event-based pipes.
-    #[serde(rename = "enableWorkflowEvents", default)]
-    pub enable_workflow_events: bool,
 
     /// Detected hardware tier ("high", "mid", "low").
     /// Set once on first launch; `None` for existing installs (treated as High).
@@ -496,27 +404,6 @@ pub struct RecordingSettings {
 }
 
 impl RecordingSettings {
-    /// Returns the Deepgram API key if actually configured.
-    /// Treats empty string and "default" as not configured (matching existing behavior).
-    pub fn effective_deepgram_key(&self) -> Option<&str> {
-        let key = self.deepgram_api_key.as_str();
-        if key.is_empty() || key == "default" {
-            None
-        } else {
-            Some(key)
-        }
-    }
-
-    /// Returns the user ID if actually set (non-empty).
-    pub fn effective_user_id(&self) -> Option<&str> {
-        let id = self.user_id.as_str();
-        if id.is_empty() {
-            None
-        } else {
-            Some(id)
-        }
-    }
-
     /// Returns the display name/email used to label the local microphone speaker.
     pub fn effective_user_name(&self) -> Option<&str> {
         self.user_name
@@ -541,9 +428,7 @@ impl Default for RecordingSettings {
             windows_input_aec_enabled: false,
             macos_input_vpio_enabled: false,
             audio_chunk_duration: 30,
-            deepgram_api_key: String::new(),
             filter_music: false,
-            batch_max_duration_secs: None,
             vocabulary: vec![],
             disable_vision: false,
             disable_timeline: false,
@@ -577,22 +462,11 @@ impl Default for RecordingSettings {
             languages: vec![],
             use_pii_removal: false,
             async_pii_redaction: false,
-            async_image_pii_redaction: false,
-            pii_backend: default_pii_backend(),
             pii_redaction_labels: default_pii_redaction_labels(),
-            user_id: String::new(),
             user_name: None,
-            openai_compatible_endpoint: None,
-            openai_compatible_api_key: None,
-            openai_compatible_model: None,
-            openai_compatible_headers: None,
-            openai_compatible_raw_audio: false,
             port: 3030,
             power_mode: None,
             use_chinese_mirror: false,
-            analytics_enabled: true,
-            analytics_id: String::new(),
-            enable_workflow_events: false,
             device_tier: None,
             schedule_enabled: false,
             schedule_rules: vec![],
@@ -628,10 +502,6 @@ fn default_extraction_thread_priority() -> String {
 
 fn default_pause_extraction_on_input_ms() -> u64 {
     150
-}
-
-fn default_pii_backend() -> String {
-    "local".to_string()
 }
 
 /// Default redaction allow-list: secrets only. The safety baseline —
@@ -677,9 +547,7 @@ mod tests {
             "transcriptionMode": "batch",
             "powerMode": "battery_saver",
             "userName": "Alice",
-            "vocabularyWords": [{"word": "misa"}],
-            "batchMaxDurationSecs": 600,
-            "openaiCompatibleEndpoint": "https://api.example.com/v1"
+            "vocabularyWords": [{"word": "misa"}]
         }"#;
         let settings: RecordingSettings = serde_json::from_str(json).unwrap();
         assert_eq!(settings.transcription_mode, "batch");
@@ -687,11 +555,6 @@ mod tests {
         assert_eq!(settings.user_name.as_deref(), Some("Alice"));
         assert_eq!(settings.vocabulary.len(), 1);
         assert_eq!(settings.vocabulary[0].word, "misa");
-        assert_eq!(settings.batch_max_duration_secs, Some(600));
-        assert_eq!(
-            settings.openai_compatible_endpoint.as_deref(),
-            Some("https://api.example.com/v1")
-        );
     }
 
     #[test]
@@ -731,7 +594,7 @@ mod tests {
             "port": 3030,
             "useChineseMirror": false,
             "analyticsEnabled": true,
-            "analyticsId": "posthog-uuid",
+            "analyticsId": "legacy-analytics-id",
             "enableInputCapture": true,
             "enableAccessibility": true,
 
@@ -750,13 +613,10 @@ mod tests {
             "whisper-large-v3-turbo"
         );
         assert_eq!(settings.audio_devices, vec!["MacBook Pro Microphone"]);
-        assert_eq!(settings.deepgram_api_key, "");
-        assert_eq!(settings.user_id, "abc-123");
         assert_eq!(
             settings.ignored_windows,
             vec!["Control Center", "Notification Center"]
         );
-        assert_eq!(settings.analytics_id, "posthog-uuid");
 
         // Fields that don't exist in RecordingSettings (UI-only) are silently ignored
         // This is critical for flatten compat — SettingsStore has aiPresets, shortcuts, etc.
@@ -809,22 +669,6 @@ mod tests {
         assert_eq!(roundtrip.recording.port, 4040);
         assert_eq!(roundtrip.recording.transcription_mode, "batch");
         assert!(roundtrip.extra.contains_key("chatHistory"));
-    }
-
-    #[test]
-    fn helper_deepgram_key_sentinel_values() {
-        // Existing store.bin uses "" and "default" as sentinel for "not configured"
-        let json = r#"{"deepgramApiKey": ""}"#;
-        let s: RecordingSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(s.deepgram_api_key, "");
-
-        let json = r#"{"deepgramApiKey": "default"}"#;
-        let s: RecordingSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(s.deepgram_api_key, "default");
-
-        let json = r#"{"deepgramApiKey": "real-api-key-123"}"#;
-        let s: RecordingSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(s.deepgram_api_key, "real-api-key-123");
     }
 
     #[test]

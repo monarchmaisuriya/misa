@@ -53,15 +53,15 @@ use serde::{Deserialize, Serialize};
 ///
 /// Why: when the ONNX segmentation/embedding model file is missing or
 /// corrupt, every audio chunk fails with the same error — one user hit
-/// 583 events from the model-missing error alone (Sentry MISA-CLI).
-/// Firing to Sentry on every chunk is noise; once every 5 minutes is
+/// 583 events from the model-missing error alone.
+/// Logging an error on every chunk is noise; once every 5 minutes is
 /// enough to see the problem. Below-threshold hits still go to debug!().
 ///
 /// A single shared timestamp is intentional: the error class doesn't
 /// matter for rate-limiting purposes — we just want to stop flooding
-/// Sentry during a sustained failure.
+/// the log during a sustained failure.
 static LAST_AUDIO_PROCESS_ERROR_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
-const AUDIO_PROCESS_ERROR_SENTRY_INTERVAL_SECS: u64 = 300;
+const AUDIO_PROCESS_ERROR_LOG_INTERVAL_SECS: u64 = 300;
 
 fn log_audio_process_error(e: &anyhow::Error) {
     let now = SystemTime::now()
@@ -69,7 +69,7 @@ fn log_audio_process_error(e: &anyhow::Error) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let last = LAST_AUDIO_PROCESS_ERROR_EPOCH_SECS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= AUDIO_PROCESS_ERROR_SENTRY_INTERVAL_SECS {
+    if now.saturating_sub(last) >= AUDIO_PROCESS_ERROR_LOG_INTERVAL_SECS {
         LAST_AUDIO_PROCESS_ERROR_EPOCH_SECS.store(now, Ordering::Relaxed);
         error!("Error processing audio: {:?}", e);
     } else {
@@ -223,7 +223,7 @@ impl AudioManager {
     /// Apply fresh capture/audio options without rebuilding the long-lived server.
     ///
     /// This is intended to run while capture is stopped, before `start()`.
-    /// It lets settings such as transcription engine, cloud credentials,
+    /// It lets settings such as transcription engine,
     /// live-meeting provider, devices, language, vocabulary, and batch mode
     /// update on a capture-level restart.
     pub async fn apply_options(&self, options: AudioManagerOptions) -> Result<()> {
@@ -231,26 +231,9 @@ impl AudioManager {
             self.stop_internal().await?;
         }
 
-        let deepgram_status = match &options.deepgram_config {
-            Some(c) if c.is_ready() => format!(
-                "provider={} host={}",
-                c.provider_slug_for_log(),
-                crate::transcription::deepgram::transcription_endpoint_host_for_log(&c.endpoint)
-            ),
-            Some(_) => "credentials_incomplete".to_string(),
-            None => {
-                if *options.transcription_engine == AudioTranscriptionEngine::Deepgram {
-                    "missing_deepgram_config".to_string()
-                } else {
-                    "n/a".to_string()
-                }
-            }
-        };
         info!(
-            "audio_manager apply_options: background_engine={} transcription_mode={:?} deepgram[{}]",
-            options.transcription_engine,
-            options.transcription_mode,
-            deepgram_status
+            "audio_manager apply_options: background_engine={} transcription_mode={:?}",
+            options.transcription_engine, options.transcription_mode
         );
 
         self.device_manager.configure_backend_flags(
@@ -350,7 +333,6 @@ impl AudioManager {
                         if let Some(ref transcription_engine) = *engine_guard {
                             let opts = options_ref.read().await;
                             let audio_engine = opts.transcription_engine.clone();
-                            let batch_max_dur = opts.batch_max_duration_secs;
                             drop(opts);
 
                             let count = super::reconciliation::reconcile_untranscribed(
@@ -360,7 +342,6 @@ impl AudioManager {
                                 audio_engine,
                                 Some(seg_mgr.clone()),
                                 output_path_bg.as_deref(),
-                                batch_max_dur,
                                 Some(metrics_bg.clone()),
                             )
                             .await;
@@ -712,12 +693,9 @@ impl AudioManager {
         let options = self.options.read().await;
         let output_path = options.output_path.clone();
         let languages = options.languages.clone();
-        let deepgram_config = options.deepgram_config.clone();
-        let openai_compatible_config = options.openai_compatible_config.clone();
         let audio_transcription_engine = options.transcription_engine.clone();
         let vocabulary = options.vocabulary.clone();
         let is_batch_mode = options.transcription_mode == TranscriptionMode::Batch;
-        let batch_max_duration_secs = options.batch_max_duration_secs;
         let filter_music = options.filter_music;
         let vad_engine = self.vad_engine.clone();
         let whisper_receiver = self.recording_receiver.clone();
@@ -731,8 +709,6 @@ impl AudioManager {
         // Build unified transcription engine — only loads the needed model
         let engine = TranscriptionEngine::new(
             audio_transcription_engine.clone(),
-            deepgram_config.clone(),
-            openai_compatible_config.clone(),
             languages.clone(),
             vocabulary.clone(),
         )
@@ -752,19 +728,8 @@ impl AudioManager {
             // (i.e. the 45s output-speech window expires between deliveries).
             let mut had_deferred_segments = false;
 
-            // Max deferral cap: hardcoded per engine (user override only for OpenAI-compatible).
-            // This lets meetings accumulate audio up to the engine's optimal capacity.
-            let max_deferral_secs = match *audio_transcription_engine {
-                AudioTranscriptionEngine::OpenAICompatible => batch_max_duration_secs
-                    .unwrap_or_else(|| {
-                        super::reconciliation::default_max_batch_duration_secs(
-                            &audio_transcription_engine,
-                        )
-                    }),
-                _ => super::reconciliation::default_max_batch_duration_secs(
-                    &audio_transcription_engine,
-                ),
-            };
+            // Max deferral cap: lets meetings accumulate audio up to the engine's optimal capacity.
+            let max_deferral_secs = super::reconciliation::MAX_BATCH_DURATION_SECS;
             let mut deferral_started: Option<std::time::Instant> = None;
 
             while let Ok(audio) = whisper_receiver.recv() {
@@ -848,9 +813,9 @@ impl AudioManager {
                                 }
                             }
                             if !inserted {
-                                // path is a structured field so Sentry dedups the
+                                // path is a structured field so log aggregation groups the
                                 // issue across different devices; otherwise every
-                                // device name creates a new Sentry issue.
+                                // device name creates a new issue.
                                 error!(
                                     audio_chunk_path = %path,
                                     "audio chunk DB insert failed after 3 retries, data may be missing from timeline"
@@ -923,7 +888,6 @@ impl AudioManager {
                                 audio_transcription_engine.clone(),
                                 Some(segmentation_manager.clone()),
                                 data_dir,
-                                batch_max_duration_secs,
                                 Some(metrics.clone()),
                             )
                             .await;
@@ -1172,22 +1136,6 @@ impl AudioManager {
         self.options.read().await.transcription_engine.clone()
     }
 
-    /// Returns the current deepgram API key.
-    pub async fn deepgram_api_key(&self) -> Option<String> {
-        self.options.read().await.deepgram_api_key.clone()
-    }
-
-    pub async fn deepgram_config(
-        &self,
-    ) -> Option<crate::transcription::deepgram::DeepgramTranscriptionConfig> {
-        self.options.read().await.deepgram_config.clone()
-    }
-
-    /// Returns the current OpenAI Compatible config.
-    pub async fn openai_compatible_config(&self) -> Option<crate::OpenAICompatibleConfig> {
-        self.options.read().await.openai_compatible_config.clone()
-    }
-
     /// Returns the current languages.
     pub async fn languages(&self) -> Vec<misa_core::Language> {
         self.options.read().await.languages.clone()
@@ -1203,8 +1151,6 @@ impl AudioManager {
     pub async fn refresh_model_capabilities(&self) -> bool {
         let options = self.options.read().await;
         let audio_transcription_engine = options.transcription_engine.clone();
-        let deepgram_config = options.deepgram_config.clone();
-        let openai_compatible_config = options.openai_compatible_config.clone();
         let languages = options.languages.clone();
         let vocabulary = options.vocabulary.clone();
         drop(options);
@@ -1231,8 +1177,6 @@ impl AudioManager {
             {
                 match TranscriptionEngine::new(
                     audio_transcription_engine.clone(),
-                    deepgram_config.clone(),
-                    openai_compatible_config.clone(),
                     languages.clone(),
                     vocabulary.clone(),
                 )
@@ -1249,44 +1193,6 @@ impl AudioManager {
                             "whisper refresh still unavailable while creating transcription engine: {}",
                             e
                         );
-                    }
-                }
-            }
-        }
-
-        #[cfg(any(feature = "qwen3-asr", feature = "parakeet", feature = "parakeet-mlx"))]
-        {
-            let should_try_audiopipe_refresh = matches!(
-                audio_transcription_engine.as_ref(),
-                AudioTranscriptionEngine::Qwen3Asr
-                    | AudioTranscriptionEngine::Parakeet
-                    | AudioTranscriptionEngine::ParakeetMlx
-            );
-
-            if should_try_audiopipe_refresh {
-                let mut engine = self.engine.write().await;
-                if engine
-                    .as_ref()
-                    .is_some_and(|e| e.config() == AudioTranscriptionEngine::Disabled)
-                {
-                    match TranscriptionEngine::new(
-                        audio_transcription_engine.clone(),
-                        deepgram_config.clone(),
-                        openai_compatible_config.clone(),
-                        languages.clone(),
-                        vocabulary.clone(),
-                    )
-                    .await
-                    {
-                        Ok(updated_engine) => {
-                            if updated_engine.config() != AudioTranscriptionEngine::Disabled {
-                                *engine = Some(updated_engine);
-                                changed = true;
-                            }
-                        }
-                        Err(e) => {
-                            debug!("audiopipe transcription refresh still unavailable: {}", e);
-                        }
                     }
                 }
             }

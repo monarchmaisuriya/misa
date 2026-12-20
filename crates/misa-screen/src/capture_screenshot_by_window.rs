@@ -1856,7 +1856,7 @@ mod tests {
             // In z-order, WezTerm is on top (listed first)
             let windows = vec![
                 make_window(100, 0, 0, 0, 1920, 1080, "WezTerm", "π - brain"),
-                make_window(200, 0, 0, 0, 1920, 1080, "Arc", "PostHog"),
+                make_window(200, 0, 0, 0, 1920, 1080, "Arc", "Dashboard"),
             ];
             // WezTerm should be detected, NOT Arc
             assert_eq!(

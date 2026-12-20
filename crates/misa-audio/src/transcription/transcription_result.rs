@@ -191,7 +191,7 @@ pub async fn process_transcription_result(
                     tokio::time::sleep(std::time::Duration::from_millis(500 * (retry as u64 + 1)))
                         .await;
                 } else {
-                    // device as a structured field so Sentry dedups across
+                    // device as a structured field so log aggregation groups
                     // different devices into a single issue.
                     error!(
                         device = %result.input.device,

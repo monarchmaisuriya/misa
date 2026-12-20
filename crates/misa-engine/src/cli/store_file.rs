@@ -4,26 +4,12 @@ use std::path::{Path, PathBuf};
 
 const STORE_MAGIC: &[u8; 8] = b"SPSTORE1";
 
-pub fn store_path() -> PathBuf {
-    misa_core::paths::default_misa_data_dir().join("store.bin")
-}
-
 pub fn store_path_for(data_dir: &Path) -> PathBuf {
     data_dir.join("store.bin")
 }
 
-pub fn read_store() -> Result<Value> {
-    read_store_from(&store_path())
-}
-
 pub fn read_store_for(data_dir: &Path) -> Result<Value> {
     read_store_from(&store_path_for(data_dir))
-}
-
-pub fn write_store(store: &Value) -> Result<()> {
-    let path = store_path();
-    let encrypt = should_encrypt_on_write(&path)?;
-    write_store_to(&path, store, encrypt)
 }
 
 pub fn write_store_for(data_dir: &Path, store: &Value) -> Result<()> {
@@ -79,10 +65,11 @@ fn write_store_to_with_key(
     let serialized = serde_json::to_vec_pretty(store)?;
     let bytes = if encrypt {
         let key = key_provider()?;
-        let ciphertext = misa_vault::crypto::encrypt_small(&serialized, &key)
+        let (ciphertext, nonce) = misa_secrets::crypto::encrypt(&serialized, &key)
             .with_context(|| format!("encrypting {}", path.display()))?;
-        let mut out = Vec::with_capacity(STORE_MAGIC.len() + ciphertext.len());
+        let mut out = Vec::with_capacity(STORE_MAGIC.len() + nonce.len() + ciphertext.len());
         out.extend_from_slice(STORE_MAGIC);
+        out.extend_from_slice(&nonce);
         out.extend(ciphertext);
         out
     } else {
@@ -117,7 +104,10 @@ fn read_plain_store_bytes_with_key(
     }
 
     let key = key_provider()?;
-    misa_vault::crypto::decrypt_small(&data[STORE_MAGIC.len()..], &key)
+    let (nonce, ciphertext) = data[STORE_MAGIC.len()..]
+        .split_first_chunk::<12>()
+        .ok_or_else(|| anyhow::anyhow!("{} is too short to be encrypted", path.display()))?;
+    misa_secrets::crypto::decrypt(ciphertext, nonce, &key)
         .with_context(|| format!("decrypting {}", path.display()))
 }
 
@@ -175,8 +165,9 @@ mod tests {
 
     fn encrypted_store_bytes(value: &Value, key: &[u8; 32]) -> Vec<u8> {
         let plaintext = serde_json::to_vec_pretty(value).unwrap();
-        let ciphertext = misa_vault::crypto::encrypt_small(&plaintext, key).unwrap();
+        let (ciphertext, nonce) = misa_secrets::crypto::encrypt(&plaintext, key).unwrap();
         let mut out = Vec::from(STORE_MAGIC.as_slice());
+        out.extend_from_slice(&nonce);
         out.extend(ciphertext);
         out
     }

@@ -80,7 +80,7 @@ mod tests {
     #[test]
     fn cache_key_changes_with_redactor_name() {
         let a = cache_key("hello", "regex", 1);
-        let b = cache_key("hello", "tinfoil", 1);
+        let b = cache_key("hello", "other-adapter", 1);
         assert_ne!(a, b);
     }
 

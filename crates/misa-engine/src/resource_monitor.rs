@@ -1,231 +1,18 @@
 use chrono::Local;
-use reqwest::Client;
-use serde_json::{json, Map};
+use serde_json::json;
 use std::env;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sysinfo::{CpuExt, PidExt, ProcessExt, System, SystemExt};
+use sysinfo::{PidExt, ProcessExt, System, SystemExt};
 use tracing::debug;
-use tracing::trace;
-use tracing::{error, info, warn};
-
-use crate::telemetry_context::TelemetryContext;
+use tracing::{error, info};
 
 pub struct ResourceMonitor {
     start_time: Instant,
     resource_log_file: Option<String>, // analyse output here: https://colab.research.google.com/drive/1zELlGdzGdjChWKikSqZTHekm5XRxY-1r?usp=sharing
-    posthog_client: Option<Client>,
-    posthog_enabled: bool,
-    distinct_id: String,
-    /// Cached hardware info (collected once at startup, never changes)
-    hw_info: HardwareInfo,
-}
-
-/// Static hardware info collected once at startup.
-/// Only contains general model names — no serial numbers, UUIDs, or PII.
-#[derive(Clone, Debug)]
-struct HardwareInfo {
-    cpu_brand: String,
-    cpu_arch: String,
-    gpu_names: Vec<String>,
-}
-
-impl HardwareInfo {
-    fn collect() -> Self {
-        let mut sys = System::new();
-        sys.refresh_cpu();
-
-        let cpu_brand = sys
-            .cpus()
-            .first()
-            .map(|c| c.brand().trim().to_string())
-            .unwrap_or_default();
-
-        let cpu_arch = std::env::consts::ARCH.to_string();
-
-        let gpu_names = detect_gpus();
-
-        Self {
-            cpu_brand,
-            cpu_arch,
-            gpu_names,
-        }
-    }
-}
-
-/// Best-effort GPU detection using platform tools.
-/// Returns a list of GPU model names (e.g. ["Apple M2 Pro", "AMD Radeon RX 7900"]).
-/// Never panics — returns an empty vec on any failure.
-/// Capped at 8 entries to avoid bloating the analytics payload.
-fn detect_gpus() -> Vec<String> {
-    let gpus = detect_gpus_platform();
-    // Cap to 8 GPUs (more than enough) and truncate long names
-    gpus.into_iter()
-        .take(8)
-        .map(|s| {
-            if s.len() > 200 {
-                s[..200].to_string()
-            } else {
-                s
-            }
-        })
-        .collect()
-}
-
-fn detect_gpus_platform() -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        detect_gpus_macos()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        detect_gpus_linux()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        detect_gpus_windows()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        Vec::new()
-    }
-}
-
-/// Run a command with a timeout to avoid blocking startup if a tool hangs.
-fn run_cmd_with_timeout(cmd: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
-    use std::process::{Command, Stdio};
-    let mut command = Command::new(cmd);
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    // On Windows, prevent a console window from flashing on screen
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-
-    let mut child = command.spawn().ok()?;
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
-                }
-                return Some(out);
-            }
-            Ok(Some(_)) => return None, // exited with error
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn detect_gpus_macos() -> Vec<String> {
-    let output = match run_cmd_with_timeout(
-        "system_profiler",
-        &["SPDisplaysDataType", "-detailLevel", "mini"],
-        5,
-    ) {
-        Some(s) => s,
-        None => return Vec::new(),
-    };
-
-    output
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.starts_with("Chipset Model:") || trimmed.starts_with("Chip:") {
-                Some(trimmed.split(':').nth(1)?.trim().to_string())
-            } else {
-                None
-            }
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn detect_gpus_linux() -> Vec<String> {
-    let mut gpus = Vec::new();
-
-    // Try lspci (most common)
-    if let Some(stdout) = run_cmd_with_timeout("lspci", &[], 5) {
-        for line in stdout.lines() {
-            // Match VGA, 3D, and Display controllers
-            if line.contains("VGA") || line.contains("3D") || line.contains("Display") {
-                // Format: "01:00.0 VGA compatible controller: NVIDIA Corporation GA106 [GeForce RTX 3060] (rev a1)"
-                if let Some(desc) = line.split(": ").nth(1) {
-                    // Strip PCI revision suffix like "(rev a1)"
-                    let name = desc
-                        .rfind(" (rev")
-                        .map(|i| &desc[..i])
-                        .unwrap_or(desc)
-                        .trim()
-                        .to_string();
-                    if !name.is_empty() {
-                        gpus.push(name);
-                    }
-                }
-            }
-        }
-    }
-
-    gpus
-}
-
-#[cfg(target_os = "windows")]
-fn detect_gpus_windows() -> Vec<String> {
-    // Try PowerShell first (wmic is deprecated on Windows 11+)
-    if let Some(output) = run_cmd_with_timeout(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
-        ],
-        5,
-    ) {
-        let gpus: Vec<String> = output
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if !gpus.is_empty() {
-            return gpus;
-        }
-    }
-
-    // Fallback to wmic (older Windows)
-    if let Some(output) =
-        run_cmd_with_timeout("wmic", &["path", "win32_VideoController", "get", "name"], 5)
-    {
-        return output
-            .lines()
-            .skip(1) // skip header "Name"
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
-    }
-
-    Vec::new()
 }
 
 pub enum RestartSignal {
@@ -233,7 +20,7 @@ pub enum RestartSignal {
 }
 
 impl ResourceMonitor {
-    pub fn new(telemetry_enabled: bool) -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         let resource_log_file = if env::var("SAVE_RESOURCE_USAGE").is_ok() {
             let now = Local::now();
             let filename = format!("resource_usage_{}.json", now.format("%Y%m%d_%H%M%S"));
@@ -253,101 +40,10 @@ impl ResourceMonitor {
             None
         };
 
-        // Create client once and reuse instead of Option
-        let posthog_client = telemetry_enabled.then(Client::new);
-
-        if telemetry_enabled {
-            debug!("Telemetry enabled, will send performance data to PostHog");
-        } else {
-            debug!("Telemetry disabled, will not send performance data to PostHog");
-        }
-
-        // Use env-provided analytics/support IDs or generate a random UUID.
-        let distinct_id = TelemetryContext::distinct_id_from_env()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-        // Collect hardware info once (CPU brand, GPU names) — never panics
-        let hw_info = HardwareInfo::collect();
-        debug!(
-            "hardware: cpu={:?} arch={} gpus={:?}",
-            hw_info.cpu_brand, hw_info.cpu_arch, hw_info.gpu_names
-        );
-
         Arc::new(Self {
             start_time: Instant::now(),
             resource_log_file,
-            posthog_client,
-            posthog_enabled: telemetry_enabled,
-            distinct_id,
-            hw_info,
         })
-    }
-
-    async fn send_to_posthog(
-        &self,
-        total_memory_gb: f64,
-        system_total_memory: f64,
-        total_cpu: f32,
-    ) {
-        let Some(client) = &self.posthog_client else {
-            return;
-        };
-
-        // Create System only when needed
-        let sys = System::new();
-
-        // Avoid unnecessary cloning by using references
-        let mut properties = Map::new();
-        properties.insert("distinct_id".to_string(), json!(&self.distinct_id));
-        properties.insert("$lib".to_string(), json!("rust-reqwest"));
-        properties.insert("total_memory_gb".to_string(), json!(total_memory_gb));
-        properties.insert(
-            "system_total_memory_gb".to_string(),
-            json!(system_total_memory),
-        );
-        properties.insert(
-            "memory_usage_percent".to_string(),
-            json!((total_memory_gb / system_total_memory) * 100.0),
-        );
-        properties.insert("total_cpu_percent".to_string(), json!(total_cpu));
-        properties.insert(
-            "runtime_seconds".to_string(),
-            json!(self.start_time.elapsed().as_secs()),
-        );
-        properties.insert("os_name".to_string(), json!(sys.name().unwrap_or_default()));
-        properties.insert(
-            "os_version".to_string(),
-            json!(sys.os_version().unwrap_or_default()),
-        );
-        properties.insert(
-            "kernel_version".to_string(),
-            json!(sys.kernel_version().unwrap_or_default()),
-        );
-        properties.insert("cpu_count".to_string(), json!(sys.cpus().len()));
-        properties.insert("cpu_brand".to_string(), json!(&self.hw_info.cpu_brand));
-        properties.insert("cpu_arch".to_string(), json!(&self.hw_info.cpu_arch));
-        properties.insert("gpu_count".to_string(), json!(self.hw_info.gpu_names.len()));
-        properties.insert("gpu_names".to_string(), json!(&self.hw_info.gpu_names));
-        properties.insert("release".to_string(), json!(env!("CARGO_PKG_VERSION")));
-        TelemetryContext::from_env().insert_posthog_properties(&mut properties);
-
-        let payload = json!({
-            "api_key": "phc_z7FZXE8vmXtdTQ78LMy3j1BQWW4zP6PGDUP46rgcdnb",
-            "event": "resource_usage",
-            "properties": properties,
-        });
-
-        trace!(target: "resource_monitor", "Sending resource usage to PostHog: {:?}", payload);
-
-        // Send the event to PostHog
-        if let Err(e) = client
-            .post("https://us.i.posthog.com/capture/")
-            .json(&payload)
-            .send()
-            .await
-        {
-            error!("Failed to send resource usage to PostHog: {}", e);
-        }
     }
 
     async fn collect_metrics(&self, sys: &System) -> (f64, f64, f64, f32, f64, Duration) {
@@ -440,51 +136,8 @@ impl ResourceMonitor {
         }
     }
 
-    async fn log_status(&self, sys: &System) {
-        let metrics = self.collect_metrics(sys).await;
-        let (
-            total_memory_gb,
-            system_total_memory,
-            memory_usage_percent,
-            total_cpu,
-            total_virtual_memory_gb,
-            runtime,
-        ) = metrics;
-
-        // Log to console with virtual memory
-        let log_message = format!(
-            "Runtime: {}s, Memory: {:.0}% ({:.2} GB / {:.2} GB), Virtual: {:.2} GB, CPU: {:.0}%",
-            runtime.as_secs(),
-            memory_usage_percent,
-            total_memory_gb,
-            system_total_memory,
-            total_virtual_memory_gb,
-            total_cpu
-        );
-        debug!("{}", log_message);
-
-        // Log to file
-        self.log_to_file(metrics).await;
-
-        // Send to PostHog if enabled
-        if self.posthog_enabled {
-            tokio::select! {
-                _ = self.send_to_posthog(total_memory_gb, system_total_memory, total_cpu) => {},
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                    warn!("PostHog request timed out");
-                }
-            }
-        }
-    }
-
-    pub fn start_monitoring(
-        self: &Arc<Self>,
-        interval: Duration,
-        posthog_interval: Option<Duration>,
-    ) {
+    pub fn start_monitoring(self: &Arc<Self>, interval: Duration) {
         let monitor = Arc::clone(self);
-        let posthog_interval = posthog_interval.unwrap_or(interval);
-        let mut last_posthog_update = Instant::now();
 
         tokio::spawn(async move {
             // Only load process + CPU info — skip disks, networks, components.
@@ -528,24 +181,14 @@ impl ResourceMonitor {
                             }
                             unsafe { malloc_trim(0) };
                         }
-                        let now = Instant::now();
-                        let should_send_to_posthog = now.duration_since(last_posthog_update) >= posthog_interval;
-
-                        if should_send_to_posthog {
-                            last_posthog_update = now;
-                            monitor.log_status(&sys).await;
-                        } else {
-                            // Log status without sending to PostHog
-                            monitor.log_status_local(&sys).await;
-                        }
+                        monitor.log_status(&sys).await;
                     }
                 }
             }
         });
     }
 
-    // New method for logging without PostHog
-    async fn log_status_local(&self, sys: &System) {
+    async fn log_status(&self, sys: &System) {
         let metrics = self.collect_metrics(sys).await;
         let (
             total_memory_gb,
@@ -577,10 +220,6 @@ impl ResourceMonitor {
             if let Ok(mut f) = OpenOptions::new().write(true).open(file) {
                 let _ = f.flush();
             }
-        }
-
-        if self.posthog_client.is_some() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }

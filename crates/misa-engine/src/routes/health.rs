@@ -1,10 +1,9 @@
-use axum::{extract::State, http::StatusCode, response::Json as JsonResponse};
+use axum::{extract::State, response::Json as JsonResponse};
 use oasgen::{oasgen, OaSchema};
 
 use chrono::{DateTime, TimeZone, Utc};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -74,20 +73,7 @@ fn suspected_stall_cause(read_idle: u32, write_idle: u32) -> &'static str {
     }
 }
 
-use misa_screen::monitor::{
-    get_cached_monitor_descriptions, get_monitor_by_id, list_monitors, list_monitors_detailed,
-    MonitorListError,
-};
-
-#[derive(OaSchema, Serialize)]
-pub struct MonitorInfo {
-    pub id: u32,
-    pub stable_id: String,
-    pub name: String,
-    pub width: u32,
-    pub height: u32,
-    pub is_default: bool,
-}
+use misa_screen::monitor::get_cached_monitor_descriptions;
 
 #[derive(Serialize, OaSchema, Deserialize, Clone)]
 pub struct HealthCheckResponse {
@@ -956,22 +942,6 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
     }
 }
 
-/// Returns raw vision pipeline metrics snapshot.
-/// Use this for monitoring dashboards and local dev benchmarking.
-pub(crate) async fn vision_metrics_handler(
-    State(state): State<Arc<AppState>>,
-) -> JsonResponse<misa_screen::MetricsSnapshot> {
-    JsonResponse(state.vision_metrics.snapshot())
-}
-
-/// Returns raw audio pipeline metrics snapshot.
-/// Use this for monitoring dashboards and local dev benchmarking.
-pub(crate) async fn audio_metrics_handler(
-    State(state): State<Arc<AppState>>,
-) -> JsonResponse<misa_audio::metrics::AudioMetricsSnapshot> {
-    JsonResponse(state.audio_metrics.snapshot())
-}
-
 pub(crate) fn get_verbose_instructions(unhealthy_systems: &[&str]) -> String {
     let mut instructions = String::new();
 
@@ -989,72 +959,6 @@ pub(crate) fn get_verbose_instructions(unhealthy_systems: &[&str]) -> String {
     }
 
     instructions
-}
-
-#[oasgen]
-pub async fn api_list_monitors(
-) -> Result<JsonResponse<Vec<MonitorInfo>>, (StatusCode, JsonResponse<serde_json::Value>)> {
-    let monitors = list_monitors().await;
-    let monitor_info = futures::future::join_all(monitors.into_iter().map(|monitor| async move {
-        let monitor_id = monitor.id();
-        match get_monitor_by_id(monitor_id).await {
-            Some(monitor) => MonitorInfo {
-                id: monitor.id(),
-                stable_id: monitor.stable_id(),
-                name: monitor.name().to_string(),
-                width: monitor.width(),
-                height: monitor.height(),
-                is_default: monitor.is_primary(),
-            },
-            None => MonitorInfo {
-                id: monitor_id,
-                stable_id: format!("unknown_{}", monitor_id),
-                name: "Unknown".to_string(),
-                width: 0,
-                height: 0,
-                is_default: false,
-            },
-        }
-    }))
-    .await;
-
-    if monitor_info.is_empty() {
-        Err((
-            StatusCode::NOT_FOUND,
-            JsonResponse(json!({"error": "No monitors found"})),
-        ))
-    } else {
-        Ok(JsonResponse(monitor_info))
-    }
-}
-
-pub async fn api_vision_status() -> JsonResponse<serde_json::Value> {
-    match list_monitors_detailed().await {
-        Ok(monitors) if monitors.is_empty() => JsonResponse(json!({
-            "status": "no_monitors",
-            "message": "No monitors found"
-        })),
-        Ok(monitors) => {
-            let monitor_ids: Vec<u32> = monitors.iter().map(|m| m.id()).collect();
-            JsonResponse(json!({
-                "status": "ok",
-                "monitor_count": monitors.len(),
-                "monitor_ids": monitor_ids
-            }))
-        }
-        Err(MonitorListError::PermissionDenied) => JsonResponse(json!({
-            "status": "permission_denied",
-            "message": "Screen recording permission not granted. Grant access in System Settings > Privacy & Security > Screen Recording"
-        })),
-        Err(MonitorListError::NoMonitorsFound) => JsonResponse(json!({
-            "status": "no_monitors",
-            "message": "No monitors found"
-        })),
-        Err(MonitorListError::Other(e)) => JsonResponse(json!({
-            "status": "error",
-            "message": e
-        })),
-    }
 }
 
 #[cfg(test)]

@@ -127,18 +127,6 @@ async fn selected_engine_session(
 fn selected_engine_model(session: &TranscriptionSession) -> Option<String> {
     let model = match session {
         TranscriptionSession::Whisper { config, .. } => (**config).to_string(),
-        #[cfg(feature = "qwen3-asr")]
-        TranscriptionSession::Qwen3Asr { .. } => AudioTranscriptionEngine::Qwen3Asr.to_string(),
-        #[cfg(feature = "parakeet")]
-        TranscriptionSession::Parakeet { .. } => AudioTranscriptionEngine::Parakeet.to_string(),
-        #[cfg(feature = "parakeet-mlx")]
-        TranscriptionSession::ParakeetMlx { .. } => {
-            AudioTranscriptionEngine::ParakeetMlx.to_string()
-        }
-        TranscriptionSession::Deepgram { .. } => AudioTranscriptionEngine::Deepgram.to_string(),
-        TranscriptionSession::OpenAICompatible { .. } => {
-            AudioTranscriptionEngine::OpenAICompatible.to_string()
-        }
         TranscriptionSession::Disabled => AudioTranscriptionEngine::Disabled.to_string(),
     };
     Some(model)
@@ -165,7 +153,7 @@ async fn flush_buffer(
     }
 
     let transcript = session
-        .transcribe(&chunk.samples, LIVE_SAMPLE_RATE, device_name)
+        .transcribe(&chunk.samples)
         .await?
         .trim()
         .to_string();

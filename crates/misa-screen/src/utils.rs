@@ -1,35 +1,27 @@
 use crate::capture_screenshot_by_window::{
     capture_all_visible_windows, CapturedWindow, WindowFilters,
 };
-use crate::custom_ocr::CustomOcrConfig;
 use crate::monitor::SafeMonitor;
 use image::DynamicImage;
 use image_compare::{Algorithm, Metric, Similarity};
-use misa_db::CustomOcrConfig as DBCustomOcrConfig;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 #[derive(Clone, Debug, Default)]
 pub enum OcrEngine {
-    Unstructured,
     #[default]
     Tesseract,
     WindowsNative,
     AppleNative,
-    Custom(CustomOcrConfig),
 }
 
 impl From<OcrEngine> for misa_db::OcrEngine {
     fn from(val: OcrEngine) -> Self {
         match val {
-            OcrEngine::Unstructured => misa_db::OcrEngine::Unstructured,
             OcrEngine::Tesseract => misa_db::OcrEngine::Tesseract,
             OcrEngine::WindowsNative => misa_db::OcrEngine::WindowsNative,
             OcrEngine::AppleNative => misa_db::OcrEngine::AppleNative,
-            OcrEngine::Custom(config) => {
-                misa_db::OcrEngine::Custom(DBCustomOcrConfig::from(config))
-            }
         }
     }
 }
@@ -37,11 +29,9 @@ impl From<OcrEngine> for misa_db::OcrEngine {
 impl From<misa_db::OcrEngine> for OcrEngine {
     fn from(engine: misa_db::OcrEngine) -> Self {
         match engine {
-            misa_db::OcrEngine::Unstructured => OcrEngine::Unstructured,
             misa_db::OcrEngine::Tesseract => OcrEngine::Tesseract,
             misa_db::OcrEngine::WindowsNative => OcrEngine::WindowsNative,
             misa_db::OcrEngine::AppleNative => OcrEngine::AppleNative,
-            misa_db::OcrEngine::Custom(config) => OcrEngine::Custom(config.into()),
         }
     }
 }
@@ -69,7 +59,6 @@ impl std::str::FromStr for OcrEngine {
         match s {
             "tesseract" => Ok(Self::Tesseract),
             "windows-native" => Ok(Self::WindowsNative),
-            "unstructured" => Ok(Self::Unstructured),
             "apple-native" => Ok(Self::AppleNative),
             _ => Ok(Self::platform_default()),
         }
@@ -94,14 +83,6 @@ mod tests {
         assert!(matches!(
             "windows-native".parse::<OcrEngine>().unwrap(),
             OcrEngine::WindowsNative
-        ));
-    }
-
-    #[test]
-    fn ocr_engine_from_str_unstructured() {
-        assert!(matches!(
-            "unstructured".parse::<OcrEngine>().unwrap(),
-            OcrEngine::Unstructured
         ));
     }
 

@@ -1,12 +1,8 @@
 use std::{env, str::FromStr};
 
 use serde::{Deserialize, Serialize};
-use url::Url;
 
-const MISA_CLOUD_REALTIME_URL: &str = "wss://api.misa.com/v1/realtime";
-const DEEPGRAM_LIVE_URL: &str = "wss://api.deepgram.com/v1/listen";
-const MISA_CLOUD_REALTIME_PATH: &str = "/v1/realtime";
-const DEEPGRAM_LIVE_PATH: &str = "/v1/listen";
+const SELECTED_ENGINE_MODEL_LABEL: &str = "selected transcription engine";
 
 /// Live transcription provider for meeting-only streaming.
 ///
@@ -18,8 +14,6 @@ const DEEPGRAM_LIVE_PATH: &str = "/v1/listen";
 pub enum MeetingStreamingProvider {
     Disabled,
     SelectedEngine,
-    MisaCloud,
-    DeepgramLive,
 }
 
 impl MeetingStreamingProvider {
@@ -27,8 +21,6 @@ impl MeetingStreamingProvider {
         match self {
             Self::Disabled => "disabled",
             Self::SelectedEngine => "selected-engine",
-            Self::MisaCloud => "misa-cloud",
-            Self::DeepgramLive => "deepgram-live",
         }
     }
 
@@ -40,17 +32,12 @@ impl MeetingStreamingProvider {
 /// Configuration for meeting-only live streaming.
 ///
 /// `enabled` controls the lifecycle coordinator. A disabled provider still lets
-/// the coordinator emit clean session state, while avoiding cloud calls until a
-/// real streaming adapter is configured.
+/// the coordinator emit clean session state without transcribing live audio.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MeetingStreamingConfig {
     pub enabled: bool,
     pub provider: MeetingStreamingProvider,
-    pub auth_token: Option<String>,
-    pub api_key: Option<String>,
-    pub endpoint: String,
     pub model: Option<String>,
-    pub language: Option<String>,
     pub local_speaker_name: Option<String>,
     pub persist_finals: bool,
 }
@@ -62,41 +49,11 @@ impl Default for MeetingStreamingConfig {
             .as_deref()
             .and_then(|value| MeetingStreamingProvider::from_str(value).ok())
             .unwrap_or(MeetingStreamingProvider::SelectedEngine);
-        let api_key = provider_api_key(&provider);
-        let endpoint = match provider {
-            MeetingStreamingProvider::DeepgramLive => endpoint_from_env(
-                &["MISA_MEETING_DEEPGRAM_LIVE_URL"],
-                DEEPGRAM_LIVE_URL,
-                DEEPGRAM_LIVE_PATH,
-            ),
-            _ => endpoint_from_env(
-                &["MISA_MEETING_REALTIME_URL"],
-                MISA_CLOUD_REALTIME_URL,
-                MISA_CLOUD_REALTIME_PATH,
-            ),
-        };
-        let default_model = match provider {
-            MeetingStreamingProvider::SelectedEngine => "selected transcription engine",
-            MeetingStreamingProvider::Disabled
-            | MeetingStreamingProvider::MisaCloud
-            | MeetingStreamingProvider::DeepgramLive => "nova-3",
-        };
 
         Self {
             enabled: true,
             provider,
-            auth_token: env::var("MISA_MEETING_CLOUD_TOKEN")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
-            api_key,
-            endpoint,
-            model: Some(
-                env_non_empty("MISA_MEETING_TRANSCRIPTION_MODEL")
-                    .unwrap_or_else(|| default_model.to_string()),
-            ),
-            language: env::var("MISA_MEETING_TRANSCRIPTION_LANGUAGE")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
+            model: Some(SELECTED_ENGINE_MODEL_LABEL.to_string()),
             local_speaker_name: env_non_empty("MISA_MEETING_LOCAL_SPEAKER_NAME"),
             persist_finals: true,
         }
@@ -120,10 +77,6 @@ impl FromStr for MeetingStreamingProvider {
             | "local"
             | "local-engine"
             | "local_engine" => Ok(Self::SelectedEngine),
-            "misa-cloud" | "misa_cloud" | "misa" | "cloud" => {
-                Ok(Self::MisaCloud)
-            }
-            "deepgram" | "deepgram_live" | "deepgram-live" => Ok(Self::DeepgramLive),
             "auto" => Err(()),
             _ => Err(()),
         }
@@ -133,37 +86,8 @@ impl FromStr for MeetingStreamingProvider {
 impl MeetingStreamingConfig {
     pub fn with_provider(mut self, provider: MeetingStreamingProvider) -> Self {
         self.provider = provider;
-        match self.provider {
-            MeetingStreamingProvider::SelectedEngine => {
-                self.api_key = None;
-                self.endpoint = String::new();
-                self.model = Some("selected transcription engine".to_string());
-            }
-            MeetingStreamingProvider::MisaCloud => {
-                self.api_key = None;
-                self.endpoint = endpoint_from_env(
-                    &["MISA_MEETING_REALTIME_URL"],
-                    MISA_CLOUD_REALTIME_URL,
-                    MISA_CLOUD_REALTIME_PATH,
-                );
-                self.model = Some(
-                    env_non_empty("MISA_MEETING_TRANSCRIPTION_MODEL")
-                        .unwrap_or_else(|| "nova-3".to_string()),
-                );
-            }
-            MeetingStreamingProvider::DeepgramLive => {
-                self.api_key = provider_api_key(&self.provider);
-                self.endpoint = endpoint_from_env(
-                    &["MISA_MEETING_DEEPGRAM_LIVE_URL"],
-                    DEEPGRAM_LIVE_URL,
-                    DEEPGRAM_LIVE_PATH,
-                );
-                self.model = Some(
-                    env_non_empty("MISA_MEETING_TRANSCRIPTION_MODEL")
-                        .unwrap_or_else(|| "nova-3".to_string()),
-                );
-            }
-            MeetingStreamingProvider::Disabled => {}
+        if self.provider == MeetingStreamingProvider::SelectedEngine {
+            self.model = Some(SELECTED_ENGINE_MODEL_LABEL.to_string());
         }
         self
     }
@@ -171,105 +95,17 @@ impl MeetingStreamingConfig {
     pub fn from_settings(
         enabled: bool,
         provider: &str,
-        cloud_token: Option<String>,
-        provider_api_key_override: Option<String>,
-        language: Option<String>,
         local_speaker_name: Option<String>,
     ) -> Self {
-        let requested_provider = MeetingStreamingProvider::from_str(provider)
+        let provider = MeetingStreamingProvider::from_str(provider)
             .unwrap_or(MeetingStreamingProvider::SelectedEngine);
-        let auth_token = cloud_token.and_then(|token| non_empty_trimmed(&token));
-        let provider =
-            resolve_settings_provider(enabled, requested_provider, auth_token.as_deref());
-        let provider_api_key_override =
-            provider_api_key_override.and_then(|key| non_empty_trimmed(&key));
-        let mut config = Self {
+        Self {
             enabled,
             provider,
-            auth_token,
-            language: language.filter(|s| !s.trim().is_empty()),
             local_speaker_name: local_speaker_name.and_then(|name| non_empty_trimmed(&name)),
             ..Self::default()
-        };
-
-        if config.provider == MeetingStreamingProvider::SelectedEngine {
-            config.api_key = None;
-            config.endpoint = String::new();
-            config.model = Some("selected transcription engine".to_string());
-        } else if config.provider == MeetingStreamingProvider::DeepgramLive {
-            config.api_key =
-                provider_api_key_override.or_else(|| provider_api_key(&config.provider));
-            config.endpoint = endpoint_from_env(
-                &["MISA_MEETING_DEEPGRAM_LIVE_URL"],
-                DEEPGRAM_LIVE_URL,
-                DEEPGRAM_LIVE_PATH,
-            );
-            config.model = Some(
-                env_non_empty("MISA_MEETING_TRANSCRIPTION_MODEL")
-                    .unwrap_or_else(|| "nova-3".to_string()),
-            );
-        } else if config.provider == MeetingStreamingProvider::MisaCloud {
-            config.endpoint = endpoint_from_env(
-                &["MISA_MEETING_REALTIME_URL"],
-                MISA_CLOUD_REALTIME_URL,
-                MISA_CLOUD_REALTIME_PATH,
-            );
-            config.model = Some(
-                env_non_empty("MISA_MEETING_TRANSCRIPTION_MODEL")
-                    .unwrap_or_else(|| "nova-3".to_string()),
-            );
-        }
-
-        config
-    }
-
-    pub fn live_transcription_ready(&self) -> bool {
-        match self.provider {
-            MeetingStreamingProvider::Disabled => false,
-            MeetingStreamingProvider::SelectedEngine => true,
-            MeetingStreamingProvider::MisaCloud => self
-                .auth_token
-                .as_deref()
-                .is_some_and(|token| !token.trim().is_empty()),
-            MeetingStreamingProvider::DeepgramLive => self
-                .api_key
-                .as_deref()
-                .is_some_and(|key| !key.trim().is_empty()),
         }
     }
-}
-
-fn resolve_settings_provider(
-    enabled: bool,
-    requested_provider: MeetingStreamingProvider,
-    cloud_token: Option<&str>,
-) -> MeetingStreamingProvider {
-    if !enabled || requested_provider != MeetingStreamingProvider::SelectedEngine {
-        return requested_provider;
-    }
-
-    if cloud_token.is_some_and(|token| !token.trim().is_empty()) {
-        // Paid/cloud users expect live meeting notes to use Misa Cloud by
-        // default. `selected-engine` remains the non-cloud default, but once a
-        // cloud token is configured we promote it to cloud live unless the user
-        // disables live transcription or explicitly chooses another provider.
-        MeetingStreamingProvider::MisaCloud
-    } else {
-        MeetingStreamingProvider::SelectedEngine
-    }
-}
-
-fn provider_api_key(provider: &MeetingStreamingProvider) -> Option<String> {
-    let keys: &[&str] = match provider {
-        MeetingStreamingProvider::DeepgramLive => {
-            &["MISA_MEETING_DEEPGRAM_API_KEY", "DEEPGRAM_API_KEY"]
-        }
-        MeetingStreamingProvider::Disabled
-        | MeetingStreamingProvider::SelectedEngine
-        | MeetingStreamingProvider::MisaCloud => &[],
-    };
-
-    keys.iter().find_map(|key| env_non_empty(key))
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -288,109 +124,19 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
     }
 }
 
-fn endpoint_from_env(keys: &[&str], fallback: &str, default_path: &str) -> String {
-    for key in keys {
-        if let Some(value) = env_non_empty(key) {
-            if let Some(endpoint) = normalize_realtime_endpoint(&value, default_path) {
-                return endpoint;
-            }
-        }
-    }
-    fallback.to_string()
-}
-
-fn normalize_realtime_endpoint(value: &str, default_path: &str) -> Option<String> {
-    let mut url = Url::parse(value.trim()).ok()?;
-    url.host_str()?;
-
-    match url.scheme() {
-        "wss" | "ws" => {}
-        "https" => {
-            url.set_scheme("wss").ok()?;
-        }
-        "http" => {
-            url.set_scheme("ws").ok()?;
-        }
-        _ => return None,
-    }
-
-    if url.path().is_empty() || url.path() == "/" {
-        url.set_path(default_path);
-    }
-
-    Some(url.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn misa_cloud_uses_cloud_token_for_readiness() {
-        let config = MeetingStreamingConfig::from_settings(
-            true,
-            "misa-cloud",
-            Some("cloud-token".to_string()),
-            None,
-            None,
-            Some("Alice".to_string()),
-        );
-
-        assert_eq!(config.provider, MeetingStreamingProvider::MisaCloud);
-        assert!(config.live_transcription_ready());
-        assert_eq!(config.local_speaker_name.as_deref(), Some("Alice"));
-    }
-
-    #[test]
-    fn misa_cloud_is_not_ready_without_cloud_login() {
-        let config =
-            MeetingStreamingConfig::from_settings(true, "misa-cloud", None, None, None, None);
-
-        assert_eq!(config.provider, MeetingStreamingProvider::MisaCloud);
-        assert!(!config.live_transcription_ready());
-    }
-
-    #[test]
-    fn selected_engine_is_the_non_cloud_default_provider() {
-        let config = MeetingStreamingConfig::from_settings(true, "", None, None, None, None);
+    fn selected_engine_is_the_default_provider() {
+        let config = MeetingStreamingConfig::from_settings(true, "", None);
 
         assert_eq!(config.provider, MeetingStreamingProvider::SelectedEngine);
-        assert!(config.live_transcription_ready());
         assert_eq!(
             config.model.as_deref(),
             Some("selected transcription engine")
         );
-    }
-
-    #[test]
-    fn selected_engine_promotes_to_cloud_when_cloud_is_configured() {
-        let config = MeetingStreamingConfig::from_settings(
-            true,
-            "selected-engine",
-            Some("cloud-token".to_string()),
-            None,
-            None,
-            None,
-        );
-
-        assert_eq!(config.provider, MeetingStreamingProvider::MisaCloud);
-        assert!(config.live_transcription_ready());
-        assert_eq!(config.model.as_deref(), Some("nova-3"));
-    }
-
-    #[test]
-    fn disabled_live_transcription_does_not_promote_cloud() {
-        let config = MeetingStreamingConfig::from_settings(
-            false,
-            "selected-engine",
-            Some("cloud-token".to_string()),
-            None,
-            None,
-            None,
-        );
-
-        assert_eq!(config.provider, MeetingStreamingProvider::SelectedEngine);
-        assert!(!config.enabled);
     }
 
     #[test]
@@ -407,62 +153,5 @@ mod tests {
                 Ok(MeetingStreamingProvider::SelectedEngine)
             );
         }
-    }
-
-    #[test]
-    fn direct_deepgram_live_uses_settings_api_key_override() {
-        let config = MeetingStreamingConfig::from_settings(
-            true,
-            "deepgram-live",
-            None,
-            Some("settings-deepgram-key".to_string()),
-            None,
-            None,
-        );
-
-        assert_eq!(config.provider, MeetingStreamingProvider::DeepgramLive);
-        assert_eq!(config.api_key.as_deref(), Some("settings-deepgram-key"));
-        assert!(config.live_transcription_ready());
-    }
-
-    #[test]
-    fn realtime_endpoint_normalization_rejects_hostless_urls() {
-        assert_eq!(
-            normalize_realtime_endpoint("wss://", MISA_CLOUD_REALTIME_PATH),
-            None
-        );
-        assert_eq!(
-            normalize_realtime_endpoint("https://", MISA_CLOUD_REALTIME_PATH),
-            None
-        );
-        assert_eq!(
-            normalize_realtime_endpoint("", MISA_CLOUD_REALTIME_PATH),
-            None
-        );
-    }
-
-    #[test]
-    fn realtime_endpoint_normalization_accepts_https_base_url() {
-        assert_eq!(
-            normalize_realtime_endpoint("https://api.misa.invalid", MISA_CLOUD_REALTIME_PATH)
-                .as_deref(),
-            Some("wss://api.misa.invalid/v1/realtime")
-        );
-    }
-
-    #[test]
-    fn realtime_endpoint_normalization_can_use_deepgram_path() {
-        assert_eq!(
-            normalize_realtime_endpoint("https://api.deepgram.com", DEEPGRAM_LIVE_PATH).as_deref(),
-            Some("wss://api.deepgram.com/v1/listen")
-        );
-    }
-
-    #[test]
-    fn realtime_endpoint_normalization_preserves_explicit_path() {
-        assert_eq!(
-            normalize_realtime_endpoint("wss://example.com/custom", DEEPGRAM_LIVE_PATH).as_deref(),
-            Some("wss://example.com/custom")
-        );
     }
 }

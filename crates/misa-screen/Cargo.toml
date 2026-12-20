@@ -31,9 +31,6 @@ anyhow = "1.0.86"
 
 image-compare = "0.4.1"
 
-# Integrations
-misa-connect = { path = "../misa-connect" }
-
 # Lanuage specification
 misa-core = { path = "../misa-core" }
 misa-db = { path = "../misa-db" }
@@ -43,7 +40,6 @@ serde = "1.0.200"
 
 once_cell = { workspace = true }
 base64 = "0.22.1"
-reqwest = { workspace = true }
 url = "2.5.0"
 
 [dev-dependencies]

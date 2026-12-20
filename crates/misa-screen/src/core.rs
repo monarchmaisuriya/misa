@@ -3,7 +3,6 @@ use crate::apple::perform_ocr_apple;
 use crate::capture_screenshot_by_window::{
     get_excluded_sck_window_ids, CapturedWindow, WindowFilters,
 };
-use crate::custom_ocr::perform_ocr_custom;
 use crate::frame_comparison::{FrameComparer, FrameComparisonConfig};
 use crate::metrics::PipelineMetrics;
 #[cfg(target_os = "windows")]
@@ -18,7 +17,6 @@ use chrono::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
 use image::DynamicImage;
 use image::GenericImageView;
-use misa_connect::unstructured_ocr::perform_ocr_cloud;
 use misa_core::Language;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -546,9 +544,6 @@ async fn perform_ocr_with_engine(
     languages: Vec<Language>,
 ) -> Result<(String, String, Option<f64>), ContinuousCaptureError> {
     match ocr_engine {
-        OcrEngine::Unstructured => perform_ocr_cloud(image, languages)
-            .await
-            .map_err(|e| ContinuousCaptureError::ErrorProcessingOcr(e.to_string())),
         OcrEngine::Tesseract => Ok(perform_ocr_tesseract(image, languages)),
         #[cfg(target_os = "windows")]
         OcrEngine::WindowsNative => perform_ocr_windows(image, &languages)
@@ -556,9 +551,6 @@ async fn perform_ocr_with_engine(
             .map_err(|e| ContinuousCaptureError::ErrorProcessingOcr(e.to_string())),
         #[cfg(target_os = "macos")]
         OcrEngine::AppleNative => Ok(perform_ocr_apple(image, &languages)),
-        OcrEngine::Custom(config) => perform_ocr_custom(image, languages, config)
-            .await
-            .map_err(|e| ContinuousCaptureError::ErrorProcessingOcr(e.to_string())),
         _ => Err(ContinuousCaptureError::ErrorProcessingOcr(
             "Unsupported OCR engine".to_string(),
         )),

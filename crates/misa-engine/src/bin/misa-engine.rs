@@ -15,20 +15,14 @@ use misa_audio::core::device::{
 use misa_audio::{
     core::device::resolve_audio_devices_for_capture, meeting_detector::MeetingDetector,
 };
-use misa_core::agents::AgentExecutor;
 use misa_core::find_ffmpeg_path;
 use misa_core::paths;
 use misa_db::DatabaseManager;
 use misa_engine::{
-    analytics,
     cli::{
         audio::handle_audio_command,
-        mcp::handle_mcp_command,
-        pipe::handle_pipe_command,
         search::handle_search_command,
         status::handle_status_command,
-        sync::{handle_sync_command, start_sync_service},
-        team::handle_team_command,
         vision::handle_vision_command,
         Cli, Command, RecordArgSources,
     },
@@ -41,7 +35,6 @@ use misa_engine::{
     watch_pid, ResourceMonitor, SCServer,
 };
 use misa_screen::monitor::list_monitors;
-use serde_json::json;
 use std::{
     env, fs,
     net::{IpAddr, SocketAddr},
@@ -177,11 +170,7 @@ fn get_base_dir(custom_path: &Option<String>) -> anyhow::Result<PathBuf> {
     Ok(base_dir)
 }
 
-fn setup_logging(
-    local_data_dir: &PathBuf,
-    debug: bool,
-    disable_telemetry: bool,
-) -> anyhow::Result<WorkerGuard> {
+fn setup_logging(local_data_dir: &PathBuf, debug: bool) -> anyhow::Result<WorkerGuard> {
     let file_appender = misa_engine::logging::SizedRollingWriter::builder()
         .directory(local_data_dir)
         .prefix("misa")
@@ -275,14 +264,7 @@ fn setup_logging(
         ),
     );
 
-    // Build the final registry with conditional Sentry layer
-    if !disable_telemetry {
-        tracing_registry
-            .with(sentry::integrations::tracing::layer())
-            .init();
-    } else {
-        tracing_registry.init();
-    };
+    tracing_registry.init();
 
     Ok(guard)
 }
@@ -311,20 +293,12 @@ async fn main() -> anyhow::Result<()> {
             port,
         } => {
             let local_data_dir = get_base_dir(data_dir)?;
-            let _log_guard = Some(setup_logging(&local_data_dir, false, true)?);
+            let _log_guard = Some(setup_logging(&local_data_dir, false)?);
             handle_status_command(json, data_dir, port).await?;
             return Ok(());
         }
         Command::Search(ref args) => {
             handle_search_command(args).await?;
-            return Ok(());
-        }
-        Command::Team { ref subcommand } => {
-            handle_team_command(subcommand).await?;
-            return Ok(());
-        }
-        Command::Pipe { ref subcommand } => {
-            handle_pipe_command(subcommand).await?;
             return Ok(());
         }
         Command::Audio { ref subcommand } => {
@@ -333,46 +307,6 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Vision { ref subcommand } => {
             handle_vision_command(subcommand).await?;
-            return Ok(());
-        }
-        Command::Mcp { ref subcommand } => {
-            let local_data_dir = get_base_dir(&None)?;
-            handle_mcp_command(subcommand, &local_data_dir).await?;
-            return Ok(());
-        }
-        Command::Sync { ref subcommand } => {
-            handle_sync_command(subcommand).await?;
-            return Ok(());
-        }
-        Command::Connection { ref subcommand } => {
-            misa_engine::cli::connection::handle_connection_command(subcommand).await?;
-            return Ok(());
-        }
-        Command::Vault { ref subcommand } => {
-            misa_engine::cli::vault::handle_vault_command(subcommand).await?;
-            return Ok(());
-        }
-        Command::Install {
-            ref url,
-            allow_untrusted,
-        } => {
-            misa_engine::cli::install::handle_install(url, allow_untrusted).await?;
-            return Ok(());
-        }
-        Command::Login => {
-            misa_engine::cli::login::handle_login_command().await?;
-            return Ok(());
-        }
-        Command::Logout => {
-            misa_engine::cli::login::handle_logout_command().await?;
-            return Ok(());
-        }
-        Command::Whoami => {
-            misa_engine::cli::login::handle_whoami_command().await?;
-            return Ok(());
-        }
-        Command::Survey => {
-            misa_engine::cli::survey::handle_survey_command().await?;
             return Ok(());
         }
         Command::Auth { ref subcommand } => {
@@ -447,191 +381,15 @@ async fn main() -> anyhow::Result<()> {
         .into_recording_config(local_data_dir.clone(), &record_arg_sources)
         .await?;
 
-    // mDNS LAN discovery is opt-in (off by default) so we don't trigger the
-    // macOS "Local Network" permission prompt unless the user wants it.
-    misa_connect::mdns::set_enabled(record_args.enable_mdns);
-
     // Store the guard in a variable that lives for the entire main function
-    let _log_guard = Some(setup_logging(
-        &local_data_dir,
-        record_args.debug,
-        !config.analytics_enabled,
-    )?);
-
-    // Non-blocking update check — runs in background, prints banner if outdated
-    tokio::spawn(async {
-        misa_engine::cli_reminder::check_for_updates().await;
-    });
-
-    // Periodic terminal nudge to install the desktop app (CLI-only).
-    misa_engine::cli_reminder::spawn();
-
-    // Initialize Sentry only if telemetry is enabled
-    let _sentry_guard = if config.analytics_enabled {
-        let sentry_release_name_append = env::var("SENTRY_RELEASE_NAME_APPEND").unwrap_or_default();
-        let release_name = format!(
-            "{}{}",
-            sentry::release_name!().unwrap_or_default(),
-            sentry_release_name_append
-        );
-        let guard = sentry::init((
-            "https://123656092b01a72b0417355ebbfb471f@o4505591122886656.ingest.us.sentry.io/4510761360949248",
-            sentry::ClientOptions {
-                release: Some(release_name.into()),
-                sample_rate: 0.1,
-                traces_sample_rate: 0.01,
-                send_default_pii: false,
-                server_name: Some("misa-cli".into()),
-                before_send: Some(std::sync::Arc::new(|mut event| {
-                    // Strip file paths containing usernames from error messages
-                    fn strip_user_paths(s: &str) -> String {
-                        let re_unix = regex::Regex::new(r"/Users/[^/\s]+").unwrap();
-                        let re_win = regex::Regex::new(r"(?i)C:\\Users\\[^\\\s]+").unwrap();
-                        let s = re_unix.replace_all(s, "~").to_string();
-                        re_win.replace_all(&s, "~").to_string()
-                    }
-
-                    // Noise filter: drop events whose root cause is a user
-                    // environment problem we can't fix from code. Mirrors the
-                    // Tauri-app filter in apps/misa-app-tauri/src-tauri/
-                    // src/main.rs — the CLI binary was missing the same
-                    // suppression so the events kept flowing in (CLI-49
-                    // alone hit 744 users on stale builds).
-                    static USER_ENV_PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> =
-                        std::sync::OnceLock::new();
-                    let env_patterns = USER_ENV_PATTERNS.get_or_init(|| {
-                        [
-                            // User hasn't granted screen recording permission (CLI-49)
-                            r"Screen recording permission denied",
-                            // Local DB corruption — user dropped/restored part of their db.sqlite
-                            r"no such table: main\.speaker_embeddings",
-                            // Concurrent DB access / user ran CLI while app was running
-                            r"database is locked",
-                            // Port conflict — another misa instance is already bound
-                            // (CLI-2J: 659 events / 649 users — user environment, not a bug)
-                            r"you're likely already running misa instance",
-                            // Broken Homebrew install — external dylib missing
-                            r"Library not loaded.*libx265\.",
-                            // Linux system library missing — distro-local, not our bug
-                            r"Failed to load ayatana-appindicator3 or appindicator3 dynamic library",
-                            // Deepgram DNS / connectivity blips — already logged locally
-                            r"deepgram transcription failed: Cannot resolve audio transcription server",
-                        ]
-                        .into_iter()
-                        .filter_map(|p| regex::Regex::new(p).ok())
-                        .collect()
-                    });
-                    let matches_noise = |text: &str| env_patterns.iter().any(|re| re.is_match(text));
-                    if event.message.as_deref().map(matches_noise).unwrap_or(false) {
-                        return None;
-                    }
-                    for val in event.exception.values.iter() {
-                        if let Some(ref v) = val.value {
-                            if matches_noise(v) {
-                                return None;
-                            }
-                        }
-                    }
-
-                    if let Some(ref mut msg) = event.message {
-                        *msg = strip_user_paths(msg);
-                    }
-                    for val in event.exception.values.iter_mut() {
-                        if let Some(ref mut v) = val.value {
-                            *v = strip_user_paths(v);
-                        }
-                    }
-                    Some(event)
-                })),
-                ..Default::default()
-            }
-        ));
-
-        // Attach non-sensitive CLI settings to all future Sentry events
-        sentry::configure_scope(|scope| {
-            // Set user.id to the same analytics ID used by PostHog. Embedded
-            // customers can set MISA_SUPPORT_ID to make standalone CLI
-            // events searchable by customer without using email.
-            scope.set_user(Some(sentry::protocol::User {
-                id: Some(analytics::get_distinct_id().to_string()),
-                ..Default::default()
-            }));
-            let telemetry_context =
-                misa_engine::telemetry_context::TelemetryContext::from_env();
-            for (key, value) in telemetry_context.pairs() {
-                scope.set_tag(key, value);
-            }
-            if !telemetry_context.is_empty() {
-                scope.set_context(
-                    "misa_support",
-                    sentry::protocol::Context::Other(telemetry_context.to_json_map()),
-                );
-            }
-            scope.set_context(
-                "cli_settings",
-                sentry::protocol::Context::Other({
-                    let mut map = std::collections::BTreeMap::new();
-                    map.insert(
-                        "audio_chunk_duration".into(),
-                        json!(config.audio_chunk_duration),
-                    );
-                    map.insert("port".into(), json!(config.port));
-                    map.insert("disable_audio".into(), json!(config.disable_audio));
-                    map.insert(
-                        "audio_transcription_engine".into(),
-                        json!(format!("{:?}", config.audio_transcription_engine)),
-                    );
-                    map.insert("monitor_ids".into(), json!(config.monitor_ids));
-                    map.insert("use_all_monitors".into(), json!(config.use_all_monitors));
-                    map.insert("languages".into(), json!(config.languages));
-                    map.insert("use_pii_removal".into(), json!(config.use_pii_removal));
-                    map.insert("disable_vision".into(), json!(config.disable_vision));
-                    map.insert("vad_engine".into(), json!("Silero"));
-                    map.insert("enable_sync".into(), json!(record_args.enable_sync));
-                    map.insert(
-                        "sync_interval_secs".into(),
-                        json!(record_args.sync_interval_secs),
-                    );
-                    map.insert("debug".into(), json!(record_args.debug));
-                    map.insert("api_auth".into(), json!(config.api_auth));
-                    map.insert("encrypt_secrets".into(), json!(config.encrypt_secrets));
-                    map.insert("retention_days".into(), json!(record_args.retention_days));
-                    map.insert("retention_mode".into(), json!(record_args.retention_mode));
-                    // Only send counts for privacy-sensitive lists (not actual values)
-                    map.insert(
-                        "audio_device_count".into(),
-                        json!(config.audio_devices.len()),
-                    );
-                    map.insert(
-                        "ignored_windows_count".into(),
-                        json!(config.ignored_windows.len()),
-                    );
-                    map.insert(
-                        "included_windows_count".into(),
-                        json!(config.included_windows.len()),
-                    );
-                    map.insert(
-                        "ignored_urls_count".into(),
-                        json!(config.ignored_urls.len()),
-                    );
-                    map
-                }),
-            );
-        });
-
-        Some(guard)
-    } else {
-        None
-    };
+    let _log_guard = Some(setup_logging(&local_data_dir, record_args.debug)?);
 
     // Crash diagnostics. Integrators embed this binary as a child process
     // inside their own wrapper (e.g. an Electron app) and, when it dies, see
     // only the exit code — never *why*. Install a panic hook that writes the
-    // message + backtrace to last-panic.log so the parent (and we, via Sentry)
-    // can read the cause after the process exits. Installed only on the Record
-    // path (the long-running server; subcommands return earlier) and written
-    // regardless of telemetry, so analytics-disabled customers still get a
-    // local crash record. Mirrors the desktop app's hook in
+    // message + backtrace to last-panic.log so the parent can read the cause
+    // after the process exits. Installed only on the Record path (the
+    // long-running server; subcommands return earlier). Mirrors the desktop app's hook in
     // apps/misa-app-tauri/src-tauri/src/main.rs.
     {
         // Write to the resolved data dir (honors --data-dir) so the crash log
@@ -643,26 +401,6 @@ async fn main() -> anyhow::Result<()> {
         // A relaunch right after a crash is the common case: rotate last run's
         // log to .prev so we don't truncate the message we most need.
         crash_log::rotate_panic_log(&panic_dir);
-
-        // Reuse the existing embedder attribution (MISA_EMBEDDER /
-        // MISA_CUSTOMER_ID / ...) so the local crash record is identifiable
-        // even when telemetry is off. When telemetry is on, the Sentry scope is
-        // already tagged with the same context above, so panic events inherit it
-        // and no per-event tagging is needed here.
-        let attribution = {
-            use misa_engine::telemetry_context::TelemetryContext;
-            let joined = TelemetryContext::from_env()
-                .pairs()
-                .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<_>>()
-                .join(" ");
-            if joined.is_empty() {
-                String::new()
-            } else {
-                format!("\n{}", joined)
-            }
-        };
 
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -701,27 +439,12 @@ async fn main() -> anyhow::Result<()> {
             let backtrace = std::backtrace::Backtrace::force_capture();
             let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
             let record = format!(
-                "[{}] PANIC on thread '{}' at {}: {}{}\n\nBacktrace:\n{}",
-                timestamp, thread_name, location, payload, attribution, backtrace
+                "[{}] PANIC on thread '{}' at {}: {}\n\nBacktrace:\n{}",
+                timestamp, thread_name, location, payload, backtrace
             );
 
             eprintln!("{}", record);
             crash_log::write_panic_log(&panic_dir, &record);
-
-            // Best-effort Sentry report. No-op when telemetry is disabled; and
-            // the CLI sample_rate (0.1) applies here, so last-panic.log is the
-            // reliable record while Sentry is the convenience copy.
-            sentry::capture_message(
-                &format!(
-                    "panic on thread '{}' at {}: {}",
-                    thread_name, location, payload
-                ),
-                sentry::Level::Fatal,
-            );
-            // Flush so the event leaves before the process dies.
-            if let Some(client) = sentry::Hub::current().client() {
-                client.flush(Some(std::time::Duration::from_secs(2)));
-            }
 
             // Default hook last (prints the standard panic output).
             default_hook(info);
@@ -876,15 +599,8 @@ async fn main() -> anyhow::Result<()> {
 
     let audio_devices_clone = audio_devices.clone();
 
-    let resource_monitor = ResourceMonitor::new(config.analytics_enabled);
-    resource_monitor.start_monitoring(Duration::from_secs(30), Some(Duration::from_secs(60)));
-
-    // Initialize analytics for API tracking
-    analytics::init(config.analytics_enabled);
-
-    // Check macOS version and send telemetry if below supported versions
-    // This helps track users who may have screen capture issues due to old macOS
-    analytics::check_macos_version();
+    let resource_monitor = ResourceMonitor::new();
+    resource_monitor.start_monitoring(Duration::from_secs(30));
 
     let db = Arc::new(
         DatabaseManager::new(
@@ -898,7 +614,7 @@ async fn main() -> anyhow::Result<()> {
         })?,
     );
 
-    // Start sleep/wake monitor for telemetry (macOS only)
+    // Start sleep/wake monitor (macOS only)
     // This tracks sleep/wake events and checks if recording is degraded after wake
     // NOTE: must be started AFTER database init — the monitor spawns background
     // threads with ObjC run loops that segfault during process teardown if an
@@ -910,22 +626,6 @@ async fn main() -> anyhow::Result<()> {
     // Capture modules emit loss events eagerly on OS errors; this task covers
     // accessibility transitions and confirms restorations across all three.
     let _permission_monitor_handle = misa_engine::permission_monitor::start();
-
-    // Start cloud sync service if enabled
-    let sync_service_handle = if record_args.enable_sync {
-        match start_sync_service(&record_args, db.clone()).await {
-            Ok(handle) => {
-                info!("cloud sync service started");
-                Some(handle)
-            }
-            Err(e) => {
-                error!("failed to start sync service: {}", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
 
     let db_server = db.clone();
 
@@ -1043,7 +743,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // Create shared pipeline metrics (used by recording + health endpoint + PostHog)
+    // Create shared pipeline metrics (used by recording + health endpoint)
     let vision_metrics = Arc::new(misa_screen::PipelineMetrics::new());
 
     // Start power manager — polls battery/thermal state and broadcasts profile changes
@@ -1210,10 +910,8 @@ async fn main() -> anyhow::Result<()> {
         (tokio::spawn(std::future::pending::<()>()), None, None)
     };
 
-    let local_data_dir_clone_2 = local_data_dir_clone.clone();
-
-    // Shared manual meeting lock — bridges the HTTP meeting routes and the meeting persister
-    // so a manually-started meeting suppresses auto-detection transitions.
+    // Manual meeting lock read by the meeting persister; a manually started
+    // meeting suppresses auto-detection transitions.
     let manual_meeting: std::sync::Arc<tokio::sync::RwLock<Option<i64>>> =
         std::sync::Arc::new(tokio::sync::RwLock::new(None));
 
@@ -1232,241 +930,20 @@ async fn main() -> anyhow::Result<()> {
         info!("API auth enabled — run `misa auth token` to view your key");
     }
 
-    // Standalone CLI users miss out on the chat/timeline UI — point them at the
-    // desktop app. MISA_ANALYTICS_ID is only set when the Tauri app spawns
-    // the engine, so its absence is a reliable "this is a bare CLI run" signal.
-    if std::env::var("MISA_ANALYTICS_ID").is_err() {
-        eprintln!();
-        eprintln!("  tip: get the desktop app for chat, timeline, and search UI");
-        eprintln!("       → https://misa.invalid/onboarding");
-        eprintln!();
-    }
-
     let mut server = SCServer::new(
         db_server,
         SocketAddr::new(IpAddr::V4(config.listen_address), config.port),
-        local_data_dir_clone_2,
         config.disable_vision,
         config.disable_audio,
         audio_manager.clone(),
-        config.use_pii_removal,
-        config.video_quality.clone(),
     );
     server.vision_metrics = vision_metrics;
     server.audio_metrics = audio_manager.metrics.clone();
-    server.hot_frame_cache = Some(hot_frame_cache);
-    server.timeline_disabled = config.disable_timeline;
-    server.power_manager = Some(power_manager);
-    server.manual_meeting = Some(manual_meeting.clone());
     server.api_auth = config.api_auth;
     server.api_auth_key = config.api_auth_key.clone();
-    // Cloud JWT for the /v1/chat/completions proxy. CLI/binary path reads
-    // MISA_API_KEY directly; desktop path overrides via
-    // SCServer::cloud_token_handle after spawn.
-    if let Ok(t) = std::env::var("MISA_API_KEY") {
-        if !t.is_empty() {
-            server.cloud_token.store(std::sync::Arc::new(Some(t)));
-        }
-    }
 
-    // Initialize secret store for unified credential management
     let encryption_requested =
         config.encrypt_secrets || misa_secrets::is_encryption_requested(&local_data_dir);
-
-    {
-        // Read-only keychain access: pick up existing key without triggering modals.
-        // Use --encrypt-secrets / explicit on-disk opt-in to create/use a key.
-        let secret_key = if encryption_requested {
-            if config.encrypt_secrets {
-                match misa_secrets::keychain::get_or_create_key() {
-                    Some(k) => {
-                        info!("keychain: encryption key ready (--encrypt-secrets)");
-                        if let Err(e) = misa_secrets::mark_encryption_enabled(&local_data_dir)
-                        {
-                            warn!("keychain: failed to persist encryption opt-in flag: {}", e);
-                        }
-                        Some(k)
-                    }
-                    None => {
-                        warn!("keychain: failed to create encryption key — secrets will be stored unencrypted");
-                        None
-                    }
-                }
-            } else {
-                match misa_secrets::keychain::get_key() {
-                    misa_secrets::keychain::KeyResult::Found(k) => {
-                        info!("keychain: using existing encryption key");
-                        Some(k)
-                    }
-                    _ => None,
-                }
-            }
-        } else {
-            None
-        };
-        let secret_store_result =
-            misa_secrets::SecretStore::new(db.pool.clone(), secret_key).await;
-        match secret_store_result {
-            Ok(store) => {
-                // Run startup permission sweep
-                let fixed = misa_secrets::fix_secret_file_permissions(&local_data_dir);
-                if fixed > 0 {
-                    info!("fixed permissions on {} credential files", fixed);
-                }
-
-                // Run legacy migration
-                match misa_secrets::migrate_legacy_secrets(&store, &local_data_dir).await {
-                    Ok(report) => {
-                        if !report.migrated.is_empty() {
-                            info!(
-                                "migrated {} legacy secrets: {:?}",
-                                report.migrated.len(),
-                                report.migrated
-                            );
-                        }
-                        if !report.errors.is_empty() {
-                            warn!("secret migration errors: {:?}", report.errors);
-                        }
-                    }
-                    Err(e) => warn!("legacy secret migration failed: {}", e),
-                }
-
-                server.secret_store = Some(Arc::new(store));
-            }
-            Err(e) => {
-                warn!("failed to initialize secret store: {}", e);
-            }
-        }
-    }
-
-    // Attach sync handle if sync is enabled
-    let server = if let Some(ref handle) = sync_service_handle {
-        server.with_sync_handle_arc(handle.clone())
-    } else {
-        server
-    };
-
-    // Initialize pipe manager
-    let pipes_dir = local_data_dir.join("pipes");
-    std::fs::create_dir_all(&pipes_dir).ok();
-
-    let user_token = std::env::var("MISA_API_KEY").ok();
-    let pi_executor = std::sync::Arc::new(
-        misa_core::agents::pi::PiExecutor::new(user_token.clone())
-            .with_api_auth_key(config.api_auth_key.clone()),
-    );
-
-    // Workflow event classifier — opt-in cloud feature. Polls recent activity
-    // and emits `WorkflowEvent`s on the bus so pipes with `trigger.events`
-    // frontmatter can run. Routed through the gateway by default; self-host
-    // can override with MISA_EVENT_CLASSIFIER_URL.
-    if config.enable_workflow_events {
-        let classifier_url =
-            std::env::var("MISA_EVENT_CLASSIFIER_URL").unwrap_or_else(|_| {
-                misa_engine::workflow_classifier::DEFAULT_CLASSIFIER_URL.to_string()
-            });
-        let token = user_token.clone().unwrap_or_default();
-        let port = config.port;
-        tokio::spawn(async move {
-            misa_engine::workflow_classifier::start_workflow_classifier(
-                classifier_url,
-                token,
-                port,
-                std::time::Duration::from_secs(30),
-            )
-            .await;
-        });
-    }
-
-    let mut agent_executors: std::collections::HashMap<
-        String,
-        std::sync::Arc<dyn misa_core::agents::AgentExecutor>,
-    > = std::collections::HashMap::new();
-    agent_executors.insert("pi".to_string(), pi_executor.clone());
-
-    // Create pipe store backed by the main SQLite DB
-    let pipe_store: Option<std::sync::Arc<dyn misa_core::pipes::PipeStore>> =
-        Some(std::sync::Arc::new(
-            misa_engine::pipe_store::SqlitePipeStore::new(db.clone()),
-        ));
-
-    let mut pipe_manager = misa_core::pipes::PipeManager::new(
-        pipes_dir,
-        agent_executors,
-        pipe_store,
-        config.port,
-    );
-    // Wire pipe permission token registry (bridges PipeManager ↔ server middleware)
-    pipe_manager.set_token_registry(std::sync::Arc::new(
-        misa_engine::pipe_permissions_middleware::DashMapTokenRegistry::new(
-            server.pipe_permissions.clone(),
-        ),
-    ));
-    pipe_manager.set_on_run_complete(std::sync::Arc::new(
-        |pipe_name, success, duration_secs, error_type| {
-            let mut props = serde_json::json!({
-                "pipe": pipe_name,
-                "success": success,
-                "duration_secs": duration_secs,
-            });
-            if let Some(et) = error_type {
-                props["error_type"] = serde_json::Value::String(et.to_string());
-            }
-            analytics::capture_event_nonblocking("pipe_scheduled_run", props);
-        },
-    ));
-    // Gate scheduled pipe runs on connection readiness — same predicate the
-    // manual /pipes/:id/run endpoint uses (pipes_api.rs). Avoids running
-    // pipes that are still in "setup mode" (declared connections not paired).
-    {
-        let secret_store_for_check = server.secret_store.clone();
-        let misa_dir_for_check = local_data_dir.clone();
-        pipe_manager.set_connection_check(std::sync::Arc::new(move |required| {
-            let ss = secret_store_for_check.clone();
-            let dir = misa_dir_for_check.clone();
-            Box::pin(async move {
-                let mut missing = Vec::new();
-                for conn_id in required {
-                    let configured = misa_connect::connections::load_connection(
-                        ss.as_deref(),
-                        &dir,
-                        &conn_id,
-                    )
-                    .await
-                    .map(|c| c.enabled && !c.credentials.is_empty())
-                    .unwrap_or(false);
-                    if !configured {
-                        missing.push(conn_id);
-                    }
-                }
-                missing
-            })
-        }));
-    }
-    // Inject local API key so pipe subprocesses can authenticate to localhost
-    if config.api_auth {
-        pipe_manager.set_local_api_key(config.api_auth_key.clone());
-    }
-    pipe_manager.install_builtin_pipes().ok();
-    if let Err(e) = pipe_manager.load_pipes().await {
-        tracing::warn!("failed to load pipes: {}", e);
-    }
-    // Mark any executions left 'running' from a previous crash as failed
-    pipe_manager.startup_recovery().await;
-    if let Err(e) = pipe_manager.start_scheduler().await {
-        tracing::warn!("failed to start pipe scheduler: {}", e);
-    }
-    let shared_pipe_manager = std::sync::Arc::new(tokio::sync::Mutex::new(pipe_manager));
-    let server = server
-        .with_pipe_manager(shared_pipe_manager.clone())
-        .with_high_fps_controller(high_fps_controller.clone());
-
-    // Install pi agent in background
-    tokio::spawn(async move {
-        if let Err(e) = pi_executor.ensure_installed().await {
-            tracing::warn!("pi agent install failed: {}", e);
-        }
-    });
 
     // print misa in gradient
     println!("\n\n{}", DISPLAY.truecolor(147, 112, 219).bold());
@@ -1506,10 +983,6 @@ async fn main() -> anyhow::Result<()> {
     );
     println!("│ debug mode             │ {:<34} │", record_args.debug);
     println!(
-        "│ telemetry              │ {:<34} │",
-        config.analytics_enabled
-    );
-    println!(
         "│ use pii removal        │ {:<34} │",
         config.use_pii_removal
     );
@@ -1526,31 +999,8 @@ async fn main() -> anyhow::Result<()> {
         format_cell(&format!("{:?}", &included_windows_clone), VALUE_WIDTH)
     );
     println!(
-        "│ cloud sync             │ {:<34} │",
-        if record_args.enable_sync {
-            "enabled"
-        } else {
-            "disabled"
-        }
-    );
-    if record_args.enable_sync {
-        println!(
-            "│ sync interval          │ {:<34} │",
-            format!("{} seconds", record_args.sync_interval_secs)
-        );
-    }
-    println!(
         "│ auto-destruct pid      │ {:<34} │",
         record_args.auto_destruct_pid.unwrap_or(0)
-    );
-    // For security reasons, you might want to mask the API key if displayed
-    println!(
-        "│ deepgram key           │ {:<34} │",
-        if config.deepgram_api_key.is_some() {
-            "set (masked)"
-        } else {
-            "not set"
-        }
     );
     println!(
         "│ api auth               │ {:<34} │",
@@ -1686,35 +1136,10 @@ async fn main() -> anyhow::Result<()> {
     }
     println!("└────────────────────────┴────────────────────────────────────┘");
 
-    // Add warning for cloud arguments and telemetry
-    if warning_audio_transcription_engine_clone == "Deepgram" {
-        println!(
-            "{}",
-            "warning: you are using cloud now. make sure to understand the data privacy risks."
-                .bright_yellow()
-        );
-    } else {
-        println!(
-            "{}",
-            "you are using local processing. all your data stays on your computer.\n"
-                .bright_green()
-        );
-    }
-
-    // Add warning for telemetry
-    if config.analytics_enabled {
-        println!(
-            "{}",
-            "warning: telemetry is enabled. only error-level data will be sent.\n\
-            to disable, use the --disable-telemetry flag."
-                .bright_yellow()
-        );
-    } else {
-        println!(
-            "{}",
-            "telemetry is disabled. no data will be sent to external services.".bright_green()
-        );
-    }
+    println!(
+        "{}",
+        "you are using local processing. all your data stays on your computer.\n".bright_green()
+    );
 
     // Add changelog link
     println!(
@@ -1794,47 +1219,18 @@ async fn main() -> anyhow::Result<()> {
     let server_future = server.start();
     pin_mut!(server_future);
 
-    // Auto-enable local data retention for CLI users.
-    // The Tauri app does this via auto_start_retention(); for CLI we hit the
-    // same HTTP endpoint after a short delay to let the server bind.
-    {
-        let port = config.port;
-        let retention_days = record_args.retention_days;
-        let retention_mode = record_args.retention_mode;
-        let retention_enabled = retention_days > 0;
-        tokio::spawn(async move {
-            if !retention_enabled {
-                tracing::info!("local retention disabled (--retention-days 0)");
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            let client = reqwest::Client::new();
-            let url = format!("http://localhost:{}/retention/configure", port);
-            match client
-                .post(&url)
-                .json(&serde_json::json!({
-                    "enabled": true,
-                    "retention_days": retention_days,
-                    "mode": retention_mode,
-                }))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => {
-                    tracing::info!(
-                        "local retention auto-enabled ({} days, mode={:?})",
-                        retention_days,
-                        retention_mode
-                    );
-                }
-                Ok(r) => {
-                    tracing::debug!("retention configure returned {}", r.status());
-                }
-                Err(e) => {
-                    tracing::debug!("retention configure failed: {}", e);
-                }
-            }
-        });
+    if record_args.retention_days > 0 {
+        info!(
+            "local retention enabled ({} days, mode={:?})",
+            record_args.retention_days, record_args.retention_mode
+        );
+        misa_engine::retention::start_retention(
+            db.clone(),
+            record_args.retention_days,
+            record_args.retention_mode,
+        );
+    } else {
+        info!("local retention disabled (--retention-days 0)");
     }
 
     // Spawn the async PII reconciliation worker (issue #3185).
@@ -1842,9 +1238,7 @@ async fn main() -> anyhow::Result<()> {
     // The capture path is unaffected either way.
     if !config.async_pii_redaction {
         info!(
-            "text-PII worker skipped at startup — async_pii_redaction=false. \
-             OPF model (~2.8 GB) will NOT be downloaded or loaded. \
-             Toggle via Settings → Privacy → AI PII removal."
+            "text-PII worker skipped at startup — async_pii_redaction=false"
         );
     }
     if config.async_pii_redaction {
@@ -1879,98 +1273,6 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Image-PII reconciliation worker (issue #3185 follow-up).
-    // Independent of the text worker — users can toggle either one
-    // without the other. Requires the rfdetr_v9 model present and at
-    // least one of the `onnx-*` or `mlx-mac` cargo features built.
-    if !config.async_image_pii_redaction {
-        info!(
-            "image-PII worker skipped at startup — async_image_pii_redaction=false. \
-             rfdetr_v9 model (~108 MB) will NOT be downloaded or loaded. \
-             Toggle via Settings → Privacy → AI PII removal."
-        );
-    }
-    if config.async_image_pii_redaction {
-        use misa_redact::adapters::rfdetr::{RfdetrConfig, RfdetrRedactor};
-        use misa_redact::image::worker::{ImageWorker, ImageWorkerConfig};
-        use misa_redact::{ImageRedactionPolicy, ImageRedactor};
-        use std::sync::Arc;
-
-        // The desktop app intentionally uses the ONNX image redactor for
-        // local mode. Keep the standalone CLI on that same stable path by
-        // default: the MLX RF-DETR port is still experimental and can crash
-        // the process while reconciling large frame backlogs. Developers can
-        // still opt in while iterating on that runtime.
-        #[allow(unused_mut)]
-        let mut detector_arc: Option<Arc<dyn ImageRedactor>> = None;
-        #[cfg(all(feature = "rfdetr-mlx", target_os = "macos", target_arch = "aarch64"))]
-        {
-            if std::env::var_os("MISA_ENABLE_EXPERIMENTAL_RFDETR_MLX").is_some() {
-                use misa_redact::adapters::rfdetr_mlx::{RfdetrMlxConfig, RfdetrMlxRedactor};
-                let mlx_cfg = RfdetrMlxConfig::default();
-                // Mirrors the ONNX adapter: download once, verify SHA-256,
-                // cache at ~/.misa/models/rfdetr_v9.safetensors.
-                if let Err(e) = mlx_cfg.ensure_model_present().await {
-                    tracing::info!(
-                        "rfdetr-mlx safetensors download failed ({e}); falling back to ONNX adapter"
-                    );
-                } else {
-                    match RfdetrMlxRedactor::load(mlx_cfg) {
-                        Ok(d) => {
-                            info!("image-PII detector: rfdetr-mlx (Apple Silicon GPU)");
-                            // Lazy-load + 60 s idle-unload — frees the
-                            // ~150–200 MB MLX resident footprint when the
-                            // worker is paused or the reconciliation queue
-                            // has drained. Same pattern as OpfAdapter.
-                            let d = Arc::new(d);
-                            let _ = Arc::clone(&d).spawn_idle_unloader();
-                            detector_arc = Some(d as Arc<dyn ImageRedactor>);
-                        }
-                        Err(e) => {
-                            tracing::info!(
-                                "rfdetr-mlx load failed ({e}); falling back to ONNX adapter"
-                            );
-                        }
-                    }
-                }
-            } else {
-                tracing::info!(
-                    "rfdetr-mlx disabled by default for CLI stability; \
-                     set MISA_ENABLE_EXPERIMENTAL_RFDETR_MLX=1 to opt in"
-                );
-            }
-        }
-        if detector_arc.is_none() {
-            match RfdetrRedactor::load_or_download(RfdetrConfig::default()).await {
-                Ok(d) => {
-                    info!("image-PII detector: rfdetr (ONNX Runtime)");
-                    detector_arc = Some(Arc::new(d) as Arc<dyn ImageRedactor>);
-                }
-                Err(e) => {
-                    // Loud-but-non-fatal: capture continues; user gets
-                    // an explicit "model missing or download failed"
-                    // message in the log, and the regular text
-                    // redactor (if enabled) keeps running.
-                    tracing::warn!(
-                        "image-PII redaction enabled but couldn't load model; skipping: {e}. \
-                         check network reachability to huggingface.co or pre-stage \
-                         rfdetr_v9.onnx at ~/.misa/models/."
-                    );
-                }
-            }
-        }
-        if let Some(detector) = detector_arc {
-            info!(
-                "starting async image-PII reconciliation worker (destructive overwrite of source JPGs)"
-            );
-            let cfg = ImageWorkerConfig {
-                policy: ImageRedactionPolicy::from_labels(&config.pii_redaction_labels),
-                ..Default::default()
-            };
-            let _img_handle = ImageWorker::new(db.pool.clone(), detector, cfg).spawn();
-        }
-    }
-
     // Add auto-destruct watcher
     if let Some(pid) = record_args.auto_destruct_pid {
         info!("watching pid {} for auto-destruction", pid);
@@ -2003,11 +1305,6 @@ async fn main() -> anyhow::Result<()> {
             if let Some(ref handle) = ui_recorder_handle {
                 info!("stopping UI event capture");
                 handle.stop();
-            }
-            // Stop sync service if running
-            if let Some(ref handle) = sync_service_handle {
-                info!("stopping sync service");
-                let _ = handle.stop().await;
             }
             let _ = shutdown_tx.send(());
         }

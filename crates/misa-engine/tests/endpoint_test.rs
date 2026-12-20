@@ -55,12 +55,9 @@ mod tests {
         let app = SCServer::new(
             db.clone(),
             SocketAddr::from(([127, 0, 0, 1], 23948)),
-            misa_dir,
             false,
             false,
             audio_manager,
-            false, // use_pii_removal
-            "balanced".to_string(),
         );
 
         let router = app.create_router().await;

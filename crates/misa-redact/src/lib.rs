@@ -19,45 +19,15 @@
 //!
 //! ## Layout
 //!
-//! Two parallel modalities — text and image — sharing infra (error
-//! type, [`SpanLabel`] taxonomy, worker shape) but with separate
-//! inference paths so neither modality's hot-path latency budget
-//! bleeds into the other.
-//!
-//! ### Text
-//!
 //! - [`Redactor`] — text trait. Batch of strings → redacted strings.
 //! - [`adapters::regex`] — deterministic, on-device, free.
 //!   Emails / cards / phones / connection strings / common API-key
-//!   shapes / private-key block markers. Always runs first.
-//! - [`adapters::tinfoil`] — HTTP client for the Tinfoil-hosted
-//!   confidential-compute enclave. Used today by the search-time
-//!   filter; moved here so the reconciliation worker and the
-//!   search-time path share one implementation.
-//! - [`adapters::onnx`] (feature-gated) — local ONNX-runtime
-//!   inference of the text PII redactor. CoreML on Mac, DirectML on
-//!   Windows. **No CUDA / Vulkan / GPU-vendor SDKs bundled.**
-//! - [`pipeline`] — regex pre-pass plus AI fallback for residual
-//!   text. Hash-cached per-string so repeated UI chrome is free on
-//!   the second pass.
+//!   shapes / private-key block markers.
+//! - [`pipeline`] — regex pass plus label policy. Hash-cached
+//!   per-string so repeated UI chrome is free on the second pass.
 //! - [`worker`] — text reconciliation loop. Polls the DB for
 //!   un-redacted rows on the four text-bearing tables (`ocr_text`,
 //!   `audio_transcriptions`, `accessibility`, `ui_events`).
-//!
-//! ### Image
-//!
-//! - [`ImageRedactor`] — image trait. JPG path → pixel-space bboxes.
-//!   Same canonical [`SpanLabel`] enum the text path uses.
-//! - [`adapters::rfdetr`] (feature-gated) — RF-DETR-Nano image PII
-//!   detector. Same EP chain as `adapters::onnx`.
-//! - [`image::frame_redactor`] — applies detected regions to a JPG.
-//!   Solid black (NOT blur — blur is reversible). Pure pixel pushing,
-//!   no model.
-//! - [`image::worker`] — image reconciliation loop. Scans the
-//!   `frames` table, calls `ImageRedactor::detect` +
-//!   `frame_redactor::redact_frame`, atomically overwrites the source
-//!   JPG, and stamps `frames.image_redacted_at` (the single
-//!   "is processed" gate after the 20260507 drop-duplicates migration).
 //!
 //! ## Defaults
 //!
@@ -67,7 +37,6 @@
 #![warn(clippy::all)]
 
 pub mod adapters;
-pub mod image;
 pub mod pipeline;
 pub mod worker;
 
@@ -76,8 +45,7 @@ mod error;
 mod span;
 
 pub use error::RedactError;
-pub use image::{ImageRedactionPolicy, ImageRedactor, ImageRegion};
-pub use pipeline::{Pipeline, PipelineConfig};
+pub use pipeline::Pipeline;
 pub use span::{RedactedSpan, SpanLabel, TextRedactionPolicy};
 
 use async_trait::async_trait;

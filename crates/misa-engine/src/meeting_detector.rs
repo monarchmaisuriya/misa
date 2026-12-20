@@ -19,8 +19,6 @@
 //! and non-meeting contexts (Slack chat, etc.). A mute button counts only when
 //! accompanied by a leave/hangup signal (see `min_signals_required`).
 
-use crate::meeting_telemetry::{capture_detection_decision, MeetingDetectionScanSummary};
-use crate::routes::meetings::{emit_meeting_status_changed, resolve_meeting_status_from};
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt};
 use misa_db::{DatabaseManager, MEETING_END_REASON_AUTO_END, MEETING_END_REASON_SHUTDOWN};
@@ -2754,11 +2752,6 @@ pub async fn run_meeting_detection_loop(
                             current_interval = IDLE_APPS_SCAN_INTERVAL;
                         }
                         sync_meeting_flag(false, &in_meeting_flag, &detector);
-                        if let Ok(status) =
-                            resolve_meeting_status_from(db.as_ref(), manual_meeting.as_ref()).await
-                        {
-                            emit_meeting_status_changed(&status);
-                        }
                         if let Err(e) = misa_events::send_event(
                             "meeting_ended",
                             serde_json::json!({ "meeting_id": request.meeting_id }),
@@ -2905,11 +2898,6 @@ pub async fn run_meeting_detection_loop(
                         ) {
                             warn!("meeting v2: failed to emit meeting_ended event: {}", e);
                         }
-                        if let Ok(status) =
-                            resolve_meeting_status_from(db.as_ref(), manual_meeting.as_ref()).await
-                        {
-                            emit_meeting_status_changed(&status);
-                        }
                     }
                     Err(e) => {
                         error!("meeting v2: failed to end meeting {}: {}", meeting_id, e);
@@ -3029,7 +3017,7 @@ pub async fn run_meeting_detection_loop(
                         other => other,
                     };
 
-                    let (meeting_id, decision_trigger) = match merge_candidate {
+                    let meeting_id = match merge_candidate {
                         Ok(Some(recent)) => match db.reopen_meeting(recent.id).await {
                             Ok(()) => {
                                 info!(
@@ -3058,44 +3046,37 @@ pub async fn run_meeting_detection_loop(
                                         );
                                     }
                                 }
-                                (recent.id, "auto_reopen")
+                                recent.id
                             }
                             Err(e) => {
                                 warn!("meeting v2: failed to reopen meeting {}: {}", recent.id, e);
-                                (
-                                    insert_new_meeting(
-                                        &db,
-                                        &app,
-                                        cal_title.as_deref(),
-                                        attendees_str.as_deref(),
-                                    )
-                                    .await,
-                                    "auto_start",
-                                )
-                            }
-                        },
-                        Ok(None) => (
-                            insert_new_meeting(
-                                &db,
-                                &app,
-                                cal_title.as_deref(),
-                                attendees_str.as_deref(),
-                            )
-                            .await,
-                            "auto_start",
-                        ),
-                        Err(e) => {
-                            warn!("meeting v2: failed to find recent meeting: {}", e);
-                            (
                                 insert_new_meeting(
                                     &db,
                                     &app,
                                     cal_title.as_deref(),
                                     attendees_str.as_deref(),
                                 )
-                                .await,
-                                "auto_start",
+                                .await
+                            }
+                        },
+                        Ok(None) => {
+                            insert_new_meeting(
+                                &db,
+                                &app,
+                                cal_title.as_deref(),
+                                attendees_str.as_deref(),
                             )
+                            .await
+                        }
+                        Err(e) => {
+                            warn!("meeting v2: failed to find recent meeting: {}", e);
+                            insert_new_meeting(
+                                &db,
+                                &app,
+                                cal_title.as_deref(),
+                                attendees_str.as_deref(),
+                            )
+                            .await
                         }
                     };
 
@@ -3115,21 +3096,6 @@ pub async fn run_meeting_detection_loop(
                             last_seen,
                             is_browser,
                         };
-                    }
-                    if let Ok(status) =
-                        resolve_meeting_status_from(db.as_ref(), manual_meeting.as_ref()).await
-                    {
-                        emit_meeting_status_changed(&status);
-                    }
-                    if let Ok(meeting) = db.get_meeting_by_id(meeting_id).await {
-                        capture_detection_decision(
-                            &meeting,
-                            decision_trigger,
-                            Some(MeetingDetectionScanSummary::from_scan_results(
-                                &scan_results,
-                                has_output_audio,
-                            )),
-                        );
                     }
                 }
                 StateAction::EndMeeting { meeting_id } => {
@@ -3151,14 +3117,6 @@ pub async fn run_meeting_detection_loop(
                                     serde_json::json!({ "meeting_id": meeting_id }),
                                 ) {
                                     warn!("meeting v2: failed to emit meeting_ended event: {}", e);
-                                }
-                                if let Ok(status) = resolve_meeting_status_from(
-                                    db.as_ref(),
-                                    manual_meeting.as_ref(),
-                                )
-                                .await
-                                {
-                                    emit_meeting_status_changed(&status);
                                 }
                             }
                             Err(e) => {

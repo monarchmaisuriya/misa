@@ -18,15 +18,12 @@ oasgen = { workspace = true }
 misa-events = { path = "../misa-events" }
 misa-screen = { path = "../misa-screen" }
 misa-audio = { path = "../misa-audio" }
-misa-core = { path = "../misa-core", features = ["security", "cloud-sync", "secrets"] }
+misa-core = { path = "../misa-core", features = ["security"] }
 misa-db = { path = "../misa-db" }
 misa-redact = { path = "../misa-redact" }
 misa-a11y = { path = "../misa-a11y", features = ["db"] }
 misa-capture = { path = "../misa-capture" }
-misa-apple-intelligence = { path = "../misa-apple-intelligence", optional = true }
 misa-config = { path = "../misa-config" }
-misa-connect = { path = "../misa-connect" }
-misa-vault = { path = "../misa-vault" }
 misa-secrets = { path = "../misa-secrets" }
 
 
@@ -46,17 +43,12 @@ sqlx = { version = "0.7", features = [
 ] }
 
 anyhow = "1.0.86"
-async-trait = "0.1"
 moka = { version = "0.12", features = ["future"] }
-
-#opentelemetry
-sentry = { workspace = true }
 
 # Server
 axum = { version = "0.7.5", features = ["ws", "multipart"] }
 http-body-util = "0.1"
 tokio = { version = "1.15", features = ["full", "tracing"] }
-tokio-stream = "0.1"
 tower-http = { version = "0.5.2", features = ["cors", "trace"] }
 
 # Log
@@ -79,18 +71,8 @@ futures = { version = "0.3.31", features = ["std"] }
 # Directory management
 dirs = "5.0"
 
-# Password input (no-echo for vault CLI)
-rpassword = "5"
-
 # Client http
 reqwest = { workspace = true }
-
-# Tinfoil enclave attestation: AMD SEV-SNP attestation + Sigstore code-provenance
-# verification + TLS cert pinning for the privacy-filter PII redaction service
-# (see src/privacy_filter.rs). Without this, a MITM or compromised CA could
-# observe unredacted text on its way to the enclave.
-# Upstream tinfoilsh/tinfoil-rs main, post-#21 (the ring-backend fix).
-tinfoil = { git = "https://github.com/tinfoilsh/tinfoil-rs", rev = "82143d767b540195dea265df0b01c4b4fc93c424" }
 
 # Concurrency
 crossbeam = { workspace = true }
@@ -100,14 +82,7 @@ base64 = "0.22.1"
 
 uuid = { version = "1.5.0", features = ["v4"] }
 
-# Used by /connections/browsers/:id/navigate to validate URLs up-front so
-# clients get 400 (client error) on malformed input rather than 502 from
-# the upstream eval transport.
-url = "2"
-
-# Cloud sync utilities
 hostname = "0.4"
-md5 = "0.7"
 
 tempfile = "3.3.0"
 
@@ -124,9 +99,6 @@ port_check = "0.2.1"
 
 regex = "1.10.0"
 
-lru = "0.16.3"
-tokio-util = { version = "0.7", features = ["io"] }
-
 once_cell = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = "1"
@@ -142,47 +114,18 @@ tikv-jemallocator = { version = "0.6", optional = true }
 [dev-dependencies]
 env_logger = "0.10"
 tempfile = "3.3.0"
-tokio-tungstenite = "0.24"
 tower = { version = "0.4", features = ["util"] }
 
 # Benches
 criterion = { workspace = true }
 
 [features]
-# redact-onnx-cpu is in defaults because misa-engine.rs unconditionally
-# imports `misa_redact::adapters::onnx` for the async PII worker. Without
-# it, `cargo {check,clippy,build} -p misa-engine` (no --features) fails
-# to compile. Mac/Win release builds layer redact-onnx-{coreml,directml} on top.
-default = ["qwen3-asr", "parakeet", "redact-onnx-cpu"]
+default = []
 metal = ["misa-audio/metal"]
 heap-prof = ["dhat"]
 cuda = ["misa-audio/cuda"]
-directml = ["misa-audio/directml"]
-vulkan = ["misa-audio/vulkan"]
 debug-console = ["console-subscriber"]
 pulseaudio = ["misa-audio/pulseaudio"]
-apple-intelligence = ["dep:misa-apple-intelligence"]
-qwen3-asr = ["misa-audio/qwen3-asr"]
-parakeet = ["misa-audio/parakeet"]
-parakeet-mlx = ["misa-audio/parakeet-mlx"]
-# Image-PII detector via MLX (Apple Silicon-only). Compiled into macOS
-# release builds for experiments, but the CLI runtime keeps ONNX as the
-# default stable path unless MISA_ENABLE_EXPERIMENTAL_RFDETR_MLX=1
-# is set.
-rfdetr-mlx = ["misa-redact/mlx-mac"]
-
-# v45 phase 3 text-PII redactor via ONNX Runtime. CPU baseline for
-# Linux + the foundation for the GPU EPs below. ~280 MB INT8 model
-# downloaded on first run.
-redact-onnx-cpu = ["misa-redact/onnx-cpu"]
-# Mac: CoreML EP on top of CPU baseline. Apple Silicon picks up Metal
-# + Neural Engine. Stock-OS dependency — no separate install.
-redact-onnx-coreml = ["misa-redact/onnx-coreml"]
-# Windows: DirectML EP on top of CPU baseline. Any DX12-capable GPU
-# (NVIDIA, AMD, Intel iGPU). Stock-OS dependency — DirectML.dll ships
-# in Windows 10+ since 2019. Distinct from the existing `directml`
-# feature, which forwards to misa-audio's whisper.cpp.
-redact-onnx-directml = ["misa-redact/onnx-directml"]
 
 jemalloc = ["tikv-jemallocator"]
 

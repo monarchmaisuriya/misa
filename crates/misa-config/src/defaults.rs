@@ -3,16 +3,11 @@
 use crate::RecordingSettings;
 use sysinfo::{System, SystemExt};
 
-/// Minimum macOS major version required for parakeet-mlx (Metal GPU).
-/// macOS 26 (Tahoe) is required for the MLX framework APIs used by parakeet.
-/// On older macOS versions, the model loading segfaults during Metal buffer allocation.
-const PARAKEET_MIN_MACOS_MAJOR: u32 = 26;
-
 /// Device performance tier, determined by hardware detection.
 /// Used to select conservative or aggressive default settings on first launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceTier {
-    /// High-end: ≥24 GB RAM and ≥8 cores (safe for parakeet ~2GB)
+    /// High-end: ≥24 GB RAM and ≥8 cores
     High,
     /// Mid-range: ≥12 GB or (≥8 GB and ≥6 cores)
     Mid,
@@ -43,9 +38,8 @@ impl DeviceTier {
 
 /// Classify tier from RAM (GB) and core count. Pure logic, no I/O.
 ///
-/// 8 GB machines are classified as Low because GPU-accelerated models
-/// (parakeet-mlx) consume too much of the unified memory and cause
-/// silent crashes on macOS.
+/// 8 GB machines are classified as Low because large transcription models
+/// consume too much of the unified memory on macOS.
 pub fn classify_tier(ram_gb: u64, cores: u64) -> DeviceTier {
     if ram_gb >= 24 && cores >= 8 {
         DeviceTier::High
@@ -181,85 +175,19 @@ impl Default for ChannelConfig {
     }
 }
 
-/// Detect the macOS major version, or `None` on other platforms.
+/// Pick the best audio transcription engine for the device tier.
 ///
-/// Cached for process lifetime — the value cannot change at runtime, and the
-/// underlying detection forks `sw_vers`, which showed up as a hot leaf frame
-/// in CPU profiling (~33 hits/15s sample) when called from the engine-pick
-/// and is-engine-unsafe paths.
-#[cfg(target_os = "macos")]
-pub fn macos_major_version() -> Option<u32> {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<Option<u32>> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let output = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()?;
-        let version_str = String::from_utf8_lossy(&output.stdout);
-        version_str.trim().split('.').next()?.parse().ok()
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn macos_major_version() -> Option<u32> {
-    None
-}
-
-/// Pick the best audio transcription engine for the current platform.
-///
-/// Decision matrix:
-///
-/// | Tier | macOS ≥ 26         | macOS < 26         | Windows/Linux |
-/// |------|--------------------|--------------------|---------------|
-/// | High | parakeet (MLX GPU) | whisper-turbo-q    | parakeet      |
-/// | Mid  | whisper-tiny       | whisper-tiny       | whisper-tiny  |
-/// | Low  | whisper-tiny       | whisper-tiny       | whisper-tiny  |
+/// | Tier | Engine                           |
+/// |------|----------------------------------|
+/// | High | whisper-large-v3-turbo-quantized |
+/// | Mid  | whisper-tiny                     |
+/// | Low  | whisper-tiny                     |
 pub fn best_engine_for_platform(tier: DeviceTier) -> &'static str {
     if tier == DeviceTier::Low || tier == DeviceTier::Mid {
         return "whisper-tiny";
     }
 
-    // High tier only (≥24GB RAM) — safe for large models
-    #[cfg(target_os = "macos")]
-    {
-        let macos_ok = macos_major_version()
-            .map(|v| v >= PARAKEET_MIN_MACOS_MAJOR)
-            .unwrap_or(false);
-        if macos_ok {
-            "parakeet"
-        } else {
-            "whisper-large-v3-turbo-quantized"
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        "parakeet"
-    }
-}
-
-/// Returns true if the given engine string is unsafe for the current platform.
-///
-/// An engine is unsafe if:
-/// - It's parakeet/parakeet-mlx on a Low-tier device (OOM crash)
-/// - It's parakeet/parakeet-mlx on macOS < 26 (segfault during Metal init)
-/// - It's parakeet/parakeet-mlx on a non-macOS platform (no MLX support)
-pub fn is_engine_unsafe(engine: &str, tier: DeviceTier) -> bool {
-    let is_parakeet = engine == "parakeet" || engine == "parakeet-mlx";
-    if !is_parakeet {
-        return false;
-    }
-
-    if tier == DeviceTier::Low || tier == DeviceTier::Mid {
-        return true;
-    }
-
-    let macos_ok = macos_major_version()
-        .map(|v| v >= PARAKEET_MIN_MACOS_MAJOR)
-        .unwrap_or(false);
-
-    !macos_ok
+    "whisper-large-v3-turbo-quantized"
 }
 
 /// Apply platform-specific defaults to a `RecordingSettings`.
@@ -298,7 +226,7 @@ pub fn apply_platform_defaults(settings: &mut RecordingSettings) {
 ///
 /// Called once on first launch after hardware detection. Adjusts capture
 /// aggressiveness based on what the hardware can handle comfortably.
-/// Also picks the best audio engine for the device tier and macOS version.
+/// Also picks the best audio engine for the device tier.
 pub fn apply_tier_defaults(settings: &mut RecordingSettings, tier: DeviceTier) {
     settings.audio_transcription_engine = best_engine_for_platform(tier).to_string();
 
@@ -360,20 +288,6 @@ mod tests {
     }
 
     #[test]
-    fn parakeet_unsafe_on_low_and_mid_tier() {
-        assert!(is_engine_unsafe("parakeet", DeviceTier::Low));
-        assert!(is_engine_unsafe("parakeet-mlx", DeviceTier::Low));
-        assert!(is_engine_unsafe("parakeet", DeviceTier::Mid));
-        assert!(is_engine_unsafe("parakeet-mlx", DeviceTier::Mid));
-        assert!(!is_engine_unsafe("whisper-tiny", DeviceTier::Low));
-        assert!(!is_engine_unsafe("whisper-tiny", DeviceTier::Mid));
-        assert!(!is_engine_unsafe(
-            "whisper-large-v3-turbo-quantized",
-            DeviceTier::High
-        ));
-    }
-
-    #[test]
     fn detect_tier_returns_valid_tier() {
         let tier = detect_tier();
         // Just verify it doesn't panic and returns a valid tier
@@ -393,13 +307,13 @@ mod tests {
         assert_eq!(classify_tier(128, 16), DeviceTier::High);
         // Boundary: exactly 24 GB, 8 cores
         assert_eq!(classify_tier(24, 8), DeviceTier::High);
-        // 16 GB, 8 cores → Mid now (parakeet too heavy for 16GB)
+        // 16 GB, 8 cores → Mid now
         assert_eq!(classify_tier(16, 8), DeviceTier::Mid);
     }
 
     #[test]
     fn classify_mid_tier() {
-        // 16 GB, 8 cores → Mid (not enough RAM for parakeet)
+        // 16 GB, 8 cores → Mid
         assert_eq!(classify_tier(16, 8), DeviceTier::Mid);
         // 16 GB but only 4 cores → ≥12 GB → Mid
         assert_eq!(classify_tier(16, 4), DeviceTier::Mid);

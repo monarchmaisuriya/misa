@@ -2,7 +2,6 @@ use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum AudioTranscriptionEngine {
-    Deepgram,
     WhisperTiny,
     WhisperTinyQuantized,
     #[default]
@@ -10,10 +9,6 @@ pub enum AudioTranscriptionEngine {
     WhisperLargeV3TurboQuantized,
     WhisperLargeV3,
     WhisperLargeV3Quantized,
-    OpenAICompatible,
-    Qwen3Asr,
-    Parakeet,
-    ParakeetMlx,
     Disabled,
 }
 
@@ -21,17 +16,12 @@ impl std::str::FromStr for AudioTranscriptionEngine {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "deepgram" | "misa-cloud" => Ok(Self::Deepgram),
             "whisper-tiny" => Ok(Self::WhisperTiny),
             "whisper-tiny-quantized" => Ok(Self::WhisperTinyQuantized),
             "whisper-large" => Ok(Self::WhisperLargeV3),
             "whisper-large-quantized" => Ok(Self::WhisperLargeV3Quantized),
             "whisper-large-v3-turbo" => Ok(Self::WhisperLargeV3Turbo),
             "whisper-large-v3-turbo-quantized" => Ok(Self::WhisperLargeV3TurboQuantized),
-            "openai-compatible" => Ok(Self::OpenAICompatible),
-            "qwen3-asr" => Ok(Self::Qwen3Asr),
-            "parakeet" | "parakeet-tdt-0.6b-v2" => Ok(Self::Parakeet),
-            "parakeet-mlx" => Ok(Self::ParakeetMlx),
             "disabled" => Ok(Self::Disabled),
             _ => Err(format!("unknown audio engine: {s}")),
         }
@@ -41,7 +31,6 @@ impl std::str::FromStr for AudioTranscriptionEngine {
 impl fmt::Display for AudioTranscriptionEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AudioTranscriptionEngine::Deepgram => write!(f, "Deepgram"),
             AudioTranscriptionEngine::WhisperTiny => write!(f, "WhisperTiny"),
             AudioTranscriptionEngine::WhisperTinyQuantized => write!(f, "WhisperTinyQuantized"),
             AudioTranscriptionEngine::WhisperLargeV3 => write!(f, "WhisperLargeV3"),
@@ -52,10 +41,6 @@ impl fmt::Display for AudioTranscriptionEngine {
             AudioTranscriptionEngine::WhisperLargeV3TurboQuantized => {
                 write!(f, "WhisperLargeV3TurboQuantized")
             }
-            AudioTranscriptionEngine::OpenAICompatible => write!(f, "OpenAICompatible"),
-            AudioTranscriptionEngine::Qwen3Asr => write!(f, "Qwen3Asr"),
-            AudioTranscriptionEngine::Parakeet => write!(f, "Parakeet"),
-            AudioTranscriptionEngine::ParakeetMlx => write!(f, "ParakeetMlx"),
             AudioTranscriptionEngine::Disabled => write!(f, "Disabled"),
         }
     }
@@ -64,20 +49,6 @@ impl fmt::Display for AudioTranscriptionEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn from_str_deepgram() {
-        assert_eq!(
-            "deepgram".parse::<AudioTranscriptionEngine>().unwrap(),
-            AudioTranscriptionEngine::Deepgram
-        );
-        assert_eq!(
-            "misa-cloud"
-                .parse::<AudioTranscriptionEngine>()
-                .unwrap(),
-            AudioTranscriptionEngine::Deepgram
-        );
-    }
 
     #[test]
     fn from_str_whisper_tiny() {

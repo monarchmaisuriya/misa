@@ -241,7 +241,7 @@ async fn pipeline_with_whisper_dataset() {
     let engine = Arc::new(AudioTranscriptionEngine::WhisperLargeV3TurboQuantized);
     println!("\n  Loading Whisper model (large-v3-turbo-q8_0)...");
     let transcription_engine =
-        TranscriptionEngine::new(engine.clone(), None, None, vec![Language::English], vec![])
+        TranscriptionEngine::new(engine.clone(), vec![Language::English], vec![])
             .await
             .expect("failed to create transcription engine");
     let mut session = transcription_engine
@@ -314,7 +314,7 @@ async fn pipeline_with_whisper_dataset() {
                 let gt_combined = gt_texts.join(" ");
 
                 // Transcribe the full 30-second chunk
-                match session.transcribe(chunk, SAMPLE_RATE, "benchmark").await {
+                match session.transcribe(chunk).await {
                     Ok(text) => {
                         if !text.is_empty() {
                             let wr = word_recall(&gt_combined, &text);

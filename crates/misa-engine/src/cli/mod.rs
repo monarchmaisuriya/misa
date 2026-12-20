@@ -1,22 +1,11 @@
 pub mod audio;
 pub mod auth;
 pub mod backup;
-mod browser;
-pub mod connection;
 pub mod db;
 pub mod export;
-pub mod install;
-pub mod login;
-pub mod mcp;
-pub mod pipe;
-pub mod presets;
 pub mod search;
 pub mod status;
 mod store_file;
-pub mod survey;
-pub mod sync;
-pub mod team;
-pub mod vault;
 pub mod vision;
 
 use clap::parser::ValueSource;
@@ -31,8 +20,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, ValueEnum, PartialEq)]
 pub enum CliAudioTranscriptionEngine {
-    #[clap(name = "deepgram")]
-    Deepgram,
     #[clap(name = "whisper-tiny")]
     WhisperTiny,
     #[clap(name = "whisper-tiny-quantized")]
@@ -45,12 +32,6 @@ pub enum CliAudioTranscriptionEngine {
     WhisperLargeV3Turbo,
     #[clap(name = "whisper-large-v3-turbo-quantized")]
     WhisperLargeV3TurboQuantized,
-    #[clap(name = "openai-compatible")]
-    OpenAICompatible,
-    #[clap(name = "qwen3-asr")]
-    Qwen3Asr,
-    #[clap(name = "parakeet")]
-    Parakeet,
     /// Disable transcription (audio capture only, no speech-to-text)
     #[clap(name = "disabled")]
     Disabled,
@@ -58,20 +39,19 @@ pub enum CliAudioTranscriptionEngine {
 
 /// Default audio engine based on hardware tier.
 ///
-/// - Low tier (≤8GB): WhisperTiny (parakeet-mlx would OOM)
-/// - Mid/High tier: Parakeet (auto-upgrades to MLX GPU when compiled in)
+/// - Low tier (≤8GB): WhisperTiny
+/// - Mid/High tier: WhisperLargeV3TurboQuantized
 fn default_audio_engine() -> CliAudioTranscriptionEngine {
     let tier = misa_config::detect_tier();
     if matches!(tier, misa_config::DeviceTier::Low) {
         CliAudioTranscriptionEngine::WhisperTiny
     } else {
-        CliAudioTranscriptionEngine::Parakeet
+        CliAudioTranscriptionEngine::WhisperLargeV3TurboQuantized
     }
 }
 
 fn cli_engine_to_str(engine: &CliAudioTranscriptionEngine) -> &'static str {
     match engine {
-        CliAudioTranscriptionEngine::Deepgram => "deepgram",
         CliAudioTranscriptionEngine::WhisperTiny => "whisper-tiny",
         CliAudioTranscriptionEngine::WhisperTinyQuantized => "whisper-tiny-quantized",
         CliAudioTranscriptionEngine::WhisperLargeV3 => "whisper-large",
@@ -80,9 +60,6 @@ fn cli_engine_to_str(engine: &CliAudioTranscriptionEngine) -> &'static str {
         CliAudioTranscriptionEngine::WhisperLargeV3TurboQuantized => {
             "whisper-large-v3-turbo-quantized"
         }
-        CliAudioTranscriptionEngine::OpenAICompatible => "openai-compatible",
-        CliAudioTranscriptionEngine::Qwen3Asr => "qwen3-asr",
-        CliAudioTranscriptionEngine::Parakeet => "parakeet",
         CliAudioTranscriptionEngine::Disabled => "disabled",
     }
 }
@@ -90,7 +67,6 @@ fn cli_engine_to_str(engine: &CliAudioTranscriptionEngine) -> &'static str {
 impl From<CliAudioTranscriptionEngine> for CoreAudioTranscriptionEngine {
     fn from(cli_engine: CliAudioTranscriptionEngine) -> Self {
         match cli_engine {
-            CliAudioTranscriptionEngine::Deepgram => CoreAudioTranscriptionEngine::Deepgram,
             CliAudioTranscriptionEngine::WhisperTiny => CoreAudioTranscriptionEngine::WhisperTiny,
             CliAudioTranscriptionEngine::WhisperTinyQuantized => {
                 CoreAudioTranscriptionEngine::WhisperTinyQuantized
@@ -107,11 +83,6 @@ impl From<CliAudioTranscriptionEngine> for CoreAudioTranscriptionEngine {
             CliAudioTranscriptionEngine::WhisperLargeV3TurboQuantized => {
                 CoreAudioTranscriptionEngine::WhisperLargeV3TurboQuantized
             }
-            CliAudioTranscriptionEngine::OpenAICompatible => {
-                CoreAudioTranscriptionEngine::OpenAICompatible
-            }
-            CliAudioTranscriptionEngine::Qwen3Asr => CoreAudioTranscriptionEngine::Qwen3Asr,
-            CliAudioTranscriptionEngine::Parakeet => CoreAudioTranscriptionEngine::Parakeet,
             CliAudioTranscriptionEngine::Disabled => CoreAudioTranscriptionEngine::Disabled,
         }
     }
@@ -187,20 +158,6 @@ pub enum Command {
     /// via WAL while sp may be writing).
     Search(SearchArgs),
 
-    /// Enterprise: query teammates' screen + audio history via
-    /// `misa.invalid/api/enterprise/v1/*`. Admin-only — needs a
-    /// `team_api_token` minted at https://misa.invalid/enterprise?tab=tokens.
-    Team {
-        #[command(subcommand)]
-        subcommand: TeamCommand,
-    },
-
-    /// Manage pipes (scheduled agents on screen data)
-    Pipe {
-        #[command(subcommand)]
-        subcommand: PipeCommand,
-    },
-
     /// Audio device management commands
     Audio {
         #[command(subcommand)]
@@ -212,52 +169,6 @@ pub enum Command {
         #[command(subcommand)]
         subcommand: VisionCommand,
     },
-
-    /// Cloud sync management commands
-    Sync {
-        #[command(subcommand)]
-        subcommand: SyncCommand,
-    },
-
-    /// MCP Server management commands
-    Mcp {
-        #[command(subcommand)]
-        subcommand: McpCommand,
-    },
-
-    /// Manage connected integrations (Telegram, Slack, Discord, etc.)
-    Connection {
-        #[command(subcommand)]
-        subcommand: ConnectionCommand,
-    },
-
-    /// Vault: encrypt/lock all misa data at rest
-    Vault {
-        #[command(subcommand)]
-        subcommand: VaultCommand,
-    },
-
-    /// Install a bundle of pipes from a manifest URL
-    Install {
-        /// Manifest URL (HTTPS, JSON). Defaults to the misa starter bundle.
-        #[arg(default_value = "https://misa.invalid/start.json")]
-        url: String,
-        /// Allow manifests hosted outside the trusted host list
-        #[arg(long, default_value_t = false)]
-        allow_untrusted: bool,
-    },
-
-    /// Authenticate with misa cloud
-    Login,
-
-    /// Sign out of misa cloud (clears the auth token from store.bin)
-    Logout,
-
-    /// Show current auth status
-    Whoami,
-
-    /// Open the misa survey in your browser
-    Survey,
 
     /// Check system readiness (permissions, ffmpeg, etc.)
     Doctor,
@@ -410,24 +321,6 @@ pub struct RecordArgs {
     #[arg(long, default_value_t = false)]
     pub async_pii_redaction: bool,
 
-    /// Enable the async IMAGE-PII reconciliation worker. Independent
-    /// of `--async-pii-redaction` (text). Runs the rfdetr_v11 detector
-    /// over each captured frame, blacks out detected PII regions in
-    /// the JPG (atomic overwrite of the source file). Requires
-    /// `rfdetr_v11.onnx` at `~/.misa/models/` and the binary
-    /// built with one of the `onnx-*` cargo features. Off by default.
-    #[arg(long, default_value_t = false)]
-    pub async_image_pii_redaction: bool,
-
-    /// Backend for the AI PII workers — `local` (on-device ONNX,
-    /// privacy by construction, slower on weak hardware) or
-    /// `tinfoil` (misa-hosted confidential-compute enclave on
-    /// H200, fast everywhere, requires network). Single flag for
-    /// both text + image — flipping it swaps the inner adapter for
-    /// both worker types.
-    #[arg(long, default_value = "local")]
-    pub pii_backend: String,
-
     /// Which PII classes the AI redaction workers rewrite when enabled.
     /// Comma-separated canonical labels: secret, person, email, phone,
     /// address, sensitive, url, company, repo, handle, channel, id,
@@ -473,10 +366,6 @@ pub struct RecordArgs {
     #[arg(long)]
     pub ignored_meeting_apps: Vec<String>,
 
-    /// Deepgram API Key for audio transcription
-    #[arg(long = "deepgram-api-key")]
-    pub deepgram_api_key: Option<String>,
-
     /// PID to watch for auto-destruction
     #[arg(long, hide = true)]
     pub auto_destruct_pid: Option<u32>,
@@ -484,10 +373,6 @@ pub struct RecordArgs {
     /// Audio transcription scheduling mode: batch (default, longer chunks for quality) or realtime
     #[arg(long, value_enum, default_value_t = CliTranscriptionMode::Batch)]
     pub transcription_mode: CliTranscriptionMode,
-
-    /// Disable telemetry
-    #[arg(long, default_value_t = false)]
-    pub disable_telemetry: bool,
 
     /// Video quality preset: low, balanced, high, max
     #[arg(long, default_value = "balanced")]
@@ -558,32 +443,6 @@ pub struct RecordArgs {
     /// so skipping costs little data and frees CPU for input responsiveness.
     #[arg(long, default_value_t = 150)]
     pub pause_extraction_on_input_ms: u64,
-
-    /// Enable cloud sync
-    #[arg(long, default_value_t = false)]
-    pub enable_sync: bool,
-
-    /// Enable mDNS LAN discovery (advertise this instance + browse for peers).
-    /// Off by default: it opens a multicast socket, which triggers the macOS
-    /// "Local Network" permission prompt. Opt in for multi-device sync.
-    #[arg(long, env = "MISA_ENABLE_MDNS", default_value_t = false)]
-    pub enable_mdns: bool,
-
-    /// API token for cloud sync
-    #[arg(long, env = "MISA_SYNC_TOKEN")]
-    pub sync_token: Option<String>,
-
-    /// Password for encrypting synced data
-    #[arg(long, env = "MISA_SYNC_PASSWORD")]
-    pub sync_password: Option<String>,
-
-    /// Interval between sync cycles in seconds
-    #[arg(long, default_value_t = 300)]
-    pub sync_interval_secs: u64,
-
-    /// Override the machine ID for this device
-    #[arg(long)]
-    pub sync_machine_id: Option<String>,
 
     /// Pause screen and audio capture when a DRM-protected streaming app
     /// (Netflix, Disney+, etc.) or a remote-desktop client (Omnissa/VMware
@@ -683,8 +542,6 @@ pub struct RecordArgSources {
     pub language: bool,
     pub use_pii_removal: bool,
     pub async_pii_redaction: bool,
-    pub async_image_pii_redaction: bool,
-    pub pii_backend: bool,
     pub pii_redaction_labels: bool,
     pub filter_music: bool,
     pub disable_vision: bool,
@@ -692,9 +549,7 @@ pub struct RecordArgSources {
     pub included_windows: bool,
     pub ignored_urls: bool,
     pub ignored_meeting_apps: bool,
-    pub deepgram_api_key: bool,
     pub transcription_mode: bool,
-    pub disable_telemetry: bool,
     pub video_quality: bool,
     pub pause_on_drm_content: bool,
     pub disable_clipboard_capture: bool,
@@ -732,8 +587,6 @@ impl RecordArgSources {
             language: from_command_line(record, "language"),
             use_pii_removal: from_command_line(record, "use_pii_removal"),
             async_pii_redaction: from_command_line(record, "async_pii_redaction"),
-            async_image_pii_redaction: from_command_line(record, "async_image_pii_redaction"),
-            pii_backend: from_command_line(record, "pii_backend"),
             pii_redaction_labels: from_command_line(record, "pii_redaction_labels"),
             filter_music: from_command_line(record, "filter_music"),
             disable_vision: from_command_line(record, "disable_vision"),
@@ -741,9 +594,7 @@ impl RecordArgSources {
             included_windows: from_command_line(record, "included_windows"),
             ignored_urls: from_command_line(record, "ignored_urls"),
             ignored_meeting_apps: from_command_line(record, "ignored_meeting_apps"),
-            deepgram_api_key: from_command_line(record, "deepgram_api_key"),
             transcription_mode: from_command_line(record, "transcription_mode"),
-            disable_telemetry: from_command_line(record, "disable_telemetry"),
             video_quality: from_command_line(record, "video_quality"),
             pause_on_drm_content: from_command_line(record, "pause_on_drm_content"),
             disable_clipboard_capture: from_command_line(record, "disable_clipboard_capture"),
@@ -773,8 +624,6 @@ impl RecordArgSources {
             || self.language
             || self.use_pii_removal
             || self.async_pii_redaction
-            || self.async_image_pii_redaction
-            || self.pii_backend
             || self.pii_redaction_labels
             || self.filter_music
             || self.disable_vision
@@ -782,9 +631,7 @@ impl RecordArgSources {
             || self.included_windows
             || self.ignored_urls
             || self.ignored_meeting_apps
-            || self.deepgram_api_key
             || self.transcription_mode
-            || self.disable_telemetry
             || self.video_quality
             || self.pause_on_drm_content
             || self.disable_clipboard_capture
@@ -912,8 +759,6 @@ impl RecordArgs {
             disable_timeline: false,
             use_pii_removal: self.use_pii_removal,
             async_pii_redaction: self.async_pii_redaction,
-            async_image_pii_redaction: self.async_image_pii_redaction,
-            pii_backend: self.pii_backend.clone(),
             pii_redaction_labels: self.pii_redaction_labels.clone(),
             filter_music: self.filter_music,
             audio_transcription_engine: engine_str.to_string(),
@@ -938,7 +783,6 @@ impl RecordArgs {
                 .iter()
                 .map(|l| l.as_lang_code().to_string())
                 .collect(),
-            deepgram_api_key: self.deepgram_api_key.clone().unwrap_or_default(),
             video_quality: self.video_quality.clone(),
             disable_snapshot_compaction: self.disable_snapshot_compaction,
             disable_meeting_detector: self.disable_meeting_detector,
@@ -952,7 +796,6 @@ impl RecordArgs {
             prioritize_input_latency: self.prioritize_input_latency,
             extraction_thread_priority: self.extraction_thread_priority.clone(),
             pause_extraction_on_input_ms: self.pause_extraction_on_input_ms,
-            analytics_enabled: !self.disable_telemetry,
             ignore_incognito_windows: true,
             pause_on_drm_content: self.pause_on_drm_content,
             disable_clipboard_capture: self.disable_clipboard_capture,
@@ -1045,22 +888,6 @@ impl RecordArgs {
                 }
                 settings.device_tier = Some(tier.as_str().to_string());
             }
-        }
-
-        // Safety guard: downgrade engine if unsafe for this platform
-        // (Low tier = OOM, macOS < 26 = parakeet-mlx segfault)
-        let tier = settings
-            .device_tier
-            .as_deref()
-            .and_then(misa_config::DeviceTier::from_str_loose)
-            .unwrap_or_else(misa_config::detect_tier);
-        if misa_config::is_engine_unsafe(&settings.audio_transcription_engine, tier) {
-            let safe = misa_config::best_engine_for_platform(tier);
-            eprintln!(
-                "warning: {} is not supported on this platform, using {} instead",
-                settings.audio_transcription_engine, safe
-            );
-            settings.audio_transcription_engine = safe.to_string();
         }
 
         let mut config =
@@ -1168,12 +995,6 @@ impl RecordArgs {
         if sources.async_pii_redaction {
             settings.async_pii_redaction = self.async_pii_redaction;
         }
-        if sources.async_image_pii_redaction {
-            settings.async_image_pii_redaction = self.async_image_pii_redaction;
-        }
-        if sources.pii_backend {
-            settings.pii_backend = self.pii_backend.clone();
-        }
         if sources.pii_redaction_labels {
             settings.pii_redaction_labels = self.pii_redaction_labels.clone();
         }
@@ -1208,17 +1029,11 @@ impl RecordArgs {
         if sources.ignored_meeting_apps {
             settings.ignored_meeting_apps = self.ignored_meeting_apps.clone();
         }
-        if sources.deepgram_api_key {
-            settings.deepgram_api_key = self.deepgram_api_key.clone().unwrap_or_default();
-        }
         if sources.transcription_mode {
             settings.transcription_mode = match self.transcription_mode {
                 CliTranscriptionMode::Realtime => "realtime".to_string(),
                 CliTranscriptionMode::Batch => "batch".to_string(),
             };
-        }
-        if sources.disable_telemetry {
-            settings.analytics_enabled = !self.disable_telemetry;
         }
         if sources.video_quality {
             settings.video_quality = self.video_quality.clone();
@@ -1320,236 +1135,6 @@ fn persist_recording_settings_to_store(
             data_dir.display()
         ))
     })
-}
-
-// =============================================================================
-// Pipe commands
-// =============================================================================
-
-#[derive(Subcommand)]
-pub enum PipeCommand {
-    /// List all pipes
-    List {
-        /// Output format
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Install a pipe from a local path or URL
-    Install {
-        /// Source: local file/dir path or URL
-        source: String,
-    },
-    /// Enable a pipe
-    Enable {
-        /// Pipe name
-        name: String,
-    },
-    /// Disable a pipe
-    Disable {
-        /// Pipe name
-        name: String,
-    },
-    /// Run a pipe once immediately
-    Run {
-        /// Pipe name
-        name: String,
-    },
-    /// Show pipe logs
-    Logs {
-        /// Pipe name
-        name: String,
-        /// Follow log output
-        #[arg(short, long, default_value_t = false)]
-        follow: bool,
-    },
-    /// Delete a pipe
-    Delete {
-        /// Pipe name
-        name: String,
-    },
-    /// Manage AI model presets
-    Models {
-        #[command(subcommand)]
-        subcommand: ModelCommand,
-    },
-    /// Publish a local pipe to the registry
-    Publish {
-        /// Pipe name (directory name under ~/.misa/pipes/)
-        name: String,
-    },
-    /// Search the pipe registry
-    Search {
-        /// Search query
-        query: String,
-    },
-    /// Show pipe detail from the registry
-    Info {
-        /// Pipe slug (registry identifier)
-        slug: String,
-    },
-    /// Check publish/review status of a pipe you own
-    Status {
-        /// Pipe slug (registry identifier)
-        slug: String,
-    },
-    /// Set which AI preset(s) a pipe uses (overrides inline model/provider)
-    SetPreset {
-        /// Pipe name
-        name: String,
-        /// Preset id(s) — multiple ids form a fallback chain (first works wins)
-        #[arg(required = true, num_args = 1..)]
-        preset: Vec<String>,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum ModelCommand {
-    /// List available AI presets from settings
-    List {
-        /// Output as JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Show one preset's full configuration (api key is masked in human view; raw in --json)
-    Show {
-        /// Preset id
-        id: String,
-        /// Output as JSON (returns raw api key — for scripting / backup)
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Create a new preset
-    Create {
-        /// Preset id (letters, digits, '-', '_'; max 64 chars)
-        id: String,
-        /// Provider: openai | anthropic | native-ollama | custom | misa-cloud
-        #[arg(long)]
-        provider: String,
-        /// Model name (e.g. claude-sonnet-4-5, gpt-4o, llama3.2)
-        #[arg(long)]
-        model: String,
-        /// Base URL (required for native-ollama and custom)
-        #[arg(long)]
-        url: Option<String>,
-        /// API key (required for openai/anthropic; forbidden for ollama/cloud)
-        #[arg(long)]
-        api_key: Option<String>,
-        /// Optional system prompt prepended to pipe bodies
-        #[arg(long)]
-        prompt: Option<String>,
-        /// Max input context characters (1000–2_000_000)
-        #[arg(long)]
-        max_context_chars: Option<i64>,
-        /// Max output tokens (1–200000)
-        #[arg(long)]
-        max_tokens: Option<i64>,
-        /// Make this the default preset for new pipes
-        #[arg(long, default_value_t = false)]
-        set_default: bool,
-    },
-    /// Update fields on an existing preset (only provided flags change)
-    Update {
-        /// Preset id to modify
-        id: String,
-        #[arg(long)]
-        provider: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        /// Empty string clears url
-        #[arg(long)]
-        url: Option<String>,
-        /// Empty string clears api key
-        #[arg(long)]
-        api_key: Option<String>,
-        /// Empty string clears prompt
-        #[arg(long)]
-        prompt: Option<String>,
-        #[arg(long)]
-        max_context_chars: Option<i64>,
-        #[arg(long)]
-        max_tokens: Option<i64>,
-        /// Promote this preset to default (unsets others atomically)
-        #[arg(long, default_value_t = false)]
-        set_default: bool,
-        /// Clear default flag on this preset
-        #[arg(long, default_value_t = false)]
-        unset_default: bool,
-    },
-    /// Mark a preset as the default (atomically unsets others)
-    SetDefault {
-        /// Preset id
-        id: String,
-    },
-    /// Delete a preset; refuses if any pipe references it (use --force to override)
-    Delete {
-        /// Preset id
-        id: String,
-        /// Delete even if pipes reference it (those pipes will fall back to default)
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-}
-
-// =============================================================================
-// Connection subcommands
-// =============================================================================
-
-#[derive(Subcommand)]
-pub enum ConnectionCommand {
-    /// List all available integrations and their connection status
-    List {
-        /// Output as JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Get saved credentials for a connection
-    Get {
-        /// Integration ID (e.g. telegram, slack, discord)
-        id: String,
-        /// Output as JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Save credentials for a connection (key=value pairs)
-    Set {
-        /// Integration ID (e.g. telegram, slack, discord)
-        id: String,
-        /// Credentials as key=value pairs (e.g. bot_token=123 chat_id=456)
-        #[arg(required = true)]
-        credentials: Vec<String>,
-    },
-    /// Test saved credentials for a connection
-    Test {
-        /// Integration ID (e.g. telegram, slack, discord)
-        id: String,
-    },
-    /// Remove saved credentials for a connection
-    Remove {
-        /// Integration ID (e.g. telegram, slack, discord)
-        id: String,
-    },
-}
-
-// =============================================================================
-// Vault subcommands
-// =============================================================================
-
-#[derive(Subcommand)]
-pub enum VaultCommand {
-    /// Check vault status
-    Status {},
-    /// Set up vault encryption (first-time password setup)
-    Setup {},
-    /// Lock the vault (encrypt all data; stop misa first)
-    Lock {
-        /// Port misa listens on. `vault lock` refuses to run while a
-        /// daemon is detected here — locking encrypts the DB in place and would
-        /// corrupt it underneath a live daemon, so stop misa first.
-        #[arg(short = 'p', long, default_value_t = 3030)]
-        port: u16,
-    },
-    /// Unlock the vault (decrypt data, resume recording)
-    Unlock {},
 }
 
 // =============================================================================
@@ -1707,99 +1292,6 @@ pub struct SearchArgs {
 }
 
 // =============================================================================
-// Team (enterprise) subcommands
-// =============================================================================
-
-/// Mirrors the `misa-team` skill 1:1 — same endpoints, same vocabulary.
-/// All three variants hit `https://misa.invalid/api/enterprise/v1/*` directly
-/// with the admin's `team_api_token` from `~/.misa/enterprise.json`
-/// (or `MISA_TEAM_API_TOKEN` env override). No daemon needed.
-#[derive(Subcommand, Debug)]
-pub enum TeamCommand {
-    /// List devices reporting to this org
-    Devices(TeamDevicesArgs),
-    /// Substring search across the team's screen + audio history
-    Search(TeamSearchArgs),
-    /// Chronological dump for one device — use after `devices` + `search`
-    /// have narrowed down a person and a moment
-    Records(TeamRecordsArgs),
-}
-
-#[derive(Parser, Clone, Debug)]
-pub struct TeamDevicesArgs {
-    /// Emit compact JSON-lines (one device per line). Default is pretty JSON.
-    #[arg(long)]
-    pub raw: bool,
-}
-
-#[derive(Parser, Clone, Debug)]
-pub struct TeamSearchArgs {
-    /// Search query (case-insensitive substring across app, window, frame
-    /// text, audio transcript, speaker, device label, browser URL).
-    pub query: String,
-
-    /// Restrict to one device — get the id from `misa team devices`.
-    #[arg(long)]
-    pub device_id: Option<String>,
-
-    /// Exact match on app_name (case-insensitive), e.g. `Excel`, `Slack`.
-    #[arg(long)]
-    pub app: Option<String>,
-
-    /// Relative time window — accepts `24h`, `2d`, `30m`, `1w`. Default 24h.
-    #[arg(long)]
-    pub since: Option<String>,
-
-    /// ISO 8601 start (alternative to `--since`).
-    #[arg(long)]
-    pub start: Option<String>,
-
-    /// ISO 8601 end. Defaults to now.
-    #[arg(long)]
-    pub end: Option<String>,
-
-    /// Max results. Server caps at 200; default 20 to protect terminals.
-    #[arg(short = 'n', long, default_value_t = 20)]
-    pub limit: u32,
-
-    /// Emit compact JSON-lines (one result per line). Default is pretty JSON.
-    #[arg(long)]
-    pub raw: bool,
-}
-
-#[derive(Parser, Clone, Debug)]
-pub struct TeamRecordsArgs {
-    /// Device id to dump records for (required — without it you'd get the
-    /// whole org, which is rarely useful).
-    #[arg(long)]
-    pub device_id: String,
-
-    /// Record kind: `frame` (screen) / `audio` / `all`. Default `all`.
-    #[arg(long, default_value = "all")]
-    pub kind: String,
-
-    /// Relative time window — `4h`, `1d`, `30m`. Default 4h.
-    #[arg(long)]
-    pub since: Option<String>,
-
-    /// ISO 8601 start (alternative to `--since`).
-    #[arg(long)]
-    pub start: Option<String>,
-
-    /// ISO 8601 end. Defaults to now.
-    #[arg(long)]
-    pub end: Option<String>,
-
-    /// Max records. Server caps at 200; default 50.
-    #[arg(short = 'n', long, default_value_t = 50)]
-    pub limit: u32,
-
-    /// Emit compact JSON-lines (one record per line). Default is pretty JSON.
-    #[arg(long)]
-    pub raw: bool,
-}
-
-// =============================================================================
 // Other subcommands
 // =============================================================================
 
@@ -1821,125 +1313,6 @@ pub enum VisionCommand {
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
         output: OutputFormat,
     },
-}
-
-#[derive(Subcommand)]
-pub enum McpCommand {
-    /// Setup MCP server configuration
-    Setup {
-        /// Directory to save MCP files (default: $HOME/.misa/mcp)
-        #[arg(long, value_hint = ValueHint::DirPath)]
-        directory: Option<String>,
-        /// Output format
-        #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
-        output: OutputFormat,
-        /// Server port
-        #[arg(short = 'p', long, default_value_t = 3030)]
-        port: u16,
-        /// Force update existing files
-        #[arg(long)]
-        update: bool,
-        /// Purge existing MCP directory before setup
-        #[arg(long)]
-        purge: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum SyncCommand {
-    /// Show sync status
-    Status {
-        /// Output format
-        #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
-        output: OutputFormat,
-        /// Server port
-        #[arg(short = 'p', long, default_value_t = 3030)]
-        port: u16,
-    },
-    /// Trigger an immediate sync
-    Now {
-        /// Server port
-        #[arg(short = 'p', long, default_value_t = 3030)]
-        port: u16,
-    },
-    /// Download data from other devices
-    Download {
-        /// Time range in hours to download (default: 24)
-        #[arg(long, default_value_t = 24)]
-        hours: u32,
-        /// Server port
-        #[arg(short = 'p', long, default_value_t = 3030)]
-        port: u16,
-    },
-    /// Sync ~/.misa to a remote SSH server (SFTP, no cloud account)
-    Remote {
-        #[command(subcommand)]
-        subcommand: RemoteSyncCommand,
-    },
-}
-
-/// SSH/SFTP-based sync of `~/.misa` to a remote server.
-///
-/// No cloud account or misa-cloud dependency — pushes the entire data
-/// directory over SFTP using a private key from `~/.ssh/`. Use this to
-/// centralize multiple machines onto a server you control (home box, VPS).
-#[derive(Subcommand)]
-pub enum RemoteSyncCommand {
-    /// Test SSH connectivity (dry-run, no upload)
-    Test {
-        #[command(flatten)]
-        cfg: RemoteSyncArgs,
-    },
-    /// Push `~/.misa/` to the remote once
-    Now {
-        #[command(flatten)]
-        cfg: RemoteSyncArgs,
-        /// Override the local data directory (default: $HOME/.misa)
-        #[arg(long)]
-        data_dir: Option<String>,
-    },
-    /// Scan ~/.ssh/config and ~/.ssh/known_hosts for candidate hosts
-    Discover {
-        /// Output as JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-}
-
-/// Shared connection flags for `misa sync remote {test,now}`.
-///
-/// All values can also come from env vars: MISA_REMOTE_HOST,
-/// MISA_REMOTE_USER, MISA_REMOTE_KEY, MISA_REMOTE_PATH.
-#[derive(clap::Args, Debug)]
-pub struct RemoteSyncArgs {
-    /// Remote host (IP or DNS, e.g. "myserver.tail-scale.ts.net")
-    #[arg(long, env = "MISA_REMOTE_HOST")]
-    pub host: String,
-    /// SSH user
-    #[arg(long, env = "MISA_REMOTE_USER")]
-    pub user: String,
-    /// Path to SSH private key (e.g. ~/.ssh/id_ed25519)
-    #[arg(long, env = "MISA_REMOTE_KEY")]
-    pub key_path: String,
-    /// Absolute path on the remote where ~/.misa/ should land
-    #[arg(long, env = "MISA_REMOTE_PATH")]
-    pub remote_path: String,
-    /// SSH port
-    #[arg(long, default_value_t = 22)]
-    pub port: u16,
-}
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-/// Get or create a persistent machine ID for sync
-pub fn get_or_create_machine_id(override_id: Option<String>) -> String {
-    if let Some(id) = override_id {
-        return id;
-    }
-
-    misa_core::sync::get_or_create_machine_id()
 }
 
 #[cfg(test)]
@@ -2104,15 +1477,6 @@ mod tests {
                 assert!(!ui.record_clipboard_events);
             }
             _ => panic!("expected Record command"),
-        }
-    }
-
-    #[test]
-    fn test_survey_command_parses() {
-        let cli = Cli::try_parse_from(["misa", "survey"]).unwrap();
-        match cli.command {
-            Command::Survey => {}
-            _ => panic!("expected Survey command"),
         }
     }
 
