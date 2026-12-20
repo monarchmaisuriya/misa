@@ -185,9 +185,6 @@ pub fn is_misa_app(app_name: &str) -> bool {
 /// Convert a `SearchResult` row into the public `ContentItem` shape used by
 /// the HTTP `/search` response, applying optional middle-truncation to the
 /// text-bearing fields.
-///
-/// Shared with the `misa search` CLI so terminal output matches the
-/// API exactly — `jq` filters written against one work against the other.
 pub fn search_result_to_content_item(
     result: &SearchResult,
     max_content_length: Option<usize>,

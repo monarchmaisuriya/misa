@@ -1,198 +1,151 @@
-//! `misa search` — query the local SQLite history without the daemon.
+//! `misa search`, `misa timeline` and `misa mcp`: read what misa recorded.
 //!
-//! Mirrors `GET /search` so AI / shell / pipe callers don't have to choose
-//! between two vocabularies. Opens `~/.misa/db.sqlite` directly; WAL
-//! mode keeps this safe while the running server (if any) is writing.
-//!
-//! Output:
-//! - Default: human-readable text (one row per result, oldest fields first).
-//! - `--json`: JSON-lines, one `ContentItem` per line. Schema is identical
-//!   to the `data[]` entries returned by the HTTP `/search` endpoint, so
-//!   `jq` filters written against the API work unchanged.
+//! All three ask the running misa through its local API (see
+//! `local_api_client`), so they return exactly what `GET /search` and
+//! `GET /timeline` return. Text output shows each moment's local time, app
+//! and window, then a snippet; `--json` prints the API response unchanged.
 
-use anyhow::Context;
-use chrono::{DateTime, Utc};
+use anyhow::Result;
+use chrono::Local;
 use misa_core::paths;
-use misa_db::{ContentType, DatabaseManager, SearchResult};
 use std::path::PathBuf;
 
-use crate::cli::SearchArgs;
+use crate::cli::{McpArgs, MomentFilterArgs, SearchArgs, TimelineArgs};
+use crate::local_api_client::{resolve_api_port, LocalApiClient, MomentFilter};
+use crate::mcp_server::McpServer;
 use crate::routes::content::ContentItem;
-use crate::routes::search::{is_misa_app, search_result_to_content_item};
-use crate::routes::time::parse_flexible_datetime;
+use crate::routes::search::SearchResponse;
 
-pub async fn handle_search_command(args: &SearchArgs) -> anyhow::Result<()> {
-    let base_dir = match &args.data_dir {
-        Some(p) => PathBuf::from(p),
-        None => paths::default_misa_data_dir(),
-    };
-    let db_path = base_dir.join("db.sqlite");
-    if !db_path.exists() {
-        anyhow::bail!(
-            "no misa database at {}. run `misa record` first.",
-            db_path.display()
-        );
-    }
+/// Longest snippet printed per result, in characters.
+const SNIPPET_CHARS: usize = 160;
 
-    let content_type = parse_content_type(&args.content_type)
-        .map_err(|e| anyhow::anyhow!("invalid --content-type '{}': {}", args.content_type, e))?;
+pub async fn handle_search_command(args: &SearchArgs) -> Result<()> {
+    let (api, filter) = client_and_filter(&args.filter)?;
+    let response = api.search(&args.query, &filter).await?;
+    print_response(&response, Some(&args.query), args.filter.json)
+}
 
-    let start = parse_time_opt(args.start.as_deref(), "--start")?;
-    let end = parse_time_opt(args.end.as_deref(), "--end")?;
+pub async fn handle_timeline_command(args: &TimelineArgs) -> Result<()> {
+    let (api, filter) = client_and_filter(&args.filter)?;
+    let response = api.timeline(&filter).await?;
+    print_response(&response, None, args.filter.json)
+}
 
-    let db = DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
+/// Serves MCP on stdin and stdout until the client closes stdin.
+pub async fn handle_mcp_command(args: &McpArgs) -> Result<()> {
+    let data_dir = data_dir_or_default(&args.data_dir);
+    let port = resolve_api_port(&data_dir, args.port)?;
+    let notes_dir = data_dir.join("notes");
+    let server = McpServer::new(LocalApiClient::over_http(data_dir, port)?, notes_dir);
+    server
+        .serve(tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout())
         .await
-        .with_context(|| format!("failed to open {}", db_path.display()))?;
+}
 
-    let q = args.q.as_deref().unwrap_or("");
-    let focused = if args.focused { Some(true) } else { None };
-    let on_screen = if args.on_screen { Some(true) } else { None };
+fn data_dir_or_default(data_dir: &Option<String>) -> PathBuf {
+    data_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(paths::default_misa_data_dir)
+}
 
-    let results: Vec<SearchResult> = db
-        .search(
-            q,
-            content_type,
-            args.limit,
-            args.offset,
-            start,
-            end,
-            args.app.as_deref(),
-            args.window.as_deref(),
-            args.min_length,
-            args.max_length,
-            None, // speaker_ids — exposed via --speaker (name) only
-            args.frame_name.as_deref(),
-            args.browser_url.as_deref(),
-            focused,
-            args.speaker.as_deref(),
-            args.device_name.as_deref(),
-            args.machine_id.as_deref(),
-            on_screen,
-        )
-        .await
-        .context("search query failed")?;
+fn client_and_filter(args: &MomentFilterArgs) -> Result<(LocalApiClient, MomentFilter)> {
+    let filter = MomentFilter::from_text(
+        args.since.as_deref(),
+        args.until.as_deref(),
+        args.app.as_deref(),
+        args.kind.as_deref(),
+        args.limit,
+    )?;
+    let data_dir = data_dir_or_default(&args.data_dir);
+    let port = resolve_api_port(&data_dir, args.port)?;
+    Ok((LocalApiClient::over_http(data_dir, port)?, filter))
+}
 
-    let items: Vec<ContentItem> = results
-        .iter()
-        .filter(|r| match r {
-            SearchResult::OCR(ocr) => !is_misa_app(&ocr.app_name),
-            SearchResult::Audio(_) => true,
-            SearchResult::UI(ui) => !is_misa_app(&ui.app_name),
-            SearchResult::Input(input) => input
-                .app_name
-                .as_ref()
-                .is_none_or(|app| !is_misa_app(app)),
-            SearchResult::Memory(_) => true,
-        })
-        .map(|r| search_result_to_content_item(r, args.max_content_length))
-        .collect();
-
-    if args.json {
-        for item in &items {
-            println!("{}", serde_json::to_string(item)?);
-        }
+fn print_response(response: &SearchResponse, query: Option<&str>, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(response)?);
+    } else if response.data.is_empty() {
+        eprintln!("no results");
     } else {
-        print_text(&items);
+        print!("{}", format_moments_text(&response.data, query));
     }
-
     Ok(())
 }
 
-fn parse_content_type(s: &str) -> Result<ContentType, String> {
-    match s.to_lowercase().as_str() {
-        "all" => Ok(ContentType::All),
-        "ocr" => Ok(ContentType::OCR),
-        "audio" => Ok(ContentType::Audio),
-        "accessibility" | "a11y" => Ok(ContentType::Accessibility),
-        "input" => Ok(ContentType::Input),
-        "memory" => Ok(ContentType::Memory),
-        other => Err(format!(
-            "unknown content type '{}' — expected one of: all, ocr, audio, accessibility, input, memory",
-            other
-        )),
-    }
-}
-
-fn parse_time_opt(raw: Option<&str>, flag: &str) -> anyhow::Result<Option<DateTime<Utc>>> {
-    match raw {
-        None => Ok(None),
-        Some(s) => parse_flexible_datetime(s)
-            .map(Some)
-            .map_err(|e| anyhow::anyhow!("{}: {}", flag, e)),
-    }
-}
-
-fn print_text(items: &[ContentItem]) {
-    if items.is_empty() {
-        eprintln!("no results");
-        return;
-    }
+/// Two lines per moment: `<local time>  <app> - <window>`, then an indented
+/// snippet of its text centred on the first match of `query`.
+pub fn format_moments_text(items: &[ContentItem], query: Option<&str>) -> String {
+    let mut out = String::new();
     for item in items {
-        match item {
-            ContentItem::OCR(c) => {
-                println!(
-                    "[{}] {} · {} · frame {}\n  {}",
-                    c.timestamp.to_rfc3339(),
-                    c.app_name,
-                    c.window_name,
-                    c.frame_id,
-                    one_line(&c.text)
-                );
-            }
-            ContentItem::Audio(c) => {
-                let who = c
-                    .speaker
-                    .as_ref()
-                    .map(|s| s.name.clone())
-                    .or_else(|| c.speaker_label.clone())
-                    .unwrap_or_else(|| "unknown".to_string());
-                println!(
-                    "[{}] audio · {} · chunk {}\n  {}",
-                    c.timestamp.to_rfc3339(),
-                    who,
-                    c.chunk_id,
-                    one_line(&c.transcription)
-                );
-            }
-            ContentItem::UI(c) => {
-                println!(
-                    "[{}] a11y · {} · {}\n  {}",
-                    c.timestamp.to_rfc3339(),
-                    c.app_name,
-                    c.window_name,
-                    one_line(&c.text)
-                );
-            }
-            ContentItem::Input(c) => {
-                let app = c.app_name.clone().unwrap_or_default();
-                let text = c
-                    .text_content
-                    .clone()
-                    .unwrap_or_else(|| c.event_type.clone());
-                println!(
-                    "[{}] input · {} · {}\n  {}",
-                    c.timestamp.to_rfc3339(),
-                    app,
-                    c.event_type,
-                    one_line(&text)
-                );
-            }
+        let (timestamp, heading, text) = match item {
+            ContentItem::OCR(c) => (
+                c.timestamp,
+                format!("{} - {}", c.app_name, c.window_name),
+                c.text.as_str(),
+            ),
+            ContentItem::UI(c) => (
+                c.timestamp,
+                format!("{} - {}", c.app_name, c.window_name),
+                c.text.as_str(),
+            ),
+            ContentItem::Audio(c) => (
+                c.timestamp,
+                format!("audio - {}", c.device_name),
+                c.transcription.as_str(),
+            ),
+            ContentItem::Input(c) => (
+                c.timestamp,
+                format!("{} - {}", c.app_name.as_deref().unwrap_or(""), c.event_type),
+                c.text_content.as_deref().unwrap_or(""),
+            ),
             ContentItem::Memory(c) => {
-                println!(
-                    "[{}] memory · {} · importance {:.1}\n  {}",
+                out.push_str(&format!(
+                    "{}  memory - {}\n    {}\n",
                     c.created_at,
                     c.source,
-                    c.importance,
-                    one_line(&c.content)
-                );
+                    snippet(&c.content, query)
+                ));
+                continue;
             }
-        }
+        };
+        let local = timestamp.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S");
+        out.push_str(&format!("{local}  {heading}\n    {}\n", snippet(text, query)));
     }
+    out
 }
 
-fn one_line(s: &str) -> String {
-    // Collapse newlines so each result stays on one terminal line.
-    s.replace(['\n', '\r'], " ")
+/// One line of at most `SNIPPET_CHARS` characters from `text`, centred on the
+/// first case-insensitive match of `query` when there is one.
+fn snippet(text: &str, query: Option<&str>) -> String {
+    let flat: Vec<char> = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect();
+    if flat.len() <= SNIPPET_CHARS {
+        return flat.into_iter().collect();
+    }
+    let match_at = query
+        .filter(|q| !q.trim().is_empty())
+        .and_then(|q| {
+            let lower: String = flat.iter().collect::<String>().to_lowercase();
+            lower
+                .find(&q.trim().to_lowercase())
+                .map(|byte| lower[..byte].chars().count())
+        })
+        .unwrap_or(0);
+    let start = match_at
+        .saturating_sub(SNIPPET_CHARS / 3)
+        .min(flat.len() - SNIPPET_CHARS);
+    let end = start + SNIPPET_CHARS;
+    format!(
+        "{}{}{}",
+        if start > 0 { "..." } else { "" },
+        flat[start..end].iter().collect::<String>(),
+        if end < flat.len() { "..." } else { "" }
+    )
 }
 
 #[cfg(test)]
@@ -202,87 +155,47 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn content_type_aliases() {
-        assert!(matches!(parse_content_type("all"), Ok(ContentType::All)));
-        assert!(matches!(parse_content_type("OCR"), Ok(ContentType::OCR)));
-        assert!(matches!(
-            parse_content_type("a11y"),
-            Ok(ContentType::Accessibility)
-        ));
-        assert!(matches!(
-            parse_content_type("accessibility"),
-            Ok(ContentType::Accessibility)
-        ));
-        assert!(parse_content_type("nope").is_err());
-    }
-
-    #[test]
-    fn parses_positional_query_and_filters() {
+    fn search_takes_the_contract_flags() {
         let cli = Cli::try_parse_from([
-            "misa",
-            "search",
-            "stripe refund",
-            "--app",
-            "Slack",
-            "--start",
-            "2h ago",
-            "-n",
-            "5",
-            "--json",
+            "misa", "search", "deploy failed", "--since", "9am", "--until", "now", "--app",
+            "Terminal", "--type", "screen", "--limit", "5", "--json",
         ])
         .unwrap();
         match cli.command {
             Command::Search(args) => {
-                assert_eq!(args.q.as_deref(), Some("stripe refund"));
-                assert_eq!(args.app.as_deref(), Some("Slack"));
-                assert_eq!(args.start.as_deref(), Some("2h ago"));
-                assert_eq!(args.limit, 5);
-                assert!(args.json);
-                assert!(!args.focused);
-                assert_eq!(args.content_type, "all");
+                assert_eq!(args.query, "deploy failed");
+                assert_eq!(args.filter.since.as_deref(), Some("9am"));
+                assert_eq!(args.filter.until.as_deref(), Some("now"));
+                assert_eq!(args.filter.app.as_deref(), Some("Terminal"));
+                assert_eq!(args.filter.kind.as_deref(), Some("screen"));
+                assert_eq!(args.filter.limit, Some(5));
+                assert!(args.filter.json);
             }
             _ => panic!("expected Search command"),
         }
     }
 
     #[test]
-    fn empty_query_is_allowed_for_time_only_browse() {
-        let cli = Cli::try_parse_from(["misa", "search", "--start", "30m ago"]).unwrap();
+    fn search_needs_a_query_and_timeline_does_not() {
+        assert!(Cli::try_parse_from(["misa", "search"]).is_err());
+        let cli = Cli::try_parse_from(["misa", "timeline", "--since", "1h ago"]).unwrap();
         match cli.command {
-            Command::Search(args) => {
-                assert!(args.q.is_none());
-                assert_eq!(args.start.as_deref(), Some("30m ago"));
-            }
-            _ => panic!("expected Search command"),
+            Command::Timeline(args) => assert_eq!(args.filter.since.as_deref(), Some("1h ago")),
+            _ => panic!("expected Timeline command"),
         }
     }
 
     #[test]
-    fn parse_time_opt_passes_through_relative_strings() {
-        let t = parse_time_opt(Some("1h ago"), "--start").unwrap().unwrap();
-        let now = Utc::now();
-        let delta = (now - t).num_minutes();
-        assert!(
-            (55..=65).contains(&delta),
-            "expected ~60 min ago, got {} min",
-            delta
-        );
+    fn snippet_keeps_short_text_on_one_line() {
+        assert_eq!(snippet("a\nb\r\n  c", None), "a b c");
     }
 
     #[test]
-    fn parse_time_opt_none_round_trips() {
-        assert!(parse_time_opt(None, "--start").unwrap().is_none());
-    }
-
-    #[test]
-    fn parse_time_opt_invalid_returns_error_with_flag_name() {
-        let err = parse_time_opt(Some("not-a-time"), "--start").unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("--start"), "missing flag in error: {}", msg);
-    }
-
-    #[test]
-    fn one_line_collapses_newlines() {
-        assert_eq!(one_line("a\nb\r\nc"), "a b  c");
+    fn snippet_centres_on_the_match_in_long_text() {
+        let text = format!("{} deploy FAILED at step 3 {}", "x ".repeat(200), "y ".repeat(200));
+        let s = snippet(&text, Some("deploy failed"));
+        assert!(s.starts_with("...") && s.ends_with("..."), "{s}");
+        assert!(s.contains("deploy FAILED at step 3"), "{s}");
+        assert_eq!(s.chars().count(), SNIPPET_CHARS + 6);
     }
 }

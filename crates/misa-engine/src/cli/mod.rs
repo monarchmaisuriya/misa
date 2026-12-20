@@ -153,10 +153,14 @@ pub enum Command {
         port: u16,
     },
 
-    /// Search screen + audio history directly from the local SQLite DB
-    /// (no daemon required — opens `~/.misa/db.sqlite` read-side
-    /// via WAL while sp may be writing).
+    /// Search what misa saw on screen and heard in calls (needs misa running)
     Search(SearchArgs),
+
+    /// List recorded moments in a time range (needs misa running)
+    Timeline(TimelineArgs),
+
+    /// Serve search, timeline and get_note as read-only MCP tools over stdin/stdout
+    Mcp(McpArgs),
 
     /// Audio device management commands
     Audio {
@@ -1129,96 +1133,70 @@ pub enum AuthCommand {
 // Search args
 // =============================================================================
 
-/// Mirrors the HTTP `/search` query string so terminal use, jq filters, and
-/// pipe scripts share the same vocabulary. Output is the same `ContentItem`
-/// shape the API returns — `misa search` and `curl /search` are
-/// interchangeable for downstream consumers.
-#[derive(Parser, Clone, Debug)]
-pub struct SearchArgs {
-    /// Search query (omit for a time-only browse — pair with `--start`).
-    #[arg(value_name = "QUERY")]
-    pub q: Option<String>,
-
-    /// Content kind: all | ocr | audio | accessibility | input | memory
-    #[arg(long, default_value = "all")]
-    pub content_type: String,
-
-    /// Max results returned (default 10 to protect terminals).
-    #[arg(short = 'n', long, default_value_t = 10)]
-    pub limit: u32,
-
-    /// Pagination offset.
-    #[arg(long, default_value_t = 0)]
-    pub offset: u32,
-
-    /// Start of the time window. Accepts ISO 8601 (`2026-01-15T10:00:00Z`)
-    /// or relative (`30m ago`, `2h ago`, `7d ago`, `now`).
+/// Filters shared by `misa search` and `misa timeline`. Both ask the running
+/// misa through the local API, the same path the MCP tools use.
+#[derive(clap::Args, Clone, Debug)]
+pub struct MomentFilterArgs {
+    /// Start of the time range: ISO 8601, relative (`1h ago`), or local
+    /// (`today`, `yesterday`, `2026-12-21`, `9am`, `14:30`).
     #[arg(long)]
-    pub start: Option<String>,
+    pub since: Option<String>,
 
-    /// End of the time window. Same accepted formats as `--start`. Defaults
-    /// to now if `--start` is set.
+    /// End of the time range. Same forms as `--since`.
     #[arg(long)]
-    pub end: Option<String>,
+    pub until: Option<String>,
 
-    /// Filter by app name (case-insensitive substring).
+    /// Only moments from this app, for example `Terminal`.
     #[arg(long)]
     pub app: Option<String>,
 
-    /// Filter by window title (case-insensitive substring).
-    #[arg(long)]
-    pub window: Option<String>,
+    /// Only `screen` text or only `audio` transcripts. Default: both.
+    #[arg(long = "type", value_name = "screen|audio")]
+    pub kind: Option<String>,
 
-    /// Filter by browser URL substring.
+    /// Most results to return: 1 to 200, default 20.
     #[arg(long)]
-    pub browser_url: Option<String>,
+    pub limit: Option<u32>,
 
-    /// Filter by frame_name substring.
+    /// Print the API's JSON response instead of text.
     #[arg(long)]
-    pub frame_name: Option<String>,
-
-    /// Filter by speaker name (audio rows, case-insensitive partial match).
-    #[arg(long)]
-    pub speaker: Option<String>,
-
-    /// Restrict to focused-window rows only.
-    #[arg(long)]
-    pub focused: bool,
-
-    /// Restrict accessibility hits to text visually present on the captured
-    /// frame (drops off-screen scrollback). Only meaningful for content_type
-    /// = `accessibility` or `all`.
-    #[arg(long)]
-    pub on_screen: bool,
-
-    /// Filter results by device name (e.g. "MacBook Pro").
-    #[arg(long)]
-    pub device_name: Option<String>,
-
-    /// Filter results by machine identifier (sync UUID).
-    #[arg(long)]
-    pub machine_id: Option<String>,
-
-    /// Drop rows whose text is shorter than this many chars.
-    #[arg(long)]
-    pub min_length: Option<usize>,
-
-    /// Drop rows whose text is longer than this many chars.
-    #[arg(long)]
-    pub max_length: Option<usize>,
-
-    /// Middle-truncate each result's text to this many chars before printing.
-    #[arg(long)]
-    pub max_content_length: Option<usize>,
+    pub json: bool,
 
     /// Data directory. Default `$HOME/.misa`.
     #[arg(long, value_hint = ValueHint::DirPath)]
     pub data_dir: Option<String>,
 
-    /// Emit JSON-lines (one ContentItem per line) instead of human text.
-    /// The schema matches `GET /search` exactly.
-    #[arg(long)]
-    pub json: bool,
+    /// Port of the running misa. Default: `api_port` in config.toml, else 3131.
+    #[arg(short = 'p', long)]
+    pub port: Option<u16>,
+}
+
+#[derive(Parser, Clone, Debug)]
+pub struct SearchArgs {
+    /// Words to find in screen text and transcripts.
+    #[arg(value_name = "QUERY")]
+    pub query: String,
+
+    #[command(flatten)]
+    pub filter: MomentFilterArgs,
+}
+
+#[derive(Parser, Clone, Debug)]
+pub struct TimelineArgs {
+    /// `--since` defaults to the start of today and `--until` to now.
+    #[command(flatten)]
+    pub filter: MomentFilterArgs,
+}
+
+#[derive(Parser, Clone, Debug)]
+pub struct McpArgs {
+    /// Data directory. Default `$HOME/.misa`.
+    #[arg(long, value_hint = ValueHint::DirPath)]
+    pub data_dir: Option<String>,
+
+    /// Port of the running misa. Default: `api_port` in config.toml, else 3131.
+    #[arg(short = 'p', long)]
+    pub port: Option<u16>,
 }
 
 // =============================================================================

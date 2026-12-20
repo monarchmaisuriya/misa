@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer};
 
 /// Parse a relative time string like "16h ago", "2d ago", "30m ago", "1w ago"
@@ -36,7 +36,48 @@ fn parse_relative_time(s: &str) -> Option<DateTime<Utc>> {
     Some(Utc::now() - duration)
 }
 
-/// Try to parse a string as either ISO 8601 or relative time.
+/// Parse a time on this machine's local clock: `today` and `yesterday`
+/// (midnight), a date `2024-01-15` (midnight), or a time of day today
+/// (`9am`, `9:30pm`, `14:05`).
+fn parse_local_clock_time(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim().to_ascii_lowercase();
+    let today = Local::now().date_naive();
+    let (date, time) = match s.as_str() {
+        "today" => (today, NaiveTime::MIN),
+        "yesterday" => (today.pred_opt()?, NaiveTime::MIN),
+        _ => match NaiveDate::parse_from_str(&s, "%Y-%m-%d") {
+            Ok(date) => (date, NaiveTime::MIN),
+            Err(_) => (today, parse_time_of_day(&s)?),
+        },
+    };
+    Local
+        .from_local_datetime(&date.and_time(time))
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// `9am`, `12pm`, `9:30pm` (12-hour) or `14:05` (24-hour).
+fn parse_time_of_day(s: &str) -> Option<NaiveTime> {
+    let (clock, pm) = match (s.strip_suffix("am"), s.strip_suffix("pm")) {
+        (Some(c), _) => (c.trim(), Some(false)),
+        (_, Some(c)) => (c.trim(), Some(true)),
+        _ => (s, None),
+    };
+    let (hour, minute) = match clock.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        None if pm.is_some() => (clock.parse::<u32>().ok()?, 0),
+        None => return None,
+    };
+    let hour = match pm {
+        None => hour,
+        Some(_) if !(1..=12).contains(&hour) => return None,
+        Some(false) => hour % 12,
+        Some(true) => hour % 12 + 12,
+    };
+    NaiveTime::from_hms_opt(hour, minute, 0)
+}
+
+/// Try to parse a string as ISO 8601, relative time, or a local clock time.
 pub fn parse_flexible_datetime(s: &str) -> Result<DateTime<Utc>, String> {
     // Try ISO 8601 / RFC 3339 first
     if let Ok(dt) = s.parse::<DateTime<Utc>>() {
@@ -48,8 +89,12 @@ pub fn parse_flexible_datetime(s: &str) -> Result<DateTime<Utc>, String> {
         return Ok(dt);
     }
 
+    if let Some(dt) = parse_local_clock_time(s) {
+        return Ok(dt);
+    }
+
     Err(format!(
-        "invalid time '{}': expected ISO 8601 (e.g. 2024-01-15T10:00:00Z) or relative (e.g. 16h ago, 2d ago, now)",
+        "invalid time '{}': expected ISO 8601 (e.g. 2024-01-15T10:00:00Z), relative (e.g. 16h ago, 2d ago, now), or local (e.g. today, yesterday, 2024-01-15, 9am, 14:30)",
         s
     ))
 }
@@ -136,6 +181,46 @@ mod tests {
         let dt = parse_flexible_datetime("16h").unwrap();
         let after = Utc::now() - Duration::hours(16) + Duration::seconds(1);
         assert!(dt >= before && dt <= after);
+    }
+
+    fn local_today_at(hour: u32, minute: u32) -> DateTime<Utc> {
+        let today = Local::now().date_naive();
+        Local
+            .from_local_datetime(&today.and_hms_opt(hour, minute, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn local_day_words_mean_local_midnight() {
+        assert_eq!(parse_flexible_datetime("today").unwrap(), local_today_at(0, 0));
+        assert_eq!(
+            parse_flexible_datetime("Yesterday").unwrap(),
+            local_today_at(0, 0) - Duration::days(1)
+        );
+        let expected = Local
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 12, 20)
+                    .unwrap()
+                    .and_time(NaiveTime::MIN),
+            )
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_flexible_datetime("2026-12-20").unwrap(), expected);
+    }
+
+    #[test]
+    fn time_of_day_means_today_on_the_local_clock() {
+        assert_eq!(parse_flexible_datetime("9am").unwrap(), local_today_at(9, 0));
+        assert_eq!(parse_flexible_datetime("9:30pm").unwrap(), local_today_at(21, 30));
+        assert_eq!(parse_flexible_datetime("12am").unwrap(), local_today_at(0, 0));
+        assert_eq!(parse_flexible_datetime("12pm").unwrap(), local_today_at(12, 0));
+        assert_eq!(parse_flexible_datetime("14:05").unwrap(), local_today_at(14, 5));
+        assert!(parse_flexible_datetime("13pm").is_err());
+        assert!(parse_flexible_datetime("25:00").is_err());
+        assert!(parse_flexible_datetime("9").is_err());
     }
 
     #[test]

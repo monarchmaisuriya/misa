@@ -21,7 +21,7 @@ use misa_db::DatabaseManager;
 use misa_engine::{
     cli::{
         audio::handle_audio_command,
-        search::handle_search_command,
+        search::{handle_mcp_command, handle_search_command, handle_timeline_command},
         status::handle_status_command,
         vision::handle_vision_command,
         Cli, Command, RecordArgSources,
@@ -298,6 +298,15 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Search(ref args) => {
             handle_search_command(args).await?;
+            return Ok(());
+        }
+        Command::Timeline(ref args) => {
+            handle_timeline_command(args).await?;
+            return Ok(());
+        }
+        // Stdout carries only MCP messages, so no logging is set up here.
+        Command::Mcp(ref args) => {
+            handle_mcp_command(args).await?;
             return Ok(());
         }
         Command::Audio { ref subcommand } => {
