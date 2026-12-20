@@ -1154,7 +1154,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     // Add changelog link
     println!(
         "\n{}",
-        "check latest changes here: https://github.com/misa/misa/releases"
+        "check latest changes here: https://github.com/monarchmaisuriya/misa/releases"
             .bright_blue()
             .italic()
     );

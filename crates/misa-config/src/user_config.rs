@@ -134,9 +134,28 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
     }
 }
 
-/// Validates config.toml text. Keys this module does not own are ignored.
+/// Keys config.toml may hold. This module is the file's only reader, so any
+/// other key is a typo and is refused rather than silently ignored.
+const KNOWN_KEYS: [&str; 7] = [
+    "keep_media_days",
+    "keep_text_days",
+    "capture_mode",
+    "continuous_interval_s",
+    "api_port",
+    "excluded_apps",
+    "notes",
+];
+
+/// Validates config.toml text.
 pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("not valid TOML: {}", e))?;
+    if let Some(key) = table.keys().find(|k| !KNOWN_KEYS.contains(&k.as_str())) {
+        return Err(format!(
+            "unknown key `{}`; allowed keys: {}",
+            key,
+            KNOWN_KEYS.join(", ")
+        ));
+    }
     let mut config = UserConfig::default();
 
     if let Some(value) = table.get("keep_media_days") {
@@ -276,6 +295,12 @@ mod tests {
     }
 
     #[test]
+    fn a_misspelled_key_is_refused_by_name() {
+        let error = error_for("keep_media_day = 30");
+        assert!(error.contains("unknown key `keep_media_day`"), "{}", error);
+    }
+
+    #[test]
     fn empty_config_gives_the_defaults() {
         let config = parse_user_config("").unwrap();
         assert_eq!(config.keep_media_days, KeepDays::Days(14));
@@ -403,12 +428,12 @@ mod tests {
     fn saving_a_change_keeps_other_keys_and_comments() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CONFIG_FILE_NAME);
-        std::fs::write(&path, "# my retention\nkeep_media_days = 14\nport = 4040\n").unwrap();
+        std::fs::write(&path, "# my retention\nkeep_media_days = 14\napi_port = 4040\n").unwrap();
         save_config_change(dir.path(), ConfigChange::KeepMediaDays(KeepDays::Days(30))).unwrap();
         save_config_change(dir.path(), ConfigChange::KeepTextDays(KeepDays::Forever)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my retention"), "{text}");
-        assert!(text.contains("port = 4040"), "{text}");
+        assert!(text.contains("api_port = 4040"), "{text}");
         let config = load_user_config(dir.path()).unwrap();
         assert_eq!(config.keep_media_days, KeepDays::Days(30));
         assert_eq!(config.keep_text_days, KeepDays::Forever);

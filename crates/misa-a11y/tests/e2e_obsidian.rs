@@ -1,7 +1,7 @@
 //! E2E test for the macOS Obsidian (Electron) accessibility capture regression.
 //!
-//! See https://github.com/misa/misa/issues/3002 — captured frames
-//! come back with `frames.app_name = ''` and OCR fallback runs at ~150% CPU
+//! Captured frames
+//! came back with `frames.app_name = ''` and OCR fallback runs at ~150% CPU
 //! because the AX tree walker returns empty for Obsidian. These tests drive
 //! the walker against a live Obsidian instance and assert which failure mode
 //! we're actually hitting.

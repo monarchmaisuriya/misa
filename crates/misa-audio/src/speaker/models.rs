@@ -15,7 +15,8 @@ const MAX_RECOVERY_RETRIES: u8 = 1;
 
 /// pyannote segmentation-3.0 (MIT licence).
 const SEGMENTATION_MODEL: &[u8] = include_bytes!("../../../../models/segmentation-3.0.onnx");
-/// WeSpeaker CAM++ trained on VoxCeleb (Apache-2.0 licence).
+/// WeSpeaker CAM++ trained on VoxCeleb. Its model card says Apache-2.0; the
+/// project notes say VoxCeleb models follow CC BY 4.0. See THIRD_PARTY_LICENSES.md.
 const EMBEDDING_MODEL: &[u8] = include_bytes!("../../../../models/wespeaker_en_voxceleb_CAM++.onnx");
 
 /// Serialises writes of the model files, so two loads never write the same

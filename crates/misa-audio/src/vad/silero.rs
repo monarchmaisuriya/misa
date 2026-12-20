@@ -134,8 +134,9 @@ impl SileroVad {
         // https://github.com/snakers4/silero-vad/discussions/471
         let url =
             "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx";
-        let response = reqwest::get(url).await?;
+        let response = reqwest::get(url).await?.error_for_status()?;
         let model_data = response.bytes().await?;
+        check_model_fingerprint(&model_data)?;
 
         let cache_dir = Self::get_cache_dir()?;
         tokio::fs::create_dir_all(&cache_dir).await?;
@@ -244,6 +245,20 @@ impl VadEngine for SileroVad {
     }
 }
 
+/// SHA-256 of the Silero VAD v5 model misa was tested with. The download URL
+/// follows the upstream default branch, so a changed or wrong file (an error
+/// page, say) is refused here instead of being saved as the model.
+const SILERO_V5_SHA256: &str = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31";
+
+fn check_model_fingerprint(data: &[u8]) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let got: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    if got != SILERO_V5_SHA256 {
+        anyhow::bail!("silero vad model has sha256 {got}, expected {SILERO_V5_SHA256}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +271,11 @@ mod tests {
         // Must not match the "come back later" messages, or waiters loop forever.
         assert!(!err.contains("not available yet") && !err.contains("already in progress"));
         assert!(SileroVad::take_failed_download().is_ok());
+    }
+
+    #[test]
+    fn a_file_with_the_wrong_fingerprint_is_refused() {
+        let err = check_model_fingerprint(b"<html>404</html>").unwrap_err().to_string();
+        assert!(err.contains("expected f6f4407b"), "{err}");
     }
 }

@@ -14,9 +14,6 @@
 //! Capture stays fast; redaction trails behind by a configurable
 //! polling interval.
 //!
-//! See [issue #3185](https://github.com/misa/misa/issues/3185)
-//! for the full design.
-//!
 //! ## Layout
 //!
 //! - [`Redactor`] — text trait. Batch of strings → redacted strings.

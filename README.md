@@ -135,7 +135,7 @@ misa can write a daily note from what it saw that day. This is **off by default*
 
 ## Configuration
 
-misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If a value is invalid, `misa record` stops and names the key. Keys misa does not know are ignored.
+misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If a value is invalid or a key is unknown (a typo), `misa record` stops and names the key.
 
 | Key | Default | Allowed values |
 | --- | --- | --- |

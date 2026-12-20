@@ -813,26 +813,12 @@ impl RecordArgs {
 
         let persisted_settings = load_recording_settings_from_store(&data_dir)?;
         let loaded_from_store = persisted_settings.is_some();
-        let mut settings = persisted_settings.unwrap_or_else(|| self.to_recording_settings());
-        if loaded_from_store {
-            self.apply_explicit_overrides(&mut settings, sources);
-        }
+        let mut settings = self.initial_settings(persisted_settings, sources);
 
         // First-launch tier detection for CLI users
         if settings.device_tier.is_none() {
-            let config_path = data_dir.join("config.toml");
-            let existing = misa_config::load_toml(&config_path).ok();
-            let has_tier = existing
-                .as_ref()
-                .map(|s| s.device_tier.is_some())
-                .unwrap_or(false);
-
-            if has_tier {
-                // Existing config with tier — just use it
-                if let Some(existing) = existing {
-                    settings.device_tier = existing.device_tier;
-                }
-            } else {
+            let config_path = data_dir.join(misa_config::CONFIG_FILE_NAME);
+            {
                 let tier = misa_config::detect_tier();
                 eprintln!("detected hardware tier: {:?}", tier);
                 // Only apply capture defaults (video_quality, power_mode) for truly fresh installs.
@@ -881,6 +867,21 @@ impl RecordArgs {
         }
 
         Ok(config)
+    }
+
+    /// Settings for this run: the stored settings, or misa's defaults on a
+    /// fresh install, with only the flags actually passed applied on top.
+    /// Command-line defaults are never a second source of defaults, because
+    /// they once differed (keyboard and clipboard capture on) and a fresh
+    /// install then stored typed text and clipboard contents.
+    fn initial_settings(
+        &self,
+        persisted: Option<misa_config::RecordingSettings>,
+        sources: &RecordArgSources,
+    ) -> misa_config::RecordingSettings {
+        let mut settings = persisted.unwrap_or_default();
+        self.apply_explicit_overrides(&mut settings, sources);
+        settings
     }
 
     fn apply_explicit_overrides(
@@ -1695,5 +1696,38 @@ mod tests {
             settings.disable_vision,
             "absent vision flags must not flip a persisted disable_vision"
         );
+    }
+}
+
+#[cfg(test)]
+mod fresh_install_settings_tests {
+    use super::*;
+    use clap::Parser;
+    use clap::CommandFactory;
+
+    fn record_args(argv: &[&str]) -> (RecordArgs, RecordArgSources) {
+        let matches = Cli::command().try_get_matches_from(argv).unwrap();
+        let sources = RecordArgSources::from_cli_matches(&matches);
+        let Command::Record(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected record")
+        };
+        (args, sources)
+    }
+
+    #[test]
+    fn fresh_install_without_flags_uses_misa_defaults() {
+        let (args, sources) = record_args(&["misa", "record"]);
+        let settings = args.initial_settings(None, &sources);
+        assert_eq!(settings, misa_config::RecordingSettings::default());
+        assert!(settings.disable_keyboard_capture, "typed text must not be stored");
+        assert!(settings.disable_clipboard_capture, "clipboard must not be stored");
+    }
+
+    #[test]
+    fn fresh_install_applies_flags_that_were_passed() {
+        let (args, sources) = record_args(&["misa", "record", "--disable-audio"]);
+        let settings = args.initial_settings(None, &sources);
+        assert!(settings.disable_audio);
+        assert!(settings.disable_keyboard_capture);
     }
 }

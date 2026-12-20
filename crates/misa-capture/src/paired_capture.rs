@@ -127,7 +127,7 @@ pub async fn paired_capture(
         // for bounding-box overlay. OCR produces better results.
         // Note: Ghostty, iTerm2, and Terminal.app were removed — they have
         // full AX support and the thin-detection heuristic handles them
-        // correctly. See https://github.com/misa/misa/issues/2685
+        // correctly.
         n.contains("wezterm")
             || n.contains("alacritty")
             || n.contains("kitty")

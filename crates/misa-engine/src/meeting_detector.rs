@@ -145,8 +145,8 @@ pub fn load_detection_profiles() -> Vec<MeetingDetectionProfile> {
         // and AXMenuItem items with identifiers like "onMuteAudio:".
         //
         // NOTE: "Meeting" menu bar item alone removed as a signal because it
-        // exists even when Zoom is idle (not in an active call). False positive:
-        // https://github.com/misa/misa/issues/2561
+        // exists even when Zoom is idle (not in an active call), which gave
+        // false positives.
         // Now only real call control signals (leave, end meeting, Zoom Meeting
         // window title, etc.) trigger detection.
         // NOTE: "end" alone removed as signal — too broad, matches "Send",
@@ -3935,7 +3935,7 @@ mod tests {
         for url in [
             "https://app.cal.com/event-types",
             "https://app.cal.com/bookings/upcoming",
-            "https://cal.com/louis/30min",
+            "https://cal.com/example/30min",
             "https://cal.com/pricing",
         ] {
             assert!(

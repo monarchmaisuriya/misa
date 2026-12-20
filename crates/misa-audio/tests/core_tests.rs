@@ -384,10 +384,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires audio device access
     async fn test_audio_stream_stop_no_race_condition() {
-        // Test for issue #3261: ensure stream.stop() properly waits for
+        // Ensure stream.stop() properly waits for
         // the audio thread to exit instead of aborting it, preventing
         // use-after-free races with the CoreAudio IO callback.
-        // See: https://github.com/misa/misa/issues/3261
         setup();
 
         let device = default_input_device().expect("should find default input device");
