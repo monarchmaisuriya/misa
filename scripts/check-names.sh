@@ -7,7 +7,7 @@ root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 cd "$root" || exit 2
 
 # Matched anywhere, any case.
-long='screenpipe|screenpi\.pe|mitsukeru|louis030195|freefall|openinterx|memories\.ai|mediar-ai'
+long='screenpipe|screenpi\.pe|pe\.screenpi|mitsukeru|louis030195|freefall|openinterx|memories\.ai|mediar-ai'
 # Short words matched only as whole words, because they occur inside ordinary words
 # (for example "EvictMediaResult", "lucid").
 short='luci|mediar'

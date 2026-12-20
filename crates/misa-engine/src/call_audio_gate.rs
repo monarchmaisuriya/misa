@@ -39,19 +39,20 @@ impl CallAudio for AudioCapture {
     }
 }
 
-/// Keep audio running exactly while the detector reports a call. Runs until
-/// the task is dropped. A failed start or stop is logged and tried again on
+/// Keep audio running exactly while the detector reports a call and
+/// recording is not paused. Runs until the task is dropped. A failed start or stop is logged and tried again on
 /// the next check.
 pub async fn run_call_audio_gate(
     detector: Arc<MeetingDetector>,
     audio: impl CallAudio,
     check_every: Duration,
+    is_paused: impl Fn() -> bool + Send,
 ) {
     let mut recording = false;
     let mut ticker = tokio::time::interval(check_every);
     loop {
         ticker.tick().await;
-        let in_call = detector.is_in_meeting();
+        let in_call = detector.is_in_meeting() && !is_paused();
         if in_call == recording {
             continue;
         }
@@ -100,6 +101,7 @@ mod tests {
             detector.clone(),
             audio,
             Duration::from_millis(10),
+            || false,
         ));
 
         // No call: audio never starts.
@@ -113,6 +115,37 @@ mod tests {
 
         // The call ends.
         detector.set_v2_in_meeting(false);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*calls.lock().unwrap(), vec!["start", "stop"]);
+
+        gate.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_stays_off_during_a_call_while_paused() {
+        let detector = Arc::new(MeetingDetector::new());
+        let audio = FakeAudio::default();
+        let calls = audio.0.clone();
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let paused_flag = paused.clone();
+        let gate = tokio::spawn(run_call_audio_gate(
+            detector.clone(),
+            audio,
+            Duration::from_millis(10),
+            move || paused_flag.load(std::sync::atomic::Ordering::SeqCst),
+        ));
+
+        detector.set_v2_in_meeting(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Resume during the call: audio starts.
+        paused.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*calls.lock().unwrap(), vec!["start"]);
+
+        // Pause again: audio stops though the call goes on.
+        paused.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(*calls.lock().unwrap(), vec!["start", "stop"]);
 

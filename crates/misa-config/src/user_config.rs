@@ -54,6 +54,29 @@ pub enum CaptureMode {
     Continuous,
 }
 
+/// Which program writes the notes. `None` turns notes off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotesRunner {
+    None,
+    Ollama,
+    Claude,
+    Codex,
+    Opencode,
+}
+
+impl NotesRunner {
+    /// The value as written in config.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            NotesRunner::None => "none",
+            NotesRunner::Ollama => "ollama",
+            NotesRunner::Claude => "claude",
+            NotesRunner::Codex => "codex",
+            NotesRunner::Opencode => "opencode",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserConfig {
     /// Screenshots and audio files.
@@ -67,6 +90,24 @@ pub struct UserConfig {
     /// `DEFAULT_EXCLUDED_APPS` plus any `excluded_apps` from config.toml. The
     /// config list adds to the defaults; it cannot remove a password manager.
     pub excluded_apps: Vec<String>,
+    /// `[notes] runner`.
+    pub notes_runner: NotesRunner,
+}
+
+impl UserConfig {
+    /// Time between captures in continuous mode; None in changes mode.
+    pub fn continuous_interval_ms(&self) -> Option<u64> {
+        match self.capture_mode {
+            CaptureMode::Changes => None,
+            CaptureMode::Continuous => Some(u64::from(self.continuous_interval_s) * 1_000),
+        }
+    }
+}
+
+/// Text must be kept at least as long as media, or search would point at
+/// screenshots with no text.
+pub fn text_covers_media(media: KeepDays, text: KeepDays) -> bool {
+    text.as_ordinal() >= media.as_ordinal()
 }
 
 impl Default for UserConfig {
@@ -78,6 +119,7 @@ impl Default for UserConfig {
             continuous_interval_s: 2,
             api_port: None,
             excluded_apps: DEFAULT_EXCLUDED_APPS.iter().map(|s| s.to_string()).collect(),
+            notes_runner: NotesRunner::None,
         }
     }
 }
@@ -103,7 +145,7 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
     if let Some(value) = table.get("keep_text_days") {
         config.keep_text_days = parse_keep_days("keep_text_days", value)?;
     }
-    if config.keep_text_days.as_ordinal() < config.keep_media_days.as_ordinal() {
+    if !text_covers_media(config.keep_media_days, config.keep_text_days) {
         return Err(
             "keep_text_days must be at least keep_media_days: text must be kept at least as long as media, or search would point at screenshots with no text"
                 .to_string(),
@@ -148,7 +190,73 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         }
     }
 
+    if let Some(value) = table.get("notes") {
+        let message = "notes.runner must be none, ollama, claude, codex or opencode";
+        let runner = value.as_table().ok_or(message)?.get("runner");
+        if let Some(runner) = runner {
+            config.notes_runner = match runner.as_str() {
+                Some("none") => NotesRunner::None,
+                Some("ollama") => NotesRunner::Ollama,
+                Some("claude") => NotesRunner::Claude,
+                Some("codex") => NotesRunner::Codex,
+                Some("opencode") => NotesRunner::Opencode,
+                _ => return Err(message.to_string()),
+            };
+        }
+    }
+
     Ok(config)
+}
+
+/// One setting changed from the menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigChange {
+    CaptureMode(CaptureMode),
+    KeepMediaDays(KeepDays),
+    KeepTextDays(KeepDays),
+}
+
+/// Writes one change into `<data_dir>/config.toml` and returns the new config.
+/// Other keys and the user's comments are kept. The new text is validated
+/// before it replaces the file, so a refused change leaves the file as it was.
+pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserConfig, String> {
+    let path = data_dir.join(CONFIG_FILE_NAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read {}: {}", path.display(), e)),
+    };
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().map_err(|e| format!("{}: not valid TOML: {}", path.display(), e))?;
+    let (key, value) = match change {
+        ConfigChange::CaptureMode(CaptureMode::Changes) => ("capture_mode", toml_edit::value("changes")),
+        ConfigChange::CaptureMode(CaptureMode::Continuous) => {
+            ("capture_mode", toml_edit::value("continuous"))
+        }
+        ConfigChange::KeepMediaDays(days) => ("keep_media_days", keep_days_item(days)),
+        ConfigChange::KeepTextDays(days) => ("keep_text_days", keep_days_item(days)),
+    };
+    doc[key] = value;
+    let new_text = doc.to_string();
+    let config = parse_user_config(&new_text)?;
+
+    let temp = data_dir.join(format!(".{}.tmp", CONFIG_FILE_NAME));
+    std::fs::write(&temp, &new_text).map_err(|e| format!("failed to write {}: {}", temp.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set mode on {}: {}", temp.display(), e))?;
+    }
+    std::fs::rename(&temp, &path).map_err(|e| format!("failed to replace {}: {}", path.display(), e))?;
+    Ok(config)
+}
+
+fn keep_days_item(days: KeepDays) -> toml_edit::Item {
+    match days {
+        KeepDays::Days(d) => toml_edit::value(i64::from(d)),
+        KeepDays::Forever => toml_edit::value("forever"),
+    }
 }
 
 fn parse_keep_days(key: &str, value: &toml::Value) -> Result<KeepDays, String> {
@@ -261,6 +369,70 @@ mod tests {
             error_for("excluded_apps = \"Signal\""),
             "excluded_apps must be a list of app names"
         );
+    }
+
+    #[test]
+    fn notes_runner_defaults_to_none_and_is_checked() {
+        assert_eq!(parse_user_config("").unwrap().notes_runner, NotesRunner::None);
+        let config = parse_user_config("[notes]\nrunner = \"ollama\"").unwrap();
+        assert_eq!(config.notes_runner, NotesRunner::Ollama);
+        for bad in ["[notes]\nrunner = \"gpt\"", "[notes]\nrunner = 1", "notes = 1"] {
+            assert_eq!(error_for(bad), "notes.runner must be none, ollama, claude, codex or opencode");
+        }
+    }
+
+    #[test]
+    fn continuous_interval_applies_only_in_continuous_mode() {
+        let mut config = UserConfig::default();
+        assert_eq!(config.continuous_interval_ms(), None);
+        config.capture_mode = CaptureMode::Continuous;
+        config.continuous_interval_s = 5;
+        assert_eq!(config.continuous_interval_ms(), Some(5_000));
+    }
+
+    #[test]
+    fn saving_a_change_creates_the_file_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            save_config_change(dir.path(), ConfigChange::CaptureMode(CaptureMode::Continuous)).unwrap();
+        assert_eq!(config.capture_mode, CaptureMode::Continuous);
+        assert_eq!(load_user_config(dir.path()).unwrap(), config);
+    }
+
+    #[test]
+    fn saving_a_change_keeps_other_keys_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "# my retention\nkeep_media_days = 14\nport = 4040\n").unwrap();
+        save_config_change(dir.path(), ConfigChange::KeepMediaDays(KeepDays::Days(30))).unwrap();
+        save_config_change(dir.path(), ConfigChange::KeepTextDays(KeepDays::Forever)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my retention"), "{text}");
+        assert!(text.contains("port = 4040"), "{text}");
+        let config = load_user_config(dir.path()).unwrap();
+        assert_eq!(config.keep_media_days, KeepDays::Days(30));
+        assert_eq!(config.keep_text_days, KeepDays::Forever);
+    }
+
+    #[test]
+    fn a_refused_change_leaves_the_file_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "keep_media_days = 30\n").unwrap();
+        let message =
+            save_config_change(dir.path(), ConfigChange::KeepTextDays(KeepDays::Days(7))).unwrap_err();
+        assert!(message.contains("text must be kept at least as long as media"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep_media_days = 30\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        save_config_change(dir.path(), ConfigChange::KeepMediaDays(KeepDays::Days(7))).unwrap();
+        let mode = std::fs::metadata(dir.path().join(CONFIG_FILE_NAME)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

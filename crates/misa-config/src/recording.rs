@@ -562,7 +562,7 @@ mod tests {
             "languages": ["en"],
             "usePiiRemoval": false,
             "userId": "abc-123",
-            "port": 3030,
+            "port": 3131,
             "useChineseMirror": false,
             "analyticsEnabled": true,
             "analyticsId": "legacy-analytics-id",

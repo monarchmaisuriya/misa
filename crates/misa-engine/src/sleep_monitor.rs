@@ -187,7 +187,7 @@ fn check_screen_locked_cgsession() -> bool {
 /// 2 seconds to reliably detect all lock methods (Cmd+Ctrl+Q, menu, etc.).
 /// Must be called from within a tokio runtime context so we can capture the handle.
 #[cfg(target_os = "macos")]
-pub fn start_sleep_monitor() {
+pub fn start_sleep_monitor(health: LocalHealthCheck) {
     use cidre::ns;
 
     info!("Starting macOS sleep/wake monitor");
@@ -447,7 +447,7 @@ pub fn start_sleep_monitor() {
                 None,
                 move |_notification| {
                     info!("System woke from sleep");
-                    on_did_wake(&wake_handle);
+                    on_did_wake(&wake_handle, &health);
                 },
             );
 
@@ -479,7 +479,7 @@ fn on_will_sleep() {
 
 /// Called when system wakes from sleep
 #[cfg(target_os = "macos")]
-fn on_did_wake(handle: &tokio::runtime::Handle) {
+fn on_did_wake(handle: &tokio::runtime::Handle, health: &LocalHealthCheck) {
     // Mark that we recently woke
     mark_recently_woke("macos");
 
@@ -506,7 +506,8 @@ fn on_did_wake(handle: &tokio::runtime::Handle) {
     // Spawn a task on the captured tokio runtime handle to check recording
     // health after a short delay. We can't use bare tokio::spawn() here
     // because this callback runs on an NSRunLoop thread, not a tokio thread.
-    handle.spawn(async {
+    let health = health.clone();
+    handle.spawn(async move {
         // Wait 5 seconds for system to stabilize, then re-check lock state again.
         // The first check in on_did_wake may be too early (display not fully awake).
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -526,7 +527,7 @@ fn on_did_wake(handle: &tokio::runtime::Handle) {
         misa_db::request_write_resume();
 
         // Check if recording is healthy
-        let (audio_healthy, vision_healthy) = check_recording_health().await;
+        let (audio_healthy, vision_healthy) = check_recording_health(&health).await;
 
         if !audio_healthy || !vision_healthy {
             warn!(
@@ -537,19 +538,44 @@ fn on_did_wake(handle: &tokio::runtime::Handle) {
     });
 }
 
+/// Where the after-wake health check finds the running recorder's own API.
+#[derive(Debug, Clone)]
+pub struct LocalHealthCheck {
+    pub data_dir: std::path::PathBuf,
+    pub port: u16,
+}
+
+impl LocalHealthCheck {
+    /// GET /health with the API token; every route needs it.
+    pub fn request(&self) -> anyhow::Result<reqwest::Request> {
+        crate::local_api_client::authorized_get(&self.data_dir, self.port, "/health", Vec::new())
+    }
+}
+
 /// Check if audio and vision recording are healthy
 /// Returns (audio_healthy, vision_healthy)
 #[cfg(target_os = "macos")]
-async fn check_recording_health() -> (bool, bool) {
-    // Try to hit the local health endpoint
-    let client = reqwest::Client::new();
-
-    match client
-        .get("http://localhost:3030/health")
+async fn check_recording_health(health: &LocalHealthCheck) -> (bool, bool) {
+    let request = match health.request() {
+        Ok(request) => request,
+        Err(e) => {
+            warn!("Failed to check health after wake: {}", e);
+            return (false, false);
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
-        .send()
-        .await
+        .build()
     {
+        Ok(client) => client,
+        Err(e) => {
+            warn!("Failed to check health after wake: {}", e);
+            return (false, false);
+        }
+    };
+
+    match client.execute(request).await {
         Ok(response) => {
             if let Ok(json) = response.json::<serde_json::Value>().await {
                 let frame_status = json
@@ -581,7 +607,7 @@ async fn check_recording_health() -> (bool, bool) {
 /// Spawns a background thread that polls `OpenInputDesktop` every 5 seconds.
 /// When the interactive desktop is not accessible the screen is locked.
 #[cfg(target_os = "windows")]
-pub fn start_sleep_monitor() {
+pub fn start_sleep_monitor(_health: LocalHealthCheck) {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
     };
@@ -628,7 +654,7 @@ pub fn start_sleep_monitor() {
 ///
 /// Uses wall-clock gap detection to infer suspend/resume without extra runtime deps.
 #[cfg(target_os = "linux")]
-pub fn start_sleep_monitor() {
+pub fn start_sleep_monitor(_health: LocalHealthCheck) {
     let poll_interval = std::time::Duration::from_secs(5);
     info!("Starting Linux wake monitor (clock-gap polling)");
 
@@ -645,7 +671,7 @@ pub fn start_sleep_monitor() {
 
 /// No-op on platforms other than macOS, Windows, and Linux
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-pub fn start_sleep_monitor() {
+pub fn start_sleep_monitor(_health: LocalHealthCheck) {
     debug!("Sleep monitor is only available on macOS, Windows, and Linux");
 }
 
@@ -653,8 +679,14 @@ pub fn start_sleep_monitor() {
 mod tests {
     use super::*;
 
+    // Tests run in parallel threads and RECENTLY_WOKE is process-wide, so every
+    // test that reads or sets it holds this lock and leaves the flag cleared.
+    static WAKE_FLAG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_recently_woke_flag() {
+        let _flag = WAKE_FLAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RECENTLY_WOKE.store(false, Ordering::SeqCst);
         assert!(!recently_woke_from_sleep());
         RECENTLY_WOKE.store(true, Ordering::SeqCst);
         assert!(recently_woke_from_sleep());
@@ -751,6 +783,23 @@ mod tests {
         let _: bool = display_reconfig_callback_registered();
     }
 
+    #[test]
+    fn health_check_calls_the_configured_port_with_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "ab".repeat(32);
+        std::fs::write(dir.path().join("token"), format!("{token}\n")).unwrap();
+        let health = LocalHealthCheck {
+            data_dir: dir.path().to_path_buf(),
+            port: 4242,
+        };
+        let request = health.request().unwrap();
+        assert_eq!(request.url().as_str(), "http://127.0.0.1:4242/health");
+        assert_eq!(
+            request.headers().get(reqwest::header::AUTHORIZATION).unwrap(),
+            format!("Bearer {token}").as_str()
+        );
+    }
+
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[test]
     fn test_is_wake_gap_detection() {
@@ -767,13 +816,18 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_on_did_wake_sets_audio_invalidation() {
+        let _flag = WAKE_FLAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Clear stale flags
         let _ = misa_audio::stream_invalidation::take();
         let _ = misa_screen::stream_invalidation::take();
         RECENTLY_WOKE.store(false, Ordering::SeqCst);
 
         let handle = tokio::runtime::Handle::current();
-        on_did_wake(&handle);
+        let health = LocalHealthCheck {
+            data_dir: std::env::temp_dir(),
+            port: misa_config::DEFAULT_API_PORT,
+        };
+        on_did_wake(&handle, &health);
 
         assert!(
             recently_woke_from_sleep(),
@@ -792,6 +846,7 @@ mod tests {
             !misa_audio::stream_invalidation::take(),
             "Audio flag should be cleared after take()"
         );
+        RECENTLY_WOKE.store(false, Ordering::SeqCst);
     }
 
     /// Manual test: lock your screen (Cmd+Ctrl+Q), wait 2-3s, unlock.
@@ -802,7 +857,10 @@ mod tests {
     async fn test_screen_lock_unlock() {
         SCREEN_IS_LOCKED.store(false, Ordering::SeqCst);
 
-        start_sleep_monitor();
+        start_sleep_monitor(LocalHealthCheck {
+            data_dir: std::env::temp_dir(),
+            port: misa_config::DEFAULT_API_PORT,
+        });
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
         eprintln!("============================================");

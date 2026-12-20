@@ -2,6 +2,7 @@ pub mod audio;
 pub mod auth;
 pub mod backup;
 pub mod db;
+pub mod doctor;
 pub mod export;
 pub mod search;
 pub mod status;
@@ -174,8 +175,15 @@ pub enum Command {
         subcommand: VisionCommand,
     },
 
-    /// Check system readiness (permissions, ffmpeg, etc.)
-    Doctor,
+    /// Check system readiness (permissions, last capture, disk, folder modes, ffmpeg, ...)
+    Doctor {
+        /// Data directory. Default to $HOME/.misa
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<String>,
+        /// API port to check. Default: `api_port` from config.toml, else 3131
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+    },
 
     /// Manage local API authentication
     Auth {
@@ -289,6 +297,11 @@ pub struct RecordArgs {
     /// Data directory. Default to $HOME/.misa
     #[arg(long, value_hint = ValueHint::DirPath)]
     pub data_dir: Option<String>,
+
+    /// [macOS] Show the menu-bar icon (pause, capture mode, retention, quit).
+    /// misa.app starts with this on.
+    #[arg(long, default_value_t = false)]
+    pub menu_bar: bool,
 
     /// Enable debug logging for misa modules
     #[arg(long)]
@@ -1473,7 +1486,7 @@ mod tests {
                 .unwrap();
         let sources = record_sources(["misa", "record", "--port", "4040", "--disable-audio"]);
         let mut settings = misa_config::RecordingSettings {
-            port: 3030,
+            port: misa_config::DEFAULT_API_PORT,
             disable_audio: false,
             filter_music: true,
             ..Default::default()

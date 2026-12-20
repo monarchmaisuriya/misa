@@ -89,6 +89,30 @@ pub trait ApiTransport: Send + Sync {
     fn send(&self, request: reqwest::Request) -> BoxFuture<'_, Result<(u16, Vec<u8>)>>;
 }
 
+/// A GET request to `127.0.0.1:<port><route>` carrying the token read from
+/// `<data dir>/token` now, so a token made after the caller started is used.
+pub fn authorized_get(
+    data_dir: &Path,
+    port: u16,
+    route: &str,
+    params: Vec<(&str, String)>,
+) -> Result<reqwest::Request> {
+    let token = read_token(data_dir)?;
+    let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}{route}"))
+        .context("building the API address")?;
+    if !params.is_empty() {
+        url.query_pairs_mut().extend_pairs(params);
+    }
+    let mut request = reqwest::Request::new(reqwest::Method::GET, url);
+    request.headers_mut().insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {token}")
+            .parse()
+            .context("the API token is not a valid header value")?,
+    );
+    Ok(request)
+}
+
 /// The message shown when nothing answers on the API port.
 pub fn not_running_message(port: u16) -> String {
     format!(
@@ -197,7 +221,6 @@ impl LocalApiClient {
         mut params: Vec<(&str, String)>,
         filter: &MomentFilter,
     ) -> Result<SearchResponse> {
-        let token = read_token(&self.data_dir)?;
         if let Some(app) = &filter.app {
             params.push(("app_name", app.clone()));
         }
@@ -205,16 +228,7 @@ impl LocalApiClient {
         // Keep timestamps in UTC; callers convert to local time for display.
         params.push(("timezone", "utc".to_string()));
 
-        let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{}{route}", self.port))
-            .context("building the API address")?;
-        url.query_pairs_mut().extend_pairs(params);
-        let mut request = reqwest::Request::new(reqwest::Method::GET, url);
-        request.headers_mut().insert(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}")
-                .parse()
-                .context("the API token is not a valid header value")?,
-        );
+        let request = authorized_get(&self.data_dir, self.port, route, params)?;
 
         let (status, body) = self.transport.send(request).await?;
         match status {

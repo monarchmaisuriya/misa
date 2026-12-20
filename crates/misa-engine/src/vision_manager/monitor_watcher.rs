@@ -45,7 +45,7 @@ pub async fn start_monitor_watcher(
         // Track whether we stopped monitors due to DRM
         let mut drm_stopped = false;
         // Track whether we stopped recording due to work-hours schedule
-        let mut schedule_stopped = false;
+        let mut pause_stopped = false;
         // Suppresses the topology-changed event for the next reconcile pass.
         // Set true after DRM/schedule resume so the bulk re-add of monitors
         // doesn't surface as a user-facing "+N displays detected" notification.
@@ -132,41 +132,32 @@ pub async fn start_monitor_watcher(
                 continue;
             }
 
-            // ── Schedule pause handling ─────────────────────────────────────
-            // When outside the work-hours schedule stop all capture so no data
-            // is recorded outside the user's defined window.
-            if crate::schedule_monitor::schedule_paused() {
-                if !schedule_stopped {
-                    info!("outside work-hours schedule — stopping all capture");
+            // ── Pause handling ──────────────────────────────────────────────
+            // Paused from the menu bar or outside the work-hours schedule:
+            // stop screen capture so nothing is recorded. Audio is not touched
+            // here; the call audio gate owns it and also honours the pause.
+            if crate::live_settings::recording_paused() {
+                if !pause_stopped {
+                    info!("recording paused — stopping screen capture");
                     if let Err(e) = vision_manager.stop().await {
-                        warn!("failed to stop vision manager for schedule pause: {:?}", e);
+                        warn!("failed to stop vision manager for pause: {:?}", e);
                     }
-                    if let Some(ref am) = audio_manager {
-                        if let Err(e) = am.stop().await {
-                            warn!("failed to stop audio for schedule pause: {:?}", e);
-                        }
-                    }
-                    schedule_stopped = true;
+                    pause_stopped = true;
                 }
-                // Check every 30 s — matches the schedule monitor's own cadence.
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                // Short poll so Resume from the menu bar takes effect quickly.
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
 
-            if schedule_stopped {
-                info!("within work-hours schedule — resuming capture");
+            if pause_stopped {
+                info!("recording resumed — restarting screen capture");
                 if let Err(e) = vision_manager.start().await {
                     warn!(
-                        "failed to restart vision manager after schedule resume: {:?}",
+                        "failed to restart vision manager after pause: {:?}",
                         e
                     );
                 }
-                if let Some(ref am) = audio_manager {
-                    if let Err(e) = am.start().await {
-                        warn!("failed to restart audio after schedule resume: {:?}", e);
-                    }
-                }
-                schedule_stopped = false;
+                pause_stopped = false;
                 suppress_next_topology_event = true;
                 if let Ok(monitors) = list_monitors_detailed().await {
                     known_monitors = monitors

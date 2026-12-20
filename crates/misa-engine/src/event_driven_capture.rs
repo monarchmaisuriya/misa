@@ -216,7 +216,7 @@ fn should_run_visual_check(
     visual_check_enabled: bool,
     can_capture: bool,
     drm_paused: bool,
-    schedule_paused: bool,
+    recording_paused: bool,
     elapsed_since_visual_check: Duration,
     visual_check_interval: Duration,
     keyboard_idle_ms: u64,
@@ -225,7 +225,7 @@ fn should_run_visual_check(
         && visual_check_enabled
         && can_capture
         && !drm_paused
-        && !schedule_paused
+        && !recording_paused
         && elapsed_since_visual_check >= visual_check_interval
         && keyboard_idle_ms >= quiet_activity_window_ms(visual_check_interval)
 }
@@ -384,6 +384,11 @@ impl EventDrivenCapture {
                 }
             }
         }
+    }
+
+    /// Switches between `changes` and `continuous` mode while running.
+    pub fn apply_capture_mode(&mut self, config: &misa_config::UserConfig) {
+        self.config.continuous_interval_ms = config.continuous_interval_ms();
     }
 
     /// The screenshot-diff check only runs in `changes` mode while the user
@@ -579,6 +584,7 @@ pub async fn event_driven_capture_loop(
 
     let mut state = EventDrivenCapture::new(config);
     let mut power_profile_rx = power_profile_rx;
+    let mut live_config_rx = crate::live_settings::subscribe_config();
     // High-FPS override: takes ownership of `min_capture_interval_ms` while
     // active (manual toggle or auto-detected meeting). The reducer forwards
     // power-profile baseline updates so the post-override restore writes the
@@ -656,7 +662,7 @@ pub async fn event_driven_capture_loop(
     // Skip if outside work-hours schedule.
     if !crate::sleep_monitor::screen_is_locked()
         && !crate::drm_detector::pre_capture_drm_check(pause_on_drm_content, None)
-        && !crate::schedule_monitor::schedule_paused()
+        && !crate::live_settings::recording_paused()
     {
         // Small delay to let the monitor settle after startup
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -871,12 +877,12 @@ pub async fn event_driven_capture_loop(
                 .map(|rx| rx.borrow().capture_paused)
                 .unwrap_or(false)
             || crate::drm_detector::drm_content_paused()
-            || crate::schedule_monitor::schedule_paused();
+            || crate::live_settings::recording_paused();
 
         if in_pause_state {
             if should_release_on_pause_entry(was_in_pause_state, in_pause_state) {
                 info!(
-                    "monitor {}: entering pause state (locked={}, power_paused={}, drm={}, schedule={}); releasing capture stream",
+                    "monitor {}: entering pause state (locked={}, power_paused={}, drm={}, paused={}); releasing capture stream",
                     monitor_id,
                     crate::sleep_monitor::screen_is_locked(),
                     power_profile_rx
@@ -884,7 +890,7 @@ pub async fn event_driven_capture_loop(
                         .map(|rx| rx.borrow().capture_paused)
                         .unwrap_or(false),
                     crate::drm_detector::drm_content_paused(),
-                    crate::schedule_monitor::schedule_paused(),
+                    crate::live_settings::recording_paused(),
                 );
                 monitor.release_capture_stream();
             }
@@ -942,6 +948,13 @@ pub async fn event_driven_capture_loop(
         // (screen-locked / power-paused / DRM / schedule pause are all
         // handled by the unified pause-state gate above, which also releases
         // the OS-level capture handle.)
+
+        // Apply a capture mode chosen from the menu bar (non-blocking check)
+        if let Some(ref mut rx) = live_config_rx {
+            if rx.has_changed().unwrap_or(false) {
+                state.apply_capture_mode(&rx.borrow_and_update());
+            }
+        }
 
         // Apply power profile changes (non-blocking check)
         if let Some(ref mut rx) = power_profile_rx {
@@ -1140,7 +1153,7 @@ pub async fn event_driven_capture_loop(
             visual_check_enabled && state.visual_check_allowed(&activity_feed),
             state.can_capture(),
             crate::drm_detector::drm_content_paused(),
-            crate::schedule_monitor::schedule_paused(),
+            crate::live_settings::recording_paused(),
             last_visual_check.elapsed(),
             visual_check_interval,
             activity_feed.keyboard_idle_ms(),
@@ -2375,6 +2388,26 @@ mod tests {
             }
         }
         assert_eq!(late_frames, 0);
+    }
+
+    #[test]
+    fn a_capture_mode_change_applies_without_a_restart() {
+        let mut state = EventDrivenCapture::new(EventDrivenCaptureConfig::default());
+        let active = FakeInput(std::cell::Cell::new(100));
+        let mut config = misa_config::UserConfig::default();
+        config.capture_mode = misa_config::CaptureMode::Continuous;
+        config.continuous_interval_s = 2;
+
+        state.apply_capture_mode(&config);
+        let later = state.last_interval_tick + Duration::from_secs(3);
+        assert_eq!(state.select_trigger(None, &active, later), Some(CaptureTrigger::Interval));
+        assert!(!state.visual_check_allowed(&active));
+
+        config.capture_mode = misa_config::CaptureMode::Changes;
+        state.apply_capture_mode(&config);
+        let much_later = later + Duration::from_secs(60);
+        assert_eq!(state.select_trigger(None, &active, much_later), None);
+        assert!(state.visual_check_allowed(&active));
     }
 
     #[test]

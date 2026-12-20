@@ -380,12 +380,7 @@ impl RecordingConfig {
             pause_on_drm_content: self.pause_on_drm_content,
             languages: self.languages.clone(),
             video_quality: self.video_quality.clone(),
-            continuous_interval_ms: match self.user_config.capture_mode {
-                misa_config::CaptureMode::Changes => None,
-                misa_config::CaptureMode::Continuous => {
-                    Some(u64::from(self.user_config.continuous_interval_s) * 1_000)
-                }
-            },
+            continuous_interval_ms: self.user_config.continuous_interval_ms(),
             visual_check_interval_ms: self.visual_check_interval_ms,
             visual_change_threshold: self.visual_change_threshold,
             min_capture_interval_ms: self.min_capture_interval_ms,

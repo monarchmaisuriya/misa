@@ -14,6 +14,9 @@ pub mod frame_linker_actor;
 pub mod hd_recorder;
 pub mod high_fps_controller;
 pub mod hot_frame_cache;
+#[cfg(unix)]
+pub mod data_folder;
+pub mod live_settings;
 pub mod local_api_client;
 pub mod logging;
 pub mod mcp_server;
@@ -21,8 +24,11 @@ pub mod meeting_detector;
 pub mod meeting_export;
 pub mod meeting_persister;
 pub mod meeting_watcher;
+#[cfg(target_os = "macos")]
+pub mod menu_bar;
 pub mod permission_monitor;
 pub mod power;
+pub mod recorder_permissions;
 pub mod recording_config;
 mod resource_monitor;
 pub mod retention;
@@ -31,6 +37,7 @@ pub mod schedule_monitor;
 pub mod server;
 pub mod sleep_monitor;
 pub mod snapshot_compaction;
+pub mod tray_menu;
 pub mod ui_recorder;
 // Exposed publicly so the commercial `misa-sdk` (misa/sdk repo)
 // can wrap `start_ffmpeg_process` / `write_frame_to_ffmpeg` /

@@ -252,7 +252,7 @@ fn setup_logging(local_data_dir: &PathBuf, debug: bool) -> anyhow::Result<Worker
         );
 
     #[cfg(target_os = "macos")]
-    let tracing_registry = tracing_registry.with(OsLogger::new("pe.screenpi", "server"));
+    let tracing_registry = tracing_registry.with(OsLogger::new("dev.misa.app", "server"));
 
     #[cfg(feature = "debug-console")]
     let tracing_registry = tracing_registry.with(
@@ -268,9 +268,7 @@ fn setup_logging(local_data_dir: &PathBuf, debug: bool) -> anyhow::Result<Worker
     Ok(guard)
 }
 
-#[tokio::main]
-#[tracing::instrument]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // dhat heap profiler — must be the first thing in main.
     // Writes dhat-heap.json on drop (Ctrl+C / graceful exit).
     #[cfg(feature = "heap-prof")]
@@ -279,8 +277,44 @@ async fn main() -> anyhow::Result<()> {
     // Set file descriptor limit early, before any resources are allocated
     set_fd_limit();
 
+    let args = misa_engine::tray_menu::launch_args(env::args_os().collect());
+    let matches = Cli::command().get_matches_from(args);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    // AppKit must own the main thread, so with the menu bar the recorder runs
+    // on another thread, and the process ends when the recorder does.
+    #[cfg(target_os = "macos")]
+    if let Some(data_dir) = menu_bar_data_dir(&matches)? {
+        std::thread::spawn(move || {
+            let code = match runtime.block_on(run(matches)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Error: {:?}", e);
+                    1
+                }
+            };
+            std::process::exit(code);
+        });
+        misa_engine::menu_bar::run(data_dir);
+        return Ok(());
+    }
+
+    runtime.block_on(run(matches))
+}
+
+#[cfg(target_os = "macos")]
+fn menu_bar_data_dir(matches: &clap::ArgMatches) -> anyhow::Result<Option<PathBuf>> {
+    match Cli::from_arg_matches(matches)?.command {
+        Command::Record(ref args) if args.menu_bar => Ok(Some(get_base_dir(&args.data_dir)?)),
+        _ => Ok(None),
+    }
+}
+
+#[tracing::instrument(skip(matches))]
+async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     debug!("starting misa server");
-    let matches = Cli::command().get_matches();
     let record_arg_sources = RecordArgSources::from_cli_matches(&matches);
     let cli = Cli::from_arg_matches(&matches)?;
 
@@ -336,41 +370,34 @@ async fn main() -> anyhow::Result<()> {
             misa_engine::cli::export::handle_export_command(args).await?;
             return Ok(());
         }
-        Command::Doctor => {
-            eprintln!("misa doctor");
+        Command::Doctor { ref data_dir, port } => {
+            // Not get_base_dir: the doctor reports on the folder and must not
+            // create it.
+            let local_data_dir = data_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(paths::default_misa_data_dir);
+            let port = match port {
+                Some(port) => port,
+                None => misa_engine::local_api_client::resolve_api_port(&local_data_dir, None)
+                    .unwrap_or(misa_config::DEFAULT_API_PORT),
+            };
+            eprintln!("misa doctor ({})", local_data_dir.display());
             eprintln!("=================");
-            eprintln!();
-
-            // permissions
-            eprintln!("permissions:");
-            let perms_ok = misa_core::permissions::preflight_check(true, true);
+            let facts = misa_engine::cli::doctor::gather_doctor_facts(
+                &local_data_dir,
+                port,
+                &misa_engine::recorder_permissions::SystemPermissions,
+            )
+            .await;
+            let (lines, facts_ok) = misa_engine::cli::doctor::render_doctor(&facts);
+            for line in lines {
+                eprintln!("{}", line);
+            }
             let system_audio_ok = doctor_check_system_audio_capture().await;
             eprintln!();
 
-            // ffmpeg
-            eprintln!("dependencies:");
-            let ffmpeg_ok = find_ffmpeg_path().is_some();
-            if ffmpeg_ok {
-                eprintln!("  ffmpeg: ok");
-            } else {
-                eprintln!("  ffmpeg: missing");
-                eprintln!("    install with: brew install ffmpeg");
-            }
-            eprintln!();
-
-            // port
-            let port = misa_config::DEFAULT_API_PORT;
-            let port_ok = is_local_ipv4_port_free(port);
-            eprintln!("services:");
-            if port_ok {
-                eprintln!("  port {}: available", port);
-            } else {
-                eprintln!("  port {}: in use (misa may already be running)", port);
-                eprintln!("    stop the existing process or run record with --port <PORT>");
-            }
-            eprintln!();
-
-            if perms_ok && system_audio_ok && ffmpeg_ok && port_ok {
+            if facts_ok && system_audio_ok {
                 eprintln!("all checks passed — ready to record");
             } else {
                 eprintln!("some checks failed — fix the issues above before running misa");
@@ -383,6 +410,11 @@ async fn main() -> anyhow::Result<()> {
 
     let local_data_dir = get_base_dir(&record_args.data_dir)?;
     let local_data_dir_clone = local_data_dir.clone();
+    #[cfg(unix)]
+    let _instance_lock = {
+        misa_engine::data_folder::make_private(&local_data_dir)?;
+        misa_engine::data_folder::acquire_instance_lock(&local_data_dir).map_err(anyhow::Error::msg)?
+    };
 
     // Build unified RecordingConfig from shared app settings plus explicit CLI args.
     let config = record_args
@@ -392,6 +424,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Store the guard in a variable that lives for the entire main function
     let _log_guard = Some(setup_logging(&local_data_dir, record_args.debug)?);
+
+    // From here the menu bar reads and changes the running config.
+    let live_config_rx = misa_engine::live_settings::publish_config(config.user_config.clone());
+    misa_engine::live_settings::set_microphone_required(!config.disable_audio);
 
     // Crash diagnostics. Integrators embed this binary as a child process
     // inside their own wrapper (e.g. an Electron app) and, when it dies, see
@@ -543,7 +579,9 @@ async fn main() -> anyhow::Result<()> {
                     break;
                 }
 
-                if start.elapsed() > timeout {
+                // With the menu bar the icon shows "needs permission", so
+                // keep waiting rather than quit the app.
+                if !record_args.menu_bar && start.elapsed() > timeout {
                     eprintln!("timed out waiting for permissions.");
                     if !permissions::preflight_check(need_screen, need_audio) {
                         std::process::exit(1);
@@ -628,7 +666,10 @@ async fn main() -> anyhow::Result<()> {
     // NOTE: must be started AFTER database init — the monitor spawns background
     // threads with ObjC run loops that segfault during process teardown if an
     // earlier init step (like DB) fails and the process exits.
-    start_sleep_monitor();
+    start_sleep_monitor(misa_engine::sleep_monitor::LocalHealthCheck {
+        data_dir: local_data_dir.clone(),
+        port: config.port,
+    });
 
     // Start the permission monitor — polls OS permission state and emits
     // `permission_lost` / `permission_restored` on the shared event bus.
@@ -1126,7 +1167,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Audio is recorded only during calls: the gate starts audio capture when
-    // the meeting detector reports a call and stops it when the call ends.
+    // the meeting detector reports a call and stops it when the call ends or
+    // recording is paused.
     if let (false, Some(detector)) = (config.disable_audio, meeting_detector.clone()) {
         let capture = misa_engine::call_audio_gate::AudioCapture {
             audio_manager: audio_manager.clone(),
@@ -1136,6 +1178,7 @@ async fn main() -> anyhow::Result<()> {
             detector,
             capture,
             misa_engine::call_audio_gate::CALL_CHECK_INTERVAL,
+            misa_engine::live_settings::recording_paused,
         ));
     } else if !config.disable_audio {
         info!("audio stays off: it records only during calls and the meeting detector is disabled");
@@ -1197,7 +1240,7 @@ async fn main() -> anyhow::Result<()> {
     let retention_limits =
         misa_engine::retention::RetentionLimits::from_user_config(&config.user_config);
     info!("local retention: {:?}", retention_limits);
-    misa_engine::retention::start_retention(db.clone(), retention_limits);
+    misa_engine::retention::start_retention(db.clone(), live_config_rx);
 
     // Spawn the async PII reconciliation worker (issue #3185).
     // Off by default — only runs when `--async-pii-redaction` is set.
@@ -1253,8 +1296,13 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let ctrl_c_future = signal::ctrl_c();
-    pin_mut!(ctrl_c_future);
+    let stop_requested = async {
+        tokio::select! {
+            _ = signal::ctrl_c() => "ctrl+c",
+            _ = misa_engine::live_settings::quit_requested() => "quit from the menu bar",
+        }
+    };
+    pin_mut!(stop_requested);
 
     tokio::select! {
         _ = handle => info!("recording completed"),
@@ -1264,8 +1312,8 @@ async fn main() -> anyhow::Result<()> {
                 Err(e) => error!("server stopped with error: {:?}", e),
             }
         }
-        _ = ctrl_c_future => {
-            info!("received ctrl+c, initiating shutdown");
+        reason = stop_requested => {
+            info!("received {}, initiating shutdown", reason);
             audio_manager.shutdown().await?;
             // Stop UI recorder if running
             if let Some(ref handle) = ui_recorder_handle {

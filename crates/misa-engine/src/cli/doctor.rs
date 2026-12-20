@@ -1,0 +1,366 @@
+//! `misa doctor`: one line per check. The facts are gathered first
+//! (`gather_doctor_facts`) and turned into lines second (`render_doctor`), so
+//! each line is tested with made-up facts and no real Mac state.
+
+use crate::recorder_permissions::{Permission, PermissionProbe};
+use misa_config::NotesRunner;
+use misa_core::permissions::PermissionStatus;
+use std::path::Path;
+
+/// Below this much free disk the doctor reports a problem.
+pub const LOW_DISK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoctorFacts {
+    pub permissions: Vec<(Permission, PermissionStatus)>,
+    /// Latest `frames.timestamp`; None when no frame is stored. Err when the
+    /// database could not be read.
+    pub last_frame: Result<Option<String>, String>,
+    pub last_audio: Result<Option<String>, String>,
+    pub free_disk_bytes: Option<u64>,
+    /// db.sqlite plus its write-ahead log; None when there is no database yet.
+    pub db_bytes: Option<u64>,
+    /// Permission bits of the data folder and the token file; None when missing.
+    pub data_dir_mode: Option<u32>,
+    pub token_mode: Option<u32>,
+    pub port: u16,
+    pub port_listening: bool,
+    pub ffmpeg_found: bool,
+    pub notes_runner: Result<NotesRunner, String>,
+}
+
+/// The lines to print, and whether every check passed.
+pub fn render_doctor(facts: &DoctorFacts) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut ok = true;
+    let mut check = |line: String, passed: bool| {
+        lines.push(format!("  {line}"));
+        ok &= passed;
+    };
+
+    for (permission, status) in &facts.permissions {
+        let label = permission.label();
+        match status {
+            PermissionStatus::Granted | PermissionStatus::NotNeeded => {
+                check(format!("{label}: granted"), true)
+            }
+            PermissionStatus::NotDetermined | PermissionStatus::Denied => check(
+                format!("{label}: missing (allow misa in System Settings > Privacy & Security > {label})"),
+                false,
+            ),
+        }
+    }
+
+    for (name, last, none_yet) in [
+        ("last frame", &facts.last_frame, "none yet"),
+        ("last audio chunk", &facts.last_audio, "none yet (audio records only during calls)"),
+    ] {
+        match last {
+            Ok(Some(time)) => check(format!("{name}: {time}"), true),
+            Ok(None) => check(format!("{name}: {none_yet}"), true),
+            Err(e) => check(format!("{name}: cannot read the database: {e}"), false),
+        }
+    }
+
+    match facts.free_disk_bytes {
+        Some(free) if free < LOW_DISK_BYTES => check(
+            format!("free disk: {}, below {} GB", gigabytes(free), LOW_DISK_BYTES / GIB),
+            false,
+        ),
+        Some(free) => check(format!("free disk: {}", gigabytes(free)), true),
+        None => check("free disk: cannot read".to_string(), false),
+    }
+
+    match facts.db_bytes {
+        Some(bytes) => check(format!("database size: {:.1} MB", bytes as f64 / MIB as f64), true),
+        None => check("database size: no database yet".to_string(), true),
+    }
+
+    match facts.data_dir_mode {
+        Some(0o700) => check("data folder mode: 0700 ok".to_string(), true),
+        Some(mode) => check(
+            format!("data folder mode: {mode:04o}, should be 0700 (run: chmod 700 on the data folder)"),
+            false,
+        ),
+        None => check("data folder mode: no data folder yet".to_string(), true),
+    }
+
+    match facts.token_mode {
+        Some(0o600) => check("token file mode: 0600 ok".to_string(), true),
+        Some(mode) => check(
+            format!("token file mode: {mode:04o}, should be 0600 (run: chmod 600 on the token file)"),
+            false,
+        ),
+        None => check("token file mode: no token yet (made on first start)".to_string(), true),
+    }
+
+    // Not listening only means misa is not running, which is not a fault.
+    let listening = if facts.port_listening {
+        "listening (misa is running)"
+    } else {
+        "not listening (misa is not running)"
+    };
+    check(format!("api port {}: {listening}", facts.port), true);
+
+    if facts.ffmpeg_found {
+        check("ffmpeg: ok".to_string(), true);
+    } else {
+        check("ffmpeg: missing (install with: brew install ffmpeg)".to_string(), false);
+    }
+
+    match &facts.notes_runner {
+        Ok(NotesRunner::None) => check(
+            "notes runner: none, notes are off (set [notes] runner = \"ollama\" in config.toml for private local notes)"
+                .to_string(),
+            true,
+        ),
+        Ok(runner) => check(format!("notes runner: {}", runner.name()), true),
+        Err(e) => check(format!("notes runner: config.toml is invalid: {e}"), false),
+    }
+
+    (lines, ok)
+}
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GIB as f64)
+}
+
+/// Reads the real state of this Mac and the data folder.
+pub async fn gather_doctor_facts(data_dir: &Path, port: u16, probe: &impl PermissionProbe) -> DoctorFacts {
+    let db_path = data_dir.join("db.sqlite");
+    let db_exists = db_path.exists();
+    let (last_frame, last_audio) = if db_exists {
+        (
+            latest_timestamp(&db_path, "frames").await,
+            latest_timestamp(&db_path, "audio_chunks").await,
+        )
+    } else {
+        (Ok(None), Ok(None))
+    };
+    let wal_bytes = std::fs::metadata(data_dir.join("db.sqlite-wal")).map(|m| m.len()).unwrap_or(0);
+
+    DoctorFacts {
+        permissions: Permission::ALL.iter().map(|p| (*p, probe.status(*p))).collect(),
+        last_frame,
+        last_audio,
+        free_disk_bytes: free_disk_bytes(data_dir),
+        db_bytes: std::fs::metadata(&db_path).ok().map(|m| m.len() + wal_bytes),
+        data_dir_mode: file_mode(data_dir),
+        token_mode: file_mode(&crate::api_token::token_path(data_dir)),
+        port,
+        port_listening: std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_millis(500),
+        )
+        .is_ok(),
+        ffmpeg_found: misa_core::find_ffmpeg_path().is_some(),
+        notes_runner: misa_config::load_user_config(data_dir).map(|c| c.notes_runner),
+    }
+}
+
+/// Opened read-only so the doctor never changes the database it reports on.
+async fn latest_timestamp(db_path: &Path, table: &str) -> Result<Option<String>, String> {
+    use sqlx::Connection;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path).read_only(true);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options).await.map_err(|e| e.to_string())?;
+    let latest: Option<String> = sqlx::query_scalar(&format!("SELECT MAX(timestamp) FROM {table}"))
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = conn.close().await;
+    Ok(latest)
+}
+
+#[cfg(unix)]
+fn file_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn free_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } != 0 {
+        return None;
+    }
+    Some(stats.f_bavail as u64 * stats.f_frsize as u64)
+}
+
+#[cfg(not(unix))]
+fn free_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recorder_permissions::tests::FakePermissions;
+
+    fn healthy() -> DoctorFacts {
+        DoctorFacts {
+            permissions: Permission::ALL.iter().map(|p| (*p, PermissionStatus::Granted)).collect(),
+            last_frame: Ok(Some("2026-12-21 10:00:00".to_string())),
+            last_audio: Ok(Some("2026-12-21 09:30:00".to_string())),
+            free_disk_bytes: Some(50 * 1024 * 1024 * 1024),
+            db_bytes: Some(3 * 1024 * 1024),
+            data_dir_mode: Some(0o700),
+            token_mode: Some(0o600),
+            port: 3131,
+            port_listening: true,
+            ffmpeg_found: true,
+            notes_runner: Ok(NotesRunner::Ollama),
+        }
+    }
+
+    fn line_with<'a>(lines: &'a [String], start: &str) -> &'a str {
+        lines
+            .iter()
+            .find(|l| l.trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("no line starting {start:?} in {lines:#?}"))
+    }
+
+    #[test]
+    fn a_healthy_mac_passes_every_line() {
+        let (lines, ok) = render_doctor(&healthy());
+        assert!(ok, "{lines:#?}");
+        assert_eq!(line_with(&lines, "Screen Recording:"), "  Screen Recording: granted");
+        assert_eq!(line_with(&lines, "Input Monitoring:"), "  Input Monitoring: granted");
+        assert_eq!(line_with(&lines, "last frame:"), "  last frame: 2026-12-21 10:00:00");
+        assert_eq!(line_with(&lines, "last audio chunk:"), "  last audio chunk: 2026-12-21 09:30:00");
+        assert_eq!(line_with(&lines, "free disk:"), "  free disk: 50.0 GB");
+        assert_eq!(line_with(&lines, "database size:"), "  database size: 3.0 MB");
+        assert_eq!(line_with(&lines, "data folder mode:"), "  data folder mode: 0700 ok");
+        assert_eq!(line_with(&lines, "token file mode:"), "  token file mode: 0600 ok");
+        assert_eq!(line_with(&lines, "api port 3131:"), "  api port 3131: listening (misa is running)");
+        assert_eq!(line_with(&lines, "ffmpeg:"), "  ffmpeg: ok");
+        assert_eq!(line_with(&lines, "notes runner:"), "  notes runner: ollama");
+    }
+
+    #[test]
+    fn a_missing_permission_is_named_and_fails() {
+        let mut facts = healthy();
+        facts.permissions[2] = (Permission::InputMonitoring, PermissionStatus::Denied);
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        let line = line_with(&lines, "Input Monitoring:");
+        assert!(line.starts_with("  Input Monitoring: missing"), "{line}");
+        assert!(line.contains("System Settings > Privacy & Security > Input Monitoring"), "{line}");
+    }
+
+    #[test]
+    fn nothing_recorded_yet_is_stated_not_failed() {
+        let mut facts = healthy();
+        facts.last_frame = Ok(None);
+        facts.last_audio = Ok(None);
+        facts.db_bytes = None;
+        facts.token_mode = None;
+        facts.port_listening = false;
+        let (lines, ok) = render_doctor(&facts);
+        assert!(ok, "{lines:#?}");
+        assert_eq!(line_with(&lines, "last frame:"), "  last frame: none yet");
+        assert_eq!(line_with(&lines, "last audio chunk:"), "  last audio chunk: none yet (audio records only during calls)");
+        assert_eq!(line_with(&lines, "database size:"), "  database size: no database yet");
+        assert_eq!(line_with(&lines, "token file mode:"), "  token file mode: no token yet (made on first start)");
+        assert_eq!(line_with(&lines, "api port 3131:"), "  api port 3131: not listening (misa is not running)");
+    }
+
+    #[test]
+    fn an_unreadable_database_fails() {
+        let mut facts = healthy();
+        facts.last_frame = Err("file is not a database".to_string());
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        assert_eq!(line_with(&lines, "last frame:"), "  last frame: cannot read the database: file is not a database");
+    }
+
+    #[test]
+    fn open_folder_modes_and_low_disk_fail() {
+        let mut facts = healthy();
+        facts.data_dir_mode = Some(0o755);
+        facts.token_mode = Some(0o644);
+        facts.free_disk_bytes = Some(2 * 1024 * 1024 * 1024);
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        assert_eq!(line_with(&lines, "data folder mode:"), "  data folder mode: 0755, should be 0700 (run: chmod 700 on the data folder)");
+        assert_eq!(line_with(&lines, "token file mode:"), "  token file mode: 0644, should be 0600 (run: chmod 600 on the token file)");
+        assert_eq!(line_with(&lines, "free disk:"), "  free disk: 2.0 GB, below 5 GB");
+    }
+
+    #[test]
+    fn missing_ffmpeg_fails() {
+        let mut facts = healthy();
+        facts.ffmpeg_found = false;
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        assert_eq!(line_with(&lines, "ffmpeg:"), "  ffmpeg: missing (install with: brew install ffmpeg)");
+    }
+
+    #[test]
+    fn no_notes_runner_says_notes_are_off() {
+        let mut facts = healthy();
+        facts.notes_runner = Ok(NotesRunner::None);
+        let (lines, ok) = render_doctor(&facts);
+        assert!(ok);
+        assert_eq!(
+            line_with(&lines, "notes runner:"),
+            "  notes runner: none, notes are off (set [notes] runner = \"ollama\" in config.toml for private local notes)"
+        );
+        facts.notes_runner = Err("notes.runner must be none, ollama, claude, codex or opencode".to_string());
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        assert!(line_with(&lines, "notes runner:").contains("notes.runner must be"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gather_reads_the_data_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "secret").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(dir.path().join("config.toml"), "[notes]\nrunner = \"codex\"\n").unwrap();
+
+        let db_path = dir.path().join("db.sqlite");
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path).create_if_missing(true);
+        let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options).await.unwrap();
+        sqlx::query("CREATE TABLE frames (timestamp TIMESTAMP)").execute(&mut conn).await.unwrap();
+        sqlx::query("CREATE TABLE audio_chunks (timestamp TIMESTAMP)").execute(&mut conn).await.unwrap();
+        sqlx::query("INSERT INTO frames VALUES ('2026-12-21 10:00:00'), ('2026-12-21 11:00:00')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::Connection::close(conn).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let probe = FakePermissions(vec![Permission::Accessibility]);
+        let facts = gather_doctor_facts(dir.path(), port, &probe).await;
+
+        assert_eq!(facts.last_frame, Ok(Some("2026-12-21 11:00:00".to_string())));
+        assert_eq!(facts.last_audio, Ok(None));
+        assert!(facts.db_bytes.unwrap() > 0);
+        assert!(facts.free_disk_bytes.unwrap() > 0);
+        assert_eq!(facts.data_dir_mode, Some(0o700));
+        assert_eq!(facts.token_mode, Some(0o644));
+        assert!(facts.port_listening);
+        assert_eq!(facts.notes_runner, Ok(NotesRunner::Codex));
+        assert!(facts.permissions.contains(&(Permission::Accessibility, PermissionStatus::Denied)));
+        assert!(facts.permissions.contains(&(Permission::ScreenRecording, PermissionStatus::Granted)));
+
+        drop(listener);
+        let facts = gather_doctor_facts(dir.path(), port, &probe).await;
+        assert!(!facts.port_listening);
+    }
+}

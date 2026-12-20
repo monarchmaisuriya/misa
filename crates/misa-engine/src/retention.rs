@@ -36,9 +36,11 @@ impl RetentionLimits {
 /// Pause between one-hour batches so capture writes are not starved.
 const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Reads the limits from `config` on each pass, so a change from the menu
+/// bar applies at the next pass without a restart.
 pub fn start_retention(
     db: Arc<DatabaseManager>,
-    limits: RetentionLimits,
+    config: tokio::sync::watch::Receiver<UserConfig>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Short initial delay
@@ -49,6 +51,7 @@ pub fn start_retention(
 
         loop {
             interval.tick().await;
+            let limits = RetentionLimits::from_user_config(&config.borrow());
             match run_retention(&db, limits, Utc::now(), BATCH_PAUSE).await {
                 Ok(deleted) => {
                     if deleted > 0 {

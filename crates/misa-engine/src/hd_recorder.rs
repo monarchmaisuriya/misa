@@ -140,12 +140,12 @@ mod macos {
     }
 
     /// True when capture must not run: screen locked, DRM content on screen, or
-    /// outside the user's capture schedule. Mirrors the event loop's gates so HD
-    /// never records a lock screen or DRM-protected window.
+    /// paused (menu bar or work-hours schedule). Mirrors the event loop's gates
+    /// so HD never records a lock screen or DRM-protected window.
     fn capture_blocked() -> bool {
         crate::sleep_monitor::screen_is_locked()
             || crate::drm_detector::drm_content_paused()
-            || crate::schedule_monitor::schedule_paused()
+            || crate::live_settings::recording_paused()
     }
 
     #[allow(clippy::too_many_arguments)]
