@@ -13,7 +13,7 @@ use image::DynamicImage;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use misa_a11y::tree::{create_tree_walker, TreeSnapshot, TreeWalkerConfig};
-use misa_core::pii_removal::remove_pii;
+use misa_core::pii_removal::{contains_secret, remove_pii};
 use misa_db::DatabaseManager;
 use misa_screen::snapshot_writer::SnapshotWriter;
 use std::sync::Arc;
@@ -64,7 +64,6 @@ pub struct CaptureContext<'a> {
     pub document_path: Option<&'a str>,
     pub focused: bool,
     pub capture_trigger: &'a str,
-    pub use_pii_removal: bool,
     /// Languages for OCR recognition.
     pub languages: Vec<misa_core::Language>,
     /// When Some, this frame references another frame's elements (dedup).
@@ -111,27 +110,6 @@ pub async fn paired_capture(
     tree_snapshot: Option<&TreeSnapshot>,
 ) -> Result<PairedCaptureResult> {
     let start = Instant::now();
-
-    // Write JPEG snapshot to disk — skipped when screenshot_disabled (AudioPaused / FullPause).
-    // The accessibility tree walk still runs so metadata rows keep timestamp,
-    // app_name, window_name, and full_text for search/timeline queries.
-    let snapshot_path_str = if ctx.screenshot_disabled {
-        debug!(
-            "paired_capture: screenshot skipped (screenshot_disabled, trigger={})",
-            ctx.capture_trigger
-        );
-        String::new()
-    } else {
-        let snapshot_path =
-            ctx.snapshot_writer
-                .write(&ctx.image, ctx.captured_at, ctx.monitor_id)?;
-        debug!(
-            "paired_capture: snapshot written in {:?} (trigger={})",
-            start.elapsed(),
-            ctx.capture_trigger
-        );
-        snapshot_path.to_string_lossy().to_string()
-    };
 
     // --- Check if accessibility tree already provides text ---
     // When the tree snapshot has text we skip OCR entirely. This avoids
@@ -237,7 +215,7 @@ pub async fn paired_capture(
     } else {
         match tree_snapshot {
             Some(snap) if !snap.text_content.is_empty() => {
-                let json = serde_json::to_string(&snap.nodes).ok();
+                let json = serde_json::to_string(&redacted_nodes(&snap.nodes)).ok();
                 (
                     Some(snap.text_content.clone()),
                     json,
@@ -281,23 +259,45 @@ pub async fn paired_capture(
         (None, None)
     };
 
-    // Apply PII removal to text before DB insertion (if enabled).
-    // This sanitizes emails, API keys, credit cards, SSNs, etc. from OCR/accessibility text
-    // so pipes (like obsidian-sync) never see raw PII in search results.
-    let sanitized_text = if ctx.use_pii_removal {
-        final_text.map(remove_pii)
-    } else {
-        final_text.map(|t| t.to_string())
-    };
-    let sanitized_ocr_text = if ctx.use_pii_removal && !ocr_text.is_empty() {
-        remove_pii(&ocr_text)
-    } else {
-        ocr_text.clone()
-    };
-    let sanitized_ocr_json = if ctx.use_pii_removal && !ocr_text.is_empty() {
-        sanitize_ocr_text_json(&ocr_text_json)
-    } else {
+    // Redaction is always on: emails, API keys, card numbers, SSNs, etc. are
+    // removed from all frame text before it reaches the database.
+    let sanitized_text = final_text.map(remove_pii);
+    let sanitized_ocr_text = remove_pii(&ocr_text);
+    let sanitized_ocr_json = if ocr_text.is_empty() {
         ocr_text_json.clone()
+    } else {
+        sanitize_ocr_text_json(&ocr_text_json)
+    };
+    let window_name = ctx.window_name.map(remove_pii);
+    let browser_url = ctx.browser_url.map(remove_pii);
+
+    // A frame whose text held a secret keeps its redacted text but no
+    // screenshot: the image would still show what the text redaction removed.
+    let holds_secret = final_text.is_some_and(contains_secret)
+        || contains_secret(&ocr_text)
+        || ctx.window_name.is_some_and(contains_secret)
+        || ctx.browser_url.is_some_and(contains_secret)
+        || tree_snapshot.is_some_and(|s| s.nodes.iter().any(|n| contains_secret(&n.text)));
+
+    // Write JPEG snapshot to disk — skipped when screenshot_disabled (AudioPaused / FullPause)
+    // or when the frame held a secret. The metadata row is still written so
+    // timestamp, app_name, window_name and redacted text stay searchable.
+    let snapshot_path_str = if ctx.screenshot_disabled || holds_secret {
+        debug!(
+            "paired_capture: screenshot skipped (screenshot_disabled={}, holds_secret={}, trigger={})",
+            ctx.screenshot_disabled, holds_secret, ctx.capture_trigger
+        );
+        String::new()
+    } else {
+        let snapshot_path =
+            ctx.snapshot_writer
+                .write(&ctx.image, ctx.captured_at, ctx.monitor_id)?;
+        debug!(
+            "paired_capture: snapshot written in {:?} (trigger={})",
+            start.elapsed(),
+            ctx.capture_trigger
+        );
+        snapshot_path.to_string_lossy().to_string()
     };
 
     // Insert snapshot frame + OCR text positions in a single transaction.
@@ -325,8 +325,8 @@ pub async fn paired_capture(
             ctx.captured_at,
             &snapshot_path_str,
             ctx.app_name,
-            ctx.window_name,
-            ctx.browser_url,
+            window_name.as_deref(),
+            browser_url.as_deref(),
             ctx.document_path,
             ctx.focused,
             Some(ctx.capture_trigger),
@@ -349,16 +349,31 @@ pub async fn paired_capture(
     Ok(PairedCaptureResult {
         frame_id,
         snapshot_path: snapshot_path_str,
-        accessibility_text,
+        accessibility_text: sanitized_text,
         text_source: text_source.map(String::from),
         capture_trigger: ctx.capture_trigger.to_string(),
         captured_at: ctx.captured_at,
         duration_ms,
         app_name: ctx.app_name.map(String::from),
-        window_name: ctx.window_name.map(String::from),
-        browser_url: ctx.browser_url.map(String::from),
+        window_name,
+        browser_url,
         content_hash,
     })
+}
+
+/// Copies the tree nodes with each node's text redacted, so the stored tree
+/// (and the elements built from it) never holds what the frame text redacted.
+fn redacted_nodes(
+    nodes: &[misa_a11y::tree::AccessibilityTreeNode],
+) -> Vec<misa_a11y::tree::AccessibilityTreeNode> {
+    nodes
+        .iter()
+        .map(|node| {
+            let mut node = node.clone();
+            node.text = remove_pii(&node.text);
+            node
+        })
+        .collect()
 }
 
 /// Walk the accessibility tree for the currently focused window.
@@ -631,7 +646,6 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "click",
-            use_pii_removal: false,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
@@ -670,7 +684,6 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "app_switch",
-            use_pii_removal: false,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
@@ -733,7 +746,6 @@ mod tests {
             document_path: None,
             focused: true,
             capture_trigger: "idle",
-            use_pii_removal: false,
             languages: vec![],
             elements_ref_frame_id: None,
             screenshot_disabled: false,
@@ -837,12 +849,119 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_pii_removal_disabled() {
-        // When use_pii_removal is false, text should pass through unchanged
-        let text = "louis@misa.invalid";
-        let sanitized_text: Option<String> = Some(text).map(|t| t.to_string());
-        assert_eq!(sanitized_text.as_deref(), Some("louis@misa.invalid"));
+    /// The database file plus its write-ahead log, lowercased, so a test can
+    /// prove a string is stored nowhere: no table, index or full-text index.
+    fn database_text_lowercase(db_path: &std::path::Path) -> String {
+        let mut bytes = std::fs::read(db_path).unwrap_or_default();
+        let mut wal = db_path.as_os_str().to_owned();
+        wal.push("-wal");
+        bytes.extend(std::fs::read(std::path::PathBuf::from(wal)).unwrap_or_default());
+        String::from_utf8_lossy(&bytes).to_lowercase()
+    }
+
+    fn count_files(dir: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|e| {
+                let path = e.path();
+                if path.is_dir() {
+                    count_files(&path)
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    fn one_node_snapshot(text: &str, now: DateTime<Utc>) -> TreeSnapshot {
+        TreeSnapshot {
+            app_name: "Notes".to_string(),
+            window_name: "setup".to_string(),
+            text_content: text.to_string(),
+            nodes: vec![AccessibilityTreeNode {
+                role: "AXStaticText".to_string(),
+                text: text.to_string(),
+                depth: 0,
+                bounds: None,
+                ..Default::default()
+            }],
+            browser_url: None,
+            document_path: None,
+            timestamp: now,
+            node_count: 1,
+            walk_duration: std::time::Duration::from_millis(1),
+            content_hash: 1,
+            simhash: 1,
+            truncated: false,
+            truncation_reason: misa_a11y::tree::TruncationReason::None,
+            max_depth_reached: 0,
+        }
+    }
+
+    /// Captures one frame whose screen text is `text` into a file-backed DB.
+    /// Returns the result, the screenshot file count and the DB contents.
+    async fn capture_text_frame(text: &str) -> (PairedCaptureResult, usize, String) {
+        let tmp = TempDir::new().unwrap();
+        let shots = tmp.path().join("shots");
+        let snapshot_writer = SnapshotWriter::new(&shots, 80, 1920);
+        let db_path = tmp.path().join("db.sqlite");
+        let db = DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let ctx = CaptureContext {
+            db: &db,
+            snapshot_writer: &snapshot_writer,
+            image: test_image(),
+            captured_at: now,
+            monitor_id: 0,
+            device_name: "test_monitor",
+            app_name: Some("Notes"),
+            window_name: Some("setup"),
+            browser_url: None,
+            document_path: None,
+            focused: true,
+            capture_trigger: "typing_pause",
+            languages: vec![],
+            elements_ref_frame_id: None,
+            screenshot_disabled: false,
+        };
+        let result = paired_capture(&ctx, Some(&one_node_snapshot(text, now)))
+            .await
+            .unwrap();
+        let files = count_files(&shots);
+        let stored = database_text_lowercase(&db_path);
+        (result, files, stored)
+    }
+
+    #[tokio::test]
+    async fn frame_with_a_fake_api_key_stores_redacted_text_and_no_screenshot() {
+        let key_body = "Zq9Xw7Vb5Nm3Lk1Jh8Gf6Ds4Ap2Oi0UyTr5Ee3Ww";
+        let text = format!("export OPENAI_KEY_VALUE sk-{key_body} done");
+        let (result, files, stored) = capture_text_frame(&text).await;
+
+        assert!(result.snapshot_path.is_empty(), "path: {}", result.snapshot_path);
+        assert_eq!(files, 0, "no screenshot file may be written");
+        let kept = result.accessibility_text.unwrap();
+        assert!(kept.contains("[OPENAI_KEY]"), "redacted text stored: {kept}");
+        assert!(!kept.contains(key_body));
+        assert!(stored.contains("[openai_key]"), "redacted text is in the DB");
+        assert!(
+            !stored.contains(&key_body.to_lowercase()),
+            "the key reached the database file"
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_with_only_contact_details_keeps_its_screenshot_but_not_the_email() {
+        let (result, files, stored) = capture_text_frame("write to ann.lee@example.com today").await;
+
+        assert!(result.snapshot_path.ends_with(".jpg"), "path: {}", result.snapshot_path);
+        assert_eq!(files, 1);
+        assert!(!stored.contains("ann.lee@example.com"), "email reached the database file");
     }
 
     // --- a11y_content_is_thin tests ---

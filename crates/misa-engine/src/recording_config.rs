@@ -21,6 +21,9 @@ pub struct RecordingConfig {
     pub audio_chunk_duration: u64, // seconds
     pub port: u16,
     pub data_dir: PathBuf,
+    /// Settings from `<data dir>/config.toml`, checked at load: capture mode,
+    /// retention limits, excluded apps and API port.
+    pub user_config: misa_config::UserConfig,
 
     // Feature toggles
     pub disable_audio: bool,
@@ -29,7 +32,6 @@ pub struct RecordingConfig {
     /// (hot frame cache warm-up + per-frame/audio buffering into the hot cache
     /// that only the timeline streaming endpoint consumes).
     pub disable_timeline: bool,
-    pub use_pii_removal: bool,
     /// Async text PII redaction: runs the background reconciliation
     /// worker over OCR / transcripts / accessibility / ui_events and
     /// overwrites the source columns with the redacted text. Off by
@@ -128,7 +130,6 @@ pub struct RecordingConfig {
 
     /// overrides for event-driven capture parameters.
     /// None = follow active PowerProfile.
-    pub idle_capture_interval_ms: Option<u64>,
     pub visual_check_interval_ms: Option<u64>,
     pub visual_change_threshold: Option<f64>,
     pub min_capture_interval_ms: Option<u64>,
@@ -158,20 +159,6 @@ pub struct RecordingConfig {
     /// Skip UIA tree captures within this many ms after the most recent input.
     pub pause_extraction_on_input_ms: u64,
 
-    /// Require authentication for remote (non-localhost) API access.
-    /// When true, requests from other devices must include
-    /// `Authorization: Bearer <MISA_API_KEY>`.
-    pub api_auth: bool,
-
-    /// The API key for this instance (from MISA_API_KEY env or auth.json).
-    /// Used to validate incoming remote requests when api_auth is enabled.
-    pub api_auth_key: Option<String>,
-
-    /// IP address the HTTP server listens on. Default: 127.0.0.1 (localhost only).
-    /// Set to 0.0.0.0 to allow access from other devices on the network.
-    /// When set to 0.0.0.0, api_auth should be enabled for security.
-    pub listen_address: std::net::Ipv4Addr,
-
     /// When true, create a keychain encryption key if one doesn't exist.
     /// Without this, the CLI only uses an existing key (created by the desktop app).
     pub encrypt_secrets: bool,
@@ -196,14 +183,14 @@ impl RecordingConfig {
         // so the audio recording loop can read it without holding a config reference.
         misa_config::set_record_while_locked(settings.record_while_locked);
 
-        Self {
+        let mut config = Self {
             audio_chunk_duration: settings.audio_chunk_duration.max(0) as u64,
             port: settings.port,
             data_dir,
+            user_config: misa_config::UserConfig::default(),
             disable_audio: settings.disable_audio,
             disable_vision: settings.disable_vision,
             disable_timeline: settings.disable_timeline,
-            use_pii_removal: settings.use_pii_removal,
             async_pii_redaction: settings.async_pii_redaction,
             pii_redaction_labels: settings.pii_redaction_labels.clone(),
             filter_music: settings.filter_music,
@@ -269,7 +256,6 @@ impl RecordingConfig {
             disable_snapshot_compaction: settings.disable_snapshot_compaction,
             disable_meeting_detector: settings.disable_meeting_detector,
             ignored_meeting_apps: settings.ignored_meeting_apps.clone(),
-            idle_capture_interval_ms: settings.idle_capture_interval_ms,
             visual_check_interval_ms: settings.visual_check_interval_ms,
             visual_change_threshold: settings.visual_change_threshold,
             min_capture_interval_ms: settings.min_capture_interval_ms,
@@ -285,21 +271,30 @@ impl RecordingConfig {
             prioritize_input_latency: settings.prioritize_input_latency,
             extraction_thread_priority: settings.extraction_thread_priority.clone(),
             pause_extraction_on_input_ms: settings.pause_extraction_on_input_ms,
-            // LAN exposure is opt-in. We force `api_auth` on whenever
-            // `listen_on_lan` is true so a user can never accidentally
-            // publish an unauthenticated API on their local network. The
-            // UI makes the dependency explicit; this guard is the safety
-            // net if someone edits the settings JSON by hand or flips the
-            // field via an older frontend that doesn't know about it.
-            api_auth: settings.api_auth || settings.listen_on_lan,
-            api_auth_key: None,
-            listen_address: if settings.listen_on_lan {
-                std::net::Ipv4Addr::UNSPECIFIED // 0.0.0.0 — all interfaces
-            } else {
-                std::net::Ipv4Addr::LOCALHOST
-            },
             encrypt_secrets: false, // desktop app handles keychain via Tauri commands
+        };
+        // Password managers are excluded even before config.toml is read.
+        config.apply_user_config(misa_config::UserConfig::default(), true);
+        config
+    }
+
+    /// Apply `config.toml`. Its `excluded_apps` join `ignored_windows`, so
+    /// every capture path (screenshots, accessibility text, UI events) skips
+    /// those apps. `api_port` applies unless `--port` was given.
+    pub fn apply_user_config(&mut self, user: misa_config::UserConfig, port_from_cli: bool) {
+        for app in &user.excluded_apps {
+            if !self
+                .ignored_windows
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(app))
+            {
+                self.ignored_windows.push(app.clone());
+            }
         }
+        if let (Some(port), false) = (user.api_port, port_from_cli) {
+            self.port = port;
+        }
+        self.user_config = user;
     }
 
     /// Build a `UiRecorderConfig` from this recording config.
@@ -360,7 +355,6 @@ impl RecordingConfig {
             .windows_input_aec_enabled(self.windows_input_aec_enabled)
             .macos_input_vpio_enabled(self.macos_input_vpio_enabled)
             .output_path(output_path)
-            .use_pii_removal(self.use_pii_removal)
             .filter_music(self.filter_music)
             .transcription_mode(self.transcription_mode.clone())
             .meeting_streaming(self.meeting_streaming.clone())
@@ -380,14 +374,18 @@ impl RecordingConfig {
             included_windows: self.included_windows.clone(),
             ignored_urls: self.ignored_urls.clone(),
             vision_metrics,
-            use_pii_removal: self.use_pii_removal,
             monitor_ids: self.monitor_ids.clone(),
             use_all_monitors: self.use_all_monitors,
             ignore_incognito_windows: self.ignore_incognito_windows,
             pause_on_drm_content: self.pause_on_drm_content,
             languages: self.languages.clone(),
             video_quality: self.video_quality.clone(),
-            idle_capture_interval_ms: self.idle_capture_interval_ms,
+            continuous_interval_ms: match self.user_config.capture_mode {
+                misa_config::CaptureMode::Changes => None,
+                misa_config::CaptureMode::Continuous => {
+                    Some(u64::from(self.user_config.continuous_interval_s) * 1_000)
+                }
+            },
             visual_check_interval_ms: self.visual_check_interval_ms,
             visual_change_threshold: self.visual_change_threshold,
             min_capture_interval_ms: self.min_capture_interval_ms,
@@ -400,14 +398,12 @@ impl RecordingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
-    fn settings_with(lan: bool, api_auth: bool) -> misa_config::RecordingSettings {
-        misa_config::RecordingSettings {
-            listen_on_lan: lan,
-            api_auth,
-            ..Default::default()
-        }
+    /// The user's ignored windows followed by the default excluded apps.
+    fn with_password_managers(ignored: &[String]) -> Vec<String> {
+        let mut all = ignored.to_vec();
+        all.extend(misa_config::DEFAULT_EXCLUDED_APPS.iter().map(|a| a.to_string()));
+        all
     }
 
     fn build(s: &misa_config::RecordingSettings) -> RecordingConfig {
@@ -415,38 +411,39 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_loopback() {
-        let c = build(&misa_config::RecordingSettings::default());
-        assert_eq!(c.listen_address, Ipv4Addr::LOCALHOST);
-        assert!(c.api_auth, "api_auth defaults to true for safety");
-    }
+    fn excluded_apps_reach_every_capture_gate() {
+        use misa_core::window_pattern::{matches_any, WindowPattern};
+        let mut config = build(&misa_config::RecordingSettings::default());
+        let user = misa_config::parse_user_config("excluded_apps = [\"Signal\"]").unwrap();
+        config.apply_user_config(user, false);
 
-    #[test]
-    fn listen_on_lan_binds_unspecified() {
-        let c = build(&settings_with(true, true));
-        assert_eq!(c.listen_address, Ipv4Addr::UNSPECIFIED);
-        assert!(c.api_auth);
-    }
-
-    #[test]
-    fn listen_on_lan_forces_api_auth_on_even_if_disabled() {
-        // The UI or a hand-edited settings file might flip api_auth off
-        // while listen_on_lan is on — we refuse to let that combo ship.
-        let c = build(&settings_with(true, false));
-        assert_eq!(c.listen_address, Ipv4Addr::UNSPECIFIED);
-        assert!(
-            c.api_auth,
-            "api_auth must be forced on when LAN access is enabled"
+        let vision = config.to_vision_manager_config(
+            "out".to_string(),
+            std::sync::Arc::new(PipelineMetrics::new()),
         );
+        let ui = config.to_ui_recorder_config();
+        // The screen capture gate uses the vision list (lowercased app, window).
+        let screen = WindowPattern::parse_list(&vision.ignored_windows);
+        let ui_events = WindowPattern::parse_list(&ui.excluded_windows);
+        for app in ["1password", "bitwarden", "keychain access", "keepassxc", "signal"] {
+            assert!(matches_any(&screen, app, "any window"), "{app} not excluded");
+            assert!(matches_any(&ui_events, app, ""), "{app} not excluded from UI events");
+        }
+        assert!(!matches_any(&screen, "safari", "news"));
     }
 
     #[test]
-    fn listen_on_lan_off_respects_api_auth_off() {
-        // If the user has explicitly disabled auth AND kept the bind on
-        // loopback, leave them alone — localhost-only is already safe.
-        let c = build(&settings_with(false, false));
-        assert_eq!(c.listen_address, Ipv4Addr::LOCALHOST);
-        assert!(!c.api_auth);
+    fn config_port_applies_unless_given_on_the_command_line() {
+        let user = misa_config::parse_user_config("api_port = 4040").unwrap();
+        let mut from_file = build(&misa_config::RecordingSettings::default());
+        from_file.apply_user_config(user.clone(), false);
+        assert_eq!(from_file.port, 4040);
+        let mut from_cli = build(&misa_config::RecordingSettings {
+            port: 5050,
+            ..Default::default()
+        });
+        from_cli.apply_user_config(user, true);
+        assert_eq!(from_cli.port, 5050);
     }
 
     #[test]
@@ -474,8 +471,8 @@ mod tests {
         assert!(!ui.record_keyboard_events);
         assert!(!ui.record_clipboard_events);
         assert!(ui.capture_window_focus);
-        assert_eq!(ui.ignored_windows, settings.ignored_windows);
-        assert_eq!(ui.excluded_windows, settings.ignored_windows);
+        assert_eq!(ui.ignored_windows, with_password_managers(&settings.ignored_windows));
+        assert_eq!(ui.excluded_windows, with_password_managers(&settings.ignored_windows));
         assert_eq!(ui.included_windows, settings.included_windows);
         assert!(ui.capture_on_keystroke);
         assert!(!ui.capture_on_clipboard);
@@ -531,7 +528,6 @@ mod tests {
             monitor_ids: vec!["MONITOR-1".to_string()],
             use_all_monitors: false,
             video_quality: "high".to_string(),
-            idle_capture_interval_ms: Some(2_000),
             visual_check_interval_ms: Some(350),
             visual_change_threshold: Some(0.18),
             min_capture_interval_ms: Some(120),
@@ -548,14 +544,14 @@ mod tests {
 
         assert_eq!(config.ignored_urls, settings.ignored_urls);
         assert_eq!(vision.output_path, "capture-output");
-        assert_eq!(vision.ignored_windows, settings.ignored_windows);
+        assert_eq!(vision.ignored_windows, with_password_managers(&settings.ignored_windows));
         assert_eq!(vision.included_windows, settings.included_windows);
         assert_eq!(vision.monitor_ids, settings.monitor_ids);
         assert!(!vision.use_all_monitors);
         assert!(vision.ignore_incognito_windows);
         assert!(vision.pause_on_drm_content);
         assert_eq!(vision.video_quality, "high");
-        assert_eq!(vision.idle_capture_interval_ms, Some(2_000));
+        assert_eq!(vision.continuous_interval_ms, None);
         assert_eq!(vision.visual_check_interval_ms, Some(350));
         assert_eq!(vision.visual_change_threshold, Some(0.18));
         assert_eq!(vision.min_capture_interval_ms, Some(120));

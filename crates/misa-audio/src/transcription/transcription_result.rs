@@ -68,7 +68,6 @@ pub async fn process_transcription_result(
     diarization_mode: &str,
     previous_transcript: Option<String>,
     previous_transcript_id: Option<i64>,
-    use_pii_removal: bool,
 ) -> Result<Option<AudioInsertResult>, anyhow::Error> {
     if result.error.is_some() || result.transcription.is_none() {
         error!(
@@ -88,24 +87,16 @@ pub async fn process_transcription_result(
     };
 
     let raw_transcription = result.transcription.clone().unwrap();
-    // Apply PII removal if enabled
-    let transcription = if use_pii_removal {
-        remove_pii(&raw_transcription)
-    } else {
-        raw_transcription
-    };
+    // Redaction is always on: secrets and contact details never reach the database.
+    let transcription = remove_pii(&raw_transcription);
     let transcription_engine = audio_transcription_engine.to_string();
     let mut chunk_id: Option<i64> = None;
 
     debug!("device {} inserting audio chunk", result.input.device);
     if let Some(id) = previous_transcript_id {
         if let Some(prev_transcript) = previous_transcript {
-            // Apply PII removal to previous transcript update as well
-            let sanitized_prev = if use_pii_removal {
-                remove_pii(&prev_transcript)
-            } else {
-                prev_transcript
-            };
+            // The previous transcript update is redacted as well
+            let sanitized_prev = remove_pii(&prev_transcript);
             match db
                 .update_audio_transcription(id, sanitized_prev.as_str())
                 .await
@@ -464,7 +455,6 @@ mod tests {
             "background",
             None,
             None,
-            false,
         )
         .await
         .unwrap()
@@ -478,5 +468,62 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].file_path, file_path);
+    }
+
+    #[tokio::test]
+    async fn transcript_secrets_never_reach_the_database() {
+        use chrono::{Duration, Utc};
+        use std::sync::Arc;
+
+        let db = DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap();
+        let timestamp = Utc::now().timestamp();
+        let fake_key = concat!("sk-", "abcdefghijklmnopqrstuvwxyz0123456789ABCD");
+        let spoken = format!("my key is {} and mail me at ann@example.com", fake_key);
+
+        let result = TranscriptionResult {
+            path: format!("/tmp/secret-transcript-{}.wav", timestamp),
+            input: AudioInput {
+                data: Arc::new(vec![]),
+                sample_rate: 16_000,
+                channels: 1,
+                device: Arc::new(crate::core::device::AudioDevice::new(
+                    "test-mic (input)".to_string(),
+                    crate::core::device::DeviceType::Input,
+                )),
+                capture_timestamp: timestamp as u64,
+            },
+            speaker_embedding: vec![],
+            transcription: Some(spoken),
+            timestamp: timestamp as u64,
+            error: None,
+            start_time: 0.0,
+            end_time: 1.0,
+            diarization_provider: None,
+            diarization_segments: Vec::new(),
+        };
+
+        process_transcription_result(
+            &db,
+            result,
+            Arc::new(AudioTranscriptionEngine::WhisperLargeV3Turbo),
+            "background",
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let rows = db
+            .get_audio_chunks_in_range(Utc::now() - Duration::minutes(5), Utc::now() + Duration::minutes(5))
+            .await
+            .unwrap();
+        let stored: Vec<String> = rows.into_iter().filter_map(|r| r.transcription).collect();
+        assert_eq!(stored.len(), 1, "one transcript stored: {:?}", stored);
+        assert!(!stored[0].contains(fake_key), "key reached the DB: {}", stored[0]);
+        assert!(!stored[0].contains("ann@example.com"), "email reached the DB: {}", stored[0]);
+        assert!(stored[0].contains("my key is"), "rest of the text kept: {}", stored[0]);
     }
 }

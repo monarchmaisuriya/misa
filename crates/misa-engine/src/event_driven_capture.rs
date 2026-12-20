@@ -38,7 +38,6 @@ pub struct CaptureParams<'a> {
     pub device_name: &'a str,
     pub snapshot_writer: &'a SnapshotWriter,
     pub tree_walker_config: &'a TreeWalkerConfig,
-    pub use_pii_removal: bool,
     pub pause_on_drm_content: bool,
     pub languages: &'a [misa_core::Language],
 }
@@ -80,8 +79,8 @@ pub enum CaptureTrigger {
     Clipboard,
     /// Screen content changed without user input (video, animation, auto-scroll)
     VisualChange,
-    /// No activity for a while — periodic fallback capture
-    Idle,
+    /// `continuous` capture mode: the interval elapsed while the user was active
+    Interval,
     /// Manual/forced capture request
     Manual,
 }
@@ -91,7 +90,7 @@ pub enum CaptureTrigger {
 /// that warrant a capture; the capture loop accumulates them across
 /// debounced triggers and reports the full set back through the frame
 /// linker once the resulting frame lands. Internally-generated triggers
-/// (Idle, VisualChange, Manual) leave `correlation_id` as `None`.
+/// (Interval, VisualChange, Manual) leave `correlation_id` as `None`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptureTriggerMsg {
     pub trigger: CaptureTrigger,
@@ -243,7 +242,7 @@ impl CaptureTrigger {
             CaptureTrigger::KeyPress => "key_press",
             CaptureTrigger::Clipboard => "clipboard",
             CaptureTrigger::VisualChange => "visual_change",
-            CaptureTrigger::Idle => "idle",
+            CaptureTrigger::Interval => "interval",
             CaptureTrigger::Manual => "manual",
         }
     }
@@ -269,8 +268,9 @@ impl CaptureTrigger {
 pub struct EventDrivenCaptureConfig {
     /// Minimum time between captures (debounce), in milliseconds.
     pub min_capture_interval_ms: u64,
-    /// Maximum time without a capture before taking an idle snapshot.
-    pub idle_capture_interval_ms: u64,
+    /// `Some(ms)`: `continuous` capture mode, one capture every `ms` while the
+    /// user is active, and change triggers are ignored. `None`: `changes` mode.
+    pub continuous_interval_ms: Option<u64>,
     /// JPEG quality for snapshots (1-100).
     pub jpeg_quality: u8,
     /// Whether to capture on clicks.
@@ -293,7 +293,7 @@ impl Default for EventDrivenCaptureConfig {
     fn default() -> Self {
         Self {
             min_capture_interval_ms: 200,
-            idle_capture_interval_ms: 30_000, // 30 seconds
+            continuous_interval_ms: None,
             jpeg_quality: 80,
             capture_on_click: true,
             capture_on_keystroke: true,
@@ -304,20 +304,37 @@ impl Default for EventDrivenCaptureConfig {
     }
 }
 
+/// Capture runs only while the user used the keyboard or mouse this recently.
+pub const ACTIVE_INPUT_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long ago the user last used the keyboard or mouse.
+/// `ActivityFeed` is the real source; tests pass a fake.
+pub trait InputActivity {
+    fn idle_ms(&self) -> u64;
+}
+
+impl InputActivity for ActivityFeed {
+    fn idle_ms(&self) -> u64 {
+        ActivityFeed::idle_ms(self)
+    }
+}
+
+/// True when there was keyboard or mouse input within `ACTIVE_INPUT_WINDOW`.
+pub fn user_is_active(input: &impl InputActivity) -> bool {
+    u128::from(input.idle_ms()) < ACTIVE_INPUT_WINDOW.as_millis()
+}
+
 /// Event-driven capture state machine.
 ///
-/// Tracks user activity and determines when to trigger captures.
-/// Idle detection still polls the ActivityFeed at ~50ms intervals;
-/// typing-pause / scroll-stop bursts now flow through the UI recorder
-/// so the resulting frame can be linked back to the originating row.
+/// Decides which trigger, if any, becomes a capture: none while the user is
+/// inactive; in `changes` mode the change trigger; in `continuous` mode one
+/// `Interval` trigger per interval.
 pub struct EventDrivenCapture {
     config: EventDrivenCaptureConfig,
     /// Time of last capture
     last_capture: Instant,
-    /// Time reference for periodic idle captures.
-    last_idle_reference: Instant,
-    /// Last known idle_ms from ActivityFeed
-    last_idle_ms: u64,
+    /// Time of the last `Interval` trigger (`continuous` mode).
+    last_interval_tick: Instant,
 }
 
 impl EventDrivenCapture {
@@ -326,8 +343,7 @@ impl EventDrivenCapture {
         Self {
             config,
             last_capture: now,
-            last_idle_reference: now,
-            last_idle_ms: 0,
+            last_interval_tick: now,
         }
     }
 
@@ -338,49 +354,42 @@ impl EventDrivenCapture {
 
     /// Record that a capture just happened.
     pub fn mark_captured(&mut self) {
-        let now = Instant::now();
-        self.last_capture = now;
-        self.last_idle_reference = now;
+        self.last_capture = Instant::now();
     }
 
-    /// Phase the next idle capture without changing the normal debounce clock.
-    pub fn phase_next_idle_capture(&mut self, delay: Duration) {
-        let idle_interval = Duration::from_millis(self.config.idle_capture_interval_ms);
-        let now = Instant::now();
-        self.last_idle_reference = if delay >= idle_interval {
-            now
-        } else {
-            now.checked_sub(idle_interval - delay).unwrap_or(now)
-        };
-    }
-
-    /// Check if we need an idle capture (no capture for too long).
-    pub fn needs_idle_capture(&self) -> bool {
-        self.last_idle_reference.elapsed()
-            >= Duration::from_millis(self.config.idle_capture_interval_ms)
-    }
-
-    /// Poll activity state and return a trigger if a capture should happen.
-    ///
-    /// Call this in a loop at ~50ms intervals. Returns `Some(trigger)` when
-    /// a state transition is detected that warrants a capture.
-    ///
-    /// Note: `TypingPause` used to fire from here based on ActivityFeed
-    /// timing, but that path was untraceable — the resulting frame
-    /// couldn't be linked back to any `ui_events` row. TypingPause now
-    /// fires from the UI recorder when the a11y layer emits a Text
-    /// event (already burst-end-debounced at `text_timeout_ms`),
-    /// carrying that row's correlation_id so the linker can populate
-    /// `frame_id`.
-    pub fn poll_activity(&mut self, feed: &ActivityFeed) -> Option<CaptureTrigger> {
-        let idle_ms = feed.idle_ms();
-        // Detect idle capture need
-        if self.needs_idle_capture() {
-            return Some(CaptureTrigger::Idle);
+    /// Turn the change trigger seen this tick (if any) into the trigger to
+    /// capture. Returns `None` while the user is inactive, in both modes.
+    /// In `continuous` mode the change trigger is ignored and `Interval`
+    /// fires once per interval; the interval clock advances only when it
+    /// fires, so a failed capture cannot cause a retry storm.
+    pub fn select_trigger(
+        &mut self,
+        change_trigger: Option<CaptureTrigger>,
+        input: &impl InputActivity,
+        now: Instant,
+    ) -> Option<CaptureTrigger> {
+        if !user_is_active(input) {
+            return None;
         }
+        match self.config.continuous_interval_ms {
+            None => change_trigger,
+            Some(interval_ms) => {
+                if now.saturating_duration_since(self.last_interval_tick)
+                    >= Duration::from_millis(interval_ms)
+                {
+                    self.last_interval_tick = now;
+                    Some(CaptureTrigger::Interval)
+                } else {
+                    None
+                }
+            }
+        }
+    }
 
-        self.last_idle_ms = idle_ms;
-        None
+    /// The screenshot-diff check only runs in `changes` mode while the user
+    /// is active, so a video or a scrolling log never captures on its own.
+    pub fn visual_check_allowed(&self, input: &impl InputActivity) -> bool {
+        self.config.continuous_interval_ms.is_none() && user_is_active(input)
     }
 }
 
@@ -526,31 +535,12 @@ fn trigger_applies_to_monitor(
     point_in_bounds(monitor_bounds(monitor), x, y)
 }
 
-fn idle_phase_delay(
-    monitor: &SafeMonitor,
-    monitors: &[SafeMonitor],
-    idle_interval_ms: u64,
-) -> Duration {
-    let monitor_count = monitors.len().max(1);
-    let mut ordered_monitors = monitors.iter().collect::<Vec<_>>();
-    ordered_monitors.sort_by_key(|monitor| (monitor.x(), monitor.y(), monitor.id()));
-
-    let monitor_index = ordered_monitors
-        .iter()
-        .position(|candidate| candidate.id() == monitor.id())
-        .unwrap_or_else(|| (monitor.id() as usize) % monitor_count);
-    let delay_ms =
-        idle_interval_ms.saturating_mul((monitor_index + 1) as u64) / monitor_count as u64;
-
-    Duration::from_millis(delay_ms.max(1))
-}
-
 /// Main event-driven capture loop for a single monitor.
 ///
 /// This replaces `continuous_capture` for event-driven mode.
 /// It listens for triggers from:
 /// 1. External UI events (app switch, window focus, click) via channel
-/// 2. ActivityFeed state transitions (typing pause, idle) via polling
+/// 2. The `continuous` mode interval timer; both gated on recent input
 ///
 /// Each trigger results in a paired capture (screenshot + accessibility tree walk).
 #[allow(clippy::too_many_arguments)]
@@ -567,7 +557,6 @@ pub async fn event_driven_capture_loop(
     stop_signal: Arc<AtomicBool>,
     vision_metrics: Arc<misa_screen::PipelineMetrics>,
     hot_frame_cache: Option<Arc<HotFrameCache>>,
-    use_pii_removal: bool,
     pause_on_drm_content: bool,
     languages: Vec<misa_core::Language>,
     power_profile_rx: Option<watch::Receiver<PowerProfile>>,
@@ -605,17 +594,6 @@ pub async fn event_driven_capture_loop(
         .iter()
         .map(monitor_bounds)
         .collect::<Vec<_>>();
-    let idle_phase_delay = idle_phase_delay(
-        &monitor,
-        &current_monitors,
-        state.config.idle_capture_interval_ms,
-    );
-    info!(
-        "idle capture phase for monitor {}: next idle in {}ms across {} monitor(s)",
-        monitor_id,
-        idle_phase_delay.as_millis(),
-        current_monitors.len().max(1)
-    );
 
     // Adaptive accessibility throttle: tracks per-app walk cost and backs off
     // for expensive apps (e.g., Electron apps whose UIA providers block the UI thread).
@@ -667,7 +645,6 @@ pub async fn event_driven_capture_loop(
         device_name: &device_name,
         snapshot_writer: &snapshot_writer,
         tree_walker_config: &tree_walker_config,
-        use_pii_removal,
         pause_on_drm_content,
         languages: &languages,
     };
@@ -748,7 +725,6 @@ pub async fn event_driven_capture_loop(
             monitor_id
         );
     }
-    state.phase_next_idle_capture(idle_phase_delay);
 
     // Cache sorted excluded SCK window IDs to avoid recreating the persistent
     // SCK stream every time a transient window (tooltip, popup, badge) appears
@@ -980,7 +956,6 @@ pub async fn event_driven_capture_loop(
                 // the bookkeeper so the post-override cadence is still correct.
                 state.config.min_capture_interval_ms =
                     high_fps.on_baseline_change(profile.min_capture_interval_ms);
-                state.config.idle_capture_interval_ms = profile.idle_capture_interval_ms;
                 // Power profile can only LOWER quality from the user's baseline,
                 // never raise it — picking "max" in settings shouldn't be silently
                 // bumped above the profile's value, but a user on saver mode also
@@ -1051,10 +1026,8 @@ pub async fn event_driven_capture_loop(
         if let Some(warm) = warm_trigger_override.take() {
             trigger = Some(warm);
         } else if trigger_channel_closed {
-            trigger = state.poll_activity(&activity_feed);
-            if trigger.is_none() {
-                tokio::time::sleep(poll_interval).await;
-            }
+            trigger = None;
+            tokio::time::sleep(poll_interval).await;
         } else {
             // Block on `recv()` for the FIRST trigger so an idle channel
             // doesn't burn CPU (matches the upstream "reduce idle
@@ -1097,7 +1070,7 @@ pub async fn event_driven_capture_loop(
                 }
                 Err(_elapsed) => {
                     // No trigger this poll_interval — fall through to
-                    // poll_activity below.
+                    // select_trigger below (the continuous-mode timer).
                 }
             }
 
@@ -1151,11 +1124,10 @@ pub async fn event_driven_capture_loop(
             if trigger.is_none() && lagged_force_manual {
                 trigger = Some(CaptureTrigger::Manual);
             }
-            // If draining produced nothing, fall back to internal sources.
-            if trigger.is_none() {
-                trigger = state.poll_activity(&activity_feed);
-            }
         }
+        // No capture without recent keyboard or mouse input; in `continuous`
+        // mode the interval timer replaces the change triggers.
+        trigger = state.select_trigger(trigger, &activity_feed, Instant::now());
 
         // Visual change detection: periodically screenshot + frame diff
         // Re-check DRM pause before touching SCK — the flag may have been set
@@ -1165,7 +1137,7 @@ pub async fn event_driven_capture_loop(
         // windows and seeing phantom "visual changes" from their pixels.
         if should_run_visual_check(
             &trigger,
-            visual_check_enabled,
+            visual_check_enabled && state.visual_check_allowed(&activity_feed),
             state.can_capture(),
             crate::drm_detector::drm_content_paused(),
             crate::schedule_monitor::schedule_paused(),
@@ -1345,7 +1317,7 @@ pub async fn event_driven_capture_loop(
                             // `ui_events` rows that triggered it get their
                             // `frame_id` populated. Only send when we have
                             // correlation ids attached — internal-only
-                            // triggers (Idle, VisualChange, startup Manual)
+                            // triggers (Interval, VisualChange, startup Manual)
                             // have nothing to pair.
                             if !correlation_ids.is_empty() {
                                 if let Some(ref linker) = linker_tx {
@@ -1415,11 +1387,9 @@ pub async fn event_driven_capture_loop(
                     Ok(Err(e)) => {
                         consecutive_capture_errors += 1;
 
-                        // Mark captured on failure to reset idle timer — without
-                        // this, needs_idle_capture() fires every poll tick (50ms)
-                        // once 30s elapses, creating ~20 capture attempts/second
-                        // on systems where capture fundamentally can't work
-                        // (e.g. Wayland without ZwlrScreencopy).
+                        // Mark captured on failure so the debounce still
+                        // spaces out retries on systems where capture cannot
+                        // work (e.g. Wayland without ZwlrScreencopy).
                         state.mark_captured();
 
                         if consecutive_capture_errors == 1 {
@@ -1705,7 +1675,7 @@ fn is_workflow_checkpoint_trigger(trigger: &CaptureTrigger) -> bool {
             | CaptureTrigger::ScrollStop
             | CaptureTrigger::KeyPress
             | CaptureTrigger::Clipboard
-            | CaptureTrigger::Idle
+            | CaptureTrigger::Interval
             | CaptureTrigger::Manual
     )
 }
@@ -1932,7 +1902,7 @@ async fn do_capture(
     }
 
     // Content dedup: skip capture if accessibility text hasn't changed.
-    // Never dedup Idle/Manual triggers, bypass entirely during HD sessions, and
+    // Never dedup Interval/Manual triggers, bypass entirely during HD sessions, and
     // force a write every 30s even if the hash matches — see `dedup_applies`.
     let dedup_eligible = dedup_applies(trigger, hd_active, last_db_write.elapsed());
     if dedup_eligible {
@@ -2058,7 +2028,6 @@ async fn do_capture(
         document_path: document_path_owned.as_deref(),
         focused: true, // event-driven captures are always for the focused window
         capture_trigger: trigger.as_str(),
-        use_pii_removal: params.use_pii_removal,
         languages: params.languages.to_vec(),
         elements_ref_frame_id,
         screenshot_disabled,
@@ -2224,7 +2193,7 @@ mod tests {
         assert_eq!(CaptureTrigger::KeyPress.as_str(), "key_press");
         assert_eq!(CaptureTrigger::Clipboard.as_str(), "clipboard");
         assert_eq!(CaptureTrigger::VisualChange.as_str(), "visual_change");
-        assert_eq!(CaptureTrigger::Idle.as_str(), "idle");
+        assert_eq!(CaptureTrigger::Interval.as_str(), "interval");
         assert_eq!(CaptureTrigger::Manual.as_str(), "manual");
     }
 
@@ -2244,7 +2213,7 @@ mod tests {
         assert!(is_workflow_checkpoint_trigger(&CaptureTrigger::ScrollStop));
         assert!(is_workflow_checkpoint_trigger(&CaptureTrigger::KeyPress));
         assert!(is_workflow_checkpoint_trigger(&CaptureTrigger::Clipboard));
-        assert!(is_workflow_checkpoint_trigger(&CaptureTrigger::Idle));
+        assert!(is_workflow_checkpoint_trigger(&CaptureTrigger::Interval));
         assert!(is_workflow_checkpoint_trigger(&CaptureTrigger::Manual));
 
         assert!(!is_workflow_checkpoint_trigger(&CaptureTrigger::Click {
@@ -2299,8 +2268,8 @@ mod tests {
             recent
         ));
 
-        // Idle/Manual are always dedup-exempt (timeline floor), HD or not.
-        assert!(!dedup_applies(&CaptureTrigger::Idle, false, recent));
+        // Interval/Manual are always dedup-exempt, HD or not.
+        assert!(!dedup_applies(&CaptureTrigger::Interval, false, recent));
         assert!(!dedup_applies(&CaptureTrigger::Manual, false, recent));
 
         // 30s time-floor: once it elapses, write through regardless.
@@ -2328,7 +2297,7 @@ mod tests {
             y: 20,
         }));
         assert!(!bypasses_capture_throttles(&CaptureTrigger::VisualChange));
-        assert!(!bypasses_capture_throttles(&CaptureTrigger::Idle));
+        assert!(!bypasses_capture_throttles(&CaptureTrigger::Interval));
     }
 
     #[test]
@@ -2352,39 +2321,89 @@ mod tests {
         assert!(!state.can_capture());
     }
 
-    #[test]
-    fn test_idle_capture_detection() {
-        let config = EventDrivenCaptureConfig {
-            idle_capture_interval_ms: 100, // 100ms for test
-            ..Default::default()
-        };
-        let mut state = EventDrivenCapture::new(config);
+    /// Fake keyboard/mouse source: `idle_ms` is set by the test.
+    struct FakeInput(std::cell::Cell<u64>);
 
-        // Initially should not need idle capture
-        assert!(!state.needs_idle_capture());
-
-        // Simulate waiting
-        state.last_idle_reference = Instant::now()
-            .checked_sub(Duration::from_millis(150))
-            .unwrap_or(Instant::now());
-        assert!(state.needs_idle_capture());
+    impl InputActivity for FakeInput {
+        fn idle_ms(&self) -> u64 {
+            self.0.get()
+        }
     }
 
     #[test]
-    fn test_mark_captured_resets_timer() {
+    fn continuous_mode_captures_every_interval_while_active_and_stops_when_idle() {
         let config = EventDrivenCaptureConfig {
-            idle_capture_interval_ms: 100,
+            continuous_interval_ms: Some(2_000),
             ..Default::default()
         };
         let mut state = EventDrivenCapture::new(config);
+        let start = state.last_interval_tick;
+        let tick = Duration::from_millis(250); // the loop's poll interval
+        let input = FakeInput(std::cell::Cell::new(100));
 
-        state.last_idle_reference = Instant::now()
-            .checked_sub(Duration::from_millis(150))
-            .unwrap_or(Instant::now());
-        assert!(state.needs_idle_capture());
+        // 20 s of typing on an unchanging screen: typing triggers arrive, but
+        // continuous mode captures on its own timer, every 2 s.
+        let mut typing_frames = 0;
+        let mut now = start;
+        while now < start + Duration::from_secs(20) {
+            now += tick;
+            if let Some(t) = state.select_trigger(Some(CaptureTrigger::KeyPress), &input, now) {
+                assert_eq!(t, CaptureTrigger::Interval);
+                typing_frames += 1;
+            }
+        }
+        assert!(
+            (9..=11).contains(&typing_frames),
+            "expected 9 to 11 frames, got {typing_frames}"
+        );
+        // Interval frames are never dropped as duplicates of the last frame.
+        assert!(!dedup_applies(
+            &CaptureTrigger::Interval,
+            false,
+            Duration::from_secs(1)
+        ));
 
-        state.mark_captured();
-        assert!(!state.needs_idle_capture());
+        // Then 2 minutes with no input: nothing after the first 60 s.
+        let idle_start = now;
+        let mut late_frames = 0;
+        while now < idle_start + Duration::from_secs(120) {
+            now += tick;
+            let idle = now - idle_start;
+            input.0.set(idle.as_millis() as u64);
+            if state.select_trigger(None, &input, now).is_some() && idle >= ACTIVE_INPUT_WINDOW {
+                late_frames += 1;
+            }
+        }
+        assert_eq!(late_frames, 0);
+    }
+
+    #[test]
+    fn changes_mode_captures_only_change_triggers_while_active() {
+        let mut state = EventDrivenCapture::new(EventDrivenCaptureConfig::default());
+        let now = Instant::now();
+        let active = FakeInput(std::cell::Cell::new(5_000));
+        let idle = FakeInput(std::cell::Cell::new(61_000));
+
+        assert_eq!(
+            state.select_trigger(Some(CaptureTrigger::ScrollStop), &active, now),
+            Some(CaptureTrigger::ScrollStop)
+        );
+        // No input in the last 60 s: even a change does not capture.
+        assert_eq!(
+            state.select_trigger(Some(CaptureTrigger::VisualChange), &idle, now),
+            None
+        );
+        // No change: no periodic capture any more, however long the wait.
+        let later = now + Duration::from_secs(600);
+        assert_eq!(state.select_trigger(None, &active, later), None);
+        // The screenshot-diff check is off while idle and in continuous mode.
+        assert!(state.visual_check_allowed(&active));
+        assert!(!state.visual_check_allowed(&idle));
+        let continuous = EventDrivenCapture::new(EventDrivenCaptureConfig {
+            continuous_interval_ms: Some(2_000),
+            ..Default::default()
+        });
+        assert!(!continuous.visual_check_allowed(&active));
     }
 
     #[test]
@@ -2605,7 +2624,7 @@ mod tests {
     fn test_default_config() {
         let config = EventDrivenCaptureConfig::default();
         assert_eq!(config.min_capture_interval_ms, 200);
-        assert_eq!(config.idle_capture_interval_ms, 30_000);
+        assert_eq!(config.continuous_interval_ms, None);
         assert_eq!(config.jpeg_quality, 80);
         assert!(config.capture_on_click);
         assert!(config.capture_on_clipboard);

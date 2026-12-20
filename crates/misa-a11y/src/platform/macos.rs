@@ -206,10 +206,9 @@ impl UiRecorder {
     }
 
     /// Start capturing with activity feed for adaptive FPS
-    pub fn start_with_activity_feed(&self) -> Result<(RecordingHandle, ActivityFeed)> {
-        let activity_feed = ActivityFeed::new();
-        let (handle, _) = self.start_internal(Some(activity_feed.clone()))?;
-        Ok((handle, activity_feed))
+    pub fn start_with_activity_feed(&self, activity_feed: ActivityFeed) -> Result<RecordingHandle> {
+        let (handle, _) = self.start_internal(Some(activity_feed))?;
+        Ok(handle)
     }
 
     /// Start activity feed only (minimal hooks, no full event capture)
@@ -398,11 +397,7 @@ fn spawn_clipboard_worker_thread(
                     let _pool = cidre::objc::AutoreleasePoolPage::push();
                     get_clipboard().map(|s| {
                         let truncated = truncate(&s, 1000);
-                        if req.apply_pii {
-                            remove_pii(&truncated)
-                        } else {
-                            truncated
-                        }
+                        remove_pii(&truncated)
                     })
                 } else {
                     None
@@ -521,11 +516,7 @@ fn run_clipboard_poller(
             let _pool = cidre::objc::AutoreleasePoolPage::push();
             get_clipboard().map(|s| {
                 let truncated = truncate(&s, 1000);
-                if config.apply_pii_removal {
-                    remove_pii(&truncated)
-                } else {
-                    truncated
-                }
+                remove_pii(&truncated)
             })
         } else {
             None
@@ -572,7 +563,6 @@ struct ClipboardRequest {
     operation: char,
     delay_ms: u64,
     capture_content: bool,
-    apply_pii: bool,
     start: Instant,
     tx: Sender<UiEvent>,
 }
@@ -864,11 +854,7 @@ fn run_event_tap(
             }
         };
         if let Some(s) = drained {
-            let text = if state.config.apply_pii_removal {
-                remove_pii(&s)
-            } else {
-                s
-            };
+            let text = remove_pii(&s);
             let mut event =
                 UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
             event.app_name = (**state.current_app.load()).clone();
@@ -900,11 +886,7 @@ fn run_event_tap(
     // Final flush — same lock discipline: release before PII removal.
     let drained = { state.text_buf.lock().flush() };
     if let Some(s) = drained {
-        let text = if state.config.apply_pii_removal {
-            remove_pii(&s)
-        } else {
-            s
-        };
+        let text = remove_pii(&s);
         let mut event = UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
         event.app_name = (**state.current_app.load()).clone();
         event.window_title = (**state.current_window.load()).clone();
@@ -1122,7 +1104,6 @@ extern "C" fn tap_callback(
                         operation,
                         delay_ms: delay,
                         capture_content: state.config.capture_clipboard_content,
-                        apply_pii: state.config.apply_pii_removal,
                         start: state.start,
                         tx: state.tx.clone(),
                     });
@@ -1604,11 +1585,7 @@ fn get_element_at_position(x: f64, y: f64, config: &UiCaptureConfig) -> Option<E
         name: name.map(|s| truncate(&s, 200)),
         value: value.map(|s| {
             let truncated = truncate(&s, 500);
-            if config.apply_pii_removal {
-                remove_pii(&truncated)
-            } else {
-                truncated
-            }
+            remove_pii(&truncated)
         }),
         description: description.map(|s| truncate(&s, 200)),
         automation_id: None,
@@ -1725,11 +1702,7 @@ fn get_focused_element_context(config: &UiCaptureConfig) -> Option<ElementContex
         name: name.map(|s| truncate(&s, 200)),
         value: value.map(|s| {
             let truncated = truncate(&s, 1000); // Allow more text for input fields
-            if config.apply_pii_removal {
-                remove_pii(&truncated)
-            } else {
-                truncated
-            }
+            remove_pii(&truncated)
         }),
         description: None,
         automation_id: None,

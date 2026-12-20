@@ -1,14 +1,26 @@
+//! The speaker models ship inside the binary (`models/` at the repo root,
+//! embedded with `include_bytes!`), so nothing is downloaded. ONNX Runtime
+//! loads a model from a file, so each model is written once to the cache
+//! folder and loaded from there.
+
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::models::ModelDownloader;
 use crate::speaker::create_session;
 
 const MAX_RECOVERY_RETRIES: u8 = 1;
+
+/// pyannote segmentation-3.0 (MIT licence).
+const SEGMENTATION_MODEL: &[u8] = include_bytes!("../../../../models/segmentation-3.0.onnx");
+/// WeSpeaker CAM++ trained on VoxCeleb (Apache-2.0 licence).
+const EMBEDDING_MODEL: &[u8] = include_bytes!("../../../../models/wespeaker_en_voxceleb_CAM++.onnx");
+
+/// Serialises writes of the model files, so two loads never write the same
+/// file at once.
+static MODEL_FILE_WRITE: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug)]
 pub struct LoadedModel {
@@ -16,98 +28,56 @@ pub struct LoadedModel {
     pub session: ort::session::Session,
 }
 
-static SEGMENTATION_MODEL_PATH: Mutex<Option<PathBuf>> = Mutex::const_new(None);
-static EMBEDDING_MODEL_PATH: Mutex<Option<PathBuf>> = Mutex::const_new(None);
-
-static SEGMENTATION_DOWNLOADING: AtomicBool = AtomicBool::new(false);
-static EMBEDDING_DOWNLOADING: AtomicBool = AtomicBool::new(false);
-
 #[derive(Clone, Copy)]
 pub enum PyannoteModel {
     Segmentation,
     Embedding,
 }
 
-pub async fn get_or_download_model(model_type: PyannoteModel) -> Result<LoadedModel> {
-    get_or_download_model_with_retries(model_type, MAX_RECOVERY_RETRIES).await
+/// Load a speaker model from the copy embedded in the binary.
+pub async fn load_model(model_type: PyannoteModel) -> Result<LoadedModel> {
+    load_model_in(model_type, &get_cache_dir()?).await
 }
 
-async fn get_or_download_model_with_retries(
-    model_type: PyannoteModel,
-    max_retries: u8,
-) -> Result<LoadedModel> {
+async fn load_model_in(model_type: PyannoteModel, dir: &Path) -> Result<LoadedModel> {
     let mut retry_count = 0;
     loop {
-        let (url, filename, model_path_lock, downloading_flag) = model_state(model_type);
-        let cache_dir = get_cache_dir()?;
-
-        {
-            let mut cached = model_path_lock.lock().await;
-            if let Some(path) = cached.as_ref() {
-                if !path.exists() {
-                    warn!(
-                        "cached {} model at {:?} no longer exists on disk, redownloading",
-                        filename, path
-                    );
-                    *cached = None;
-                }
-            }
-        }
-
-        let downloader = ModelDownloader::new(
-            url.to_string(),
-            filename.to_string(),
-            cache_dir,
-            downloading_flag,
-            model_path_lock,
-        );
-        let path = downloader.ensure_model_available().await?;
-
+        let path = write_model_file(model_type, dir).await?;
         match create_session(&path) {
             Ok(session) => return Ok(LoadedModel { path, session }),
-            Err(err) if is_ort_load_error(&err) && retry_count < max_retries => {
+            Err(err) if is_ort_load_error(&err) && retry_count < MAX_RECOVERY_RETRIES => {
                 retry_count += 1;
                 warn!(
-                    "{} model has ORT load error, clearing cache and retrying ({}/{}): {}",
-                    filename, retry_count, max_retries, err
+                    "{:?} has ORT load error, rewriting it and retrying ({}/{}): {}",
+                    path, retry_count, MAX_RECOVERY_RETRIES, err
                 );
-                clear_model_cache(model_type, &path).await?;
+                let _ = tokio::fs::remove_file(&path).await;
             }
             Err(err) => return Err(err),
         }
     }
 }
 
-fn model_state(
-    model_type: PyannoteModel,
-) -> (
-    &'static str,
-    &'static str,
-    &'static Mutex<Option<PathBuf>>,
-    &'static AtomicBool,
-) {
+fn model_bytes(model_type: PyannoteModel) -> (&'static str, &'static [u8]) {
     match model_type {
-        PyannoteModel::Segmentation => (
-            "https://github.com/misa/misa/raw/refs/heads/main/crates/misa-audio/models/pyannote/segmentation-3.0.onnx",
-            "segmentation-3.0.onnx",
-            &SEGMENTATION_MODEL_PATH,
-            &SEGMENTATION_DOWNLOADING,
-        ),
-        PyannoteModel::Embedding => (
-            "https://github.com/misa/misa/raw/refs/heads/main/crates/misa-audio/models/pyannote/wespeaker_en_voxceleb_CAM++.onnx",
-            "wespeaker_en_voxceleb_CAM++.onnx",
-            &EMBEDDING_MODEL_PATH,
-            &EMBEDDING_DOWNLOADING,
-        ),
+        PyannoteModel::Segmentation => ("segmentation-3.0.onnx", SEGMENTATION_MODEL),
+        PyannoteModel::Embedding => ("wespeaker_en_voxceleb_CAM++.onnx", EMBEDDING_MODEL),
     }
 }
 
-async fn clear_model_cache(model_type: PyannoteModel, model_path: &Path) -> Result<()> {
-    let (_, _, model_path_lock, _) = model_state(model_type);
-    let _ = tokio::fs::remove_file(model_path).await;
-    let mut cached = model_path_lock.lock().await;
-    *cached = None;
-    Ok(())
+/// Write the embedded model to `dir` unless an identical file is already there.
+async fn write_model_file(model_type: PyannoteModel, dir: &Path) -> Result<PathBuf> {
+    let (filename, bytes) = model_bytes(model_type);
+    let path = dir.join(filename);
+    let _guard = MODEL_FILE_WRITE.lock().await;
+    if tokio::fs::read(&path).await.ok().as_deref() == Some(bytes) {
+        return Ok(path);
+    }
+    tokio::fs::create_dir_all(dir).await?;
+    let partial = dir.join(format!("{filename}.partial"));
+    tokio::fs::write(&partial, bytes).await?;
+    tokio::fs::rename(&partial, &path).await?;
+    Ok(path)
 }
 
 pub fn is_ort_load_error(err: &anyhow::Error) -> bool {
@@ -130,38 +100,39 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn clear_model_cache_removes_stale_file_and_lock_entry() {
-        let temp_dir = tempdir().unwrap();
-        let path = temp_dir.path().join("segmentation-3.0.onnx");
-        tokio::fs::write(&path, b"fake model").await.unwrap();
-
-        {
-            let mut cached = SEGMENTATION_MODEL_PATH.lock().await;
-            *cached = Some(path.clone());
+    async fn speaker_models_load_from_the_binary_without_network() {
+        let dir = tempdir().unwrap();
+        for model_type in [PyannoteModel::Segmentation, PyannoteModel::Embedding] {
+            let model = load_model_in(model_type, dir.path()).await.unwrap();
+            let (_, bytes) = model_bytes(model_type);
+            assert_eq!(std::fs::read(&model.path).unwrap(), bytes);
         }
+    }
 
-        clear_model_cache(PyannoteModel::Segmentation, &path)
+    #[tokio::test]
+    async fn a_damaged_model_file_is_replaced_by_the_embedded_copy() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("segmentation-3.0.onnx");
+        std::fs::write(&path, b"fake model").unwrap();
+
+        let written = write_model_file(PyannoteModel::Segmentation, dir.path())
             .await
             .unwrap();
 
-        assert!(!path.exists());
-        let cached = SEGMENTATION_MODEL_PATH.lock().await;
-        assert!(cached.is_none());
+        assert_eq!(written, path);
+        assert_eq!(std::fs::read(&path).unwrap(), SEGMENTATION_MODEL);
+    }
+
+    #[test]
+    fn embedded_models_are_the_real_files_not_lfs_pointers() {
+        // pyannote segmentation-3.0 is 5,983,836 bytes; WeSpeaker CAM++ is
+        // 29,292,684 bytes. A git LFS pointer is about 130 bytes.
+        assert_eq!(SEGMENTATION_MODEL.len(), 5_983_836);
+        assert_eq!(EMBEDDING_MODEL.len(), 29_292_684);
     }
 
     #[test]
     fn non_ort_errors_are_not_classified_as_ort_errors() {
         assert!(!is_ort_load_error(&anyhow!("some unrelated error")));
-    }
-
-    #[tokio::test]
-    async fn model_state_uses_expected_paths() {
-        let (seg_url, seg_filename, ..) = model_state(PyannoteModel::Segmentation);
-        let (emb_url, emb_filename, ..) = model_state(PyannoteModel::Embedding);
-
-        assert_eq!(seg_filename, "segmentation-3.0.onnx");
-        assert_eq!(emb_filename, "wespeaker_en_voxceleb_CAM++.onnx");
-        assert!(seg_url.contains("segmentation-3.0.onnx"));
-        assert!(emb_url.contains("wespeaker_en_voxceleb_CAM++.onnx"));
     }
 }

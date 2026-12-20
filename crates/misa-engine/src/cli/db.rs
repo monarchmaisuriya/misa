@@ -292,7 +292,7 @@ fn pid_alive(pid: u32) -> bool {
 fn server_is_running() -> bool {
     use std::net::TcpStream;
     TcpStream::connect_timeout(
-        &"127.0.0.1:3030".parse().unwrap(),
+        &std::net::SocketAddr::from(([127, 0, 0, 1], misa_config::DEFAULT_API_PORT)),
         Duration::from_millis(250),
     )
     .is_ok()
@@ -301,7 +301,8 @@ fn server_is_running() -> bool {
 fn ensure_app_quit(force: bool) -> Result<()> {
     if !force && server_is_running() {
         bail!(
-            "misa is currently running (port 3030 is open). quit the app from the menubar first, or pass --force to override (only safe if you know nothing is writing to the db)."
+            "misa is currently running (port {} is open). quit the app from the menubar first, or pass --force to override (only safe if you know nothing is writing to the db).",
+            misa_config::DEFAULT_API_PORT
         );
     }
     Ok(())

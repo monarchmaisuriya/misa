@@ -430,6 +430,7 @@ pub async fn start_ui_recording(
     db: Arc<DatabaseManager>,
     config: UiRecorderConfig,
     capture_trigger_tx: Option<crate::event_driven_capture::TriggerSender>,
+    input_activity: Option<misa_a11y::ActivityFeed>,
     linker_tx: Option<LinkerSender>,
     ignored_windows: Vec<String>,
     prompt_permissions: bool,
@@ -529,7 +530,12 @@ pub async fn start_ui_recording(
     let trigger_gates = TriggerGates;
 
     // Start the recording
-    let handle = match recorder.start() {
+    // The input tap also feeds the capture loops' activity check.
+    let started = match input_activity {
+        Some(feed) => recorder.start_with_activity_feed(feed),
+        None => recorder.start(),
+    };
+    let handle = match started {
         Ok(h) => h,
         Err(e) => {
             error!("Failed to start UI recorder: {}", e);

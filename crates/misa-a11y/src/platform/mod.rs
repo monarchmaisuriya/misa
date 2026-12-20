@@ -112,7 +112,7 @@ pub mod stub {
             anyhow::bail!("UI event capture not supported on this platform")
         }
 
-        pub fn start_with_activity_feed(&self) -> Result<(RecordingHandle, ActivityFeed)> {
+        pub fn start_with_activity_feed(&self, _activity_feed: ActivityFeed) -> Result<RecordingHandle> {
             anyhow::bail!("UI event capture not supported on this platform")
         }
 

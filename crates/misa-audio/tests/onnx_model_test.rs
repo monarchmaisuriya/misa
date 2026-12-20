@@ -9,7 +9,7 @@ mod tests {
     use anyhow::Result;
     use log::LevelFilter;
     use misa_audio::speaker::embedding::EmbeddingExtractor;
-    use misa_audio::speaker::models::{get_or_download_model, PyannoteModel};
+    use misa_audio::speaker::models::{load_model, PyannoteModel};
     use misa_audio::vad::silero::SileroVad;
     use misa_audio::vad::VadEngine;
     use std::time::Instant;
@@ -32,7 +32,7 @@ mod tests {
         let start = Instant::now();
 
         // Download/locate the embedding model
-        let embedding_model = get_or_download_model(PyannoteModel::Embedding).await?;
+        let embedding_model = load_model(PyannoteModel::Embedding).await?;
         println!(
             "Model path: {:?} (downloaded in {:?})",
             embedding_model.path,
@@ -61,7 +61,7 @@ mod tests {
         let start = Instant::now();
 
         // Download/locate the segmentation model
-        let segmentation_model = get_or_download_model(PyannoteModel::Segmentation).await?;
+        let segmentation_model = load_model(PyannoteModel::Segmentation).await?;
         println!(
             "Model path: {:?} (downloaded in {:?})",
             segmentation_model.path,
@@ -121,7 +121,7 @@ mod tests {
         println!("Testing EmbeddingExtractor inference...");
 
         // Download/locate the embedding model
-        let embedding_model = get_or_download_model(PyannoteModel::Embedding).await?;
+        let embedding_model = load_model(PyannoteModel::Embedding).await?;
 
         // Create the extractor
         let mut extractor = EmbeddingExtractor::new(&embedding_model.path)?;
@@ -165,14 +165,14 @@ mod tests {
         // Step 2: Download/load embedding model
         println!("Step 2: Loading embedding model...");
         let start = Instant::now();
-        let embedding_model = get_or_download_model(PyannoteModel::Embedding).await?;
+        let embedding_model = load_model(PyannoteModel::Embedding).await?;
         let _embedding_extractor = EmbeddingExtractor::new(&embedding_model.path)?;
         println!("  EmbeddingExtractor OK ({:?})", start.elapsed());
 
         // Step 3: Download/load segmentation model
         println!("Step 3: Loading segmentation model...");
         let start = Instant::now();
-        let segmentation_model = get_or_download_model(PyannoteModel::Segmentation).await?;
+        let segmentation_model = load_model(PyannoteModel::Segmentation).await?;
         let _segmentation_session =
             misa_audio::speaker::create_session(&segmentation_model.path)?;
         println!("  Segmentation session OK ({:?})", start.elapsed());

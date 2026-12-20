@@ -13,7 +13,6 @@ mod tests {
     use misa_engine::{ContentItem, PaginatedResponse};
     use misa_screen::OcrEngine; // Adjust this import based on your actual module structure
     use serde::Deserialize;
-    use std::net::SocketAddr;
     use std::sync::Arc;
     use tower::ServiceExt; // for `oneshot` and `ready`
 
@@ -52,15 +51,20 @@ mod tests {
                 .unwrap(),
         );
 
-        let app = SCServer::new(
-            db.clone(),
-            SocketAddr::from(([127, 0, 0, 1], 23948)),
-            false,
-            false,
-            audio_manager,
-        );
+        const PORT: u16 = 23948;
+        const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let app = SCServer::new(db.clone(), PORT, false, false, audio_manager, TOKEN.to_string());
 
-        let router = app.create_router().await;
+        // Every request in these tests comes from a local client that holds
+        // the token, so add the loopback Host and the token outside the router.
+        let router = app.create_router().await.layer(axum::middleware::map_request(
+            |mut req: Request<Body>| async move {
+                let headers = req.headers_mut();
+                headers.insert("host", format!("127.0.0.1:{PORT}").parse().unwrap());
+                headers.insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+                req
+            },
+        ));
         init();
         (router, db)
     }

@@ -149,7 +149,7 @@ pub enum Command {
         #[arg(long, value_hint = ValueHint::DirPath)]
         data_dir: Option<String>,
         /// Port to check for running server
-        #[arg(short = 'p', long, default_value_t = 3030)]
+        #[arg(short = 'p', long, default_value_t = misa_config::DEFAULT_API_PORT)]
         port: u16,
     },
 
@@ -251,7 +251,7 @@ pub struct RecordArgs {
     pub audio_chunk_duration: u64,
 
     /// Port to run the server on
-    #[arg(short = 'p', long, default_value_t = 3030)]
+    #[arg(short = 'p', long, default_value_t = misa_config::DEFAULT_API_PORT)]
     pub port: u16,
 
     /// Disable audio recording
@@ -307,10 +307,6 @@ pub struct RecordArgs {
     /// Languages for OCR/transcription
     #[arg(short = 'l', long, value_enum)]
     pub language: Vec<Language>,
-
-    /// Enable PII removal
-    #[arg(long, default_value_t = true)]
-    pub use_pii_removal: bool,
 
     /// Enable the async PII reconciliation worker. Runs a background
     /// task after capture that OVERWRITES PII in the source columns
@@ -377,13 +373,6 @@ pub struct RecordArgs {
     /// Video quality preset: low, balanced, high, max
     #[arg(long, default_value = "balanced")]
     pub video_quality: String,
-
-    /// override the active PowerProfile's idle_capture_interval_ms.
-    /// Forces this idle snapshot interval regardless of power mode. Useful for
-    /// fixed desktop / long-running recording where AC-power Performance defaults
-    /// (30s) are too aggressive. Reference: Balanced=60_000, Saver=120_000.
-    #[arg(long)]
-    pub idle_capture_interval_ms: Option<u64>,
 
     /// override `EventDrivenCaptureConfig::visual_check_interval_ms`.
     /// Sets the interval between frame-diff checks (set to 0 to disable visual change detection).
@@ -465,36 +454,11 @@ pub struct RecordArgs {
     #[arg(long, default_value_t = false)]
     pub disable_keyboard_capture: bool,
 
-    /// Require authentication for remote API access. When enabled, non-localhost
-    /// requests must include Authorization: Bearer <MISA_API_KEY>.
-    /// Localhost requests are always allowed.
-    #[arg(long, default_value_t = true)]
-    pub api_auth: bool,
-
-    /// Bind the HTTP server to 0.0.0.0 so other devices on the LAN can
-    /// reach it. Off by default — the server binds 127.0.0.1 only.
-    /// `--api-auth` is forced on whenever this flag is used; you can't
-    /// accidentally expose an unauthenticated API on your network.
-    #[arg(long, default_value_t = false)]
-    pub listen_on_lan: bool,
-
     /// Encrypt secrets (API keys, OAuth tokens) at rest using the OS keychain.
     /// Creates a keychain key if one doesn't exist. Without this flag, the CLI
     /// will use an existing key (created by the desktop app) but won't create one.
     #[arg(long, default_value_t = false)]
     pub encrypt_secrets: bool,
-
-    /// Local data retention in days. Old screen/audio data is auto-deleted after this period.
-    /// Set to 0 to disable retention (keep data forever).
-    #[arg(long, default_value_t = 14)]
-    pub retention_days: u32,
-
-    /// What gets cleaned up past the retention cutoff.
-    /// `media` (default) reclaims mp4/wav/jpeg files but keeps transcripts,
-    /// ocr text, and the timeline searchable. `all` permanently deletes
-    /// everything (legacy behavior).
-    #[arg(long, value_enum, default_value_t = crate::retention::RetentionMode::Media)]
-    pub retention_mode: crate::retention::RetentionMode,
 
     /// Skip the background JPEG->MP4 snapshot compaction worker.
     /// Use when the MP4 timeline UI is not used, e.g. task-mining tools
@@ -540,7 +504,6 @@ pub struct RecordArgSources {
     pub monitor_id: bool,
     pub use_all_monitors: bool,
     pub language: bool,
-    pub use_pii_removal: bool,
     pub async_pii_redaction: bool,
     pub pii_redaction_labels: bool,
     pub filter_music: bool,
@@ -554,8 +517,6 @@ pub struct RecordArgSources {
     pub pause_on_drm_content: bool,
     pub disable_clipboard_capture: bool,
     pub disable_keyboard_capture: bool,
-    pub api_auth: bool,
-    pub listen_on_lan: bool,
     pub encrypt_secrets: bool,
     pub disable_snapshot_compaction: bool,
     pub disable_meeting_detector: bool,
@@ -585,7 +546,6 @@ impl RecordArgSources {
             monitor_id: from_command_line(record, "monitor_id"),
             use_all_monitors: from_command_line(record, "use_all_monitors"),
             language: from_command_line(record, "language"),
-            use_pii_removal: from_command_line(record, "use_pii_removal"),
             async_pii_redaction: from_command_line(record, "async_pii_redaction"),
             pii_redaction_labels: from_command_line(record, "pii_redaction_labels"),
             filter_music: from_command_line(record, "filter_music"),
@@ -599,8 +559,6 @@ impl RecordArgSources {
             pause_on_drm_content: from_command_line(record, "pause_on_drm_content"),
             disable_clipboard_capture: from_command_line(record, "disable_clipboard_capture"),
             disable_keyboard_capture: from_command_line(record, "disable_keyboard_capture"),
-            api_auth: from_command_line(record, "api_auth"),
-            listen_on_lan: from_command_line(record, "listen_on_lan"),
             encrypt_secrets: from_command_line(record, "encrypt_secrets"),
             disable_snapshot_compaction: from_command_line(record, "disable_snapshot_compaction"),
             disable_meeting_detector: from_command_line(record, "disable_meeting_detector"),
@@ -622,7 +580,6 @@ impl RecordArgSources {
             || self.monitor_id
             || self.use_all_monitors
             || self.language
-            || self.use_pii_removal
             || self.async_pii_redaction
             || self.pii_redaction_labels
             || self.filter_music
@@ -636,8 +593,6 @@ impl RecordArgSources {
             || self.pause_on_drm_content
             || self.disable_clipboard_capture
             || self.disable_keyboard_capture
-            || self.api_auth
-            || self.listen_on_lan
             || self.encrypt_secrets
             || self.disable_snapshot_compaction
             || self.disable_meeting_detector
@@ -757,7 +712,6 @@ impl RecordArgs {
             // CLI has no --disable-timeline flag; the desktop app drives this
             // toggle. Default to enabled (timeline on) for the engine binary.
             disable_timeline: false,
-            use_pii_removal: self.use_pii_removal,
             async_pii_redaction: self.async_pii_redaction,
             pii_redaction_labels: self.pii_redaction_labels.clone(),
             filter_music: self.filter_music,
@@ -786,7 +740,6 @@ impl RecordArgs {
             video_quality: self.video_quality.clone(),
             disable_snapshot_compaction: self.disable_snapshot_compaction,
             disable_meeting_detector: self.disable_meeting_detector,
-            idle_capture_interval_ms: self.idle_capture_interval_ms,
             visual_check_interval_ms: self.visual_check_interval_ms,
             visual_change_threshold: self.visual_change_threshold,
             min_capture_interval_ms: self.min_capture_interval_ms,
@@ -800,7 +753,6 @@ impl RecordArgs {
             pause_on_drm_content: self.pause_on_drm_content,
             disable_clipboard_capture: self.disable_clipboard_capture,
             disable_keyboard_capture: self.disable_keyboard_capture,
-            listen_on_lan: self.listen_on_lan,
             // Passing any `--schedule-rule` implies the schedule is on.
             schedule_enabled: self.schedule_enabled || !self.schedule_rules.is_empty(),
             schedule_rules: self.schedule_rules.clone(),
@@ -892,29 +844,12 @@ impl RecordArgs {
 
         let mut config =
             crate::recording_config::RecordingConfig::from_settings(&settings, data_dir, None);
-        // Mirror the CLI flag, but never let the user turn auth OFF when
-        // the API is bound to the LAN — that would publish an unauthenticated
-        // service. `from_settings` already enforces this; we reapply it
-        // here so a `--no-api-auth --listen-on-lan` combo still authenticates.
-        config.api_auth = self.api_auth || self.listen_on_lan;
-        if self.listen_on_lan && !self.api_auth {
-            tracing::warn!(
-                "--listen-on-lan was set but --api-auth=false — forcing api_auth on for safety. Use `misa auth token` to view your key."
-            );
-        }
-        if config.api_auth {
-            let settings_key = if settings.api_key.is_empty() {
-                None
-            } else {
-                Some(settings.api_key.as_str())
-            };
-            match crate::auth_key::resolve_api_auth_key(&config.data_dir, settings_key).await {
-                Ok(key) => config.api_auth_key = Some(key),
-                Err(e) => tracing::error!("failed to resolve api auth key: {}", e),
-            }
-        }
 
         config.encrypt_secrets = self.encrypt_secrets;
+        // A bad config.toml stops misa here, with the file and the reason.
+        let user_config =
+            misa_config::load_user_config(&config.data_dir).map_err(anyhow::Error::msg)?;
+        config.apply_user_config(user_config, sources.port);
 
         if !loaded_from_store || sources.has_recording_override() {
             persist_recording_settings_to_store(
@@ -989,9 +924,6 @@ impl RecordArgs {
                 .map(|l| l.as_lang_code().to_string())
                 .collect();
         }
-        if sources.use_pii_removal {
-            settings.use_pii_removal = self.use_pii_removal;
-        }
         if sources.async_pii_redaction {
             settings.async_pii_redaction = self.async_pii_redaction;
         }
@@ -1046,12 +978,6 @@ impl RecordArgs {
         }
         if sources.disable_keyboard_capture {
             settings.disable_keyboard_capture = self.disable_keyboard_capture;
-        }
-        if sources.api_auth {
-            settings.api_auth = self.api_auth;
-        }
-        if sources.listen_on_lan {
-            settings.listen_on_lan = self.listen_on_lan;
         }
         if sources.disable_snapshot_compaction {
             settings.disable_snapshot_compaction = self.disable_snapshot_compaction;
@@ -1191,8 +1117,12 @@ pub enum BackupCommand {
 
 #[derive(Subcommand)]
 pub enum AuthCommand {
-    /// Print the current local API authentication token
-    Token,
+    /// Print the local API token stored in `<data dir>/token`
+    Token {
+        /// Data directory. Default to $HOME/.misa
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<String>,
+    },
 }
 
 // =============================================================================
@@ -1540,8 +1470,22 @@ mod tests {
 
         assert!(sources.port);
         assert!(!sources.disable_audio);
-        assert!(!sources.use_pii_removal);
+        assert!(!sources.filter_music);
         assert!(!sources.audio_transcription_engine);
+    }
+
+    #[test]
+    fn redaction_bind_and_auth_have_no_off_switch() {
+        for flag in [
+            "--use-pii-removal=false",
+            "--listen-on-lan",
+            "--api-auth=false",
+        ] {
+            assert!(
+                Cli::try_parse_from(["misa", "record", flag]).is_err(),
+                "{flag} must not be accepted"
+            );
+        }
     }
 
     #[test]
@@ -1553,7 +1497,7 @@ mod tests {
         let mut settings = misa_config::RecordingSettings {
             port: 3030,
             disable_audio: false,
-            use_pii_removal: false,
+            filter_music: true,
             ..Default::default()
         };
 
@@ -1567,7 +1511,7 @@ mod tests {
         assert_eq!(settings.port, 4040);
         assert!(settings.disable_audio);
         assert!(
-            !settings.use_pii_removal,
+            settings.filter_music,
             "absent CLI defaults must not overwrite app settings"
         );
     }

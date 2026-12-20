@@ -36,7 +36,6 @@ pub async fn handle_new_transcript(
     transcription_receiver: Arc<crossbeam::channel::Receiver<TranscriptionResult>>,
     transcription_engine: Arc<AudioTranscriptionEngine>,
     diarization_mode: &'static str,
-    use_pii_removal: bool,
     metrics: Arc<AudioPipelineMetrics>,
     on_insert: Option<AudioInsertCallback>,
 ) {
@@ -146,7 +145,6 @@ pub async fn handle_new_transcript(
             diarization_mode,
             processed_previous,
             previous_transcript_id,
-            use_pii_removal,
         )
         .await
         {

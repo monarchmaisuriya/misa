@@ -82,6 +82,10 @@ base64 = "0.22.1"
 
 uuid = { version = "1.5.0", features = ["v4"] }
 
+# API token: random source and constant-time compare
+rand = "0.8"
+subtle = "2"
+
 hostname = "0.4"
 
 tempfile = "3.3.0"

@@ -5,11 +5,13 @@ use misa_audio::audio_manager::AudioManagerBuilder;
 use misa_db::DatabaseManager;
 use misa_engine::server::ALLOWED_ROUTES;
 use misa_engine::SCServer;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-async fn router_without_auth() -> Router {
+const PORT: u16 = 23949;
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+async fn test_router() -> Router {
     let audio_dir = std::env::temp_dir().join(format!(
         "misa-route-allowlist-test-{}",
         std::process::id()
@@ -27,24 +29,20 @@ async fn router_without_auth() -> Router {
             .await
             .unwrap(),
     );
-    SCServer::new(
-        db,
-        SocketAddr::from(([127, 0, 0, 1], 23949)),
-        false,
-        false,
-        audio_manager,
-    )
+    SCServer::new(db, PORT, false, false, audio_manager, TOKEN.to_string())
     .create_router()
     .await
 }
 
+/// GET `uri` the way a local client does: loopback Host and the token.
 async fn get_status(router: &Router, uri: &str) -> StatusCode {
-    router
-        .clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-        .status()
+    let request = Request::builder()
+        .uri(uri)
+        .header("Host", format!("127.0.0.1:{PORT}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap().status()
 }
 
 fn request_uri_for(route: &str) -> String {
@@ -58,7 +56,7 @@ fn request_uri_for(route: &str) -> String {
 
 #[tokio::test]
 async fn every_allowlisted_route_is_served() {
-    let router = router_without_auth().await;
+    let router = test_router().await;
     for route in ALLOWED_ROUTES {
         let status = get_status(&router, &request_uri_for(route)).await;
         assert_ne!(status, StatusCode::NOT_FOUND, "{route} returned 404");
@@ -68,7 +66,7 @@ async fn every_allowlisted_route_is_served() {
 
 #[tokio::test]
 async fn removed_routes_return_not_found() {
-    let router = router_without_auth().await;
+    let router = test_router().await;
     for uri in ["/raw_sql", "/frames/1", "/vault/status", "/pipes"] {
         assert_eq!(
             get_status(&router, uri).await,
@@ -80,7 +78,7 @@ async fn removed_routes_return_not_found() {
 
 #[tokio::test]
 async fn timeline_requires_a_time_range() {
-    let router = router_without_auth().await;
+    let router = test_router().await;
     assert_eq!(
         get_status(&router, "/timeline").await,
         StatusCode::BAD_REQUEST

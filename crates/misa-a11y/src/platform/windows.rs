@@ -157,10 +157,9 @@ impl UiRecorder {
     }
 
     /// Start capturing with activity feed for adaptive FPS
-    pub fn start_with_activity_feed(&self) -> Result<(RecordingHandle, ActivityFeed)> {
-        let activity_feed = ActivityFeed::new();
-        let (handle, _) = self.start_internal(Some(activity_feed.clone()))?;
-        Ok((handle, activity_feed))
+    pub fn start_with_activity_feed(&self, activity_feed: ActivityFeed) -> Result<RecordingHandle> {
+        let (handle, _) = self.start_internal(Some(activity_feed))?;
+        Ok(handle)
     }
 
     /// Start activity feed only (minimal hooks, no full event capture)
@@ -501,15 +500,10 @@ fn run_native_hooks(
                         if !s.pending_clipboard.is_empty() {
                             let pending = std::mem::take(&mut s.pending_clipboard);
                             let capture_content = s.config.capture_clipboard_content;
-                            let apply_pii = s.config.apply_pii_removal;
                             for p in pending {
                                 let content = if capture_content {
                                     get_clipboard_text().map(|c| {
-                                        if apply_pii {
-                                            remove_pii(&c)
-                                        } else {
-                                            c
-                                        }
+                                        remove_pii(&c)
                                     })
                                 } else {
                                     None
@@ -567,11 +561,7 @@ fn run_native_hooks(
 fn flush_text_buffer(state: &mut HookState) {
     if !state.text_buf.is_empty() {
         let content = std::mem::take(&mut state.text_buf);
-        let text = if state.config.apply_pii_removal {
-            remove_pii(&content)
-        } else {
-            content
-        };
+        let text = remove_pii(&content);
         let event = UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
         let _ = state.tx.try_send(event);
         state.last_text_time = None;

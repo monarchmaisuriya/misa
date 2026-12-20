@@ -233,6 +233,19 @@ pub fn contains_pii(text: &str) -> bool {
     PII_REGEX_SET.is_match(text)
 }
 
+/// Labels for contact details and masked password dots. Text with only these
+/// is redacted but is not a secret: its screenshot does not reveal a credential.
+const NOT_SECRET_LABELS: &[&str] = &["EMAIL", "PHONE", "IP_ADDRESS", "PASSWORD_DOTS"];
+
+/// True when the text holds a secret (API key, token, password, card or ID
+/// number, ...). A captured frame whose text holds one keeps no screenshot.
+pub fn contains_secret(text: &str) -> bool {
+    PII_REGEX_SET
+        .matches(text)
+        .into_iter()
+        .any(|idx| !NOT_SECRET_LABELS.contains(&PII_PATTERNS[idx].1))
+}
+
 /// Get the PII type for a given text, if any
 pub fn get_pii_type(text: &str) -> Option<String> {
     for (pattern, pii_type) in PII_PATTERNS.iter() {
@@ -334,6 +347,17 @@ pub fn detect_pii_regions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_are_told_apart_from_contact_details() {
+        assert!(contains_secret(concat!("key sk-", "abcdefghijklmnopqrstuvwxyz0123456789ABCD")));
+        assert!(contains_secret("password: hunter22"));
+        assert!(contains_secret(concat!("AKIA", "ABCDEFGHIJKLMNOP")));
+        assert!(contains_secret("card 4111 1111 1111 1111"));
+        assert!(!contains_secret("mail ann@example.com or call +1 415 555 0100"));
+        assert!(!contains_secret("server 10.0.0.1, password field ••••••••"));
+        assert!(!contains_secret("plain text"));
+    }
 
     #[test]
     fn test_remove_pii() {

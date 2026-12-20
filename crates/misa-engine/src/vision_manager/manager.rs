@@ -27,7 +27,6 @@ pub struct VisionManagerConfig {
     pub included_windows: Vec<String>,
     pub ignored_urls: Vec<String>,
     pub vision_metrics: Arc<PipelineMetrics>,
-    pub use_pii_removal: bool,
     /// Stable IDs of monitors the user selected for recording (e.g. "MSI G271_1920x1080_2002,-1080").
     /// Empty means no explicit selection — honour `use_all_monitors` instead.
     pub monitor_ids: Vec<String>,
@@ -46,7 +45,8 @@ pub struct VisionManagerConfig {
 
     /// overrides for `EventDrivenCaptureConfig`.
     /// Each field is applied only when `Some(_)`. None = follow active PowerProfile.
-    pub idle_capture_interval_ms: Option<u64>,
+    /// `Some(ms)`: `continuous` capture mode at this interval. `None`: `changes`.
+    pub continuous_interval_ms: Option<u64>,
     pub visual_check_interval_ms: Option<u64>,
     pub visual_change_threshold: Option<f64>,
     pub min_capture_interval_ms: Option<u64>,
@@ -81,6 +81,10 @@ pub struct VisionManager {
     /// Broadcast sender for capture triggers — shared with UI recorder.
     /// Each monitor subscribes via `trigger_tx.subscribe()`.
     trigger_tx: TriggerSender,
+    /// Keyboard and mouse activity shared by every capture loop. The UI
+    /// recorder's input tap writes to it; capture runs only while it shows
+    /// input within the last 60 s.
+    input_activity: misa_a11y::ActivityFeed,
     /// Sender for the frame-linker actor — shared with UI recorder and
     /// each event-driven capture loop. The recorder forwards
     /// `EventPersisted` after batch flush; the capture loop forwards
@@ -152,6 +156,7 @@ impl VisionManager {
             recording_tasks: Arc::new(DashMap::new()),
             hd_recording_tasks: Arc::new(DashMap::new()),
             trigger_tx,
+            input_activity: misa_a11y::ActivityFeed::new(),
             linker_tx,
             linker_stop,
             hot_frame_cache: None,
@@ -187,6 +192,12 @@ impl VisionManager {
     /// Pass this to `start_ui_recording()` so UI events trigger captures.
     pub fn trigger_sender(&self) -> TriggerSender {
         self.trigger_tx.clone()
+    }
+
+    /// Get the shared input activity feed. Pass this to
+    /// `start_ui_recording()` so its input tap marks the user as active.
+    pub fn input_activity(&self) -> misa_a11y::ActivityFeed {
+        self.input_activity.clone()
     }
 
     /// Get a clone of the frame-linker sender. Pass this to
@@ -398,7 +409,6 @@ impl VisionManager {
     ) -> Result<JoinHandle<()>> {
         use crate::event_driven_capture::{event_driven_capture_loop, EventDrivenCaptureConfig};
         use misa_a11y::tree::TreeWalkerConfig;
-        use misa_a11y::ActivityFeed;
         use misa_screen::snapshot_writer::SnapshotWriter;
 
         let db = self.db.clone();
@@ -438,8 +448,8 @@ impl VisionManager {
         #[cfg(target_os = "macos")]
         misa_screen::monitor::set_sck_capture_max_width(max_snapshot_width);
 
-        // Create activity feed for this monitor
-        let activity_feed = ActivityFeed::new();
+        // Every monitor reads the one feed the UI recorder's input tap writes.
+        let activity_feed = self.input_activity.clone();
 
         // Tree walker config — pass through user's ignored/included window filters
         // and monitor dimensions so accessibility bounds are normalized to the
@@ -465,9 +475,7 @@ impl VisionManager {
         };
         // apply per-parameter CLI / settings overrides if any.
         // These force the value regardless of the active PowerProfile.
-        if let Some(v) = self.config.idle_capture_interval_ms {
-            capture_config.idle_capture_interval_ms = v;
-        }
+        capture_config.continuous_interval_ms = self.config.continuous_interval_ms;
         if let Some(v) = self.config.visual_check_interval_ms {
             capture_config.visual_check_interval_ms = v;
         }
@@ -493,7 +501,6 @@ impl VisionManager {
         let monitor = Arc::new(monitor);
         let vision_metrics = self.config.vision_metrics.clone();
         let hot_frame_cache = self.hot_frame_cache.clone();
-        let use_pii_removal = self.config.use_pii_removal;
         let pause_on_drm_content = self.config.pause_on_drm_content;
         let languages = self.config.languages.clone();
         let power_profile_rx = self.power_profile_rx.clone();
@@ -548,7 +555,6 @@ impl VisionManager {
                 stop_signal,
                 vision_metrics,
                 hot_frame_cache,
-                use_pii_removal,
                 pause_on_drm_content,
                 languages,
                 power_profile_rx,
@@ -672,14 +678,13 @@ mod tests {
             included_windows: vec![],
             ignored_urls: vec![],
             vision_metrics: Arc::new(PipelineMetrics::default()),
-            use_pii_removal: false,
             monitor_ids,
             use_all_monitors: false,
             ignore_incognito_windows: false,
             pause_on_drm_content: false,
             languages: vec![Language::English],
             video_quality: "balanced".to_string(),
-            idle_capture_interval_ms: None,
+            continuous_interval_ms: None,
             visual_check_interval_ms: None,
             visual_change_threshold: None,
             min_capture_interval_ms: None,

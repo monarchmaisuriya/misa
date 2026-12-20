@@ -219,3 +219,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Models stored in this repository
+
+Both files sit in `models/` and are embedded in the misa binary by `crates/misa-audio/src/speaker/models.rs`. Nothing is downloaded at run time.
+
+### pyannote segmentation-3.0 (`models/segmentation-3.0.onnx`)
+
+- Source: https://huggingface.co/pyannote/segmentation-3.0 (ONNX export)
+- Licence: MIT. SHA-256 b78fc48113bb46fd247ae6a9aea737079550c647638db961df7e0e1e9f4ba62e.
+
+### WeSpeaker CAM++, VoxCeleb (`models/wespeaker_en_voxceleb_CAM++.onnx`)
+
+- Source: https://github.com/wenet-e2e/wespeaker (ONNX export of the VoxCeleb CAM++ model)
+- Licence: the model card at https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus states Apache-2.0. The project's pretrained-model notes (https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md, "Model License") state that models trained on VoxCeleb follow the dataset's Creative Commons Attribution 4.0 International licence. misa meets both: this entry is the attribution, and the file is unchanged.
+- Training data: VoxCeleb (https://mm.kaist.ac.kr/datasets/voxceleb/), CC BY 4.0.
+- SHA-256 c46fad10b5f81e1aa4a60c162714208577093655076c5450f8c469e522ec54ef.

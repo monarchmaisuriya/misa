@@ -131,10 +131,9 @@ impl UiRecorder {
         Ok(handle)
     }
 
-    pub fn start_with_activity_feed(&self) -> Result<(RecordingHandle, ActivityFeed)> {
-        let activity_feed = ActivityFeed::new();
-        let (handle, _) = self.start_internal(Some(activity_feed.clone()))?;
-        Ok((handle, activity_feed))
+    pub fn start_with_activity_feed(&self, activity_feed: ActivityFeed) -> Result<RecordingHandle> {
+        let (handle, _) = self.start_internal(Some(activity_feed))?;
+        Ok(handle)
     }
 
     pub fn start_activity_only(&self) -> Result<ActivityFeed> {
@@ -439,11 +438,7 @@ fn run_evdev_monitor(
         let mut buf = text_buf.lock();
         if buf.should_flush() {
             if let Some(s) = buf.flush() {
-                let text = if config.apply_pii_removal {
-                    remove_pii(&s)
-                } else {
-                    s
-                };
+                let text = remove_pii(&s);
                 let event = UiEvent::text(Utc::now(), start.elapsed().as_millis() as u64, text);
                 let _ = tx.try_send(event);
             }
@@ -454,11 +449,7 @@ fn run_evdev_monitor(
     {
         let mut buf = text_buf.lock();
         if let Some(s) = buf.flush() {
-            let text = if config.apply_pii_removal {
-                remove_pii(&s)
-            } else {
-                s
-            };
+            let text = remove_pii(&s);
             let event = UiEvent::text(Utc::now(), start.elapsed().as_millis() as u64, text);
             let _ = tx.try_send(event);
         }
@@ -568,17 +559,12 @@ fn monitor_keyboards(
                                 let tx = tx.clone();
                                 let start = start;
                                 let capture_content = config.capture_clipboard_content;
-                                let apply_pii = config.apply_pii_removal;
                                 thread::spawn(move || {
                                     thread::sleep(std::time::Duration::from_millis(50));
                                     let content = if capture_content {
                                         get_clipboard().map(|s| {
                                             let truncated = truncate(&s, 1000);
-                                            if apply_pii {
-                                                remove_pii(&truncated)
-                                            } else {
-                                                truncated
-                                            }
+                                            remove_pii(&truncated)
                                         })
                                     } else {
                                         None
@@ -605,17 +591,12 @@ fn monitor_keyboards(
                                 let tx = tx.clone();
                                 let start = start;
                                 let capture_content = config.capture_clipboard_content;
-                                let apply_pii = config.apply_pii_removal;
                                 thread::spawn(move || {
                                     thread::sleep(std::time::Duration::from_millis(50));
                                     let content = if capture_content {
                                         get_clipboard().map(|s| {
                                             let truncated = truncate(&s, 1000);
-                                            if apply_pii {
-                                                remove_pii(&truncated)
-                                            } else {
-                                                truncated
-                                            }
+                                            remove_pii(&truncated)
                                         })
                                     } else {
                                         None
@@ -642,11 +623,7 @@ fn monitor_keyboards(
                                 let content = if config.capture_clipboard_content {
                                     get_clipboard().map(|s| {
                                         let truncated = truncate(&s, 1000);
-                                        if config.apply_pii_removal {
-                                            remove_pii(&truncated)
-                                        } else {
-                                            truncated
-                                        }
+                                        remove_pii(&truncated)
                                     })
                                 } else {
                                     None

@@ -5,20 +5,25 @@ use chrono::{DateTime, Utc};
 use misa_db::DatabaseManager;
 
 use misa_audio::audio_manager::AudioManager;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::routes::{
     health::health_check,
     search::{search, timeline},
 };
 use moka::future::Cache as MokaCache;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::net::TcpListener;
-use tower_http::{cors::Any, trace::TraceLayer};
-use tower_http::{
-    cors::{AllowOrigin, CorsLayer},
-    trace::DefaultMakeSpan,
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
 };
+use tokio::net::TcpListener;
+use tower_http::trace::{DefaultMakeSpan, TraceLayer};
+
+/// The only address the API binds: loopback, so no other machine can reach it.
+pub fn api_bind_address(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
 
 /// Bind a TcpListener with SO_REUSEADDR on Windows to avoid TIME_WAIT port conflicts.
 /// On non-Windows platforms, falls back to the standard tokio bind.
@@ -80,10 +85,8 @@ pub struct SCServer {
     audio_disabled: bool,
     pub vision_metrics: Arc<misa_screen::PipelineMetrics>,
     pub audio_metrics: Arc<misa_audio::metrics::AudioPipelineMetrics>,
-    /// Require auth for remote API access
-    pub api_auth: bool,
-    /// API key for remote auth validation
-    pub api_auth_key: Option<String>,
+    /// Every request must carry `Authorization: Bearer <api_token>`.
+    api_token: String,
 }
 
 /// Builds the router for `ALLOWED_ROUTES`. `inspect_spec` sees the OpenAPI
@@ -101,22 +104,22 @@ fn allowlisted_api(inspect_spec: impl Fn(&oasgen::OpenAPI)) -> Router<Arc<AppSta
 impl SCServer {
     pub fn new(
         db: Arc<DatabaseManager>,
-        addr: SocketAddr,
+        port: u16,
         vision_disabled: bool,
         audio_disabled: bool,
         audio_manager: Arc<AudioManager>,
+        api_token: String,
     ) -> Self {
         let audio_metrics = audio_manager.metrics.clone();
         SCServer {
             db,
-            addr,
+            addr: api_bind_address(port),
             vision_disabled,
             audio_disabled,
             audio_manager,
             vision_metrics: Arc::new(misa_screen::PipelineMetrics::new()),
             audio_metrics,
-            api_auth: false,
-            api_auth_key: None,
+            api_token,
         }
     }
 
@@ -129,22 +132,6 @@ impl SCServer {
         info!("Server listening on {}", self.addr);
 
         // Start serving
-        serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .map_err(std::io::Error::other)?;
-
-        Ok(())
-    }
-
-    /// Start the server with a pre-bound TcpListener.
-    /// Use this when the caller needs to confirm the port is bound before proceeding.
-    pub async fn start_with_listener(self, listener: TcpListener) -> Result<(), std::io::Error> {
-        let app = self.create_router().await;
-        info!("Server listening on {}", self.addr);
-
         serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -171,133 +158,85 @@ impl SCServer {
             audio_metrics: self.audio_metrics.clone(),
         });
 
-        // Restrict CORS to localhost origins (Tauri webview + local development).
-        // Remote origins are blocked to prevent malicious websites from making
-        // cross-origin requests to the local API.
-        let cors = CorsLayer::new()
-            .allow_origin(AllowOrigin::predicate(|origin, _| {
-                origin.as_bytes().starts_with(b"http://localhost")
-                    || origin.as_bytes().starts_with(b"https://localhost")
-                    || origin.as_bytes().starts_with(b"tauri://localhost")
-                    || origin.as_bytes().starts_with(b"http://tauri.localhost") // Windows Tauri origin
-                    || origin.as_bytes().starts_with(b"http://127.0.0.1")
-                    || origin.as_bytes().starts_with(b"https://127.0.0.1")
-            }))
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .expose_headers([
-                axum::http::header::CONTENT_TYPE,
-                axum::http::header::CACHE_CONTROL,
-            ]);
+        // No CORS layer: the API sends no Access-Control-Allow-Origin header,
+        // so browsers block every cross-origin read.
+        let api_token = self.api_token.clone();
+        let port = self.addr.port();
         Router::new()
             .merge(allowlisted_api(|_| {}))
             .with_state(app_state)
             .layer(axum::middleware::from_fn(
                 crate::routes::timezone::timestamp_middleware,
             ))
-            .layer({
-                // API auth middleware — when api_auth is enabled, ALL requests
-                // (including localhost) must include a valid bearer token.
-                let auth_enabled = self.api_auth;
-                let auth_key = self.api_auth_key.clone();
-                axum::middleware::from_fn(
-                    move |req: axum::extract::Request, next: axum::middleware::Next| {
-                        let auth_enabled = auth_enabled;
-                        let auth_key = auth_key.clone();
-                        async move {
-                            if !auth_enabled {
-                                return next.run(req).await;
-                            }
-
-                            // /health stays reachable without a token so startup
-                            // polling works before the client has loaded the key.
-                            let path = req.uri().path();
-                            if path == "/health" {
-                                return next.run(req).await;
-                            }
-
-                            // Check auth via (in priority order):
-                            // 1. Authorization: Bearer <token> header (localFetch)
-                            // 2. misa_auth=<token> cookie (img src, WebSocket)
-                            // 3. ?token=<token> query param (fallback)
-                            let header_token = req
-                                .headers()
-                                .get(axum::http::header::AUTHORIZATION)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.strip_prefix("Bearer "))
-                                .map(|s| s.to_string());
-
-                            let cookie_token = req
-                                .headers()
-                                .get(axum::http::header::COOKIE)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|cookies| {
-                                    cookies.split(';')
-                                        .map(|c| c.trim())
-                                        .find_map(|c| c.strip_prefix("misa_auth="))
-                                        .map(|s| s.to_string())
-                                });
-
-                            let query_token = req
-                                .uri()
-                                .query()
-                                .and_then(|q| {
-                                    q.split('&')
-                                        .find_map(|pair| pair.strip_prefix("token="))
-                                        .map(|s| s.to_string())
-                                });
-
-                            let token = header_token.or(cookie_token).or(query_token);
-                            let authorized = token
-                                .map(|t| auth_key.as_deref() == Some(t.as_str()))
-                                .unwrap_or(false);
-
-                            if authorized {
-                                next.run(req).await
-                            } else {
-                                let upgrade = req
-                                    .headers()
-                                    .get(axum::http::header::UPGRADE)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(|s| s.eq_ignore_ascii_case("websocket"))
-                                    .unwrap_or(false);
-                                if upgrade {
-                                    // Browser extensions / MCP clients reconnect on a fixed
-                                    // interval without holding the auth token, so this fires
-                                    // ~2 880×/day in steady state. The 403 response already
-                                    // tells the caller what's wrong — keep the log line
-                                    // available for debugging but not at WARN.
-                                    debug!(
-                                        path = %path,
-                                        "api auth: rejected WebSocket upgrade (missing/invalid token; use Cookie misa_auth, Authorization Bearer, or ?token=)"
-                                    );
-                                }
-                                axum::response::Response::builder()
-                                    .status(403)
-                                    .header("Content-Type", "application/json")
-                                    .body(axum::body::Body::from(
-                                        // CLI-only users (no desktop app) can't open
-                                        // Settings > Privacy — surface the CLI path
-                                        // and env var here so the error itself
-                                        // tells them how to authenticate. Discord
-                                        // jeffutter, 2026-05-04: the previous hint
-                                        // pointed at a UI menu they didn't have.
-                                        r#"{"error":"unauthorized: API access requires authentication. Pass `Authorization: Bearer <your-api-key>`. Get the key with `misa auth token`, or set the `MISA_API_KEY` env var before starting misa. (Desktop app users: Settings > Privacy.)"}"#,
-                                    ))
-                                    .unwrap()
-                            }
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let api_token = api_token.clone();
+                    async move {
+                        if request_has_token(&req, &api_token) {
+                            next.run(req).await
+                        } else {
+                            json_error(
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                "unauthorized: pass `Authorization: Bearer <token>`; `misa auth token` prints the token",
+                            )
                         }
-                    },
-                )
-            })
-            .layer(cors)
+                    }
+                },
+            ))
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    if host_is_local(&req, port) {
+                        next.run(req).await
+                    } else {
+                        json_error(
+                            axum::http::StatusCode::FORBIDDEN,
+                            "forbidden: Host must be 127.0.0.1:<port> or localhost:<port>",
+                        )
+                    }
+                },
+            ))
             .layer(TraceLayer::new_for_http().make_span_with(DefaultMakeSpan::default()))
     }
 }
 
+/// True when the request carries `Authorization: Bearer <token>` with the
+/// server's token. Applies to every route and every client, loopback included.
+fn request_has_token(req: &axum::extract::Request, api_token: &str) -> bool {
+    req.headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|presented| crate::api_token::token_matches(api_token, presented))
+        .unwrap_or(false)
+}
+
+/// True when the `Host` header is `127.0.0.1:<port>` or `localhost:<port>`.
+/// Rejecting other names stops DNS-rebinding pages from reaching the API.
+fn host_is_local(req: &axum::extract::Request, port: u16) -> bool {
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let Some(host) = host else {
+        return false;
+    };
+    host == format!("127.0.0.1:{port}") || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+}
+
+fn json_error(status: axum::http::StatusCode, message: &str) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({ "error": message }).to_string(),
+        ))
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{allowlisted_api, ALLOWED_ROUTES};
+    use super::{allowlisted_api, api_bind_address, ALLOWED_ROUTES};
     use std::collections::BTreeSet;
     use std::sync::Mutex;
 
@@ -318,5 +257,12 @@ mod tests {
             allowed,
             BTreeSet::from(["/search", "/timeline", "/health"])
         );
+    }
+
+    #[test]
+    fn api_binds_loopback_only() {
+        // SCServer::new always listens on this address; there is no LAN option.
+        assert_eq!(api_bind_address(3131).to_string(), "127.0.0.1:3131");
+        assert!(api_bind_address(40000).ip().is_loopback());
     }
 }

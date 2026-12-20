@@ -83,8 +83,6 @@ pub struct AudioManagerOptions {
     pub use_all_devices: bool,
     pub db_path: Option<String>,
     pub output_path: Option<PathBuf>,
-    /// Enable PII removal from audio transcriptions
-    pub use_pii_removal: bool,
     /// Filter music-dominant audio before transcription using spectral analysis
     pub filter_music: bool,
     /// When true, automatically follow system default audio devices
@@ -129,7 +127,6 @@ impl Default for AudioManagerOptions {
             enabled_devices,
             use_all_devices: false,
             db_path: None,
-            use_pii_removal: false,
             filter_music: false,
             use_system_default_audio: true,
             experimental_coreaudio_system_audio: false,
@@ -194,11 +191,6 @@ impl AudioManagerBuilder {
 
     pub fn use_all_devices(mut self, use_all_devices: bool) -> Self {
         self.options.use_all_devices = use_all_devices;
-        self
-    }
-
-    pub fn use_pii_removal(mut self, use_pii_removal: bool) -> Self {
-        self.options.use_pii_removal = use_pii_removal;
         self
     }
 

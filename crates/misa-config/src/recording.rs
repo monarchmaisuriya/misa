@@ -182,11 +182,6 @@ pub struct RecordingSettings {
     // ミツケル拡張：PowerProfile に依らず個別パラメータを直接指定するための上書き値。
     // None の場合は通常通り PowerProfile が決定。デスクトップ常時記録のような用途で
     // 「AC 電源だが Balanced 相当の頻度に固定したい」ケースに対応する。
-    /// Override `EventDrivenCaptureConfig::idle_capture_interval_ms` (milliseconds).
-    /// None = follow active PowerProfile.
-    #[serde(rename = "idleCaptureIntervalMs", default)]
-    pub idle_capture_interval_ms: Option<u64>,
-
     /// Override `EventDrivenCaptureConfig::visual_check_interval_ms` (milliseconds).
     /// None = follow active PowerProfile.
     #[serde(rename = "visualCheckIntervalMs", default)]
@@ -319,9 +314,7 @@ pub struct RecordingSettings {
     pub languages: Vec<String>,
 
     // ── Privacy ────────────────────────────────────────────────────────
-    /// Redact personally identifiable information from transcriptions.
-    #[serde(rename = "usePiiRemoval")]
-    pub use_pii_removal: bool,
+    // Text redaction is always on; there is no setting for it.
 
     /// Enable the async PII reconciliation worker. When `true`, a
     /// background task runs after capture and OVERWRITES PII in the
@@ -384,23 +377,6 @@ pub struct RecordingSettings {
     /// Per-day schedule rules (only used when schedule_enabled is true)
     #[serde(rename = "scheduleRules", default)]
     pub schedule_rules: Vec<ScheduleRule>,
-
-    /// Require authentication for remote (non-localhost) API access.
-    #[serde(rename = "apiAuth", default = "default_true")]
-    pub api_auth: bool,
-
-    /// Custom API key for remote authentication. If empty, a key is auto-generated.
-    #[serde(rename = "apiKey", default)]
-    pub api_key: String,
-
-    /// When true, the HTTP server binds to `0.0.0.0` so other devices on the
-    /// LAN can reach the misa API. Off by default — the server binds
-    /// `127.0.0.1` (localhost only) which is the safe choice.
-    ///
-    /// `api_auth` is force-enabled whenever this is true; [`RecordingConfig::from_settings`]
-    /// overrides it, so a user can't accidentally expose the API unauthenticated on their network.
-    #[serde(rename = "listenOnLan", default)]
-    pub listen_on_lan: bool,
 }
 
 impl RecordingSettings {
@@ -439,7 +415,6 @@ impl Default for RecordingSettings {
             disable_snapshot_compaction: false,
             disable_meeting_detector: false,
             ignored_meeting_apps: vec![],
-            idle_capture_interval_ms: None,
             visual_check_interval_ms: None,
             visual_change_threshold: None,
             min_capture_interval_ms: None,
@@ -460,19 +435,15 @@ impl Default for RecordingSettings {
             disable_keyboard_capture: true,
             record_while_locked: false,
             languages: vec![],
-            use_pii_removal: false,
             async_pii_redaction: false,
             pii_redaction_labels: default_pii_redaction_labels(),
             user_name: None,
-            port: 3030,
+            port: crate::DEFAULT_API_PORT,
             power_mode: None,
             use_chinese_mirror: false,
             device_tier: None,
             schedule_enabled: false,
             schedule_rules: vec![],
-            api_auth: true,
-            api_key: String::new(),
-            listen_on_lan: false,
         }
     }
 }
@@ -534,7 +505,7 @@ mod tests {
     fn deserializes_from_empty_json() {
         // Simulates a fresh store.bin with no recording fields yet
         let settings: RecordingSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.port, 3030);
+        assert_eq!(settings.port, crate::DEFAULT_API_PORT);
         assert_eq!(settings.video_quality, "balanced");
         assert!(settings.use_system_default_audio);
         assert!(settings.ignore_incognito_windows);

@@ -65,8 +65,6 @@ pub struct PowerProfile {
     // ── Vision: event-driven capture ────────────────────────────────────
     /// Minimum time between captures (debounce), in milliseconds.
     pub min_capture_interval_ms: u64,
-    /// Maximum time without a capture before an idle snapshot, in milliseconds.
-    pub idle_capture_interval_ms: u64,
     /// Interval between visual-change checks, in milliseconds.
     pub visual_check_interval_ms: u64,
     /// Frame difference threshold (0.0–1.0) for visual change detection.
@@ -109,7 +107,6 @@ impl PowerProfile {
         Self {
             name: ProfileName::Performance,
             min_capture_interval_ms: 200,
-            idle_capture_interval_ms: 30_000,
             visual_check_interval_ms: 3_000,
             visual_change_threshold: 0.05,
             jpeg_quality: 80,
@@ -127,7 +124,6 @@ impl PowerProfile {
         Self {
             name: ProfileName::Balanced,
             min_capture_interval_ms: 500,
-            idle_capture_interval_ms: 60_000,
             visual_check_interval_ms: 10_000,
             visual_change_threshold: 0.10,
             jpeg_quality: 60,
@@ -145,7 +141,6 @@ impl PowerProfile {
         Self {
             name: ProfileName::Saver,
             min_capture_interval_ms: 1_000,
-            idle_capture_interval_ms: 120_000,
             visual_check_interval_ms: 30_000,
             visual_change_threshold: 0.15,
             jpeg_quality: 40,
@@ -164,7 +159,6 @@ impl PowerProfile {
         Self {
             name: ProfileName::AudioPaused,
             min_capture_interval_ms: 1_000,
-            idle_capture_interval_ms: 120_000,
             visual_check_interval_ms: 30_000,
             visual_change_threshold: 0.15,
             jpeg_quality: 40,
@@ -186,7 +180,6 @@ impl PowerProfile {
             // These values don't matter while paused but set conservatively
             // so if pause is lifted they don't spike resource usage.
             min_capture_interval_ms: 2_000,
-            idle_capture_interval_ms: 300_000,
             visual_check_interval_ms: 60_000,
             visual_change_threshold: 0.20,
             jpeg_quality: 40,

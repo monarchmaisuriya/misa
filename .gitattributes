@@ -1,0 +1,2 @@
+# Model weights: never diff or merge as text.
+*.onnx binary

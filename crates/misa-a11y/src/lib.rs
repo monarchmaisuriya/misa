@@ -29,7 +29,7 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use misa_a11y::{UiRecorder, UiCaptureConfig};
+//! use misa_a11y::{ActivityFeed, UiRecorder, UiCaptureConfig};
 //!
 //! let config = UiCaptureConfig::new();
 //! let recorder = UiRecorder::new(config);
@@ -41,7 +41,8 @@
 //! }
 //!
 //! // Start capturing with activity feed for adaptive FPS
-//! let (handle, activity_feed) = recorder.start_with_activity_feed().unwrap();
+//! let activity_feed = ActivityFeed::new();
+//! let handle = recorder.start_with_activity_feed(activity_feed.clone()).unwrap();
 //!
 //! // Use activity feed for adaptive capture
 //! let params = activity_feed.get_capture_params();

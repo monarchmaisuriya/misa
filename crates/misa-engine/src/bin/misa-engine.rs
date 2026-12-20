@@ -37,7 +37,6 @@ use misa_engine::{
 use misa_screen::monitor::list_monitors;
 use std::{
     env, fs,
-    net::{IpAddr, SocketAddr},
     ops::Deref,
     path::PathBuf,
     sync::Arc,
@@ -351,12 +350,13 @@ async fn main() -> anyhow::Result<()> {
             eprintln!();
 
             // port
-            let port_ok = is_local_ipv4_port_free(3030);
+            let port = misa_config::DEFAULT_API_PORT;
+            let port_ok = is_local_ipv4_port_free(port);
             eprintln!("services:");
             if port_ok {
-                eprintln!("  port 3030: available");
+                eprintln!("  port {}: available", port);
             } else {
-                eprintln!("  port 3030: in use (misa may already be running)");
+                eprintln!("  port {}: in use (misa may already be running)", port);
                 eprintln!("    stop the existing process or run record with --port <PORT>");
             }
             eprintln!();
@@ -845,7 +845,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Create VisionManager for event-driven capture on all monitors
-    let (handle, capture_trigger_tx, linker_tx) = if !config.disable_vision {
+    let (handle, capture_trigger_tx, input_activity, linker_tx) = if !config.disable_vision {
         let vision_config =
             config.to_vision_manager_config(output_path_clone.to_string(), vision_metrics.clone());
         // Hot frame cache is only consumed by the timeline streaming endpoint;
@@ -870,6 +870,7 @@ async fn main() -> anyhow::Result<()> {
         // recorder (sends EventPersisted after batch flush) and each
         // capture loop (sends FrameCaptured after a successful capture).
         let linker_tx = vision_manager.linker_sender();
+        let input_activity = vision_manager.input_activity();
 
         let vm_clone = vision_manager.clone();
         let audio_manager_for_drm = if !config.disable_audio {
@@ -903,11 +904,11 @@ async fn main() -> anyhow::Result<()> {
                 error!("Error shutting down VisionManager: {:?}", e);
             }
         });
-        (h, Some(trigger_tx), Some(linker_tx))
+        (h, Some(trigger_tx), Some(input_activity), Some(linker_tx))
     } else {
         // Vision disabled — spawn a pending task so `handle` never completes
         // (otherwise the no-op future wins the tokio::select! race and shuts down the server)
-        (tokio::spawn(std::future::pending::<()>()), None, None)
+        (tokio::spawn(std::future::pending::<()>()), None, None, None)
     };
 
     // Manual meeting lock read by the meeting persister; a manually started
@@ -915,32 +916,22 @@ async fn main() -> anyhow::Result<()> {
     let manual_meeting: std::sync::Arc<tokio::sync::RwLock<Option<i64>>> =
         std::sync::Arc::new(tokio::sync::RwLock::new(None));
 
-    if config.listen_address.is_loopback() {
-        info!(
-            "API server listening on 127.0.0.1:{} (localhost only)",
-            config.port
-        );
-    } else {
-        warn!(
-            "API server listening on {}:{} — accessible from the network",
-            config.listen_address, config.port
-        );
-    }
-    if config.api_auth {
-        info!("API auth enabled — run `misa auth token` to view your key");
-    }
+    let api_token = misa_engine::api_token::load_or_create_token(&local_data_dir)?;
+    info!(
+        "API server listening on 127.0.0.1:{} (localhost only); `misa auth token` prints the token",
+        config.port
+    );
 
     let mut server = SCServer::new(
         db_server,
-        SocketAddr::new(IpAddr::V4(config.listen_address), config.port),
+        config.port,
         config.disable_vision,
         config.disable_audio,
         audio_manager.clone(),
+        api_token,
     );
     server.vision_metrics = vision_metrics;
     server.audio_metrics = audio_manager.metrics.clone();
-    server.api_auth = config.api_auth;
-    server.api_auth_key = config.api_auth_key.clone();
 
     let encryption_requested =
         config.encrypt_secrets || misa_secrets::is_encryption_requested(&local_data_dir);
@@ -983,10 +974,6 @@ async fn main() -> anyhow::Result<()> {
     );
     println!("│ debug mode             │ {:<34} │", record_args.debug);
     println!(
-        "│ use pii removal        │ {:<34} │",
-        config.use_pii_removal
-    );
-    println!(
         "│ use all monitors       │ {:<34} │",
         config.use_all_monitors
     );
@@ -1003,14 +990,6 @@ async fn main() -> anyhow::Result<()> {
         record_args.auto_destruct_pid.unwrap_or(0)
     );
     println!(
-        "│ api auth               │ {:<34} │",
-        if config.api_auth {
-            "enabled"
-        } else {
-            "disabled"
-        }
-    );
-    println!(
         "│ encrypt secrets        │ {:<34} │",
         if encryption_requested {
             "enabled (--encrypt-secrets)"
@@ -1018,26 +997,14 @@ async fn main() -> anyhow::Result<()> {
             "disabled"
         }
     );
+    let keep_days = |days: Option<u32>| days.map_or("forever".to_string(), |d| format!("{d} days"));
     println!(
-        "│ retention days         │ {:<34} │",
-        if record_args.retention_days == 0 {
-            "forever".to_string()
-        } else {
-            format!("{}", record_args.retention_days)
-        }
+        "│ keep media             │ {:<34} │",
+        keep_days(config.user_config.keep_media_days.days())
     );
     println!(
-        "│ retention mode         │ {:<34} │",
-        if record_args.retention_days == 0 {
-            "n/a".to_string()
-        } else {
-            match record_args.retention_mode {
-                misa_engine::retention::RetentionMode::Media => {
-                    "media-only (keep transcripts)".to_string()
-                }
-                misa_engine::retention::RetentionMode::All => "all (full delete)".to_string(),
-            }
-        }
+        "│ keep text              │ {:<34} │",
+        keep_days(config.user_config.keep_text_days.days())
     );
 
     const VALUE_WIDTH: usize = 34;
@@ -1149,22 +1116,20 @@ async fn main() -> anyhow::Result<()> {
             .italic()
     );
 
-    // start recording after all this text
-    if !config.disable_audio {
-        let audio_manager_clone = audio_manager.clone();
-        let drm_pause = config.pause_on_drm_content;
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            audio_manager_clone.start().await.unwrap();
-            // If DRM content was already focused at launch, the DRM callback
-            // fired before audio was ready. Stop the output device now so we
-            // don't hold an SCK session while DRM is active.
-            if drm_pause && misa_engine::drm_detector::drm_content_paused() {
-                if let Err(e) = audio_manager_clone.stop_output_devices().await {
-                    tracing::warn!("failed to stop SCK audio after late DRM detection: {:?}", e);
-                }
-            }
-        });
+    // Audio is recorded only during calls: the gate starts audio capture when
+    // the meeting detector reports a call and stops it when the call ends.
+    if let (false, Some(detector)) = (config.disable_audio, meeting_detector.clone()) {
+        let capture = misa_engine::call_audio_gate::AudioCapture {
+            audio_manager: audio_manager.clone(),
+            pause_on_drm_content: config.pause_on_drm_content,
+        };
+        tokio::spawn(misa_engine::call_audio_gate::run_call_audio_gate(
+            detector,
+            capture,
+            misa_engine::call_audio_gate::CALL_CHECK_INTERVAL,
+        ));
+    } else if !config.disable_audio {
+        info!("audio stays off: it records only during calls and the meeting detector is disabled");
     }
 
     // Start UI event recording (database recording of accessibility events)
@@ -1175,6 +1140,7 @@ async fn main() -> anyhow::Result<()> {
                 db.clone(),
                 ui_recorder_config,
                 capture_trigger_tx,
+                input_activity,
                 linker_tx,
                 config.ignored_windows.clone(),
                 true, // CLI: show native TCC dialogs for accessibility + input monitoring
@@ -1219,19 +1185,10 @@ async fn main() -> anyhow::Result<()> {
     let server_future = server.start();
     pin_mut!(server_future);
 
-    if record_args.retention_days > 0 {
-        info!(
-            "local retention enabled ({} days, mode={:?})",
-            record_args.retention_days, record_args.retention_mode
-        );
-        misa_engine::retention::start_retention(
-            db.clone(),
-            record_args.retention_days,
-            record_args.retention_mode,
-        );
-    } else {
-        info!("local retention disabled (--retention-days 0)");
-    }
+    let retention_limits =
+        misa_engine::retention::RetentionLimits::from_user_config(&config.user_config);
+    info!("local retention: {:?}", retention_limits);
+    misa_engine::retention::start_retention(db.clone(), retention_limits);
 
     // Spawn the async PII reconciliation worker (issue #3185).
     // Off by default — only runs when `--async-pii-redaction` is set.
