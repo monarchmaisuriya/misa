@@ -414,23 +414,13 @@ impl MacosTreeWalker {
         };
         let window: &ax::UiElement = &window_val;
 
-        let mut window_name = get_string_attr(window, ax::attr::title()).unwrap_or_default();
-
-        // Fast path: Arc (and potentially other browsers) tag incognito windows
-        // with "Incognito" in AXIdentifier (e.g. "bigIncognitoBrowserWindow-...").
-        // This is more reliable than AppleScript which Arc 1.138+ broke entirely.
-        if let Some(ax_id) = get_string_attr(window, ax::attr::id()) {
-            if crate::incognito::is_identifier_private(&ax_id) {
-                return Ok(TreeWalkResult::Skipped(SkipReason::Incognito));
-            }
-        }
-
-        // Skip incognito / private browsing windows.  Uses the full detector
-        // which checks AppleScript window properties for Chromium browsers
-        // (Chrome, Edge, etc.) and falls back to localized title matching.
-        if crate::incognito::shared_detector().is_incognito(&app_name, pid, &window_name) {
+        // Skip private browser windows, and browser windows that could not be
+        // checked.
+        let checked = crate::incognito::window::check_window(&app_name, pid, window);
+        if checked.private {
             return Ok(TreeWalkResult::Skipped(SkipReason::Incognito));
         }
+        let mut window_name = checked.title.unwrap_or_default();
 
         // Full app + title check — scoped patterns (`App::Title`) and any
         // legacy pattern matching the title are evaluated here.

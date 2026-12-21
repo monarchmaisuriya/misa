@@ -33,6 +33,8 @@ mod linux;
 mod macos;
 #[cfg(target_os = "macos")]
 mod visible;
+#[cfg(target_os = "macos")]
+pub(crate) mod window;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -41,6 +43,8 @@ mod titles;
 pub use titles::is_title_private;
 #[cfg(target_os = "macos")]
 pub use visible::{private_window_ids, ListedWindow};
+#[cfg(target_os = "macos")]
+pub use window::PRIVATE_FOCUS;
 
 /// Trait for platform-specific incognito detection.
 ///

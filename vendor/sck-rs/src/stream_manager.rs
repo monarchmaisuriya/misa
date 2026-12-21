@@ -336,8 +336,8 @@ static MANAGER: Lazy<StreamManager> = Lazy::new(|| StreamManager {
 /// How long to wait for the first frame of a new stream.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long to wait for a frame drawn with a changed exclusion list before
-/// starting a new stream.
+/// How long to wait for a new frame of a running stream before starting a new
+/// stream.
 const UPDATED_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl StreamManager {
@@ -350,6 +350,9 @@ impl StreamManager {
     /// If `excluded_window_ids` changes, the content filter is updated
     /// in-place on the running stream (no stop/start). The stream is only
     /// fully recreated when resolution changes.
+    /// A stream that has no frame, because it is new or its frame was
+    /// discarded, is waited for and then replaced: a screen that does not
+    /// change sends no further frame, but a new stream always sends a first one.
     pub async fn capture(
         monitor_id: u32,
         width: u32,
@@ -377,11 +380,13 @@ impl StreamManager {
                     if let Some(frame) = ms.latest_frame() {
                         return Ok(frame);
                     }
-                    // Stream exists but no frame yet — wait below
                     let notify = ms.frame_notify.clone();
                     let latest = ms.latest_frame.clone();
                     drop(streams);
-                    return Self::wait_for_frame(notify, latest, FIRST_FRAME_TIMEOUT).await;
+                    match Self::wait_for_frame(notify, latest, UPDATED_FRAME_TIMEOUT).await {
+                        Ok(frame) => return Ok(frame),
+                        Err(_) => Self::invalidate(monitor_id),
+                    }
                 } else {
                     // Exclusions changed — update filter in-place
                     let content = get_shareable_content()?;
@@ -515,6 +520,18 @@ impl StreamManager {
         }
     }
 
+    /// Make every stream use only frames drawn from now on.
+    pub fn discard_frames() {
+        if let Ok(streams) = MANAGER.streams.lock() {
+            let now = cm::Clock::host_time_clock().time().as_secs();
+            for ms in streams.values() {
+                if let Ok(mut latch) = ms.latest_frame.lock() {
+                    latch.restart(now);
+                }
+            }
+        }
+    }
+
     /// Stop all streams (for clean shutdown or DRM pause).
     pub fn stop_all() {
         if let Ok(mut streams) = MANAGER.streams.lock() {
@@ -551,6 +568,11 @@ pub async fn capture_monitor_persistent(
 /// The stream will be recreated on the next capture call.
 pub fn invalidate_monitor_stream(monitor_id: u32) {
     StreamManager::invalidate(monitor_id);
+}
+
+/// Drop the frame every stream holds, and take no frame drawn before now.
+pub fn discard_held_frames() {
+    StreamManager::discard_frames();
 }
 
 /// Stop all persistent streams (for shutdown or DRM pause).

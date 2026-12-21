@@ -5,6 +5,9 @@
 use crate::activity_feed::{ActivityFeed, ActivityKind};
 use crate::config::UiCaptureConfig;
 use crate::events::{ElementBounds, ElementContext, EventData, Modifiers, UiEvent};
+use crate::incognito::window::{
+    check_focused_window, is_element_private, CheckedWindow, PrivateFocus, PRIVATE_FOCUS,
+};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use chrono::Utc;
@@ -393,6 +396,9 @@ fn spawn_clipboard_worker_thread(
                 if req.delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(req.delay_ms));
                 }
+                if PRIVATE_FOCUS.is_private() {
+                    continue;
+                }
                 let content = if req.capture_content {
                     let _pool = cidre::objc::AutoreleasePoolPage::push();
                     get_clipboard().map(|s| {
@@ -478,6 +484,7 @@ fn run_clipboard_poller(
     // Seed with the current pasteboard generation so we don't fire an event for
     // pre-existing content copied before launching the recorder.
     let mut last_seen = get_clipboard_change_count();
+    let mut focus_seen = PRIVATE_FOCUS.changes();
     while !stop.load(Ordering::Acquire) {
         // Interruptible sleep: bounded by CLIPBOARD_STOP_CHECK_GRANULARITY_MS
         // so a stop signal mid-interval doesn't strand the thread for the
@@ -500,6 +507,7 @@ fn run_clipboard_poller(
         let Some(current) = get_clipboard_change_count() else {
             continue;
         };
+        let was_private = PRIVATE_FOCUS.was_private_since(&mut focus_seen);
 
         if last_seen == Some(current) {
             continue;
@@ -511,6 +519,10 @@ fn run_clipboard_poller(
         }
 
         last_seen = Some(current);
+        if was_private {
+            // The text may have been copied in the private window.
+            continue;
+        }
         debug!("clipboard change-count poller detected a pasteboard mutation");
         let content = if config.capture_clipboard_content {
             let _pool = cidre::objc::AutoreleasePoolPage::push();
@@ -832,6 +844,7 @@ fn run_event_tap(
         .store(&mut *installed.tap as *mut cg::EventTap, Ordering::Release);
 
     debug!("Event tap started");
+    let mut focus_seen = PRIVATE_FOCUS.changes();
 
     // Short run-loop slices keep teardown responsive: when `stop` flips (tray
     // quit), we re-check it within ~10ms and begin the synchronous teardown
@@ -854,6 +867,10 @@ fn run_event_tap(
             }
         };
         if let Some(s) = drained {
+            // Some of it may have been typed in the private window.
+            if PRIVATE_FOCUS.was_private_since(&mut focus_seen) {
+                continue;
+            }
             let text = remove_pii(&s);
             let mut event =
                 UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
@@ -885,7 +902,8 @@ fn run_event_tap(
 
     // Final flush — same lock discipline: release before PII removal.
     let drained = { state.text_buf.lock().flush() };
-    if let Some(s) = drained {
+    let was_private = PRIVATE_FOCUS.was_private_since(&mut focus_seen);
+    if let Some(s) = drained.filter(|_| !was_private) {
         let text = remove_pii(&s);
         let mut event = UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
         event.app_name = (**state.current_app.load()).clone();
@@ -937,6 +955,14 @@ extern "C" fn tap_callback(
     }
     if event_type == cg::EventType::TAP_DISABLED_BY_USER_INPUT {
         debug!("tap_callback: TAP_DISABLED_BY_USER_INPUT");
+        return Some(event);
+    }
+
+    // In a private window only the fact that there was activity is noted.
+    if PRIVATE_FOCUS.is_private() {
+        if let Some(ref feed) = state.activity_feed {
+            record_activity(feed, event_type);
+        }
         return Some(event);
     }
 
@@ -1199,6 +1225,7 @@ struct ObserverCallbackState {
     current_app: Arc<ArcSwap<Option<String>>>,
     current_window: Arc<ArcSwap<Option<String>>>,
     focus: Mutex<FocusState>,
+    private_focus: &'static PrivateFocus,
     refresh_requested: Arc<AtomicBool>,
 }
 
@@ -1207,10 +1234,26 @@ fn emit_focus_state(state: &ObserverCallbackState) {
         return;
     };
 
+    let window = check_focused_window(&name, pid);
+    // Set first, so that no other thread takes a private window for a normal one.
+    state.private_focus.set(window.private);
+
     if !state.config.should_capture_app(&name) {
         return;
     }
 
+    report_focus(state, pid, name, window, || get_focused_element_context(&state.config));
+}
+
+/// Send events for a changed app or window. A private window is reported only
+/// as the name of its browser.
+fn report_focus(
+    state: &ObserverCallbackState,
+    pid: i32,
+    name: String,
+    window: CheckedWindow,
+    read_element: impl Fn() -> Option<ElementContext>,
+) {
     let mut focus = state.focus.lock();
     let app_changed = focus.last_app.as_ref() != Some(&name) || focus.last_pid != pid;
 
@@ -1218,7 +1261,7 @@ fn emit_focus_state(state: &ObserverCallbackState) {
         state.current_app.store(Arc::new(Some(name.clone())));
 
         if state.config.capture_app_switch {
-            let focused_element = get_focused_element_context(&state.config);
+            let focused_element = if window.private { None } else { read_element() };
 
             let mut event = UiEvent::app_switch(
                 Utc::now(),
@@ -1234,7 +1277,13 @@ fn emit_focus_state(state: &ObserverCallbackState) {
         focus.last_pid = pid;
     }
 
-    let window_title = get_focused_window_title(pid);
+    if window.private {
+        state.current_window.store(Arc::new(None));
+        focus.last_window = None;
+        return;
+    }
+
+    let window_title = window.title;
     let should_capture = window_title
         .as_ref()
         .map(|w| state.config.should_capture_window(w))
@@ -1244,7 +1293,7 @@ fn emit_focus_state(state: &ObserverCallbackState) {
         state.current_window.store(Arc::new(window_title.clone()));
 
         if state.config.capture_window_focus {
-            let focused_element = get_focused_element_context(&state.config);
+            let focused_element = read_element();
 
             let event = UiEvent {
                 id: None,
@@ -1310,6 +1359,7 @@ fn run_app_observer(
             last_pid: 0,
             last_window: None,
         }),
+        private_focus: &PRIVATE_FOCUS,
         refresh_requested: refresh_requested.clone(),
     });
     let callback_state_ptr = Box::into_raw(callback_state);
@@ -1530,6 +1580,10 @@ fn get_element_at_position(x: f64, y: f64, config: &UiCaptureConfig) -> Option<E
             return None;
         }
     }
+    // The click may be the one that brings a private window to the front.
+    if is_element_private(&elem) {
+        return None;
+    }
 
     let role = elem.role().ok().map(|r| {
         let s = format!("{:?}", r);
@@ -1630,18 +1684,6 @@ fn get_string_attr(elem: &ax::UiElement, attr: &ax::Attr) -> Option<String> {
     })
 }
 
-fn get_focused_window_title(pid: i32) -> Option<String> {
-    let app = ax::UiElement::with_app_pid(pid);
-    let focused = app.attr_value(ax::attr::focused_window()).ok()?;
-
-    if focused.get_type_id() == ax::UiElement::type_id() {
-        let window: &ax::UiElement = unsafe { std::mem::transmute(&*focused) };
-        get_string_attr(window, ax::attr::title())
-    } else {
-        None
-    }
-}
-
 /// Get the currently focused UI element's context (for capturing text field values)
 fn get_focused_element_context(config: &UiCaptureConfig) -> Option<ElementContext> {
     // Serialize accessibility queries (same guard as get_element_at_position)
@@ -1655,6 +1697,9 @@ fn get_focused_element_context(config: &UiCaptureConfig) -> Option<ElementContex
     }
 
     let elem: &ax::UiElement = unsafe { std::mem::transmute(&*focused) };
+    if is_element_private(elem) {
+        return None;
+    }
 
     let role = elem.role().ok().map(|r| {
         let s = format!("{:?}", r);
@@ -2157,6 +2202,12 @@ extern "C" fn activity_only_callback(
 ) -> Option<&cg::Event> {
     let feed = unsafe { &*user_info };
 
+    record_activity(feed, event_type);
+
+    Some(event)
+}
+
+fn record_activity(feed: &ActivityFeed, event_type: cg::EventType) {
     match event_type {
         cg::EventType::KEY_DOWN => {
             feed.record(ActivityKind::KeyPress);
@@ -2167,7 +2218,9 @@ extern "C" fn activity_only_callback(
         cg::EventType::LEFT_MOUSE_DOWN | cg::EventType::RIGHT_MOUSE_DOWN => {
             feed.record(ActivityKind::MouseClick);
         }
-        cg::EventType::MOUSE_MOVED => {
+        cg::EventType::MOUSE_MOVED
+        | cg::EventType::LEFT_MOUSE_DRAGGED
+        | cg::EventType::RIGHT_MOUSE_DRAGGED => {
             feed.record(ActivityKind::MouseMove);
         }
         cg::EventType::SCROLL_WHEEL => {
@@ -2175,13 +2228,74 @@ extern "C" fn activity_only_callback(
         }
         _ => {}
     }
-
-    Some(event)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observer_state() -> (ObserverCallbackState, Receiver<UiEvent>) {
+        let (tx, rx) = bounded(16);
+        let state = ObserverCallbackState {
+            tx,
+            start: Instant::now(),
+            config: UiCaptureConfig::new(),
+            current_app: Arc::new(ArcSwap::from_pointee(None)),
+            current_window: Arc::new(ArcSwap::from_pointee(None)),
+            focus: Mutex::new(FocusState {
+                last_app: None,
+                last_pid: 0,
+                last_window: None,
+            }),
+            private_focus: Box::leak(Box::default()),
+            refresh_requested: Arc::new(AtomicBool::new(false)),
+        };
+        (state, rx)
+    }
+
+    fn report(state: &ObserverCallbackState, title: &str, private: bool) {
+        let window = CheckedWindow {
+            title: Some(title.to_string()),
+            private,
+        };
+        report_focus(state, 10, "Safari".to_string(), window, || {
+            Some(ElementContext {
+                role: "AXTextField".to_string(),
+                name: Some(format!("{title} field")),
+                value: Some(format!("{title} text")),
+                description: None,
+                automation_id: None,
+                bounds: None,
+            })
+        });
+    }
+
+    #[test]
+    fn a_private_window_is_reported_only_as_its_browser() {
+        let (state, rx) = observer_state();
+        report(&state, "Bank", true);
+
+        let events: Vec<UiEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1, "only the app switch");
+        assert!(matches!(events[0].data, EventData::AppSwitch { .. }));
+        assert!(!format!("{events:?}").contains("Bank"));
+        assert!(state.current_window.load().is_none());
+    }
+
+    #[test]
+    fn moving_through_a_private_window_leaves_no_title_behind() {
+        let (state, rx) = observer_state();
+        report(&state, "Docs", false);
+        report(&state, "Bank", true);
+        assert!(state.current_window.load().is_none(), "later events carry no title");
+
+        rx.try_iter().for_each(drop);
+        report(&state, "Docs", false);
+        let events: Vec<UiEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1, "coming back to the same window is a change");
+        assert!(format!("{events:?}").contains("Docs"));
+        assert!(!format!("{events:?}").contains("Bank"));
+    }
 
     #[test]
     fn test_permission_check() {

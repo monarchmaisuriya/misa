@@ -24,10 +24,13 @@ use crate::monitor::SafeMonitor;
 use crate::monitor::macos_version::use_sck_rs;
 
 #[cfg(target_os = "macos")]
-use misa_a11y::incognito::{private_window_ids, ListedWindow};
+use misa_a11y::incognito::{private_window_ids, ListedWindow, PRIVATE_FOCUS};
 
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
+
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 
 const BROWSER_NAMES: [&str; 9] = [
     "chrome", "firefox", "safari", "edge", "brave", "arc", "chromium", "vivaldi", "opera",
@@ -919,6 +922,22 @@ fn private_browser_window_ids(windows: &[SckWindow]) -> Vec<u32> {
     private_window_ids(&listed)
 }
 
+/// The `PRIVATE_FOCUS` changes that the held frames already reflect.
+#[cfg(target_os = "macos")]
+static FOCUS_CHANGES_SEEN: Mutex<u64> = Mutex::new(0);
+
+/// A private window that has just closed is in no window list, but the last
+/// frame can still show it. The lock is held during `discard`, so a second
+/// monitor captured at the same time waits for it.
+#[cfg(target_os = "macos")]
+fn discard_frames_after_private_window(seen: &Mutex<u64>, changes: u64, discard: impl FnOnce()) {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if *seen != changes {
+        discard();
+        *seen = changes;
+    }
+}
+
 /// Resolve the windows that must not appear in a screenshot to SCK window IDs
 /// (macOS only): private browser windows, and windows ruled out by the filters.
 ///
@@ -933,6 +952,12 @@ fn private_browser_window_ids(windows: &[SckWindow]) -> Vec<u32> {
 /// Blocks while it asks each visible browser about its windows.
 #[cfg(target_os = "macos")]
 pub fn get_excluded_sck_window_ids(window_filters: &WindowFilters) -> anyhow::Result<Vec<u32>> {
+    discard_frames_after_private_window(
+        &FOCUS_CHANGES_SEEN,
+        PRIVATE_FOCUS.changes(),
+        sck_rs::discard_held_frames,
+    );
+
     let windows = SckWindow::all()
         .map_err(|e| anyhow::anyhow!("failed to list windows to leave out: {}", e))?;
 
@@ -1159,6 +1184,23 @@ pub async fn capture_all_visible_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frames_are_discarded_once_after_each_private_window_change() {
+        let seen = Mutex::new(0);
+        let discards = std::cell::Cell::new(0);
+        let run = |changes| {
+            discard_frames_after_private_window(&seen, changes, || discards.set(discards.get() + 1))
+        };
+        run(0);
+        assert_eq!(discards.get(), 0, "no private window yet");
+        run(2);
+        run(2);
+        assert_eq!(discards.get(), 1);
+        run(3);
+        assert_eq!(discards.get(), 2);
+    }
 
     // ==================== is_url_blocked tests ====================
 

@@ -13,16 +13,10 @@ use std::collections::HashMap;
 use cidre::{arc, ax, cf, objc};
 use tracing::debug;
 
-use super::{is_identifier_private, shared_detector};
+use super::window::{check_window, is_browser, CheckedWindow};
 
 /// How long one accessibility call to a browser may take.
 const AX_TIMEOUT_SECS: f32 = 0.5;
-
-/// Browser names, matched against whole words of an app name.
-const BROWSER_WORDS: &[&str] = &[
-    "arc", "brave", "chrome", "chromium", "comet", "edge", "firefox", "opera", "safari", "vivaldi",
-    "zen",
-];
 
 unsafe extern "C" {
     /// The window id of an accessibility window element. Not in Apple's public
@@ -79,13 +73,6 @@ fn windows_to_hide(
         .collect()
 }
 
-fn is_browser(app_name: &str) -> bool {
-    app_name
-        .to_lowercase()
-        .split_whitespace()
-        .any(|word| BROWSER_WORDS.contains(&word))
-}
-
 /// Ask a browser which of its windows are private.
 fn read_browser_windows(pid: i32, app_name: &str) -> Option<PrivateById> {
     let known = objc::ar_pool(|| {
@@ -101,12 +88,7 @@ fn read_browser_windows(pid: i32, app_name: &str) -> Option<PrivateById> {
         let mut known = PrivateById::new();
         for window in windows.iter() {
             let _ = window.set_messaging_timeout_secs(AX_TIMEOUT_SECS);
-            let title = string_attr(window, ax::attr::title());
-            let identifier = string_attr(window, ax::attr::id());
-            let private = identifier.as_deref().is_some_and(is_identifier_private)
-                || title
-                    .as_deref()
-                    .is_some_and(|t| shared_detector().is_incognito(app_name, pid, t));
+            let CheckedWindow { title, private } = check_window(app_name, pid, window);
 
             let mut id = 0;
             // Safety: `id` outlives the call.
@@ -125,15 +107,6 @@ fn read_browser_windows(pid: i32, app_name: &str) -> Option<PrivateById> {
         debug!("could not read the windows of {app_name}; leaving all of them out");
     }
     known
-}
-
-fn string_attr(element: &ax::UiElement, attr: &ax::Attr) -> Option<String> {
-    let value = element.attr_value(attr).ok()?;
-    (value.get_type_id() == cf::String::type_id()).then(|| {
-        // Safety: the type is checked above.
-        let text: &cf::String = unsafe { std::mem::transmute(&*value) };
-        text.to_string()
-    })
 }
 
 #[cfg(test)]

@@ -1434,6 +1434,10 @@ struct CaptureOutput {
     elements_deduped: bool,
 }
 
+fn has_private_title(window_name: Option<&str>) -> bool {
+    window_name.is_some_and(misa_a11y::incognito::is_title_private)
+}
+
 fn resolve_capture_metadata(
     tree_snapshot: Option<&misa_a11y::tree::TreeSnapshot>,
     trigger: &CaptureTrigger,
@@ -1865,6 +1869,17 @@ async fn do_capture(
         });
     }
 
+    // The title of the event that triggered this capture replaces the one the
+    // tree walk checked, so check it too.
+    if has_private_title(window_name_owned.as_deref()) {
+        debug!("skipping capture: private window title on monitor {}", params.monitor_id);
+        return Ok(CaptureOutput {
+            result: None,
+            image,
+            elements_deduped: false,
+        });
+    }
+
     // Final ignored-window gate: check resolved metadata (app + window) against
     // ignored patterns. This catches edge cases where the tree walk succeeded but
     // didn't return Skipped (e.g. the trigger carried the app name, not the tree).
@@ -2085,6 +2100,22 @@ mod tests {
         assert_eq!(CaptureTrigger::VisualChange.as_str(), "visual_change");
         assert_eq!(CaptureTrigger::Interval.as_str(), "interval");
         assert_eq!(CaptureTrigger::Manual.as_str(), "manual");
+    }
+
+    #[test]
+    fn a_private_title_from_the_trigger_stops_the_capture() {
+        let resolved = |title: &str| {
+            let trigger = CaptureTrigger::WindowFocus {
+                window_name: title.to_string(),
+                target: None,
+            };
+            resolve_capture_metadata(None, &trigger, Some("Google Chrome")).1
+        };
+        assert!(has_private_title(
+            resolved("Bank - Google Chrome (Incognito)").as_deref()
+        ));
+        assert!(!has_private_title(resolved("Inbox - Google Chrome").as_deref()));
+        assert!(!has_private_title(None));
     }
 
     #[test]
