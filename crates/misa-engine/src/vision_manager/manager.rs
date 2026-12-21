@@ -15,7 +15,6 @@ use tracing::{debug, error, info, warn};
 use crate::event_driven_capture::{CaptureTriggerMsg, TriggerSender};
 use crate::focus_aware_controller::FocusAwareController;
 use crate::frame_linker_actor::{linker_channel, spawn_frame_linker, LinkerSender};
-use crate::high_fps_controller::HighFpsController;
 use crate::hot_frame_cache::HotFrameCache;
 use crate::power::PowerProfile;
 
@@ -32,8 +31,6 @@ pub struct VisionManagerConfig {
     pub monitor_ids: Vec<String>,
     /// When true, record every connected monitor regardless of `monitor_ids`.
     pub use_all_monitors: bool,
-    /// Automatically detect and skip incognito / private browsing windows.
-    pub ignore_incognito_windows: bool,
     /// Pause all screen capture when a DRM streaming app (Netflix, etc.) is focused.
     pub pause_on_drm_content: bool,
     /// Languages for OCR recognition.
@@ -74,10 +71,6 @@ pub struct VisionManager {
     status: Arc<RwLock<VisionManagerStatus>>,
     /// Map of monitor_id -> JoinHandle
     recording_tasks: Arc<DashMap<u32, JoinHandle<()>>>,
-    /// Map of monitor_id -> high-fps HD recorder JoinHandle. Spawned alongside
-    /// each capture loop; idles until an HD session is active. Aborted in
-    /// `stop_monitor` (ffmpeg self-finalizes on stdin EOF).
-    hd_recording_tasks: Arc<DashMap<u32, JoinHandle<()>>>,
     /// Broadcast sender for capture triggers — shared with UI recorder.
     /// Each monitor subscribes via `trigger_tx.subscribe()`.
     trigger_tx: TriggerSender,
@@ -103,12 +96,6 @@ pub struct VisionManager {
     /// controller report Active for all monitors, preserving the pre-feature
     /// behaviour for those users.
     focus_controller: Arc<FocusAwareController>,
-    /// Shared runtime control for the HD-recording override (bound
-    /// sessions only — see `HighFpsController`). `None` means the
-    /// feature is unavailable on this engine (e.g. vision-only build
-    /// with no detector / no AppState route surface). Each capture loop
-    /// polls `snapshot()` once per tick.
-    high_fps_controller: Option<Arc<HighFpsController>>,
     /// Set when the user's monitor allowlist matched zero connected displays and
     /// we fell back to recording every monitor. Clears the filter for hot-plug too.
     stale_allowlist_fallback: Arc<AtomicBool>,
@@ -154,7 +141,6 @@ impl VisionManager {
             vision_handle,
             status: Arc::new(RwLock::new(VisionManagerStatus::Stopped)),
             recording_tasks: Arc::new(DashMap::new()),
-            hd_recording_tasks: Arc::new(DashMap::new()),
             trigger_tx,
             input_activity: misa_a11y::ActivityFeed::new(),
             linker_tx,
@@ -162,7 +148,6 @@ impl VisionManager {
             hot_frame_cache: None,
             power_profile_rx: None,
             focus_controller,
-            high_fps_controller: None,
             stale_allowlist_fallback: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -178,13 +163,6 @@ impl VisionManager {
     /// Set the power profile receiver so capture loops adapt to battery state.
     pub fn with_power_profile(mut self, rx: watch::Receiver<PowerProfile>) -> Self {
         self.power_profile_rx = Some(rx);
-        self
-    }
-
-    /// Wire the shared high-FPS controller so capture loops can react to
-    /// manual toggles and meeting-detected transitions at runtime.
-    pub fn with_high_fps_controller(mut self, controller: Arc<HighFpsController>) -> Self {
-        self.high_fps_controller = Some(controller);
         self
     }
 
@@ -462,7 +440,6 @@ impl VisionManager {
             monitor_y: monitor.y() as f64,
             monitor_width: monitor.width() as f64,
             monitor_height: monitor.height() as f64,
-            ignore_incognito_windows: self.config.ignore_incognito_windows,
             ..TreeWalkerConfig::default()
         };
 
@@ -506,33 +483,6 @@ impl VisionManager {
         let power_profile_rx = self.power_profile_rx.clone();
         let focus_controller = self.focus_controller.clone();
         let linker_tx = Some(self.linker_tx.clone());
-        let high_fps_controller = self.high_fps_controller.clone();
-
-        // Spawn the decoupled high-fps HD recorder alongside this monitor's
-        // capture loop. It idles until an HD session is active, then records a
-        // CFR H.264 chunk with NO OCR (the event loop above keeps indexing
-        // sparsely). Shares the same Arc<SafeMonitor> + HighFpsController; runs
-        // on its own task, aborted in `stop_monitor`.
-        {
-            let hd_config = crate::hd_recorder::HdRecorderConfig {
-                ignored_windows: self.config.ignored_windows.clone(),
-                included_windows: self.config.included_windows.clone(),
-                ignored_urls: self.config.ignored_urls.clone(),
-            };
-            let hd_handle = self
-                .vision_handle
-                .spawn(crate::hd_recorder::hd_recorder_loop(
-                    self.db.clone(),
-                    monitor.clone(),
-                    monitor_id,
-                    device_name.clone(),
-                    std::path::PathBuf::from(format!("{}/data", output_path)),
-                    hd_config,
-                    Arc::new(AtomicBool::new(false)),
-                    high_fps_controller.clone(),
-                ));
-            self.hd_recording_tasks.insert(monitor_id, hd_handle);
-        }
 
         info!(
             "Starting event-driven capture for monitor {} (device: {})",
@@ -560,7 +510,6 @@ impl VisionManager {
                 power_profile_rx,
                 focus_controller,
                 linker_tx,
-                high_fps_controller,
             )
             .await
             {
@@ -577,11 +526,6 @@ impl VisionManager {
 
     /// Stop recording on a specific monitor
     pub async fn stop_monitor(&self, monitor_id: u32) -> Result<()> {
-        // Stop the HD recorder first. Aborting drops its ffmpeg stdin, which
-        // sends EOF so ffmpeg finalizes the .mp4 (moov atom) on its own.
-        if let Some((_, hd_handle)) = self.hd_recording_tasks.remove(&monitor_id) {
-            hd_handle.abort();
-        }
         if let Some((_, handle)) = self.recording_tasks.remove(&monitor_id) {
             info!("Stopping vision recording for monitor {}", monitor_id);
 
@@ -680,7 +624,6 @@ mod tests {
             vision_metrics: Arc::new(PipelineMetrics::default()),
             monitor_ids,
             use_all_monitors: false,
-            ignore_incognito_windows: false,
             pause_on_drm_content: false,
             languages: vec![Language::English],
             video_quality: "balanced".to_string(),

@@ -7,8 +7,6 @@ pub mod microsoft;
 pub mod monitor;
 #[cfg(target_os = "windows")]
 pub mod wgc_capture;
-#[cfg(target_os = "macos")]
-pub use monitor::HdCapture;
 pub use monitor::MonitorListError;
 pub mod metrics;
 pub mod ocr_cache;

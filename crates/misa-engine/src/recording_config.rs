@@ -67,8 +67,6 @@ pub struct RecordingConfig {
     pub ignored_windows: Vec<String>,
     pub included_windows: Vec<String>,
     pub ignored_urls: Vec<String>,
-    /// Automatically detect and skip incognito / private browsing windows.
-    pub ignore_incognito_windows: bool,
     /// Pause all screen capture when a DRM streaming app (Netflix, etc.) is focused.
     pub pause_on_drm_content: bool,
     /// Skip persisting clipboard rows/content in the UI recorder. Clipboard
@@ -133,13 +131,6 @@ pub struct RecordingConfig {
     pub visual_check_interval_ms: Option<u64>,
     pub visual_change_threshold: Option<f64>,
     pub min_capture_interval_ms: Option<u64>,
-    /// User preference for what happens when a meeting is detected.
-    /// Seeds `HighFpsController.default_mode`; runtime-mutable via
-    /// `POST /capture/hd/settings`. See `RecordingSettings.hd_recording_default`.
-    pub hd_recording_default: crate::high_fps_controller::DefaultMode,
-    /// Capture debounce (ms) installed while an HD session is active.
-    /// Clamped to >= 33 ms by the controller.
-    pub hd_recording_interval_ms: u64,
     /// Legacy key-trigger override. Recording sessions keep keyboard-triggered
     /// capture on; raw key/text DB rows are controlled separately by
     /// `disable_keyboard_capture`.
@@ -216,7 +207,6 @@ impl RecordingConfig {
             ignored_windows: settings.ignored_windows.clone(),
             included_windows: settings.included_windows.clone(),
             ignored_urls: settings.ignored_urls.clone(),
-            ignore_incognito_windows: settings.ignore_incognito_windows,
             pause_on_drm_content: settings.pause_on_drm_content,
             disable_clipboard_capture: settings.disable_clipboard_capture,
             disable_keyboard_capture: settings.disable_keyboard_capture,
@@ -259,12 +249,6 @@ impl RecordingConfig {
             visual_check_interval_ms: settings.visual_check_interval_ms,
             visual_change_threshold: settings.visual_change_threshold,
             min_capture_interval_ms: settings.min_capture_interval_ms,
-            hd_recording_default: match settings.hd_recording_default.as_str() {
-                "always" => crate::high_fps_controller::DefaultMode::Always,
-                "never" => crate::high_fps_controller::DefaultMode::Never,
-                _ => crate::high_fps_controller::DefaultMode::Ask,
-            },
-            hd_recording_interval_ms: settings.hd_recording_interval_ms,
             capture_on_keystroke: settings.capture_on_keystroke,
             capture_on_clipboard: settings.capture_on_clipboard,
             capture_scroll: settings.capture_scroll,
@@ -376,7 +360,6 @@ impl RecordingConfig {
             vision_metrics,
             monitor_ids: self.monitor_ids.clone(),
             use_all_monitors: self.use_all_monitors,
-            ignore_incognito_windows: self.ignore_incognito_windows,
             pause_on_drm_content: self.pause_on_drm_content,
             languages: self.languages.clone(),
             video_quality: self.video_quality.clone(),
@@ -518,7 +501,6 @@ mod tests {
             ignored_windows: vec!["Streaming App".to_string()],
             included_windows: vec!["Editor".to_string()],
             ignored_urls: vec!["https://private.example".to_string()],
-            ignore_incognito_windows: true,
             pause_on_drm_content: true,
             monitor_ids: vec!["MONITOR-1".to_string()],
             use_all_monitors: false,
@@ -543,7 +525,6 @@ mod tests {
         assert_eq!(vision.included_windows, settings.included_windows);
         assert_eq!(vision.monitor_ids, settings.monitor_ids);
         assert!(!vision.use_all_monitors);
-        assert!(vision.ignore_incognito_windows);
         assert!(vision.pause_on_drm_content);
         assert_eq!(vision.video_quality, "high");
         assert_eq!(vision.continuous_interval_ms, None);

@@ -422,8 +422,6 @@ pub struct TreeWalkerConfig {
     pub monitor_width: f64,
     /// Monitor height in screen points.
     pub monitor_height: f64,
-    /// Automatically detect and skip incognito / private browsing windows.
-    pub ignore_incognito_windows: bool,
     /// Per-walk override for `max_nodes` (set by adaptive budget, takes precedence).
     pub max_nodes_override: Option<usize>,
     /// Per-walk override for `walk_timeout` (set by adaptive budget, takes precedence).
@@ -464,7 +462,6 @@ impl Default for TreeWalkerConfig {
             monitor_y: 0.0,
             monitor_width: 0.0,
             monitor_height: 0.0,
-            ignore_incognito_windows: true,
             max_nodes_override: None,
             walk_timeout_override: None,
             enable_line_bounds: true,

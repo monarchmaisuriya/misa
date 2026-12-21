@@ -226,8 +226,7 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
         );
 
         // Skip incognito / private browsing windows (localized title check)
-        if self.config.ignore_incognito_windows && crate::incognito::is_title_private(&window_name)
-        {
+        if crate::incognito::is_title_private(&window_name) {
             debug!(app = %app_name, title = %window_name, "a11y: skipped — incognito/private window");
             return Ok(TreeWalkResult::Skipped(SkipReason::Incognito));
         }

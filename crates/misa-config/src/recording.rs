@@ -197,30 +197,6 @@ pub struct RecordingSettings {
     #[serde(rename = "minCaptureIntervalMs", default)]
     pub min_capture_interval_ms: Option<u64>,
 
-    /// Default behavior when a meeting is detected.
-    /// `"ask"` (default) surfaces a "+ HD" action on the existing meeting
-    /// notification; `"always"` auto-starts a meeting-bound HD session
-    /// every time; `"never"` is opt-out — only the manual tray timer
-    /// can start a session.
-    ///
-    /// Runtime-mutable via `POST /capture/hd/settings`; this field
-    /// just seeds the controller on startup.
-    #[serde(
-        rename = "hdRecordingDefault",
-        default = "default_hd_recording_default"
-    )]
-    pub hd_recording_default: String,
-
-    /// Capture debounce (ms) installed while an HD session is active.
-    /// Default 100 ms ≈ 10 fps — smooth enough for human replay without
-    /// exploding disk usage. Clamped to >= 33 ms (30 fps ceiling) by the
-    /// controller.
-    #[serde(
-        rename = "hdRecordingIntervalMs",
-        default = "default_hd_recording_interval_ms"
-    )]
-    pub hd_recording_interval_ms: u64,
-
     /// Legacy key-trigger override retained for settings compatibility.
     /// Recording sessions keep keyboard-triggered capture on; raw key/text DB
     /// rows are controlled separately by `disableKeyboardCapture`.
@@ -277,10 +253,6 @@ pub struct RecordingSettings {
     /// URLs to exclude from capture.
     #[serde(rename = "ignoredUrls", default)]
     pub ignored_urls: Vec<String>,
-
-    /// Automatically detect and skip incognito / private browsing windows.
-    #[serde(rename = "ignoreIncognitoWindows")]
-    pub ignore_incognito_windows: bool,
 
     /// Experimental: pause screen capture when a DRM-protected streaming app
     /// (Netflix, Disney+, etc.) or a remote-desktop client (Omnissa/VMware
@@ -418,8 +390,6 @@ impl Default for RecordingSettings {
             visual_check_interval_ms: None,
             visual_change_threshold: None,
             min_capture_interval_ms: None,
-            hd_recording_default: default_hd_recording_default(),
-            hd_recording_interval_ms: default_hd_recording_interval_ms(),
             capture_on_keystroke: None,
             capture_on_clipboard: None,
             capture_scroll: None,
@@ -429,7 +399,6 @@ impl Default for RecordingSettings {
             ignored_windows: vec![],
             included_windows: vec![],
             ignored_urls: vec![],
-            ignore_incognito_windows: true,
             pause_on_drm_content: false,
             disable_clipboard_capture: true,
             disable_keyboard_capture: true,
@@ -481,14 +450,6 @@ fn default_pii_redaction_labels() -> Vec<String> {
     vec!["secret".to_string()]
 }
 
-fn default_hd_recording_default() -> String {
-    "ask".to_string()
-}
-
-fn default_hd_recording_interval_ms() -> u64 {
-    100
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,7 +469,18 @@ mod tests {
         assert_eq!(settings.port, crate::DEFAULT_API_PORT);
         assert_eq!(settings.video_quality, "balanced");
         assert!(settings.use_system_default_audio);
-        assert!(settings.ignore_incognito_windows);
+    }
+
+    #[test]
+    fn settings_have_no_switch_for_private_windows_or_hd_recording() {
+        let settings: RecordingSettings = serde_json::from_str(
+            r#"{"ignoreIncognitoWindows": false, "hdRecordingDefault": "always"}"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_value(&settings).unwrap();
+        for key in ["ignoreIncognitoWindows", "hdRecordingDefault", "hdRecordingIntervalMs"] {
+            assert!(saved.get(key).is_none(), "`{key}` is still a setting");
+        }
     }
 
     #[test]
