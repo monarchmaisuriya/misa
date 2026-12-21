@@ -291,13 +291,19 @@ fn main() -> anyhow::Result<()> {
                     1
                 }
             };
+            misa_audio::transcription::whisper::quit::set_exit_code(code);
             std::process::exit(code);
         });
         misa_engine::menu_bar::run(data_dir);
         return Ok(());
     }
 
-    runtime.block_on(run(matches))
+    let result = runtime.block_on(run(matches));
+    #[cfg(target_os = "macos")]
+    if result.is_err() {
+        misa_audio::transcription::whisper::quit::set_exit_code(1);
+    }
+    result
 }
 
 #[cfg(target_os = "macos")]

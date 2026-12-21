@@ -118,6 +118,7 @@ libsamplerate-sys = "0.1.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cidre = { git = "https://github.com/yury/cidre.git", rev = "8481f3f0dc7dd39bb5be80d9424bfac0cad3801a" }
+libc = "0.2"
 once_cell = "1.17.1"
 objc = "0.2.7"
 ort = { version = "=2.0.0-rc.10", features = ["download-binaries"] }
