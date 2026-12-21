@@ -12,7 +12,7 @@ use crate::{
     },
     meeting_detector::MeetingDetector,
     meeting_streaming::MeetingStreamingConfig,
-    transcription::VocabularyEntry,
+    transcription::{engine::SpeechLanguages, VocabularyEntry},
     vad::VadEngineEnum,
 };
 
@@ -75,7 +75,7 @@ pub enum TranscriptionMode {
 pub struct AudioManagerOptions {
     pub transcription_engine: Arc<AudioTranscriptionEngine>,
     pub vad_engine: VadEngineEnum,
-    pub languages: Vec<Language>,
+    pub languages: SpeechLanguages,
     pub enable_diarization: bool,
     pub audio_chunk_duration: Duration,
     pub health_check_grace_period: u64,
@@ -120,7 +120,7 @@ impl Default for AudioManagerOptions {
             output_path: None,
             transcription_engine: Arc::new(AudioTranscriptionEngine::default()),
             vad_engine: VadEngineEnum::Silero,
-            languages: vec![],
+            languages: SpeechLanguages::default(),
             enable_diarization: true,
             audio_chunk_duration: Duration::from_secs(30),
             health_check_grace_period: 15,
@@ -165,7 +165,7 @@ impl AudioManagerBuilder {
     }
 
     pub fn languages(mut self, languages: Vec<Language>) -> Self {
-        self.options.languages = languages;
+        self.options.languages = languages.into();
         self
     }
 

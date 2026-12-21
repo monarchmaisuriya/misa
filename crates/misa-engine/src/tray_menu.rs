@@ -8,7 +8,8 @@
 
 use crate::permission_watch::PermissionState;
 use crate::recorder_permissions::Permission;
-use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, MenuBarIcon, UserConfig};
+use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, MenuBarIcon, TranscriptLanguage, UserConfig};
+use misa_core::Language;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -190,6 +191,11 @@ pub fn menu_entries(
                 .collect(),
         });
         entries.push(MenuEntry::Submenu {
+            title: "Write calls in".to_string(),
+            symbol: Some("captions.bubble"),
+            entries: transcript_language_items(&config.transcript_language),
+        });
+        entries.push(MenuEntry::Submenu {
             title: "Menu bar icon".to_string(),
             symbol: Some("menubar.rectangle"),
             entries: vec![
@@ -231,6 +237,31 @@ fn capture_mode_item(title: &str, mode: CaptureMode, config: &UserConfig) -> Men
         config.capture_mode == mode,
         true,
     )
+}
+
+/// English, the language spoken, and a language set in config.toml if it is
+/// another one.
+fn transcript_language_items(current: &TranscriptLanguage) -> Vec<MenuEntry> {
+    let mut choices = vec![TranscriptLanguage::Always(Language::English), TranscriptLanguage::Spoken];
+    if !choices.contains(current) {
+        choices.insert(1, current.clone());
+    }
+    choices
+        .into_iter()
+        .map(|choice| {
+            let title = match &choice {
+                TranscriptLanguage::Spoken => "The language spoken".to_string(),
+                TranscriptLanguage::Always(language) => capitalized(&language.to_string()),
+            };
+            let checked = choice == *current;
+            item(&title, MenuChoice::Change(ConfigChange::TranscriptLanguage(choice)), checked, true)
+        })
+        .collect()
+}
+
+fn capitalized(word: &str) -> String {
+    let mut letters = word.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 fn icon_submenu(title: &str, state: IconState, current: &MenuBarIcon) -> MenuEntry {
@@ -592,6 +623,38 @@ mod tests {
         }
         assert!(is_checked(find_item(submenu(&entries, "Keep media for"), "14 days")));
         assert!(is_checked(find_item(submenu(&entries, "Keep text for"), "90 days")));
+    }
+
+    #[test]
+    fn the_transcript_language_menu_saves_the_choice_and_shows_a_configured_language() {
+        let titles_and_checks = |config: &UserConfig| -> Vec<(String, bool)> {
+            let entries = menu_entries(&TrayStatus::Recording, false, Some(config), None, None);
+            submenu(&entries, "Write calls in")
+                .iter()
+                .map(|e| match e {
+                    MenuEntry::Item { title, checked, .. } => (title.clone(), *checked),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let row = |title: &str, checked| (title.to_string(), checked);
+        let mut config = UserConfig::default();
+        assert_eq!(titles_and_checks(&config), [row("English", true), row("The language spoken", false)]);
+        config.transcript_language = TranscriptLanguage::Always(Language::Hindi);
+        assert_eq!(
+            titles_and_checks(&config),
+            [row("English", false), row("Hindi", true), row("The language spoken", false)]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let controls = FakeControls::default();
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
+        let spoken = find_item(submenu(&entries, "Write calls in"), "The language spoken");
+        let MenuEntry::Item { choice, .. } = spoken else { panic!() };
+        apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
+        let saved = misa_config::load_user_config(dir.path()).unwrap();
+        assert_eq!(saved.transcript_language, TranscriptLanguage::Spoken);
+        assert_eq!(*controls.applied.borrow(), vec![saved]);
     }
 
     #[test]

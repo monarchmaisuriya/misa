@@ -4,11 +4,12 @@
 //!
 //! Pause is held here only, never in config.toml: a restart always records.
 
+use misa_audio::audio_manager::AudioManager;
 use misa_config::UserConfig;
 use misa_jobs::JobOutcome;
 use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{watch, Notify};
 
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -59,6 +60,18 @@ pub fn subscribe_config() -> Option<watch::Receiver<UserConfig>> {
 
 pub fn current_config() -> Option<UserConfig> {
     LIVE_CONFIG.get().map(|sender| sender.borrow().clone())
+}
+
+/// Hands each change of the transcript language to the audio manager.
+pub fn follow_speech_languages(audio: Arc<AudioManager>, mut config: watch::Receiver<UserConfig>) {
+    tokio::spawn(async move {
+        while config.changed().await.is_ok() {
+            let languages = config.borrow_and_update().speech_languages();
+            if audio.languages().await != languages {
+                audio.set_languages(languages).await;
+            }
+        }
+    });
 }
 
 /// Keeps the latest note job outcome for the menu bar. The note scheduler
@@ -122,5 +135,31 @@ mod tests {
         assert!(rx.has_changed().unwrap());
         assert_eq!(*rx.borrow_and_update(), changed);
         assert_eq!(current_config(), Some(changed));
+    }
+
+    #[tokio::test]
+    async fn a_new_transcript_language_reaches_the_audio_manager_while_it_runs() {
+        use misa_audio::audio_manager::AudioManagerBuilder;
+        use misa_config::parse_user_config;
+        use misa_core::Language;
+        let folder = tempfile::tempdir().unwrap();
+        let db = misa_db::DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap();
+        let start = UserConfig::default();
+        let mut builder = AudioManagerBuilder::new()
+            .is_disabled(true)
+            .languages(start.speech_languages())
+            .output_path(folder.path().to_path_buf());
+        let audio = Arc::new(builder.build(Arc::new(db)).await.unwrap());
+        let (sender, receiver) = watch::channel(start);
+        follow_speech_languages(audio.clone(), receiver);
+
+        let both = "transcript_language = \"spoken\"\nspoken_languages = [\"english\", \"hindi\"]";
+        sender.send_replace(parse_user_config(both).unwrap());
+        let reached = async {
+            while audio.languages().await != [Language::English, Language::Hindi] {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached).await.expect("still the old language");
     }
 }

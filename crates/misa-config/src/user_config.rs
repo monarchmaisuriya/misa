@@ -1,6 +1,6 @@
 //! Validated settings read from `<data dir>/config.toml` at start: how long to
 //! keep media and text, the capture mode, the API port, the excluded apps,
-//! the spoken languages and the menu bar icons. A bad value stops misa at start with a message that names the key, so a
+//! the transcript language, the spoken languages and the menu bar icons. A bad value stops misa at start with a message that names the key, so a
 //! typo never silently keeps data longer or shorter than the user asked.
 
 use misa_core::Language;
@@ -53,6 +53,25 @@ pub enum CaptureMode {
     Changes,
     /// Capture every `continuous_interval_s` seconds while the user is active.
     Continuous,
+}
+
+/// The language calls are written in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptLanguage {
+    /// The language each speaker uses (see `UserConfig::spoken_languages`).
+    Spoken,
+    /// One language for all calls, whatever is spoken.
+    Always(Language),
+}
+
+impl TranscriptLanguage {
+    /// The value as written in config.toml.
+    pub fn name(&self) -> String {
+        match self {
+            TranscriptLanguage::Spoken => "spoken".to_string(),
+            TranscriptLanguage::Always(language) => language.to_string(),
+        }
+    }
 }
 
 /// Which program writes the notes. `None` turns notes off.
@@ -129,7 +148,9 @@ pub struct UserConfig {
     /// `DEFAULT_EXCLUDED_APPS` plus any `excluded_apps` from config.toml. The
     /// config list adds to the defaults; it cannot remove a password manager.
     pub excluded_apps: Vec<String>,
-    /// Languages spoken in calls. Empty: one language is detected per recording.
+    pub transcript_language: TranscriptLanguage,
+    /// Languages spoken in calls, used when `transcript_language` is `Spoken`.
+    /// Empty: one language is detected per recording.
     pub spoken_languages: Vec<Language>,
     /// `[notes] runner`.
     pub notes_runner: NotesRunner,
@@ -145,6 +166,14 @@ impl UserConfig {
         match self.capture_mode {
             CaptureMode::Changes => None,
             CaptureMode::Continuous => Some(u64::from(self.continuous_interval_s) * 1_000),
+        }
+    }
+
+    /// The languages the speech model may write. Empty: it detects one.
+    pub fn speech_languages(&self) -> Vec<Language> {
+        match &self.transcript_language {
+            TranscriptLanguage::Spoken => self.spoken_languages.clone(),
+            TranscriptLanguage::Always(language) => vec![language.clone()],
         }
     }
 }
@@ -164,6 +193,7 @@ impl Default for UserConfig {
             continuous_interval_s: 2,
             api_port: None,
             excluded_apps: DEFAULT_EXCLUDED_APPS.iter().map(|s| s.to_string()).collect(),
+            transcript_language: TranscriptLanguage::Always(Language::English),
             spoken_languages: Vec::new(),
             notes_runner: NotesRunner::None,
             menu_bar_icon_active: MenuBarIcon::Misa,
@@ -184,13 +214,14 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 10] = [
+const KNOWN_KEYS: [&str; 11] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
     "continuous_interval_s",
     "api_port",
     "excluded_apps",
+    "transcript_language",
     "spoken_languages",
     "menu_bar_icon_active",
     "menu_bar_icon_inactive",
@@ -260,6 +291,14 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         }
     }
 
+    if let Some(value) = table.get("transcript_language") {
+        let message = "transcript_language must be spoken or a language, for example english";
+        config.transcript_language = match value.as_str().ok_or(message)? {
+            "spoken" => TranscriptLanguage::Spoken,
+            name => TranscriptLanguage::Always(name.parse().map_err(|e| format!("{message}: {e}"))?),
+        };
+    }
+
     if let Some(value) = table.get("spoken_languages") {
         let message = "spoken_languages must be a list of languages, for example [\"english\", \"hindi\"]";
         for item in value.as_array().ok_or(message)? {
@@ -302,6 +341,7 @@ pub enum ConfigChange {
     CaptureMode(CaptureMode),
     KeepMediaDays(KeepDays),
     KeepTextDays(KeepDays),
+    TranscriptLanguage(TranscriptLanguage),
     MenuBarIconActive(MenuBarIcon),
     MenuBarIconInactive(MenuBarIcon),
 }
@@ -325,6 +365,7 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
         }
         ConfigChange::KeepMediaDays(days) => ("keep_media_days", keep_days_item(days)),
         ConfigChange::KeepTextDays(days) => ("keep_text_days", keep_days_item(days)),
+        ConfigChange::TranscriptLanguage(choice) => ("transcript_language", toml_edit::value(choice.name())),
         ConfigChange::MenuBarIconActive(icon) => ("menu_bar_icon_active", toml_edit::value(icon.name())),
         ConfigChange::MenuBarIconInactive(icon) => ("menu_bar_icon_inactive", toml_edit::value(icon.name())),
     };
@@ -485,6 +526,33 @@ mod tests {
             error_for("excluded_apps = \"Signal\""),
             "excluded_apps must be a list of app names"
         );
+    }
+
+    #[test]
+    fn calls_are_written_in_english_unless_another_choice_is_set() {
+        let languages = |text: &str| parse_user_config(text).unwrap().speech_languages();
+        assert_eq!(languages(""), [Language::English]);
+        assert_eq!(languages("spoken_languages = [\"english\", \"hindi\"]"), [Language::English]);
+        assert_eq!(languages("transcript_language = \"hi\""), [Language::Hindi]);
+        assert!(languages("transcript_language = \"spoken\"").is_empty());
+        assert_eq!(
+            languages("transcript_language = \"spoken\"\nspoken_languages = [\"english\", \"hindi\"]"),
+            [Language::English, Language::Hindi]
+        );
+        for bad in ["\"\"", "\"klingon\"", "[\"english\"]", "0"] {
+            let error = error_for(&format!("transcript_language = {bad}"));
+            assert!(error.starts_with("transcript_language must be spoken or a language"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_saved_transcript_language_reads_back_as_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        for choice in [TranscriptLanguage::Spoken, TranscriptLanguage::Always(Language::Hindi)] {
+            let saved = save_config_change(dir.path(), ConfigChange::TranscriptLanguage(choice.clone())).unwrap();
+            assert_eq!(saved.transcript_language, choice);
+            assert_eq!(load_user_config(dir.path()).unwrap(), saved);
+        }
     }
 
     #[test]

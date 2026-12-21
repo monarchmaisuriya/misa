@@ -1272,7 +1272,13 @@ impl AudioManager {
 
     /// Returns the current languages.
     pub async fn languages(&self) -> Vec<misa_core::Language> {
-        self.options.read().await.languages.clone()
+        self.options.read().await.languages.get()
+    }
+
+    /// Writes speech in `languages` from the next clip on.
+    pub async fn set_languages(&self, languages: Vec<misa_core::Language>) {
+        info!("speech is written in: {:?}", languages);
+        self.options.read().await.languages.set(languages);
     }
 
     /// Returns the current vocabulary.

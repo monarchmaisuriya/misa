@@ -319,10 +319,10 @@ impl RecordingConfig {
         }
     }
 
-    /// Languages to expect in calls: `--language`, else `spoken_languages`.
+    /// Languages calls are written in: `--language`, else the config file.
     fn call_languages(&self) -> Vec<Language> {
         if self.languages.is_empty() {
-            self.user_config.spoken_languages.clone()
+            self.user_config.speech_languages()
         } else {
             self.languages.clone()
         }
@@ -420,8 +420,11 @@ mod tests {
     }
 
     #[test]
-    fn spoken_languages_apply_unless_given_on_the_command_line() {
-        let user = misa_config::parse_user_config("spoken_languages = [\"english\", \"hindi\"]").unwrap();
+    fn configured_languages_apply_unless_given_on_the_command_line() {
+        let user = misa_config::parse_user_config(
+            "transcript_language = \"spoken\"\nspoken_languages = [\"english\", \"hindi\"]",
+        )
+        .unwrap();
         let mut from_file = build(&misa_config::RecordingSettings::default());
         from_file.apply_user_config(user.clone(), false);
         assert_eq!(from_file.call_languages(), [Language::English, Language::Hindi]);

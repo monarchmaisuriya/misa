@@ -798,6 +798,10 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             return Ok(());
         }
     };
+    // `--language` wins over the config file for the whole run.
+    if config.languages.is_empty() {
+        misa_engine::live_settings::follow_speech_languages(audio_manager.clone(), live_config_rx.clone());
+    }
 
     // Create shared pipeline metrics (used by recording + health endpoint)
     let vision_metrics = Arc::new(misa_screen::PipelineMetrics::new());

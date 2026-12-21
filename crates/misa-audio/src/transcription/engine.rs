@@ -6,9 +6,30 @@ use crate::transcription::whisper::model::{
 use crate::transcription::{TranscriptionOutput, VocabularyEntry};
 use anyhow::{anyhow, Result};
 use misa_core::Language;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tracing::{info, warn};
 use whisper_rs::{WhisperContext, WhisperState};
+
+/// The languages speech is written in. Every copy shares one list, so a change
+/// reaches engines and sessions that already run, from the next clip on.
+#[derive(Debug, Clone, Default)]
+pub struct SpeechLanguages(Arc<RwLock<Vec<Language>>>);
+
+impl SpeechLanguages {
+    pub fn get(&self) -> Vec<Language> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set(&self, languages: Vec<Language>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = languages;
+    }
+}
+
+impl From<Vec<Language>> for SpeechLanguages {
+    fn from(languages: Vec<Language>) -> Self {
+        Self(Arc::new(RwLock::new(languages)))
+    }
+}
 
 /// Unified transcription engine that owns the runtime state for whatever backend is configured.
 /// Only the selected model is loaded — no dummy Whisper downloads for non-Whisper engines.
@@ -17,7 +38,7 @@ pub enum TranscriptionEngine {
     Whisper {
         context: Arc<WhisperContext>,
         config: Arc<AudioTranscriptionEngine>,
-        languages: Vec<Language>,
+        languages: SpeechLanguages,
         vocabulary: Vec<VocabularyEntry>,
     },
     Disabled,
@@ -27,9 +48,10 @@ impl TranscriptionEngine {
     /// Factory that only loads the model needed for the configured engine.
     pub async fn new(
         config: Arc<AudioTranscriptionEngine>,
-        languages: Vec<Language>,
+        languages: impl Into<SpeechLanguages>,
         vocabulary: Vec<VocabularyEntry>,
     ) -> Result<Self> {
+        let languages = languages.into();
         match *config {
             AudioTranscriptionEngine::Disabled => {
                 info!("transcription engine runtime: Disabled (no background STT)");
@@ -151,7 +173,7 @@ pub enum TranscriptionSession {
         #[allow(dead_code)]
         context: Arc<WhisperContext>,
         config: Arc<AudioTranscriptionEngine>,
-        languages: Vec<Language>,
+        languages: SpeechLanguages,
         vocabulary: Vec<VocabularyEntry>,
     },
     Disabled,
@@ -174,7 +196,7 @@ impl TranscriptionSession {
                 languages,
                 vocabulary,
                 ..
-            } => process_with_whisper(audio, languages.clone(), state, vocabulary).await,
+            } => process_with_whisper(audio, languages.get(), state, vocabulary).await,
         };
 
         // Post-processing: apply vocabulary replacements
@@ -193,5 +215,18 @@ impl TranscriptionSession {
             }
             err => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_language_change_reaches_copies_made_before_it() {
+        let chosen = SpeechLanguages::from(vec![Language::English]);
+        let in_running_session = chosen.clone();
+        chosen.set(vec![Language::English, Language::Hindi]);
+        assert_eq!(in_running_session.get(), [Language::English, Language::Hindi]);
     }
 }
