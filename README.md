@@ -10,7 +10,7 @@ Nothing is sent anywhere unless you turn on a cloud notes runner (see [Notes job
 - **Two capture modes.** `changes` (the default) captures when something changes: you switch apps, click, pause typing, scroll, copy, or the screen changes. `continuous` captures every few seconds while you are active.
 - **Audio, only during calls.** misa records and transcribes your microphone and the sound your Mac plays only while it detects a call (for example Zoom, Teams, Meet, Slack, FaceTime). Outside a call it records no audio. Detection takes a moment, so the first seconds of a call can be missed.
 - **Secrets are redacted.** Before text is saved, misa replaces passwords, API keys, tokens and similar secrets with a placeholder. When it finds a secret in a screen's text, it does not save that screenshot at all; it keeps only the redacted text.
-- **Some windows are skipped.** Password managers (1Password, Bitwarden, Keychain Access, Passwords, Dashlane, LastPass, KeePassXC) are skipped, and so are private browser windows, including one that is only visible beside the window you are using. misa recognises a private window by the marker the browser puts in its accessibility title. If a browser does not answer, or misa lacks the Accessibility permission, all of that browser's windows are left out of the screenshot. macOS may ask once whether misa may control your browser; misa uses that only as a second check for private windows. You can add more apps (see [Configuration](#configuration)).
+- **Some windows are skipped.** Password managers (1Password, Bitwarden, Keychain Access, Passwords, Dashlane, LastPass, KeePassXC) are skipped, and so are private browser windows, including one that is only visible beside the window you are using. misa recognises a private window by the marker the browser puts in its accessibility title. If a browser does not answer, or misa lacks the Accessibility permission, all of that browser's windows are left out of the screenshot. While a private window is in front, misa also ignores typing, clicks and copied text, and stores only the browser's name. This was tried with Chrome and Safari on an English Mac; other browsers and languages are matched from a list of known markers. macOS may ask once whether misa may control your browser; misa uses that only as a second check for private windows. You can add more apps (see [Configuration](#configuration)).
 - **Speech is transcribed on your Mac** with the Whisper speech model. misa downloads the model (about 874 MB) from Hugging Face the first time it needs it.
 
 ## Requirements
@@ -83,6 +83,8 @@ macOS asks for these the first time misa needs them. You can also grant them in 
 | Microphone | To record your side of a call. |
 | Accessibility | To read screen text directly from apps (faster and more exact than reading pixels), and to notice that you are active. |
 | Input Monitoring | To notice keyboard and mouse use. Without it, misa thinks you are away and stops capturing the screen 60 seconds after it starts. |
+
+After you allow Screen Recording, quit misa from its menu and open it again: macOS applies that permission only to a newly started app.
 
 `misa doctor` shows which permissions are missing.
 

@@ -56,7 +56,7 @@ These two are in the macOS build. Both need the major upgrade to a newer `sqlx`,
 | Crate in Cargo.lock | First fixed version | Effect on misa |
 | --- | --- | --- |
 | sqlx 0.7.2 (RUSTSEC-2024-0363) | 0.8.1 | The fault is in the protocol used to talk to a database server. misa only opens a local SQLite file. |
-| libsqlite3-sys 0.26.0 (RUSTSEC-2026-0459) | 0.39.0 | Needs a crafted database file and `-wal` file. misa opens only the files in its own data folder. |
+| libsqlite3-sys 0.26.0 (RUSTSEC-2026-0459) | 0.39.0 | Needs a crafted database file and `-wal` file. misa writes only to the files in its own data folder. It also reads the `state.vscdb` file of a code editor in use, read-only and without its `-wal` file. |
 
 The other ids the script prints are for crates that the macOS build does not use (check with `cargo tree --target aarch64-apple-darwin -e normal,build -i <crate>`), or for the unmaintained crates below.
 
