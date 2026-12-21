@@ -115,15 +115,15 @@ pub fn format_moments_text(items: &[ContentItem], query: Option<&str>) -> String
     out
 }
 
+/// `text` with every run of spaces and line breaks as one space.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One line of at most `SNIPPET_CHARS` characters from `text`, centred on the
 /// first case-insensitive match of `query` when there is one.
-fn snippet(text: &str, query: Option<&str>) -> String {
-    let flat: Vec<char> = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .collect();
+pub(crate) fn snippet(text: &str, query: Option<&str>) -> String {
+    let flat: Vec<char> = one_line(text).chars().collect();
     if flat.len() <= SNIPPET_CHARS {
         return flat.into_iter().collect();
     }

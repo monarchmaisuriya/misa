@@ -226,7 +226,19 @@ where
     })
 }
 
-/// `POST /api/generate` with `stream: false`; the reply is the `response` field.
+/// Tokens kept free for the reply, on top of the prompt.
+const OLLAMA_REPLY_TOKENS: usize = 8_192;
+
+/// The context size, in tokens, for a prompt: Ollama's own default can be
+/// smaller than a day of records. Counts a token for every 2 characters, and
+/// rounds up to 4,096 so similar prompts reuse the loaded model.
+fn ollama_context_tokens(prompt: &str) -> usize {
+    (prompt.chars().count() / 2 + OLLAMA_REPLY_TOKENS).next_multiple_of(4_096)
+}
+
+/// `POST /api/generate` with `stream: false`; the reply is the `response`
+/// field. `truncate` and `shift` are off, so a prompt that does not fit is an
+/// error, not a note about part of the day.
 async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -234,7 +246,15 @@ async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String,
         .map_err(|e| format!("building the HTTP client: {e}"))?;
     let response = client
         .post(format!("http://127.0.0.1:{port}/api/generate"))
-        .json(&serde_json::json!({ "model": model, "prompt": prompt, "stream": false }))
+        .json(&serde_json::json!({
+            "model": model,
+            "prompt": prompt,
+            "stream": false,
+            "think": false,
+            "truncate": false,
+            "shift": false,
+            "options": { "num_ctx": ollama_context_tokens(prompt) }
+        }))
         .send()
         .await
         .map_err(|e| format!("ollama is not answering on 127.0.0.1:{port}: {e}"))?;
@@ -245,6 +265,9 @@ async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String,
         .map_err(|e| format!("ollama answered {status} with a body that is not JSON: {e}"))?;
     if !status.is_success() {
         return Err(format!("ollama answered {status}: {}", body["error"].as_str().unwrap_or("")));
+    }
+    if body["done_reason"] == "length" {
+        return Err("ollama ran out of room before the note was finished".to_string());
     }
     body["response"]
         .as_str()
@@ -419,6 +442,11 @@ pub(crate) mod tests {
     /// A one-request HTTP server on 127.0.0.1 that answers like Ollama and
     /// hands back the request it received.
     pub(crate) async fn fake_ollama(reply: &'static str) -> (u16, tokio::task::JoinHandle<String>) {
+        fake_ollama_answer(serde_json::json!({ "response": reply, "done": true, "done_reason": "stop" })).await
+    }
+
+    async fn fake_ollama_answer(body: serde_json::Value) -> (u16, tokio::task::JoinHandle<String>) {
+        let body = body.to_string();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = tokio::spawn(async move {
@@ -442,7 +470,6 @@ pub(crate) mod tests {
                     break;
                 }
             }
-            let body = serde_json::json!({ "model": "m", "response": reply, "done": true }).to_string();
             let answer = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -451,6 +478,18 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&request).into_owned()
         });
         (port, handle)
+    }
+
+    #[tokio::test]
+    async fn a_note_ollama_cut_short_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = serde_json::json!({ "response": "## Summ", "done": true, "done_reason": "length" });
+        let (port, _server) = fake_ollama_answer(answer).await;
+        let programs = RunnerPrograms { ollama_port: port, ..RunnerPrograms::default() };
+        let err = run_runner(NotesRunner::Ollama, Some("llama3.2"), "Date: x", &programs, dir.path(), RUNNER_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "ollama ran out of room before the note was finished");
     }
 
     #[tokio::test]
@@ -466,6 +505,17 @@ pub(crate) mod tests {
         assert!(request.starts_with("POST /api/generate HTTP/1.1\r\n"), "{request}");
         assert!(request.contains(&format!("host: 127.0.0.1:{port}")), "{request}");
         let body: serde_json::Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(body, serde_json::json!({ "model": "llama3.2", "prompt": "Date: x\nhello", "stream": false }));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "model": "llama3.2",
+                "prompt": "Date: x\nhello",
+                "stream": false,
+                "think": false,
+                "truncate": false,
+                "shift": false,
+                "options": { "num_ctx": 12_288 }
+            })
+        );
     }
 }

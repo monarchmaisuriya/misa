@@ -134,9 +134,10 @@ Misa can write a daily note from what it saw that day. This is **off by default*
   ```
 
 - Runners:
-  - `ollama`: a local model served by Ollama on `127.0.0.1:11434`. Nothing leaves the Mac. Set the model name with `model:` in the job file.
+  - `ollama`: a local model served by Ollama on `127.0.0.1:11434`. Nothing leaves the Mac. Set the model name with `model:` in the job file, for example `model: gemma4:12b` (a 7.7 GB download with `ollama pull gemma4:12b`). Do not use a model whose name ends in `cloud`: Ollama sends those prompts to its own servers. Misa asks Ollama for enough room to read the whole day; if the day still does not fit, the note fails instead of covering only part of it.
   - `claude`, `codex` or `opencode`: the command line tool of that name, which must be installed and logged in. Misa looks for it on PATH, then in `~/.local/bin`, `~/.opencode/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. **These are cloud runners: when a note job runs, that day's screen text and call transcripts are sent to the provider.** Misa writes this notice to its log when it starts.
 - The default job, `~/.misa/jobs/daily-note/job.md`, runs at 18:00 and writes `~/.misa/notes/daily/<date>.md`. Edit the file to change the time, the prompt, the runner or the model. Each folder under `~/.misa/jobs/` with a `job.md` file is a job.
+- A note is written from every word of your calls and a short preview of each window, listed at most once every 5 minutes. After 200,000 characters the rest of the day is left out.
 - A job that misses its time (the Mac was asleep, Misa was not running) does not run later, and a failed job is not retried. The menu shows "Last note failed: <job>" until a later note is written. "Open notes folder" in the menu opens `~/.misa/notes`.
 
 ## Configuration

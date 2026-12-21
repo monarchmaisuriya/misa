@@ -39,7 +39,7 @@ Use these sections, in Markdown:
 One or two sentences: what I mainly did today.
 
 ## What I worked on
-- The main tasks, projects, files or pages, with times.
+- The main tasks, projects, files or pages, each with its first and last time.
 
 ## Calls and conversations
 - Who or what each call was about, decisions made and anything I promised.

@@ -78,7 +78,10 @@ async fn fixture_router() -> Router {
     )
     .await
     .unwrap();
+    router_for(db).await
+}
 
+async fn router_for(db: Arc<DatabaseManager>) -> Router {
     let audio_manager = Arc::new(
         AudioManagerBuilder::new()
             .is_disabled(true)
@@ -121,11 +124,11 @@ fn data_dir_with_token(token: &str) -> tempfile::TempDir {
 }
 
 async fn fixture_client(data_dir: &Path) -> LocalApiClient {
-    LocalApiClient::with_transport(
-        data_dir.to_path_buf(),
-        PORT,
-        Box::new(RouterTransport(fixture_router().await)),
-    )
+    client_for(data_dir, fixture_router().await)
+}
+
+fn client_for(data_dir: &Path, router: Router) -> LocalApiClient {
+    LocalApiClient::with_transport(data_dir.to_path_buf(), PORT, Box::new(RouterTransport(router)))
 }
 
 fn filter(since: &str, until: &str, app: Option<&str>, kind: Option<&str>, limit: Option<u32>) -> MomentFilter {
@@ -241,6 +244,65 @@ async fn daily_records_list_the_local_day_oldest_first() {
     }
     let next_day = records.text_for_day(day.succ_opt().unwrap()).await.unwrap();
     assert!(!next_day.contains("Terminal"), "{next_day}");
+}
+
+/// A call at the start of an hour, then two windows taking turns every 5
+/// seconds: 600 screen moments, three times what one API answer holds.
+#[tokio::test]
+async fn daily_records_keep_every_spoken_word_in_a_busy_hour() {
+    let db = Arc::new(
+        DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap(),
+    );
+    db.insert_video_chunk("busy.mp4", "display-1").await.unwrap();
+    let start = at("2026-12-20T09:00:00Z");
+    for i in 0..600 {
+        let time = start + chrono::Duration::seconds(5 * i + 300);
+        let app = if i % 2 == 0 { "Editor" } else { "Browser" };
+        let frame_id = db
+            .insert_frame("display-1", Some(time), None, Some(app), Some("main"), true, Some(i))
+            .await
+            .unwrap();
+        db.insert_ocr_text(frame_id, &format!("text {i}"), "[]", Arc::new(OcrEngine::Tesseract.into()))
+            .await
+            .unwrap();
+    }
+    let speech = format!("{}and the release is on Friday", "we went through the open tickets ".repeat(20));
+    let chunk_id = db.insert_audio_chunk("call.wav", Some(start)).await.unwrap();
+    db.insert_audio_transcription(
+        chunk_id,
+        &speech,
+        0,
+        "",
+        &misa_db::AudioDevice {
+            name: "MacBook Microphone".to_string(),
+            device_type: misa_db::DeviceType::Input,
+        },
+        None,
+        None,
+        None,
+        Some(start),
+    )
+    .await
+    .unwrap();
+
+    let dir = data_dir_with_token(TOKEN);
+    let records = misa_engine::daily_records::DailyRecords(client_for(dir.path(), router_for(db).await));
+    let text = records
+        .text_for_day(start.with_timezone(&Local).date_naive())
+        .await
+        .unwrap();
+
+    assert!(text.contains(&speech), "the call was cut or left out: {text}");
+    // Moments run from 09:05:00 to 09:54:55, so each window shows 10 times,
+    // and the first one comes right after the call.
+    for app in ["Editor", "Browser"] {
+        assert_eq!(text.matches(&format!("{app} - main")).count(), 10, "{text}");
+    }
+    let place = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle} in {text}"));
+    assert!(place("release is on Friday") < place("text 0\n"), "{text}");
+    assert!(place("text 0\n") < place("text 1\n"), "{text}");
 }
 
 // ------------------------------------------------------- friendly errors
