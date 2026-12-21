@@ -246,12 +246,12 @@ It covers the crates built into the macOS binary (target `aarch64-apple-darwin`)
 
 Licence counts:
 
-- MIT License (MIT): 431 crates
+- MIT License (MIT): 425 crates
 - Apache License 2.0 (Apache-2.0): 20 crates
 - Unicode License v3 (Unicode-3.0): 19 crates
-- Mozilla Public License 2.0 (MPL-2.0): 16 crates
+- Mozilla Public License 2.0 (MPL-2.0): 15 crates
 - BSD 3-Clause "New" or "Revised" License (BSD-3-Clause): 9 crates
-- ISC License (ISC): 6 crates
+- ISC License (ISC): 5 crates
 - BSD 2-Clause "Simplified" License (BSD-2-Clause): 3 crates
 - Community Data License Agreement Permissive 2.0 (CDLA-Permissive-2.0): 2 crates
 - The Unlicense (Unlicense): 2 crates
@@ -1959,7 +1959,7 @@ Used by:
 - hf-hub 0.3.2
 - ab_glyph 0.2.32
 - ab_glyph_rasterizer 0.1.10
-- aws-lc-sys 0.40.0
+- aws-lc-sys 0.48.0
 - owned_ttf_parser 0.25.1
 - ryu 1.0.23
 - sync_wrapper 1.0.2
@@ -2342,7 +2342,7 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- aws-lc-sys 0.40.0
+- aws-lc-sys 0.48.0
 - exr 1.74.0
 - nalgebra 0.32.6
 
@@ -2402,7 +2402,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Used by:
 
 - webpki-roots 0.26.11
-- webpki-roots 1.0.7
+- webpki-roots 1.0.12
 
 ```text
 # Community Data License Agreement - Permissive - Version 2.0
@@ -2496,38 +2496,6 @@ Used by:
 
 Used by:
 
-- rustls-webpki 0.101.7
-
-```text
-// Copyright 2021 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
-#[test]
-fn cert_without_extensions_test() {
-    // Check the certificate is valid with
-    // `openssl x509 -in cert_without_extensions.der -inform DER -text -noout`
-    const CERT_WITHOUT_EXTENSIONS_DER: &[u8] = include_bytes!("cert_without_extensions.der");
-
-    assert!(webpki::EndEntityCert::try_from(CERT_WITHOUT_EXTENSIONS_DER).is_ok());
-}
-
-```
-
-### ISC License (ISC)
-
-Used by:
-
 - ring 0.17.14
 
 ```text
@@ -2551,7 +2519,7 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- rustls-webpki 0.103.13
+- rustls-webpki 0.103.17
 
 ```text
 Except as otherwise noted, this project is licensed under the following
@@ -2580,8 +2548,8 @@ third-party/chromium/LICENSE.
 
 Used by:
 
-- aws-lc-rs 1.16.3
-- aws-lc-sys 0.40.0
+- aws-lc-rs 1.20.0
+- aws-lc-sys 0.48.0
 
 ```text
 ISC License:
@@ -2813,7 +2781,7 @@ SOFTWARE.
 
 Used by:
 
-- form_urlencoded 1.2.2
+- form_urlencoded 1.2.3
 
 ```text
 Copyright (c) 2013-2016 The rust-url developers
@@ -2850,7 +2818,7 @@ Used by:
 
 - idna 1.1.0
 - percent-encoding 2.3.2
-- url 2.5.8
+- url 2.5.9
 
 ```text
 Copyright (c) 2013-2025 The rust-url developers
@@ -2886,6 +2854,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - cfg-if 1.0.4
+- socket2 0.5.10
 - socket2 0.6.3
 
 ```text
@@ -4045,10 +4014,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - hyper-rustls 0.27.9
-- rustls-pemfile 1.0.4
-- rustls 0.21.12
-- rustls 0.23.40
-- sct 0.7.1
+- rustls 0.23.46
 
 ```text
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -4779,7 +4745,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- h2 0.4.14
+- h2 0.4.16
 
 ```text
 Copyright (c) 2017 h2 authors
@@ -5156,9 +5122,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - dirs-sys 0.4.1
-- dirs-sys 0.5.0
 - dirs 5.0.1
-- dirs 6.0.0
 
 ```text
 Copyright (c) 2018-2019 dirs-rs contributors
@@ -7967,7 +7931,7 @@ Used by:
 
 - tokio-stream 0.1.18
 - tokio-util 0.7.18
-- tokio 1.52.3
+- tokio 1.53.3
 
 ```text
 MIT License
@@ -8194,15 +8158,14 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - adler2 2.0.1
-- anyhow 1.0.102
+- anyhow 1.0.103
 - async-lock 3.4.2
 - async-trait 0.1.89
 - atomic-waker 1.1.2
-- concurrent-queue 2.5.0
 - displaydoc 0.2.5
 - event-listener-strategy 0.5.4
 - event-listener 2.5.3
-- event-listener 5.4.1
+- event-listener 5.4.2
 - eyre 0.6.12
 - fastrand 2.4.1
 - home 0.5.12
@@ -8221,13 +8184,13 @@ Used by:
 - proc-macro2 1.0.106
 - quote 1.0.45
 - rustix 0.38.44
-- rustix 1.1.4
+- rustix 1.1.6
 - rustversion 1.0.22
 - serde 1.0.228
 - serde_core 1.0.228
 - serde_derive 1.0.228
 - serde_derive_internals 0.29.1
-- serde_json 1.0.149
+- serde_json 1.0.157
 - serde_path_to_error 0.1.20
 - serde_yaml 0.9.34+deprecated
 - sqlformat 0.2.6
@@ -8395,7 +8358,6 @@ SOFTWARE.
 
 Used by:
 
-- base64 0.21.7
 - base64 0.22.1
 
 ```text
@@ -8716,7 +8678,7 @@ SOFTWARE.
 
 Used by:
 
-- aws-lc-sys 0.40.0
+- aws-lc-sys 0.48.0
 
 ```text
 The MIT License (MIT)
@@ -8906,7 +8868,7 @@ Used by:
 
 - crossbeam-channel 0.5.15
 - crossbeam-deque 0.8.6
-- crossbeam-epoch 0.9.18
+- crossbeam-epoch 0.9.20
 - crossbeam-queue 0.3.12
 - crossbeam-utils 0.8.21
 - crossbeam 0.8.4
@@ -9552,7 +9514,6 @@ Used by:
 - symphonia-metadata 0.5.5
 - symphonia-utils-xiph 0.5.5
 - symphonia 0.5.5
-- webpki-roots 0.24.0
 
 ```text
 Mozilla Public License Version 2.0

@@ -51,25 +51,16 @@ Exit code 0 means no advisory, 1 means at least one advisory, 2 means a lookup f
 
 ### Known advisories at v1 (OSV scan of Cargo.lock)
 
-These are in the macOS build and were not updated, because each fix needs a network fetch and a rebuild, and two are major upgrades. The version shown is the first fixed one.
+These two are in the macOS build. Both need the major upgrade to a newer `sqlx`, together with `rusqlite`.
 
-| Crate in Cargo.lock | First fixed version |
-| --- | --- |
-| sqlx 0.7.2 (RUSTSEC-2024-0363) | 0.8.1 (major upgrade) |
-| libsqlite3-sys 0.26.0 (RUSTSEC-2026-0459) | 0.39.0 (comes with a newer sqlx and rusqlite) |
-| rustls 0.21.12 and 0.23.40 | 0.23.46 |
-| rustls-webpki 0.101.7 and 0.103.13 | 0.103.16 |
-| serde_json 1.0.149 | 1.0.157 |
-| h2 0.4.14 | 0.4.16 |
-| tokio 1.52.3 (unsound) | 1.53.3 |
-| url 2.5.8 | 2.5.9 |
-| crossbeam-epoch 0.9.18 | 0.9.20 |
-| anyhow 1.0.102 (unsound) | 1.0.103 |
-| event-listener 5.4.1 (unsound) | 5.4.2 |
-| rustix 1.1.4 (unsound) | 1.1.6 |
-| webpki-roots 0.26.11 | 1.0.10 |
+| Crate in Cargo.lock | First fixed version | Effect on misa |
+| --- | --- | --- |
+| sqlx 0.7.2 (RUSTSEC-2024-0363) | 0.8.1 | The fault is in the protocol used to talk to a database server. misa only opens a local SQLite file. |
+| libsqlite3-sys 0.26.0 (RUSTSEC-2026-0459) | 0.39.0 | Needs a crafted database file and `-wal` file. misa opens only the files in its own data folder. |
 
-Also flagged as unmaintained, with no fixed version: bincode, chrono, humantime, number_prefix, paste, rustls-pemfile, ttf-parser, unsafe-libyaml, zbus_names, zvariant, zvariant_derive.
+The other ids the script prints are for crates that the macOS build does not use (check with `cargo tree --target aarch64-apple-darwin -e normal,build -i <crate>`), or for the unmaintained crates below.
+
+Also flagged as unmaintained, with no fixed version: bincode, chrono, humantime, number_prefix, paste, ttf-parser, unsafe-libyaml, zbus_names, zvariant, zvariant_derive.
 
 ## 5. Release build
 
