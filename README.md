@@ -113,7 +113,7 @@ Filters for `misa search` and `misa timeline`:
 - `--since` and `--until`: ISO 8601, relative (`1h ago`), or local (`today`, `yesterday`, `2026-12-21`, `9am`, `14:30`).
 - `--app <name>`: only moments from that app, for example `Terminal`.
 - `--type screen` or `--type audio`: only screen text or only call transcripts. The default is both.
-- `--limit <n>`: 1 to 200 results, default 20.
+- `--limit <n>`: 1 to 200 results, default 20. When more moments match, the last line counts the screen moments and call transcripts left out (`left_out` in JSON).
 - `--json`: print the API's JSON answer instead of text.
 
 Every command that reads data also takes `--data-dir <folder>`. Commands that talk to the running Misa take `-p` or `--port`.

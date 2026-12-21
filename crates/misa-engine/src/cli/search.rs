@@ -3,7 +3,8 @@
 //! All three ask the running misa through its local API (see
 //! `local_api_client`), so they return exactly what `GET /search` and
 //! `GET /timeline` return. Text output shows each moment's local time, app
-//! and window, then a snippet; `--json` prints the API response unchanged.
+//! and window, then a snippet, and names any matches left out; `--json` prints
+//! the API response unchanged.
 
 use anyhow::Result;
 use chrono::Local;
@@ -68,9 +69,20 @@ fn print_response(response: &SearchResponse, query: Option<&str>, json: bool) ->
     } else if response.data.is_empty() {
         eprintln!("no results");
     } else {
-        print!("{}", format_moments_text(&response.data, query));
+        print!("{}", format_response_text(response, query));
     }
     Ok(())
+}
+
+/// The moments as `format_moments_text` prints them, then one line naming the
+/// matches the answer leaves out.
+pub fn format_response_text(response: &SearchResponse, query: Option<&str>) -> String {
+    let mut out = format_moments_text(&response.data, query);
+    if let Some(left_out) = &response.left_out {
+        out.push_str(&left_out.message);
+        out.push('\n');
+    }
+    out
 }
 
 /// Two lines per moment: `<local time>  <app> - <window>`, then an indented

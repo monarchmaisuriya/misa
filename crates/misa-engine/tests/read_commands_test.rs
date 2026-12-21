@@ -9,7 +9,7 @@ use chrono::{DateTime, Local, Utc};
 use futures::future::BoxFuture;
 use misa_audio::audio_manager::AudioManagerBuilder;
 use misa_db::DatabaseManager;
-use misa_engine::cli::search::format_moments_text;
+use misa_engine::cli::search::{format_moments_text, format_response_text};
 use misa_engine::local_api_client::{ApiTransport, LocalApiClient, MomentFilter};
 use misa_engine::mcp_server::McpServer;
 use misa_engine::{ContentItem, SCServer};
@@ -244,6 +244,124 @@ async fn daily_records_list_the_local_day_oldest_first() {
     }
     let next_day = records.text_for_day(day.succ_opt().unwrap()).await.unwrap();
     assert!(!next_day.contains("Terminal"), "{next_day}");
+}
+
+/// A call, then 300 screen moments one second apart, captured the way the
+/// recorder stores them: the text comes from the accessibility tree.
+async fn call_then_busy_screen() -> Router {
+    let db = Arc::new(
+        DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap(),
+    );
+    let start = at("2026-12-20T09:00:00Z");
+    let chunk_id = db.insert_audio_chunk("call.wav", Some(start)).await.unwrap();
+    db.insert_audio_transcription(
+        chunk_id,
+        "the release is on Friday",
+        0,
+        "",
+        &misa_db::AudioDevice {
+            name: "MacBook Microphone".to_string(),
+            device_type: misa_db::DeviceType::Input,
+        },
+        None,
+        None,
+        None,
+        Some(start),
+    )
+    .await
+    .unwrap();
+    for i in 1..=300 {
+        db.insert_snapshot_frame_with_ocr(
+            "display-1",
+            start + chrono::Duration::seconds(i),
+            &format!("{i}.jpg"),
+            Some("Editor"),
+            Some("main"),
+            None,
+            None,
+            true,
+            None,
+            Some(&format!("release notes line {i}")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    router_for(db).await
+}
+
+#[tokio::test]
+async fn a_mixed_answer_is_full_and_says_what_it_leaves_out() {
+    let dir = data_dir_with_token(TOKEN);
+    let api = client_for(dir.path(), call_then_busy_screen().await);
+    let day = |app, limit| filter("2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z", app, None, Some(limit));
+
+    for response in [
+        api.timeline(&day(None, 200)).await.unwrap(),
+        api.search("release", &day(None, 200)).await.unwrap(),
+    ] {
+        let frames: std::collections::HashSet<i64> = response
+            .data
+            .iter()
+            .map(|item| match item {
+                ContentItem::OCR(c) => c.frame_id,
+                other => panic!("expected screen moments, got {other:?}"),
+            })
+            .collect();
+        assert_eq!((response.data.len(), frames.len()), (200, 200));
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["left_out"]["screen"], 100, "{}", json["left_out"]);
+        assert_eq!(json["left_out"]["audio"], 1, "{}", json["left_out"]);
+        let text = format_response_text(&response, None);
+        let last_line = text.lines().last().unwrap();
+        assert!(
+            last_line.starts_with("Not shown: 100 more screen moments and 1 more call transcript."),
+            "{last_line}"
+        );
+    }
+
+    // Calls have no app, so an app filter never counts them as left out.
+    let response = api.timeline(&day(Some("Editor"), 200)).await.unwrap();
+    let json = serde_json::to_value(&response).unwrap();
+    assert_eq!(json["left_out"]["screen"], 100, "{json}");
+    assert_eq!(json["left_out"]["audio"], 0, "{json}");
+}
+
+#[tokio::test]
+async fn an_answer_with_everything_mentions_nothing_left_out() {
+    let dir = data_dir_with_token(TOKEN);
+    let api = fixture_client(dir.path()).await;
+    let all_day = filter("2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z", None, None, None);
+    let response = api.timeline(&all_day).await.unwrap();
+    assert_eq!(response.data.len(), 3);
+    assert!(serde_json::to_value(&response).unwrap().get("left_out").is_none());
+    assert!(!format_response_text(&response, None).contains("Not shown"));
+}
+
+#[tokio::test]
+async fn mcp_tells_the_agent_what_an_answer_leaves_out() {
+    let dir = data_dir_with_token(TOKEN);
+    let server = McpServer::new(
+        client_for(dir.path(), call_then_busy_screen().await),
+        dir.path().join("notes"),
+    );
+    let day = json!({ "since": "2026-12-20T00:00:00Z", "until": "2026-12-21T00:00:00Z", "limit": 50 });
+    let replies = mcp_session(&server, &[call(1, "timeline", day)]).await;
+    let (answer, failed) = tool_text(&replies[0]);
+    assert!(!failed, "{answer}");
+    let answer: Value = serde_json::from_str(answer).unwrap();
+    let message = answer["left_out"]["message"].as_str().unwrap_or("nothing");
+    assert!(
+        message.starts_with("Not shown: 250 more screen moments and 1 more call transcript."),
+        "{message}"
+    );
 }
 
 /// A call at the start of an hour, then two windows taking turns every 5

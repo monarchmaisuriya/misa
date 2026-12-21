@@ -264,6 +264,16 @@ async fn flush_level0_bulk(
     Ok(())
 }
 
+/// Whether a `ContentType::All` search covers audio. Speech has no app, window
+/// or frame, so filtering by one of them leaves screen results only.
+pub fn mixed_search_includes_audio(
+    app_name: Option<&str>,
+    window_name: Option<&str>,
+    frame_name: Option<&str>,
+) -> bool {
+    app_name.is_none() && window_name.is_none() && frame_name.is_none()
+}
+
 impl DatabaseManager {
     pub async fn new(database_path: &str, config: DbConfig) -> Result<Self, sqlx::Error> {
         debug!(
@@ -3402,11 +3412,13 @@ impl DatabaseManager {
                 // each, then apply skip(offset).take(limit) once on the merged set.
                 let fetch_limit = limit.saturating_add(offset);
 
-                let (ocr_results, audio_results, ui_results) =
-                    if app_name.is_none() && window_name.is_none() && frame_name.is_none() {
-                        // Run all three queries in parallel
-                        let (ocr, audio, ui) = tokio::try_join!(
-                            self.search_ocr(
+                // Each frame comes back once. `search_ocr` already returns every
+                // frame, with its accessibility text, so the accessibility query
+                // runs only when `on_screen` asks for visible elements.
+                let screen = async {
+                    let Some(visible) = on_screen else {
+                        let frames = self
+                            .search_ocr(
                                 query,
                                 fetch_limit,
                                 0,
@@ -3422,121 +3434,55 @@ impl DatabaseManager {
                                 device_name,
                                 machine_id,
                                 tags,
-                            ),
-                            self.search_audio(
-                                query,
-                                fetch_limit,
-                                0,
-                                start_time,
-                                end_time,
-                                min_length,
-                                max_length,
-                                speaker_ids,
-                                speaker_name,
-                                device_name,
-                                machine_id,
-                                tags,
-                            ),
-                            // Branch the accessibility plan
-                            // on the on_screen filter — see the dispatch
-                            // in ContentType::Accessibility above.
-                            // Accessibility frames have no tag table, so a
-                            // tag filter yields nothing for the UI leg.
-                            async {
-                                if !tags.is_empty() {
-                                    return Ok(Vec::new());
-                                }
-                                match on_screen {
-                                    Some(v) => {
-                                        self.search_accessibility_visible(
-                                            query,
-                                            v,
-                                            app_name,
-                                            window_name,
-                                            start_time,
-                                            end_time,
-                                            fetch_limit,
-                                            0,
-                                        )
-                                        .await
-                                    }
-                                    None => {
-                                        self.search_accessibility(
-                                            query,
-                                            app_name,
-                                            window_name,
-                                            start_time,
-                                            end_time,
-                                            fetch_limit,
-                                            0,
-                                        )
-                                        .await
-                                    }
-                                }
-                            }
-                        )?;
-                        (ocr, Some(audio), ui)
-                    } else {
-                        // Run only OCR and UI queries in parallel when app/window filters are present
-                        let (ocr, ui) = tokio::try_join!(
-                            self.search_ocr(
-                                query,
-                                fetch_limit,
-                                0,
-                                start_time,
-                                end_time,
-                                app_name,
-                                window_name,
-                                min_length,
-                                max_length,
-                                frame_name,
-                                browser_url,
-                                focused,
-                                device_name,
-                                machine_id,
-                                tags,
-                            ),
-                            async {
-                                if !tags.is_empty() {
-                                    return Ok(Vec::new());
-                                }
-                                match on_screen {
-                                    Some(v) => {
-                                        self.search_accessibility_visible(
-                                            query,
-                                            v,
-                                            app_name,
-                                            window_name,
-                                            start_time,
-                                            end_time,
-                                            fetch_limit,
-                                            0,
-                                        )
-                                        .await
-                                    }
-                                    None => {
-                                        self.search_accessibility(
-                                            query,
-                                            app_name,
-                                            window_name,
-                                            start_time,
-                                            end_time,
-                                            fetch_limit,
-                                            0,
-                                        )
-                                        .await
-                                    }
-                                }
-                            }
-                        )?;
-                        (ocr, None, ui)
+                            )
+                            .await?;
+                        return Ok(frames.into_iter().map(SearchResult::OCR).collect());
                     };
+                    // Visible elements have no tag table, so a tag filter
+                    // never matches them.
+                    if !tags.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let frames = self
+                        .search_accessibility_visible(
+                            query,
+                            visible,
+                            app_name,
+                            window_name,
+                            start_time,
+                            end_time,
+                            fetch_limit,
+                            0,
+                        )
+                        .await?;
+                    Ok::<Vec<SearchResult>, sqlx::Error>(
+                        frames.into_iter().map(SearchResult::UI).collect(),
+                    )
+                };
+                let audio = async {
+                    if !mixed_search_includes_audio(app_name, window_name, frame_name) {
+                        return Ok(Vec::new());
+                    }
+                    self.search_audio(
+                        query,
+                        fetch_limit,
+                        0,
+                        start_time,
+                        end_time,
+                        min_length,
+                        max_length,
+                        speaker_ids,
+                        speaker_name,
+                        device_name,
+                        machine_id,
+                        tags,
+                    )
+                    .await
+                };
+                let (screen_results, audio_results) = tokio::try_join!(screen, audio)?;
 
-                results.extend(ocr_results.into_iter().map(SearchResult::OCR));
-                if let Some(audio) = audio_results {
-                    results.extend(audio.into_iter().map(SearchResult::Audio));
-                }
-                results.extend(ui_results.into_iter().map(SearchResult::UI));
+                results.extend(screen_results);
+                results.extend(audio_results.into_iter().map(SearchResult::Audio));
             }
             ContentType::OCR => {
                 let ocr_results = self
@@ -4670,7 +4616,7 @@ impl DatabaseManager {
                         start_time,
                         end_time,
                     );
-                    if app_name.is_none() && window_name.is_none() {
+                    if mixed_search_includes_audio(app_name, window_name, frame_name) {
                         let audio_future = Box::pin(self.count_search_results_with_tags(
                             query,
                             ContentType::Audio,
@@ -4727,7 +4673,7 @@ impl DatabaseManager {
                 tags,
             ));
 
-            if app_name.is_none() && window_name.is_none() {
+            if mixed_search_includes_audio(app_name, window_name, frame_name) {
                 let audio_future = Box::pin(self.count_search_results_with_tags(
                     query,
                     ContentType::Audio,

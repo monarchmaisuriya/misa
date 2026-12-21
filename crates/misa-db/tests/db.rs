@@ -2387,11 +2387,11 @@ mod tests {
             .await
             .unwrap();
 
-        let ui_count = results
-            .iter()
-            .filter(|r| matches!(r, SearchResult::UI(_)))
-            .count();
-        assert_eq!(ui_count, 1, "Expected 1 Accessibility result in All");
+        assert_eq!(results.len(), 1, "one screen capture is one result");
+        assert!(
+            matches!(&results[0], SearchResult::OCR(o) if o.ocr_text == "Hello from accessibility"),
+            "{results:?}"
+        );
     }
 
     #[tokio::test]
@@ -2428,11 +2428,11 @@ mod tests {
             .await
             .unwrap();
 
-        let ui_count = results
-            .iter()
-            .filter(|r| matches!(r, SearchResult::UI(_)))
-            .count();
-        assert_eq!(ui_count, 1, "Expected 1 Accessibility result in All");
+        assert_eq!(results.len(), 1, "one screen capture is one result");
+        assert!(
+            matches!(&results[0], SearchResult::OCR(o) if o.ocr_text == "Vision accessibility text"),
+            "{results:?}"
+        );
     }
 
     #[tokio::test]
@@ -2540,5 +2540,124 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0, "Should count 0 for non-matching query");
+    }
+
+    /// Pages of a mixed search cover every capture and call once, and `total`
+    /// is the number of rows the pages hold.
+    #[tokio::test]
+    async fn test_all_pages_return_each_screen_capture_once() {
+        let db = setup_test_db().await;
+        for i in 0..5 {
+            db.insert_accessibility_text("App", "Win", &format!("paged text {i}"), None)
+                .await
+                .unwrap();
+        }
+        let mut seen = Vec::new();
+        for offset in [0, 2, 4, 6] {
+            let page = db
+                .search(
+                    "paged",
+                    ContentType::All,
+                    2,
+                    offset,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.len(), if offset < 4 { 2 } else if offset == 4 { 1 } else { 0 });
+            seen.extend(page.into_iter().map(|r| match r {
+                SearchResult::OCR(o) => o.frame_id,
+                other => panic!("expected a screen capture, got {other:?}"),
+            }));
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 5);
+        let total = db
+            .count_search_results(
+                "paged",
+                ContentType::All,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 5);
+    }
+
+    /// With `on_screen`, a mixed search returns the frames `total` counts:
+    /// those with a matching visible element, and no other captures.
+    #[tokio::test]
+    async fn test_all_with_on_screen_agrees_with_its_total() {
+        let db = setup_test_db().await;
+        db.insert_accessibility_text("App", "Win", "no element rows", None)
+            .await
+            .unwrap();
+        let results = db
+            .search(
+                "",
+                ContentType::All,
+                10,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .await
+            .unwrap();
+        let total = db
+            .count_search_results(
+                "",
+                ContentType::All,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!((results.len(), total), (0, 0));
     }
 }

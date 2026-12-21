@@ -158,6 +158,42 @@ fn parse_flexible_bool(s: &str) -> Result<bool, String> {
 pub struct SearchResponse {
     pub data: Vec<ContentItem>,
     pub pagination: PaginationInfo,
+    /// Present when screen moments or call transcripts matched but are not in
+    /// `data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<LeftOut>,
+}
+
+/// Matches that are not in an answer, so a reader never takes a page for the
+/// whole record.
+#[derive(OaSchema, Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LeftOut {
+    pub screen: usize,
+    pub audio: usize,
+    pub message: String,
+}
+
+impl LeftOut {
+    /// `None` when nothing is missing.
+    fn new(screen: usize, audio: usize) -> Option<Self> {
+        let part = |count: usize, one: &str| match count {
+            0 => None,
+            1 => Some(format!("1 more {one}")),
+            n => Some(format!("{n} more {one}s")),
+        };
+        let parts: Vec<String> = [part(screen, "screen moment"), part(audio, "call transcript")]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| Self {
+            screen,
+            audio,
+            message: format!(
+                "Not shown: {}. To read them, ask for a shorter time range, a higher limit, or only screen or only audio.",
+                parts.join(" and ")
+            ),
+        })
+    }
 }
 
 /// Middle-truncate a string to at most `max_chars` characters.
@@ -456,7 +492,7 @@ async fn run_search(
             ),
             state.db.count_search_results_with_tags(
                 query_str,
-                content_type,
+                content_type.clone(),
                 query.start_time,
                 query.end_time,
                 query.app_name.as_deref(),
@@ -489,6 +525,69 @@ async fn run_search(
         )
     })?;
 
+    // Rows this page holds, counted before Misa's own windows are hidden, so
+    // hidden rows are not reported as left out.
+    let audio_shown = results
+        .iter()
+        .filter(|r| matches!(r, SearchResult::Audio(_)))
+        .count();
+    let screen_shown = results.len() - audio_shown;
+
+    // How many calls matched. A mixed search has one total for both kinds, so
+    // its calls are counted on their own, and only when the page is not
+    // everything.
+    let audio_total = match content_type {
+        ContentType::Audio => total,
+        ContentType::All
+            if total > results.len()
+                && query.focused.is_none()
+                && query.browser_url.is_none()
+                && misa_db::mixed_search_includes_audio(
+                    query.app_name.as_deref(),
+                    query.window_name.as_deref(),
+                    query.frame_name.as_deref(),
+                ) =>
+        {
+            state
+                .db
+                .count_search_results_with_tags(
+                    query_str,
+                    ContentType::Audio,
+                    query.start_time,
+                    query.end_time,
+                    None,
+                    None,
+                    query.min_length,
+                    query.max_length,
+                    query.speaker_ids.clone(),
+                    None,
+                    None,
+                    None,
+                    query.speaker_name.as_deref(),
+                    None,
+                    tags,
+                )
+                .await
+                .map_err(|e| {
+                    error!("failed to count matching calls: {}", e);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        JsonResponse(json!({"error": format!("failed to count matching calls: {}", e)})),
+                    )
+                })?
+        }
+        _ => audio_shown,
+    };
+    let left_out = match content_type {
+        ContentType::Input | ContentType::Memory => None,
+        _ => LeftOut::new(
+            total
+                .saturating_sub(audio_total)
+                .saturating_sub(screen_shown),
+            audio_total.saturating_sub(audio_shown),
+        ),
+    };
+
     let mut content_items: Vec<ContentItem> = results
         .iter()
         // Filter out misa results at display time
@@ -504,59 +603,6 @@ async fn run_search(
         })
         .map(|result| search_result_to_content_item(result, query.max_content_length))
         .collect();
-
-    // Deduplicate OCR + UI results for the same frame/timestamp.
-    // The DB returns separate OCR and UI entries for the same screen moment.
-    // UI entries often have no frame_id (showing "unavailable" in the frontend).
-    // Merge them: keep the OCR entry (has frame_id + image) and prefer the longer
-    // text between OCR and UI (accessibility text is often cleaner).
-    {
-        use std::collections::HashMap;
-
-        // Build a map of timestamp (rounded to 1s) + app_name → index of the OCR entry
-        let mut ocr_by_moment: HashMap<(i64, String), usize> = HashMap::new();
-        for (i, item) in content_items.iter().enumerate() {
-            if let ContentItem::OCR(ocr) = item {
-                let ts_key = ocr.timestamp.timestamp(); // round to second
-                let app_key = ocr.app_name.clone();
-                ocr_by_moment.entry((ts_key, app_key)).or_insert(i);
-            }
-        }
-
-        // Find UI entries that match an OCR entry at the same moment
-        let mut ui_indices_to_remove: Vec<usize> = Vec::new();
-        let mut ocr_text_upgrades: Vec<(usize, String)> = Vec::new();
-
-        for (i, item) in content_items.iter().enumerate() {
-            if let ContentItem::UI(ui) = item {
-                let ts_key = ui.timestamp.timestamp();
-                let app_key = ui.app_name.clone();
-                if let Some(&ocr_idx) = ocr_by_moment.get(&(ts_key, app_key)) {
-                    // This UI entry has a matching OCR entry — mark for removal
-                    ui_indices_to_remove.push(i);
-                    // If UI text is longer/richer, upgrade the OCR text
-                    if let ContentItem::OCR(ocr) = &content_items[ocr_idx] {
-                        if ui.text.len() > ocr.text.len() {
-                            ocr_text_upgrades.push((ocr_idx, ui.text.clone()));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Apply text upgrades to OCR entries
-        for (idx, text) in ocr_text_upgrades {
-            if let ContentItem::OCR(ref mut ocr) = content_items[idx] {
-                ocr.text = text;
-            }
-        }
-
-        // Remove duplicate UI entries (iterate in reverse to preserve indices)
-        ui_indices_to_remove.sort_unstable();
-        for idx in ui_indices_to_remove.into_iter().rev() {
-            content_items.remove(idx);
-        }
-    }
 
     if query.include_frames {
         debug!("extracting frames for ocr content");
@@ -598,6 +644,7 @@ async fn run_search(
             offset: query.pagination.offset,
             total: total as i64,
         },
+        left_out,
     };
 
     // Cache the result (only for queries without frame extraction)
