@@ -552,7 +552,7 @@ impl AudioStream {
                     // Wait up to 3s for the playback task to exit naturally so cpal
                     // stream.pause()+drop() can run before the stream resources go
                     // away — aborting mid-callback is what races the CoreAudio IO
-                    // thread into UAF (issue #3261). If the task is wedged in cpal
+                    // thread into UAF. If the task is wedged in cpal
                     // / CoreAudio though, fall back to abort() so stop() can't hang
                     // forever on quit/device-switch.
                     let deadline =

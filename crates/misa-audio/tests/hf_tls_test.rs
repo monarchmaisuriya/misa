@@ -1,7 +1,7 @@
 //! TLS connectivity tests for hf-hub.
 //!
 //! These tests verify that hf-hub can reach huggingface.co over HTTPS.
-//! They are the manual verification harness for PR #3658 (rustls-tls → native-tls).
+//! They are the manual verification harness for using native-tls instead of rustls-tls.
 //!
 //! # Baseline (no proxy)
 //! ```
@@ -9,7 +9,7 @@
 //! ```
 //!
 //! # Behind a corp-style MITM proxy (the real test)
-//! 1. Start mitmproxy and trust its CA (see PR #3658 description for full steps)
+//! 1. Start mitmproxy and trust its CA
 //! 2. Set the proxy env vars and run:
 //! ```powershell
 //! $env:HTTPS_PROXY = "http://127.0.0.1:8080"
@@ -19,8 +19,8 @@
 //! Expected results:
 //! | Branch | No proxy | Behind MITM proxy |
 //! |--------|----------|-------------------|
-//! | main (rustls-tls) | PASS | FAIL — UnknownIssuer |
-//! | PR #3658 (native-tls) | PASS | PASS |
+//! | rustls-tls | PASS | FAIL — UnknownIssuer |
+//! | native-tls | PASS | PASS |
 
 #[cfg(test)]
 mod tests {
@@ -55,7 +55,7 @@ mod tests {
             panic!(
                 "HTTPS connection to huggingface.co failed: {e}\n\
                  If you are behind a corp proxy → this is the UnknownIssuer bug \
-                 fixed by switching hf-hub from rustls-tls to native-tls (PR #3658)."
+                 fixed by switching hf-hub from rustls-tls to native-tls."
             )
         });
 
@@ -95,7 +95,7 @@ mod tests {
                 panic!(
                     "model download failed: {e}\n\
                  If you are behind a corp proxy → this is the UnknownIssuer bug \
-                 fixed by switching hf-hub from rustls-tls to native-tls (PR #3658).\n\
+                 fixed by switching hf-hub from rustls-tls to native-tls.\n\
                  To remove the proxy CA and confirm it fails: certutil -delstore Root mitmproxy"
                 )
             });

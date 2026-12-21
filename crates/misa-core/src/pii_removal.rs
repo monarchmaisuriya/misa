@@ -14,7 +14,7 @@ lazy_static! {
         // Contact info
         (Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b").unwrap(), "EMAIL"),
 
-        // Phone numbers - require formatting to distinguish from numeric IDs (#2340):
+        // Phone numbers - require formatting to distinguish from numeric IDs:
         // +1-234-567-8901, (234) 567-8901, 234-567-8901, 234.567.8901, +12345678901
         // Must have at least one of: country code (+), parenthesized area code, or separators
         // Bare digit sequences like "215805592" or "2345678901" are NOT matched (likely IDs)
@@ -520,7 +520,7 @@ mod tests {
         assert!(contains_pii("+1-234-567-8901"));
         assert!(contains_pii("+12345678901")); // country code makes it a phone
 
-        // Bare digit sequences should NOT match (#2340)
+        // Bare digit sequences should NOT match
         assert!(!contains_pii("2345678901"));
         assert!(!contains_pii("Room 1234"));
         assert!(!contains_pii("Order #12345"));
@@ -1243,11 +1243,11 @@ mod tests {
         assert!(contains_pii("encryption password MyS3cretPass123"));
     }
 
-    // ==================== #2340: PHONE REGEX FALSE POSITIVE TESTS ====================
+    // ==================== PHONE REGEX FALSE POSITIVE TESTS ====================
 
     #[test]
     fn test_phone_should_not_match_database_ids() {
-        // The exact case from issue #2340
+        // An account id that was once redacted as a phone number
         assert_eq!(
             remove_pii("LinkedAccountId: 215805592"),
             "LinkedAccountId: 215805592",
@@ -1319,7 +1319,7 @@ mod tests {
 
     #[test]
     fn test_phone_should_not_corrupt_clipboard_data() {
-        // Real-world clipboard content from issue #2340
+        // Real-world clipboard content
         let clipboard = "LinkedAccountId: 215805592\nSessionToken: abc123\nTimestamp: 1709312530";
         let result = remove_pii(clipboard);
         assert!(

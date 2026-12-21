@@ -619,7 +619,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
 
     // Only enumerate monitors when vision is enabled — on macOS, calling
     // SCK's ShareableContent::current() triggers the "Currently Sharing"
-    // indicator in Control Center even if we never capture a frame (#2897).
+    // indicator in Control Center even if we never capture a frame.
     let all_monitors = if config.disable_vision {
         Vec::new()
     } else {
@@ -1175,7 +1175,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         );
     }
 
-    // Spawn the async PII reconciliation worker (issue #3185).
+    // Spawn the async PII reconciliation worker.
     // Off by default — only runs when `--async-pii-redaction` is set.
     // The capture path is unaffected either way.
     if !config.async_pii_redaction {

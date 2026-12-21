@@ -70,7 +70,7 @@ pub(crate) struct SearchQuery {
     /// scroll buffers, scrolled-off IDE editor lines) — passing
     /// `on_screen=true` filters those out so search hits match what the
     /// user could actually see. Only meaningful for content_type=accessibility
-    /// (or all). See issue #2436. Default: omitted = match everything.
+    /// (or all). Default: omitted = match everything.
     #[serde(default, deserialize_with = "deserialize_flexible_bool_option")]
     on_screen: Option<bool>,
     #[serde(default)]
@@ -303,7 +303,7 @@ pub(crate) fn compute_search_cache_key(query: &SearchQuery) -> u64 {
     query.focused.hash(&mut hasher);
     // on_screen changes the result set materially — must be in the
     // cache key so a cached "no filter" response can't be returned for
-    // an "on_screen=true" query (and vice-versa). Issue #2436.
+    // an "on_screen=true" query (and vice-versa).
     query.on_screen.hash(&mut hasher);
     query.browser_url.hash(&mut hasher);
     query.speaker_name.hash(&mut hasher);
@@ -834,7 +834,7 @@ mod tests {
         );
     }
 
-    /// Issue #2436: changing `on_screen` must invalidate the cache —
+    /// Changing `on_screen` must invalidate the cache —
     /// otherwise a query that was cached with the filter unset would be
     /// served back to a caller asking for `on_screen=true`, returning
     /// off-screen-text matches the caller explicitly excluded.

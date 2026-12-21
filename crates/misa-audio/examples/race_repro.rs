@@ -1,4 +1,4 @@
-//! Repro harness for issue #3622 / PR #3660:
+//! Repro harness:
 //! ONNX teardown race — `std::process::exit` (what Tauri's `app.restart()` calls
 //! on auto-update) runs onnxruntime's C++ static destructors while another thread
 //! is still inside `CreateSession` (`speaker::create_session`), reading the static
@@ -7,7 +7,7 @@
 //! MODE=race  : keep building speaker sessions on N threads, then exit() mid-init
 //!              (mirrors the bug — expect occasional SIGSEGV across many runs).
 //! MODE=gated : same concurrent session load, but JOIN all threads (init finished)
-//!              BEFORE exit() — mirrors #3660's boot-ready gate (expect 0 crashes).
+//!              BEFORE exit() — mirrors the boot-ready gate (expect 0 crashes).
 //!
 //! Run via the loop in the PR-review session; not a normal app entrypoint.
 

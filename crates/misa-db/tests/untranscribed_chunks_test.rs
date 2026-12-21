@@ -448,7 +448,7 @@ mod tests {
             .map(|row| row.transcript.as_str())
             .collect::<Vec<_>>();
         // Background rows within ±15s of a live segment are dropped only when they
-        // share the live segment's DIRECTION (input vs output) — see #3776. The
+        // share the live segment's DIRECTION (input vs output). The
         // "duplicate near live" row is an OUTPUT capture while the live segment is
         // INPUT, so it's a different participant and is correctly KEPT (not a
         // duplicate of the user's own input). Same-direction near-live rows would be

@@ -1,5 +1,5 @@
-//! Integration tests for the `on_screen` filter on accessibility search
-//! (issue #2436). The bug: AX trees capture off-screen text — terminal
+//! Integration tests for the `on_screen` filter on accessibility search.
+//! The bug: AX trees capture off-screen text — terminal
 //! scroll buffers, scrolled-off IDE editor lines — and search hits
 //! returned frames whose only matching text was invisible to the user.
 //! Fix: each accessibility element is now stamped with whether its
@@ -94,7 +94,7 @@ mod tests {
     async fn search_elements_no_filter_returns_all_three_states() {
         // Sanity: with the filter omitted, every element matches —
         // including legacy rows whose on_screen is NULL. This pins the
-        // backwards-compat contract (issue #2436).
+        // backwards-compat contract.
         let db = setup_test_db().await;
         insert_frame_with_element(&db, "TestApp", "visible-banana", Some(true)).await;
         insert_frame_with_element(&db, "TestApp", "scrolled-banana", Some(false)).await;
@@ -125,7 +125,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_elements_on_screen_true_keeps_only_visible() {
-        // The headline filter case from issue #2436: a search for text
+        // The headline filter case: a search for text
         // that exists both on-screen and in the scroll buffer should
         // return only the on-screen instance.
         let db = setup_test_db().await;

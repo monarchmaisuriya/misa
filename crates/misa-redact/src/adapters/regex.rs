@@ -2,9 +2,8 @@
 //!
 //! Catches structural PII shapes that don't need an ML model:
 //!
-//! - Emails, US/intl phone numbers (with separators — see issue #2340 for
-//!   the bare-digit false-positive that the original misa regex
-//!   triggered)
+//! - Emails, US/intl phone numbers (with separators,
+//!   because bare digits also match ordinary numeric IDs)
 //! - JWTs, common API-key prefixes (`sk-`, `sk_live_`, `ghp_`, `xoxb-`,
 //!   `AKIA…`, `ya29.…`, `hf_…`), private-key block markers
 //! - DB connection strings with embedded credentials, URLs with
@@ -40,7 +39,7 @@ struct Pattern {
     /// Lowercase keywords that must appear in the ~48 bytes before the
     /// match for it to count. Empty = no requirement. Gates
     /// weak-checksum numeric IDs (a bare 9-digit Luhn number is as
-    /// plausibly an order ID as a Canada SIN — issue #2340).
+    /// plausibly an order ID as a Canada SIN).
     context: &'static [&'static str],
     /// Structural validator (checksum). `None` = the shape is specific
     /// enough alone. Returning false drops the match.
@@ -113,7 +112,7 @@ static PATTERNS: Lazy<Vec<Pattern>> = Lazy::new(|| {
             SpanLabel::Email,
         ),
         // Phone — REQUIRE separator/parens/+ to avoid grabbing 9-digit
-        // database IDs (issue #2340).
+        // database IDs.
         (
             r"(?:\+\d{1,3}[-.\s]?\(?[2-9]\d{2}\)?[-.\s]?\d{3}[-.\s]?\d{4})|(?:\(?[2-9]\d{2}\)[-.\s]?\d{3}[-.\s]?\d{4})|(?:[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4})",
             SpanLabel::Phone,
@@ -1788,7 +1787,7 @@ fn whole_word_contains(hay: &str, needle: &str) -> bool {
 /// precede ("SIN: …") but sometimes follow ("… (SIN)"), so both windows
 /// are checked. Only the two small windows are lowercased, so the hot
 /// path stays allocation-free for ordinary text. Gates weak-checksum
-/// numeric IDs (issue #2340).
+/// numeric IDs.
 fn has_context(text: &str, m_start: usize, m_end: usize, keys: &[&str]) -> bool {
     let mut bstart = m_start.saturating_sub(48);
     while bstart > 0 && !text.is_char_boundary(bstart) {

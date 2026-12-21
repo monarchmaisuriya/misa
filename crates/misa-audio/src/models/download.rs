@@ -188,7 +188,7 @@ fn download_failure_hint(err: &reqwest::Error) -> Option<&'static str> {
 
 /// String-based classifier for download failures. Factored out so it can be
 /// unit-tested without constructing a `reqwest::Error` (which has no public
-/// constructor). Recognizes the corporate-network failure modes from issue #3655.
+/// constructor). Recognizes the corporate-network failure modes.
 fn classify_download_failure(message: &str) -> Option<&'static str> {
     let msg = message.to_ascii_lowercase();
     if msg.contains("certificate")
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn classifies_corporate_network_failures() {
-        // TLS interception (the MITM-proxy case from issue #3655 / PR #3658).
+        // TLS interception (the MITM-proxy case).
         for msg in [
             "invalid peer certificate: UnknownIssuer",
             "error sending request: SSL handshake failed",

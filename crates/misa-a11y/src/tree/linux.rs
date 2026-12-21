@@ -656,7 +656,7 @@ fn extract_text(
 ) {
     // Element extents in screen-absolute coords; bounds are normalized
     // for storage, on_screen is the focused-window intersection used by
-    // the search filter — see issue #2436.
+    // the search filter.
     let extents = get_component_extents(conn, aref);
     let bounds = extents
         .and_then(|(x, y, w, h)| normalize_bounds(x as f64, y as f64, w as f64, h as f64, state));
@@ -775,7 +775,7 @@ fn capture_lines_for_node(
 }
 
 /// True iff the element's screen-absolute frame intersects the focused
-/// window's screen rect — see issue #2436. Delegates to the shared
+/// window's screen rect. Delegates to the shared
 /// pure-geometry helper in `super::rects_intersect`.
 fn is_on_screen(
     elem_x: f64,

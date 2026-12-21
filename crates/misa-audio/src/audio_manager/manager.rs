@@ -311,7 +311,7 @@ impl AudioManager {
                 tokio::time::sleep(Duration::from_secs(120)).await;
                 loop {
                     // Contain a panic inside a sweep so it cannot kill this
-                    // long-lived worker (issue #3498: a single panic used to
+                    // long-lived worker (a single panic used to
                     // stop the loop permanently, silently piling up pending
                     // chunks until the app was restarted). The sweep stays on
                     // this task, so shutdown still cancels an in-flight sweep at

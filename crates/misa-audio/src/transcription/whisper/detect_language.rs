@@ -11,7 +11,7 @@ use whisper_rs::get_lang_str;
 ///
 /// The previous implementation cast each probability to `i32`, truncating every
 /// value in `[0, 1)` to `0` (english). That is why automatic language detection
-/// "only detected english" for local whisper transcription (issue #3550).
+/// "only detected english" for local whisper transcription.
 pub fn detect_language(lang_probs: Vec<f32>, languages: Vec<Language>) -> Option<&'static str> {
     // A single explicit language needs no detection — force it.
     if let [single] = languages.as_slice() {

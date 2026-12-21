@@ -90,7 +90,7 @@ pub struct AccessibilityTreeNode {
     /// Limitation: this catches text outside the WINDOW frame. It does NOT
     /// catch text inside an inner-scroll container (e.g. a scroll viewport
     /// inside a window). A second-pass clip to the nearest scroll ancestor
-    /// is the proper fix for those cases — see issue #2436.
+    /// is the proper fix for those cases.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_screen: Option<bool>,
 
@@ -192,7 +192,7 @@ impl AccessibilityTreeNode {
 
 /// Pure-geometry on-screen check shared by the macOS / Linux / Windows
 /// walkers. Returns `true` iff the element rect intersects the focused
-/// window's rect — the visibility test for issue #2436.
+/// window's rect — the on-screen visibility test.
 ///
 /// All inputs are screen-absolute pixels (or any consistent coordinate
 /// space; the function only cares about relative geometry). Caller is
@@ -773,7 +773,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // rects_intersect — issue #2436 visibility geometry
+    // rects_intersect visibility geometry
     // ---------------------------------------------------------------
 
     /// Window at (100, 200) of size 800×600 — used as the reference frame

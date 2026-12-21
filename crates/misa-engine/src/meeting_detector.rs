@@ -340,8 +340,7 @@ pub fn load_detection_profiles() -> Vec<MeetingDetectionProfile> {
         // "Disconnect") — and the per-element matching loop short-
         // circuits on first match, so a single "Disconnect" button
         // counts as 1 signal, not 2. Net effect of the macOS-tuned
-        // min=2 on Windows: every Discord call went undetected from
-        // 2026-04-15 (commit fe669f5b6) until the user reported it.
+        // min=2 on Windows: every Discord call went undetected.
         // Discord's UI never shows "Disconnect" outside an active
         // voice channel, so min=1 is safe here without the macOS
         // FP risk.
@@ -4862,7 +4861,7 @@ mod tests {
     // ── Zoom menu bar signal tests ────────────────────────────────────
 
     // NOTE: test_zoom_menu_bar_item_meeting removed because "Meeting" menu bar
-    // item exists even when Zoom is idle, causing false positives (#2561).
+    // item exists even when Zoom is idle, causing false positives.
     // Now we only use real call control signals.
 
     #[test]
@@ -4915,7 +4914,7 @@ mod tests {
 
     #[test]
     fn test_zoom_profile_has_leave_signals() {
-        // After #2561 fix, Zoom profile uses real call control signals
+        // Zoom profile uses real call control signals
         // (leave button, end meeting button) instead of idle "Meeting" menu bar item.
         let profiles = load_detection_profiles();
         let zoom = profiles
@@ -5095,7 +5094,7 @@ mod tests {
 
     #[test]
     fn test_zoom_no_idle_menu_bar_item() {
-        // After fix for #2561, Zoom profile should NOT use the idle
+        // Zoom profile should NOT use the idle
         // "Meeting" menu bar item as a signal. Only real call control signals
         // (leave, end meeting, window title) should trigger detection.
         let profiles = load_detection_profiles();
@@ -5113,7 +5112,7 @@ mod tests {
 
         assert!(
             !has_menu_bar_meeting,
-            "Zoom profile must NOT use 'Meeting' menu bar item signal (#2561). \
+            "Zoom profile must NOT use 'Meeting' menu bar item signal. \
              It exists even when Zoom is idle."
         );
     }

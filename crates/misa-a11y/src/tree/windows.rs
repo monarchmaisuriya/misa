@@ -277,7 +277,7 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
 
         // Get monitor dimensions for normalizing element bounds to 0-1 coords
         let monitor_rect = get_monitor_rect(hwnd);
-        // Window rect for the on-screen visibility check (issue #2436).
+        // Window rect for the on-screen visibility check.
         // Stored once per walk — GetWindowRect is cheap and the focused
         // window doesn't move during the sub-second walk in practice.
         let window_rect = get_window_rect(hwnd);
@@ -370,7 +370,7 @@ struct MonitorRect {
 }
 
 /// Focused-window rectangle in screen coordinates. Used for the "is the
-/// element actually visible in the captured pixels?" check (issue #2436)
+/// element actually visible in the captured pixels?" check
 /// — distinct from `MonitorRect` because we need the *window* clip, not
 /// the monitor's full extent (UIA can report element bounds inside the
 /// monitor but outside the window's visible area for scrolled-off
@@ -406,7 +406,7 @@ fn get_window_rect(hwnd: HWND) -> Option<WindowRect> {
 }
 
 /// True iff the element's screen-absolute frame intersects the focused
-/// window's rect — the on-screen visibility test for issue #2436.
+/// window's rect — the on-screen visibility test.
 /// Delegates to the shared pure-geometry helper.
 fn is_on_screen(bounds: &crate::events::ElementBounds, window: &WindowRect) -> bool {
     super::rects_intersect(
@@ -537,7 +537,7 @@ fn extract_text_from_tree(
     let norm_bounds = monitor_rect
         .as_ref()
         .and_then(|mr| node.bounds.as_ref().and_then(|b| normalize_bounds(b, mr)));
-    // On-screen check (issue #2436): does the element's screen-absolute
+    // On-screen check: does the element's screen-absolute
     // bounds intersect the focused window's rect? `None` when window
     // bounds aren't available — caller's filter logic must treat that
     // as "unknown" rather than implicitly true/false.

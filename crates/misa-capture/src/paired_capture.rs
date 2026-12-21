@@ -823,14 +823,14 @@ mod tests {
     #[test]
     fn test_pii_removal_on_text() {
         // Verify remove_pii works on plain text with emails
-        let text = "Contact louis@misa.invalid or louis.beaumont@gmail.com for support";
+        let text = "Contact louis@misa.invalid or jane.doe@gmail.com for support";
         let sanitized = remove_pii(text);
         assert!(
             !sanitized.contains("louis@misa.invalid"),
             "email 1 should be redacted"
         );
         assert!(
-            !sanitized.contains("louis.beaumont@gmail.com"),
+            !sanitized.contains("jane.doe@gmail.com"),
             "email 2 should be redacted"
         );
         assert!(

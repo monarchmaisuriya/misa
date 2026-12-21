@@ -1,6 +1,6 @@
 //! Regression tests for search bugs:
-//! - #2336: search_ocr() INNER JOIN video_chunks dropped snapshot frames
-//! - #2339: search() double-applied offset (SQL + Rust skip) — pages beyond first empty
+//! - search_ocr() INNER JOIN video_chunks dropped snapshot frames
+//! - search() double-applied offset (SQL + Rust skip) — pages beyond first empty
 //! - content_type=all pagination: limit not enforced on merged results
 
 #[cfg(test)]
@@ -100,7 +100,7 @@ mod tests {
         }
     }
 
-    /// Regression test for #2339: pagination offset was applied twice
+    /// Regression test: pagination offset was applied twice
     /// (once in SQL LIMIT/OFFSET, once in Rust .skip().take())
     #[tokio::test]
     async fn test_search_pagination_returns_page_two() {

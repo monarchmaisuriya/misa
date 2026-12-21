@@ -2284,7 +2284,7 @@ mod tests {
         assert!(!is_connection_error(&per_row));
     }
 
-    /// Regression test for issue #7331781144:
+    /// Regression test:
     /// send_error_to_all() must preserve the original error instead of
     /// masking it with PoolTimedOut. This allows clients to diagnose
     /// the real failure (e.g., disk full, locked, corrupt) rather than

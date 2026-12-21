@@ -117,7 +117,7 @@ mod obsidian {
                 // had no value (Chromium not materializing leaf text).
                 assert!(
                     !snap.text_content.is_empty(),
-                    "Obsidian walk produced empty text (nodes={}). This is issue #3002. \
+                    "Obsidian walk produced empty text (nodes={}). \
                      Hypothesis test: retry with longer settle — see `obsidian_walk_retries_after_settle`.",
                     snap.node_count
                 );
@@ -212,8 +212,7 @@ mod obsidian {
 
     /// Guard test: verify the PID returned by AX for Obsidian matches the main
     /// process, not a helper renderer. If this assertion fails it explains why
-    /// `ns::RunningApp::with_pid` returns None and `app_name` ends up empty —
-    /// hypothesis 3 from issue #3002.
+    /// `ns::RunningApp::with_pid` returns None and `app_name` ends up empty.
     #[test]
     #[ignore]
     fn obsidian_focused_pid_is_main_process() {

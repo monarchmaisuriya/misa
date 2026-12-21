@@ -2692,7 +2692,7 @@ impl DatabaseManager {
             /// True when the element is visually present on the captured
             /// frame (its rect intersects the focused window's rect).
             /// Persisted to `elements.on_screen` so search can filter
-            /// out off-screen accessibility text — see issue #2436.
+            /// out off-screen accessibility text.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             on_screen: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -3369,7 +3369,7 @@ impl DatabaseManager {
         speaker_name: Option<&str>,
         device_name: Option<&str>,
         machine_id: Option<&str>,
-        // Issue #2436: when set, accessibility hits are restricted to
+        // When set, accessibility hits are restricted to
         // elements visually present (true) or off-screen (false) on the
         // captured frame. Falls through to the legacy frames_fts path
         // when None, preserving current behavior for unaware callers.
@@ -3437,7 +3437,7 @@ impl DatabaseManager {
                                 machine_id,
                                 tags,
                             ),
-                            // Issue #2436: branch the accessibility plan
+                            // Branch the accessibility plan
                             // on the on_screen filter — see the dispatch
                             // in ContentType::Accessibility above.
                             // Accessibility frames have no tag table, so a
@@ -3582,7 +3582,7 @@ impl DatabaseManager {
                 }
             }
             ContentType::Accessibility => {
-                // Issue #2436: when on_screen is set, the agent wants
+                // When on_screen is set, the agent wants
                 // pixel-actually-visible matches only — switch to the
                 // per-element index path. Otherwise stick with the
                 // existing per-frame plan (faster, broader recall).
@@ -4620,7 +4620,7 @@ impl DatabaseManager {
         focused: Option<bool>,
         speaker_name: Option<&str>,
         // Mirror of `db::search`'s on_screen — must agree or pagination
-        // breaks (`total` no longer matches the visible page). Issue #2436.
+        // breaks (`total` no longer matches the visible page).
         on_screen: Option<bool>,
         tags: &[String],
     ) -> Result<usize, sqlx::Error> {
@@ -5658,7 +5658,7 @@ impl DatabaseManager {
     /// `1` flag; `false` matches `0`; the function isn't called for `None`
     /// (caller should fall through to `search_accessibility`). NULL rows
     /// (legacy data captured before the on-screen detector landed) are
-    /// excluded by the equality comparison — this is intentional. Issue #2436.
+    /// excluded by the equality comparison — this is intentional.
     #[allow(clippy::too_many_arguments)]
     pub async fn search_accessibility_visible(
         &self,
@@ -7668,7 +7668,7 @@ LIMIT ? OFFSET ?
         start_time: Option<DateTime<Utc>>,
         end_time: Option<DateTime<Utc>>,
         app_name: Option<&str>,
-        // Optional on-screen filter (issue #2436). Some(true) keeps only
+        // Optional on-screen filter. Some(true) keeps only
         // elements visually present in the captured screenshot;
         // Some(false) keeps only off-screen elements (rare — useful for
         // debugging or "what was scrolled off?" queries); None preserves
@@ -9483,7 +9483,7 @@ LIMIT ? OFFSET ?
             .filter_map(|r| {
                 let id: i64 = r.try_get("id").ok()?;
                 let ts: DateTime<Utc> = r.try_get("timestamp").ok()?;
-                // Lowercased for case-insensitive device matching (mirrors #3776's
+                // Lowercased for case-insensitive device matching (mirrors
                 // lower(file_path) in mark_chunks_covered_by_live).
                 let file_path: String = r.try_get::<String, _>("file_path").unwrap_or_default();
                 Some((id, ts.timestamp_millis(), file_path.to_lowercase()))

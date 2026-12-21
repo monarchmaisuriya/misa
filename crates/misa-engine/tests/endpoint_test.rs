@@ -354,7 +354,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -376,7 +376,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -398,7 +398,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -420,7 +420,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -442,7 +442,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -464,7 +464,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -486,7 +486,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -579,7 +579,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -604,7 +604,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -630,7 +630,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -660,7 +660,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -687,7 +687,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -708,7 +708,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -798,7 +798,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -832,7 +832,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -882,7 +882,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();
@@ -909,7 +909,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // on_screen — issue #2436
+                None, // on_screen
             )
             .await
             .unwrap();

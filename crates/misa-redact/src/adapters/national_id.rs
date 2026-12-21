@@ -8,8 +8,8 @@
 //! time, an IBAN's mod-97 check ~1% of the time, so pairing the regex
 //! with the validator (and, for the weak-checksum ones, a context
 //! keyword in [`super::regex`]) is what keeps the false-positive rate
-//! survivable. See issue #2340 for what unvalidated numeric patterns do
-//! to real capture data.
+//! survivable: unvalidated numeric patterns also match ordinary ids in
+//! real capture data.
 //!
 //! Each validator takes the *raw matched text* (separators, letters and
 //! all) and does its own normalization, so callers can pass a regex

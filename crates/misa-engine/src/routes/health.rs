@@ -577,7 +577,7 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
 
     // Detect "active_no_data" condition: device appears active (was selected and in
     // the device list) but the zero-fill watchdog has fired, indicating the stream
-    // was hijacked by another app or went silent (Issue #3144). The watchdog
+    // was hijacked by another app or went silent. The watchdog
     // automatically triggers a reconnect after 30s of no real audio, so this metric
     // captures recovery attempts.
     let stream_hijacked = audio_snap.stream_timeouts > 0;
@@ -588,8 +588,7 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
         "not_started".to_string()
     } else if stream_hijacked && global_audio_active {
         // Device is active but the watchdog has fired — indicates hijack recovery
-        // in progress or recently completed. This is the "active_no_data" state
-        // the user requested in #3144.
+        // in progress or recently completed. This is the "active_no_data" state.
         "active_no_data".to_string()
     } else if global_audio_active {
         "ok".to_string()
@@ -1056,7 +1055,7 @@ mod tests {
 
     #[test]
     fn audio_status_active_no_data_when_stream_timeouts_nonzero() {
-        // This test verifies the fix for Issue #3144: detect when audio device
+        // This test checks that misa detects when the audio device
         // is "active but producing no data" (hijacked or silent Bluetooth device).
         // The stream_timeouts metric indicates the zero-fill watchdog has activated,
         // which is the signal for active_no_data status.
@@ -1081,7 +1080,7 @@ mod tests {
 
         assert_eq!(
             audio_status, "active_no_data",
-            "audio_status should be 'active_no_data' when stream_timeouts > 0 and device is active (Issue #3144)"
+            "audio_status should be 'active_no_data' when stream_timeouts > 0 and device is active"
         );
 
         // Also verify the converse: if stream_timeouts == 0, should be "ok"

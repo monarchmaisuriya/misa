@@ -344,7 +344,7 @@ pub struct RedactedSpan {
 ///
 /// Default: `allow=[Secret]`. We over-redact common nouns / numbers /
 /// names on the user-visible side (FPs of v6 cost search/LLM utility),
-/// while v6 still misses some PII (Louis Beaumont in legal-form UI
+/// while v6 still misses some PII (a full name in legal-form UI
 /// patterns, real OpenAI keys in flowing chat). For production the
 /// safer trade-off right now is **secrets only** — that's the class
 /// where a miss is genuinely dangerous (credential leak) and where the

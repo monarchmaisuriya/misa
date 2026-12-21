@@ -832,7 +832,7 @@ impl RecordArgs {
                         cli_engine_to_str(&self.audio_transcription_engine).to_string();
 
                     // Restore CLI monitor flags — user's explicit --use-all-monitors or -m
-                    // must win over tier defaults (fixes #2897).
+                    // must win over tier defaults.
                     // Explicit `--monitor-id` implies `use_all_monitors=false`
                     // so privacy-motivated filtering actually takes effect.
                     if !cli_monitor_ids.is_empty() {
@@ -905,8 +905,8 @@ impl RecordArgs {
             settings.use_system_default_audio = self.use_system_default_audio;
         }
         // An explicit --audio-device or --use-system-default-audio means the
-        // user wants audio on, so it clears a persisted disable_audio:true
-        // (issue #3648). An explicit --disable-audio on the same command still
+        // user wants audio on, so it clears a persisted disable_audio:true.
+        // An explicit --disable-audio on the same command still
         // wins, which the guard preserves.
         if (sources.audio_device || sources.use_system_default_audio) && !sources.disable_audio {
             if settings.disable_audio {
@@ -958,8 +958,8 @@ impl RecordArgs {
             settings.disable_vision = self.disable_vision;
         }
         // An explicit --monitor-id or --use-all-monitors means the user wants
-        // vision on, so it clears a persisted disable_vision:true (the #3648
-        // analog for screen capture: otherwise the monitor is set but vision
+        // vision on, so it clears a persisted disable_vision:true (the same
+        // rule as for audio: otherwise the monitor is set but vision
         // stays off). An explicit --disable-vision on the same command still
         // wins, which the guard preserves.
         if (sources.monitor_id || sources.use_all_monitors) && !sources.disable_vision {
@@ -1528,7 +1528,7 @@ mod tests {
 
     #[test]
     fn test_audio_device_flag_enables_audio_over_persisted_disable() {
-        // issue #3648: passing --audio-device must override a persisted
+        // passing --audio-device must override a persisted
         // disable_audio:true, otherwise the device is set but audio stays off.
         let args = [
             "misa",
@@ -1617,7 +1617,7 @@ mod tests {
 
     #[test]
     fn test_monitor_id_flag_enables_vision_over_persisted_disable() {
-        // #3648 analog for vision: passing --monitor-id must override a
+        // Same rule as for audio: passing --monitor-id must override a
         // persisted disable_vision:true, otherwise the monitor is set but
         // screen capture stays off.
         let args = ["misa", "record", "--monitor-id", "5"];

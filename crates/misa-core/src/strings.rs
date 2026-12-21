@@ -1,10 +1,8 @@
 //! Char-aware string helpers.
 //!
 //! Why this module exists: byte-index slicing of `&str` (`&s[..N]`) panics
-//! when `N` lands inside a multi-byte UTF-8 codepoint. We've shipped at least
-//! four separate fixes for variants of this bug — db (#3005, `bda451a48`),
-//! `truncate_string` (`965d6011d`), emoji crash + tray health (`165abff74`),
-//! reminders.rs (`11c7439f1`) — and every fix invented a local helper.
+//! when `N` lands inside a multi-byte UTF-8 codepoint. This module is
+//! the one shared helper for it, so callers do not each write their own.
 //!
 //! New code that needs to chop a `&str` for display/logging MUST go through
 //! [`safe_byte_prefix`] or [`truncate_string`] instead of `&s[..N]`. Files

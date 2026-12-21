@@ -1,7 +1,7 @@
 -- Reset FTS index progress to trigger a full backfill.
 --
--- The old synchronous FTS triggers silently failed under DB write contention
--- (issue #2181), leaving gaps in the FTS index. The deferred FTS migration
+-- The old synchronous FTS triggers silently failed under DB write contention,
+-- leaving gaps in the FTS index. The deferred FTS migration
 -- (20260209000001) then set high-water marks to MAX(rowid), assuming all
 -- existing data was indexed — but it wasn't.
 --

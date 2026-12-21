@@ -2,7 +2,7 @@
 -- the captured screenshot at capture time. The accessibility tree captures
 -- off-screen text (terminal scroll buffers, scrolled-off lines in IDE
 -- editors) which then matched against full-text search even when the
--- user couldn't see it — see issue #2436.
+-- user couldn't see it.
 --
 -- Stored as nullable INTEGER (SQLite boolean): 1 = on-screen, 0 = off-screen,
 -- NULL = unknown. NULL is the default for old rows captured before the

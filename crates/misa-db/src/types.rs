@@ -859,7 +859,7 @@ pub struct Element {
     /// True when this element was visually present on the captured frame.
     /// `None` for elements captured before the on-screen check landed
     /// (legacy rows) — search filters treat that as "unknown" rather than
-    /// implicitly true/false. See issue #2436.
+    /// implicitly true/false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_screen: Option<bool>,
 }
@@ -894,7 +894,7 @@ pub struct ElementRow {
     pub confidence: Option<f64>,
     pub sort_order: i32,
     /// SQLite INTEGER (1/0/NULL) decoded as Option<bool>. NULL = unknown
-    /// (legacy rows pre-issue-#2436 fix); search treats unknown as
+    /// (rows stored before this column existed); search treats unknown as
     /// neither on- nor off-screen.
     pub on_screen: Option<bool>,
 }

@@ -1,4 +1,4 @@
-//! Regression tests for #2373: FTS5 syntax error on queries containing dots.
+//! Regression tests: FTS5 syntax error on queries containing dots.
 //!
 //! Values like "zoom.us" in app_name, browser_url, or window_name must be
 //! quoted properly so that FTS5 treats the dot as literal text, not an operator.
