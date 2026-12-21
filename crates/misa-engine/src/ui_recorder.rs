@@ -479,7 +479,7 @@ pub async fn start_ui_recording(
         // pane that doesn't exist (Linux) or an apt package that does
         // (macOS).
         #[cfg(target_os = "macos")]
-        let hint = "Grant Accessibility in System Settings → Privacy & Security → Accessibility, then relaunch.";
+        let hint = "Grant Accessibility in System Settings → Privacy & Security → Accessibility (named Device Control and Data Access on macOS 27.2), then relaunch.";
         #[cfg(target_os = "linux")]
         let hint =
             "Install AT-SPI2: `sudo apt install at-spi2-core` (Debian/Ubuntu) or equivalent.";

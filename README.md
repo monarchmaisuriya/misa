@@ -83,7 +83,7 @@ macOS asks for these the first time Misa needs them. You can also grant them in 
 | --- | --- |
 | Screen Recording | To take screenshots, and to capture the sound your Mac plays during a call. |
 | Microphone | To record your side of a call. |
-| Accessibility | To read screen text directly from apps (faster and more exact than reading pixels), and to notice that you are active. |
+| Accessibility (named "Device Control and Data Access" on macOS 27.2) | To read screen text directly from apps (faster and more exact than reading pixels), and to notice that you are active. |
 | Input Monitoring | To notice keyboard and mouse use. Without it, Misa thinks you are away and stops capturing the screen 60 seconds after it starts. Allowing Accessibility can be enough: Misa may then work without appearing in the Input Monitoring list. |
 
 Pause in the menu stops everything Misa records: screenshots, call audio, clicks, window changes and new calls. Pausing during a call ends that call; if it is still going when you resume, Misa detects it again.
@@ -208,7 +208,7 @@ Everything is in `~/.misa`, which Misa keeps at mode 0700 (only your user can op
 3. Remove any `misa mcp` entry you added to an agent's settings (see [docs/agents.md](docs/agents.md)).
 4. Delete `/Applications/Misa.app`.
 5. Delete `~/.misa`. This deletes everything Misa recorded.
-6. In System Settings > Privacy & Security, remove Misa from Screen Recording, Microphone, Accessibility and Input Monitoring.
+6. In System Settings > Privacy & Security, remove Misa from Screen Recording, Microphone, Accessibility (or "Device Control and Data Access") and Input Monitoring.
 7. Optional: in Keychain Access, delete the "misa local signing" certificate, and the `com.misa.app` key if you used `--encrypt-secrets`. Delete the Whisper model from your Hugging Face cache folder.
 
 ## Licence

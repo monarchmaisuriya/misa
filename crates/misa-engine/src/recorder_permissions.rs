@@ -24,13 +24,14 @@ impl Permission {
         Permission::Accessibility,
     ];
 
-    /// The name System Settings uses under Privacy & Security.
+    /// The name System Settings uses under Privacy & Security. macOS 27.2
+    /// shows Accessibility there as "Device Control and Data Access".
     pub fn label(self) -> &'static str {
         match self {
             Permission::ScreenRecording => "Screen Recording",
             Permission::Microphone => "Microphone",
             Permission::InputMonitoring => "Input Monitoring",
-            Permission::Accessibility => "Accessibility",
+            Permission::Accessibility => "Accessibility (Device Control and Data Access)",
         }
     }
 }
