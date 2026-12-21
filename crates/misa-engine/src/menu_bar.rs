@@ -1,31 +1,46 @@
 //! The menu-bar icon (macOS). Draws `tray_menu::menu_entries` with AppKit and
 //! hands each click to `tray_menu::apply_menu_choice`. The menu is rebuilt
-//! every 5 s and after each click, so the status line follows permission
-//! changes and pauses made elsewhere.
+//! every 5 s and after each click, so the status line and the icon follow
+//! permission changes and pauses made elsewhere.
 
+use crate::permission_watch::{self, PermissionWatch};
 use crate::recorder_permissions::{missing_permissions, SystemPermissions};
-use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, MenuChoice, MenuEntry, TrayStatus};
+use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, MenuChoice, MenuEntry, RecorderControls, TrayStatus};
+use misa_config::MenuBarIcon;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSControlStateValueOff,
-    NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
+    NSImage, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
-use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString, NSTimer};
-use std::cell::RefCell;
-use std::path::PathBuf;
+use objc2_foundation::{MainThreadMarker, NSArray, NSData, NSObject, NSSize, NSString, NSTimer};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 
 const REFRESH_SECONDS: f64 = 5.0;
 
 const ICON_PNG: &[u8] = include_bytes!("../../../app/menu-bar.png");
-const ICON_HEIGHT: f64 = 16.0;
+const DIMMED_ICON_PNG: &[u8] = include_bytes!("../../../app/menu-bar-dimmed.png");
+const ICON_HEIGHT: f64 = 14.0;
+/// Keeps a wide image from pushing other icons off the menu bar.
+const ICON_MAX_WIDTH: f64 = 40.0;
+/// The file kinds "Choose image..." offers.
+const IMAGE_EXTENSIONS: [&str; 7] = ["png", "pdf", "svg", "icns", "tiff", "jpg", "jpeg"];
 
 struct MenuState {
     data_dir: PathBuf,
     status_item: Retained<NSStatusItem>,
     /// The choice behind each clickable item; an item's tag is its index here.
     choices: RefCell<Vec<MenuChoice>>,
+    permissions: RefCell<PermissionWatch>,
+    /// True once a reopen is on its way, so it is asked for only once.
+    reopening: Cell<bool>,
+    /// The icon on the button. None makes the next refresh load it again.
+    shown_icon: RefCell<Option<MenuBarIcon>>,
+    /// The chosen image file, when it could not be read.
+    unreadable_icon: RefCell<Option<PathBuf>>,
 }
 
 define_class!(
@@ -39,11 +54,13 @@ define_class!(
     impl MenuTarget {
         #[unsafe(method(choose:))]
         fn choose(&self, sender: &NSMenuItem) {
-            let choice = self.ivars().choices.borrow().get(sender.tag() as usize).copied();
+            let choice = self.ivars().choices.borrow().get(sender.tag() as usize).cloned();
             if let Some(choice) = choice {
                 if let Err(e) = apply_menu_choice(&self.ivars().data_dir, choice, &LiveRecorder) {
                     tracing::warn!("menu bar: {}", e);
                 }
+                // A new image can have the same name as the old one.
+                *self.ivars().shown_icon.borrow_mut() = None;
             }
             self.refresh();
         }
@@ -61,6 +78,10 @@ impl MenuTarget {
             data_dir,
             status_item,
             choices: RefCell::new(Vec::new()),
+            permissions: RefCell::new(PermissionWatch::default()),
+            reopening: Cell::new(false),
+            shown_icon: RefCell::new(None),
+            unreadable_icon: RefCell::new(None),
         });
         // SAFETY: NSObject's init has this signature.
         unsafe { msg_send![super(this), init] }
@@ -68,26 +89,76 @@ impl MenuTarget {
 
     fn refresh(&self) {
         let mtm = self.mtm();
-        let missing = missing_permissions(&SystemPermissions, crate::live_settings::microphone_required());
+        let microphone_required = crate::live_settings::microphone_required();
+        let permissions = self.ivars().permissions.borrow_mut().check(
+            missing_permissions(&SystemPermissions, microphone_required),
+            microphone_required,
+            permission_watch::missing_in_fresh_process,
+        );
+        let bundle = permission_watch::bundle_to_reopen();
         let config = crate::live_settings::current_config();
-        let status = TrayStatus::from_state(missing, crate::live_settings::recording_paused(), config.is_some());
+        let status = TrayStatus::from_state(
+            permissions,
+            crate::live_settings::recording_paused(),
+            config.is_some(),
+            bundle.is_some(),
+        );
+        if let (TrayStatus::NeedsReopen { automatic: true }, Some(bundle)) = (&status, &bundle) {
+            self.reopen(bundle);
+        }
+        // While Misa starts, the settings are only in the file.
+        let icons = config
+            .clone()
+            .or_else(|| misa_config::load_user_config(&self.ivars().data_dir).ok())
+            .unwrap_or_default();
+        self.show_icon(mtm, status.icon(&icons));
         let last_note_failure = crate::live_settings::last_note_failure();
         let entries = menu_entries(
             &status,
             crate::live_settings::user_paused(),
             config.as_ref(),
             last_note_failure.as_deref(),
+            self.ivars().unreadable_icon.borrow().as_deref(),
         );
 
         let mut choices = Vec::new();
         let menu = self.build_menu(mtm, &entries, &mut choices);
         *self.ivars().choices.borrow_mut() = choices;
 
-        let status_item = &self.ivars().status_item;
-        if let Some(button) = status_item.button(mtm) {
-            button.setTitle(&NSString::from_str(status.button_title()));
+        self.ivars().status_item.setMenu(Some(&menu));
+    }
+
+    /// Quits, with a helper left behind that opens the app again.
+    fn reopen(&self, bundle: &Path) {
+        if self.ivars().reopening.get() {
+            return;
         }
-        status_item.setMenu(Some(&menu));
+        match permission_watch::open_after_exit(std::process::id(), bundle) {
+            Ok(()) => {
+                tracing::info!("a permission was allowed after launch, reopening {}", bundle.display());
+                self.ivars().reopening.set(true);
+                LiveRecorder.quit();
+            }
+            Err(e) => tracing::warn!("could not reopen {}: {}", bundle.display(), e),
+        }
+    }
+
+    /// Puts `wanted` on the button. An image that cannot be read is replaced by
+    /// the Misa icon and named in the menu.
+    fn show_icon(&self, mtm: MainThreadMarker, wanted: &MenuBarIcon) {
+        let state = self.ivars();
+        if state.shown_icon.borrow().as_ref() == Some(wanted) {
+            return;
+        }
+        let image = load_icon(wanted);
+        *state.unreadable_icon.borrow_mut() = match (&image, wanted) {
+            (None, MenuBarIcon::Image(path)) => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(button) = state.status_item.button(mtm) {
+            button.setImage(image.or_else(|| load_icon(&MenuBarIcon::Misa)).as_deref());
+        }
+        *state.shown_icon.borrow_mut() = Some(wanted.clone());
     }
 
     fn build_menu(
@@ -118,7 +189,7 @@ impl MenuTarget {
                     // item keeps the target alive while the menu exists.
                     unsafe { item.setTarget(Some(target)) };
                     item.setTag(choices.len() as isize);
-                    choices.push(*choice);
+                    choices.push(choice.clone());
                     item.setEnabled(*enabled);
                     item.setState(if *checked {
                         NSControlStateValueOn
@@ -152,15 +223,55 @@ fn new_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>) -> Retained
     }
 }
 
-/// The icon as a template image: macOS uses only its shape and picks the
-/// colour that fits the menu bar.
-fn icon() -> Option<Retained<NSImage>> {
-    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(ICON_PNG))?;
+/// Loads an icon at menu bar size. The built-in ones are template images:
+/// macOS uses only their shape and picks the colour that fits the menu bar. An
+/// image file keeps its own colours unless its name ends in `Template`.
+fn load_icon(icon: &MenuBarIcon) -> Option<Retained<NSImage>> {
+    let from_bytes = |bytes: &[u8]| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes));
+    let symbol =
+        |name: &str| NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None);
+    let image = match icon {
+        MenuBarIcon::Misa => from_bytes(ICON_PNG),
+        MenuBarIcon::MisaDimmed => from_bytes(DIMMED_ICON_PNG),
+        MenuBarIcon::Eye => symbol("eye"),
+        MenuBarIcon::EyeClosed => symbol("eye.slash"),
+        MenuBarIcon::CircleFilled => symbol("circle.fill"),
+        MenuBarIcon::CircleEmpty => symbol("circle"),
+        MenuBarIcon::Image(path) => std::fs::read(path).ok().and_then(|bytes| from_bytes(&bytes)),
+    }?;
     let size = image.size();
-    image.setSize(NSSize::new(ICON_HEIGHT * size.width / size.height, ICON_HEIGHT));
-    image.setTemplate(true);
-    image.setAccessibilityDescription(Some(&NSString::from_str("misa")));
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    let scale = (ICON_HEIGHT / size.height).min(ICON_MAX_WIDTH / size.width);
+    image.setSize(NSSize::new(size.width * scale, size.height * scale));
+    let template = match icon {
+        MenuBarIcon::Image(path) => {
+            path.file_stem().is_some_and(|stem| stem.to_string_lossy().ends_with("Template"))
+        }
+        _ => true,
+    };
+    image.setTemplate(template);
+    image.setAccessibilityDescription(Some(&NSString::from_str("Misa")));
     Some(image)
+}
+
+/// Shows the system's open panel for one image file.
+pub fn pick_image() -> Option<PathBuf> {
+    let mtm = MainThreadMarker::new()?;
+    // Without this the panel opens behind the window in use, because Misa is
+    // not a normal foreground app.
+    NSApplication::sharedApplication(mtm).activate();
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setMessage(Some(&NSString::from_str("Choose a menu bar icon for Misa")));
+    let extensions = IMAGE_EXTENSIONS.map(NSString::from_str);
+    // The replacement needs one more framework binding for the same filter.
+    #[allow(deprecated)]
+    panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&extensions)));
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    panel.URL()?.path().map(|path| PathBuf::from(path.to_string()))
 }
 
 /// Shows the icon and runs the AppKit event loop on the main thread. Returns
@@ -171,10 +282,6 @@ pub fn run(data_dir: PathBuf) {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-    if let Some(button) = status_item.button(mtm) {
-        button.setImage(icon().as_deref());
-        button.setImagePosition(NSCellImagePosition::ImageLeading);
-    }
     let target = MenuTarget::new(mtm, data_dir, status_item);
     target.refresh();
     let target_object: &AnyObject = &target;
@@ -197,10 +304,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_icon_loads_as_a_template_that_fits_the_menu_bar() {
-        let icon = icon().expect("the built-in image can be read");
-        assert!(icon.isTemplate());
-        assert_eq!(icon.size().height, ICON_HEIGHT);
-        assert!((10.0..=24.0).contains(&icon.size().width));
+    fn every_built_in_icon_loads_as_a_template_that_fits_the_menu_bar() {
+        for choice in MenuBarIcon::BUILT_IN {
+            let icon = load_icon(&choice).unwrap_or_else(|| panic!("{choice:?} cannot be read"));
+            assert!(icon.isTemplate(), "{choice:?}");
+            assert_eq!(icon.size().height, ICON_HEIGHT, "{choice:?}");
+            assert!((10.0..=24.0).contains(&icon.size().width), "{choice:?} {:?}", icon.size());
+        }
+    }
+
+    #[test]
+    fn an_image_file_keeps_its_colours_unless_its_name_ends_in_template() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, template) in [("away.png", false), ("awayTemplate.png", true)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, ICON_PNG).unwrap();
+            let icon = load_icon(&MenuBarIcon::Image(path)).expect(name);
+            assert_eq!(icon.isTemplate(), template, "{name}");
+            assert_eq!(icon.size().height, ICON_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_broken_image_file_gives_no_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.png");
+        std::fs::write(&broken, "not an image").unwrap();
+        assert!(load_icon(&MenuBarIcon::Image(broken)).is_none());
+        assert!(load_icon(&MenuBarIcon::Image(dir.path().join("missing.png"))).is_none());
     }
 }

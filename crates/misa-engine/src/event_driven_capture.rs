@@ -649,7 +649,7 @@ pub async fn event_driven_capture_loop(
         }
     } else {
         info!(
-            "screen is locked on startup, skipping initial capture for monitor {}",
+            "no startup capture for monitor {}: no recent input, screen locked, protected content showing, or paused",
             monitor_id
         );
     }

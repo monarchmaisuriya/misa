@@ -26,6 +26,7 @@ pub mod meeting_watcher;
 #[cfg(target_os = "macos")]
 pub mod menu_bar;
 pub mod permission_monitor;
+pub mod permission_watch;
 pub mod power;
 pub mod recorder_permissions;
 pub mod recording_config;

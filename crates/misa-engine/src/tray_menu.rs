@@ -6,8 +6,9 @@
 //!                                                          (pause, live config, quit)
 //! ```
 
+use crate::permission_watch::PermissionState;
 use crate::recorder_permissions::Permission;
-use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, UserConfig};
+use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, MenuBarIcon, UserConfig};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -18,20 +19,30 @@ pub enum TrayStatus {
     Recording,
     Paused,
     NeedsPermission(Vec<Permission>),
+    /// A permission was allowed after launch; it works once Misa is reopened.
+    /// `automatic` is true when Misa can reopen itself.
+    NeedsReopen { automatic: bool },
 }
 
 impl TrayStatus {
     /// A missing permission wins over pause, because nothing records until
-    /// the user grants it.
-    pub fn from_state(missing: Vec<Permission>, paused: bool, started: bool) -> Self {
-        if !missing.is_empty() {
-            TrayStatus::NeedsPermission(missing)
-        } else if paused {
-            TrayStatus::Paused
-        } else if started {
-            TrayStatus::Recording
-        } else {
-            TrayStatus::Starting
+    /// the user grants it. Pause wins over reopening, because a reopened Misa
+    /// always records.
+    pub fn from_state(permissions: PermissionState, paused: bool, started: bool, can_reopen: bool) -> Self {
+        match permissions {
+            PermissionState::Missing(missing) if !missing.is_empty() => TrayStatus::NeedsPermission(missing),
+            _ if paused => TrayStatus::Paused,
+            PermissionState::ReopenNeeded => TrayStatus::NeedsReopen { automatic: can_reopen },
+            _ if started => TrayStatus::Recording,
+            _ => TrayStatus::Starting,
+        }
+    }
+
+    /// The icon chosen for this state: one while recording, one for all others.
+    pub fn icon<'a>(&self, config: &'a UserConfig) -> &'a MenuBarIcon {
+        match self {
+            TrayStatus::Recording => &config.menu_bar_icon_active,
+            _ => &config.menu_bar_icon_inactive,
         }
     }
 
@@ -43,24 +54,12 @@ impl TrayStatus {
             TrayStatus::Paused => "Paused".to_string(),
             TrayStatus::NeedsPermission(missing) => {
                 let names: Vec<&str> = missing.iter().map(|p| p.label()).collect();
-                let mut line = format!("Needs permission: {}", names.join(", "));
-                // macOS applies this permission only to a newly started app.
-                if missing.contains(&Permission::ScreenRecording) {
-                    line.push_str(" (after allowing it, quit and reopen misa)");
-                }
-                line
+                format!("Needs permission: {}", names.join(", "))
             }
-        }
-    }
-
-    /// The text shown beside the menu bar icon. While recording, the icon
-    /// stands alone.
-    pub fn button_title(&self) -> &'static str {
-        match self {
-            TrayStatus::Starting => "Starting",
-            TrayStatus::Recording => "",
-            TrayStatus::Paused => "Paused",
-            TrayStatus::NeedsPermission(_) => "Needs permission",
+            TrayStatus::NeedsReopen { automatic: true } => "Permission allowed: reopening Misa".to_string(),
+            TrayStatus::NeedsReopen { automatic: false } => {
+                "Permission allowed: quit and reopen Misa".to_string()
+            }
         }
     }
 }
@@ -75,11 +74,29 @@ pub const KEEP_CHOICES: [KeepDays; 6] = [
     KeepDays::Forever,
 ];
 
+/// Which of the two menu bar icons a choice changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconState {
+    Active,
+    Inactive,
+}
+
+impl IconState {
+    fn change(self, icon: MenuBarIcon) -> ConfigChange {
+        match self {
+            IconState::Active => ConfigChange::MenuBarIconActive(icon),
+            IconState::Inactive => ConfigChange::MenuBarIconInactive(icon),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuChoice {
     Pause,
     Resume,
     Change(ConfigChange),
+    /// Asks the user for an image file.
+    PickIconImage(IconState),
     OpenNotesFolder,
     Quit,
 }
@@ -103,16 +120,21 @@ pub enum MenuEntry {
 
 /// The whole menu. The settings submenus appear once the recorder has
 /// published its config. `last_note_failure` names the note job whose last
-/// run failed (see `live_settings::last_note_failure`).
+/// run failed (see `live_settings::last_note_failure`). `unreadable_icon` is
+/// the chosen image file when it could not be shown.
 pub fn menu_entries(
     status: &TrayStatus,
     paused: bool,
     config: Option<&UserConfig>,
     last_note_failure: Option<&str>,
+    unreadable_icon: Option<&Path>,
 ) -> Vec<MenuEntry> {
     let mut entries = vec![MenuEntry::Label(status.status_line())];
     if let Some(job) = last_note_failure {
         entries.push(MenuEntry::Label(format!("Last note failed: {job}")));
+    }
+    if let Some(path) = unreadable_icon {
+        entries.push(MenuEntry::Label(format!("Cannot show the icon image: {}", path.display())));
     }
     entries.extend([
         MenuEntry::Separator,
@@ -158,10 +180,17 @@ pub fn menu_entries(
                 })
                 .collect(),
         });
+        entries.push(MenuEntry::Submenu {
+            title: "Menu bar icon".to_string(),
+            entries: vec![
+                icon_submenu("When recording", IconState::Active, &config.menu_bar_icon_active),
+                icon_submenu("When not recording", IconState::Inactive, &config.menu_bar_icon_inactive),
+            ],
+        });
     }
     entries.push(MenuEntry::Separator);
     entries.push(item("Open notes folder", MenuChoice::OpenNotesFolder, false, true));
-    entries.push(item("Quit misa", MenuChoice::Quit, false, true));
+    entries.push(item("Quit Misa", MenuChoice::Quit, false, true));
     entries
 }
 
@@ -183,6 +212,35 @@ fn capture_mode_item(title: &str, mode: CaptureMode, config: &UserConfig) -> Men
     )
 }
 
+fn icon_submenu(title: &str, state: IconState, current: &MenuBarIcon) -> MenuEntry {
+    let mut entries: Vec<MenuEntry> = MenuBarIcon::BUILT_IN
+        .into_iter()
+        .map(|icon| {
+            let checked = *current == icon;
+            item(icon_label(&icon), MenuChoice::Change(state.change(icon)), checked, true)
+        })
+        .collect();
+    let own_image = matches!(current, MenuBarIcon::Image(_));
+    entries.push(MenuEntry::Separator);
+    entries.push(item("Choose image...", MenuChoice::PickIconImage(state), own_image, true));
+    MenuEntry::Submenu {
+        title: title.to_string(),
+        entries,
+    }
+}
+
+fn icon_label(icon: &MenuBarIcon) -> &'static str {
+    match icon {
+        MenuBarIcon::Misa => "Misa",
+        MenuBarIcon::MisaDimmed => "Misa, dimmed",
+        MenuBarIcon::Eye => "Eye",
+        MenuBarIcon::EyeClosed => "Crossed-out eye",
+        MenuBarIcon::CircleFilled => "Filled circle",
+        MenuBarIcon::CircleEmpty => "Empty circle",
+        MenuBarIcon::Image(_) => "Own image",
+    }
+}
+
 fn keep_label(days: KeepDays) -> String {
     match days {
         KeepDays::Days(d) => format!("{} days", d),
@@ -196,6 +254,8 @@ pub trait RecorderControls {
     /// Hands the saved config to the running recorder.
     fn apply_config(&self, config: UserConfig);
     fn open_folder(&self, path: &Path) -> Result<(), String>;
+    /// Lets the user pick an image file; None when they cancel.
+    fn pick_image(&self) -> Option<PathBuf>;
     fn quit(&self);
 }
 
@@ -214,6 +274,13 @@ pub fn apply_menu_choice(
             let config = save_config_change(data_dir, change)?;
             controls.apply_config(config);
         }
+        MenuChoice::PickIconImage(state) => {
+            if let Some(source) = controls.pick_image() {
+                let image = copy_icon_image(data_dir, state, &source)?;
+                let config = save_config_change(data_dir, state.change(MenuBarIcon::Image(image)))?;
+                controls.apply_config(config);
+            }
+        }
         MenuChoice::OpenNotesFolder => {
             let folder = notes_folder(data_dir);
             std::fs::create_dir_all(&folder)
@@ -223,6 +290,27 @@ pub fn apply_menu_choice(
         MenuChoice::Quit => controls.quit(),
     }
     Ok(())
+}
+
+/// Copies a picked image into the data folder, so the icon stays when the
+/// original moves, and Misa never needs access to the folder it came from. The
+/// name is kept, because a name ending in `Template` changes how it is drawn.
+fn copy_icon_image(data_dir: &Path, state: IconState, source: &Path) -> Result<PathBuf, String> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| format!("{} is not a file", source.display()))?;
+    let mut copy_name = OsString::from(match state {
+        IconState::Active => "active-",
+        IconState::Inactive => "inactive-",
+    });
+    copy_name.push(name);
+    let folder = std::path::absolute(data_dir)
+        .map_err(|e| format!("no full path for {}: {}", data_dir.display(), e))?
+        .join("icons");
+    std::fs::create_dir_all(&folder).map_err(|e| format!("failed to create {}: {}", folder.display(), e))?;
+    let copy = folder.join(copy_name);
+    std::fs::copy(source, &copy).map_err(|e| format!("failed to copy {}: {}", source.display(), e))?;
+    Ok(copy)
 }
 
 pub fn notes_folder(data_dir: &Path) -> PathBuf {
@@ -276,6 +364,13 @@ impl RecorderControls for LiveRecorder {
         }
     }
 
+    fn pick_image(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        return crate::menu_bar::pick_image();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
     fn quit(&self) {
         crate::live_settings::request_quit();
         std::thread::spawn(|| {
@@ -295,6 +390,7 @@ mod tests {
         paused: RefCell<Option<bool>>,
         applied: RefCell<Vec<UserConfig>>,
         opened: RefCell<Vec<PathBuf>>,
+        picked: Option<PathBuf>,
         quit: RefCell<bool>,
     }
 
@@ -308,6 +404,9 @@ mod tests {
         fn open_folder(&self, path: &Path) -> Result<(), String> {
             self.opened.borrow_mut().push(path.to_path_buf());
             Ok(())
+        }
+        fn pick_image(&self) -> Option<PathBuf> {
+            self.picked.clone()
         }
         fn quit(&self) {
             *self.quit.borrow_mut() = true;
@@ -341,35 +440,115 @@ mod tests {
 
     #[test]
     fn a_missing_permission_wins_over_pause_in_the_status_line() {
+        let missing = |permissions: Vec<Permission>| PermissionState::Missing(permissions);
         let status = TrayStatus::from_state(
-            vec![Permission::ScreenRecording, Permission::InputMonitoring],
+            missing(vec![Permission::ScreenRecording, Permission::InputMonitoring]),
+            true,
             true,
             true,
         );
         assert_eq!(
             status.status_line(),
-            "Needs permission: Screen Recording, Input Monitoring (after allowing it, quit and reopen misa)"
+            "Needs permission: Screen Recording, Input Monitoring"
         );
         assert_eq!(
-            TrayStatus::from_state(vec![Permission::Microphone], false, true).status_line(),
+            TrayStatus::from_state(missing(vec![Permission::Microphone]), false, true, true).status_line(),
             "Needs permission: Microphone"
         );
-        assert_eq!(status.button_title(), "Needs permission");
-        assert_eq!(TrayStatus::Recording.button_title(), "");
-        assert_eq!(TrayStatus::from_state(vec![], true, true).status_line(), "Paused");
-        assert_eq!(TrayStatus::from_state(vec![], false, true).status_line(), "Recording");
-        assert_eq!(TrayStatus::from_state(vec![], false, false).status_line(), "Starting");
+        let line = |paused, started| TrayStatus::from_state(missing(vec![]), paused, started, true).status_line();
+        assert_eq!(line(true, true), "Paused");
+        assert_eq!(line(false, true), "Recording");
+        assert_eq!(line(false, false), "Starting");
+    }
+
+    #[test]
+    fn a_newly_allowed_permission_reopens_misa_unless_it_is_paused() {
+        let status = |paused, can_reopen| {
+            TrayStatus::from_state(PermissionState::ReopenNeeded, paused, true, can_reopen)
+        };
+        assert_eq!(status(false, true), TrayStatus::NeedsReopen { automatic: true });
+        assert_eq!(status(false, true).status_line(), "Permission allowed: reopening Misa");
+        assert_eq!(status(false, false).status_line(), "Permission allowed: quit and reopen Misa");
+        assert_eq!(status(true, true), TrayStatus::Paused);
+    }
+
+    #[test]
+    fn only_recording_uses_the_active_icon() {
+        let config = UserConfig {
+            menu_bar_icon_active: MenuBarIcon::Eye,
+            menu_bar_icon_inactive: MenuBarIcon::EyeClosed,
+            ..UserConfig::default()
+        };
+        assert_eq!(TrayStatus::Recording.icon(&config), &MenuBarIcon::Eye);
+        for status in [
+            TrayStatus::Starting,
+            TrayStatus::Paused,
+            TrayStatus::NeedsPermission(vec![Permission::Accessibility]),
+            TrayStatus::NeedsReopen { automatic: true },
+        ] {
+            assert_eq!(status.icon(&config), &MenuBarIcon::EyeClosed, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_icon_menus_check_the_current_choice_of_each_state() {
+        let config = UserConfig {
+            menu_bar_icon_inactive: MenuBarIcon::Image("/pictures/away.png".into()),
+            ..UserConfig::default()
+        };
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
+        let icons = submenu(&entries, "Menu bar icon");
+        let recording = submenu(icons, "When recording");
+        assert!(is_checked(find_item(recording, "Misa")));
+        assert!(!is_checked(find_item(recording, "Eye")));
+        assert!(!is_checked(find_item(recording, "Choose image...")));
+        let idle = submenu(icons, "When not recording");
+        assert!(!is_checked(find_item(idle, "Misa, dimmed")));
+        assert!(is_checked(find_item(idle, "Choose image...")));
+        let MenuEntry::Item { choice, .. } = find_item(idle, "Eye") else { panic!() };
+        assert_eq!(*choice, MenuChoice::Change(ConfigChange::MenuBarIconInactive(MenuBarIcon::Eye)));
+    }
+
+    #[test]
+    fn an_icon_image_that_cannot_be_shown_is_named_in_the_menu() {
+        let path = Path::new("/pictures/away.png");
+        let entries = menu_entries(&TrayStatus::Paused, true, None, None, Some(path));
+        assert_eq!(entries[1], MenuEntry::Label("Cannot show the icon image: /pictures/away.png".to_string()));
+    }
+
+    #[test]
+    fn a_picked_image_is_copied_and_used_and_cancel_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let source = pictures.path().join("awayTemplate.png");
+        std::fs::write(&source, "image bytes").unwrap();
+
+        let mut controls = FakeControls::default();
+        let choice = MenuChoice::PickIconImage(IconState::Inactive);
+        apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
+        assert!(controls.applied.borrow().is_empty());
+        assert!(!dir.path().join("icons").exists());
+
+        controls.picked = Some(source.clone());
+        apply_menu_choice(dir.path(), choice, &controls).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        let copy = dir.path().join("icons/inactive-awayTemplate.png");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "image bytes");
+        let saved = misa_config::load_user_config(dir.path()).unwrap();
+        assert_eq!(saved.menu_bar_icon_inactive, MenuBarIcon::Image(copy));
+        assert_eq!(saved.menu_bar_icon_active, MenuBarIcon::Misa);
+        assert_eq!(*controls.applied.borrow(), vec![saved]);
     }
 
     #[test]
     fn menu_has_every_item_with_the_current_choices_checked() {
         let config = UserConfig::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None);
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
         assert_eq!(entries[0], MenuEntry::Label("Recording".to_string()));
         assert!(is_enabled(find_item(&entries, "Pause")));
         assert!(!is_enabled(find_item(&entries, "Resume")));
         assert!(is_enabled(find_item(&entries, "Open notes folder")));
-        assert!(is_enabled(find_item(&entries, "Quit misa")));
+        assert!(is_enabled(find_item(&entries, "Quit Misa")));
 
         let modes = submenu(&entries, "Capture mode");
         assert!(is_checked(find_item(modes, "Changes")));
@@ -392,7 +571,7 @@ mod tests {
     #[test]
     fn keep_choices_that_would_keep_text_shorter_than_media_are_disabled() {
         let config = UserConfig::default(); // media 14, text 90
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None);
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
         let media = submenu(&entries, "Keep media for");
         assert!(is_enabled(find_item(media, "90 days")));
         assert!(!is_enabled(find_item(media, "365 days")));
@@ -405,7 +584,7 @@ mod tests {
 
     #[test]
     fn paused_menu_offers_resume_and_settings_wait_for_the_recorder() {
-        let entries = menu_entries(&TrayStatus::Paused, true, None, None);
+        let entries = menu_entries(&TrayStatus::Paused, true, None, None, None);
         assert!(!is_enabled(find_item(&entries, "Pause")));
         assert!(is_enabled(find_item(&entries, "Resume")));
         assert!(!entries.iter().any(|e| matches!(e, MenuEntry::Submenu { .. })));
@@ -458,7 +637,7 @@ mod tests {
             let fail = day == self.0;
             Box::pin(async move {
                 if fail {
-                    anyhow::bail!("misa did not answer in 10 s")
+                    anyhow::bail!("Misa did not answer in 10 s")
                 }
                 Ok("09:15  Terminal - deploy failed".to_string())
             })
@@ -510,7 +689,7 @@ mod tests {
         };
         let menu = || {
             let failure = crate::live_settings::last_note_failure();
-            menu_entries(&TrayStatus::Recording, false, None, failure.as_deref())
+            menu_entries(&TrayStatus::Recording, false, None, failure.as_deref(), None)
         };
 
         *clock.0.lock().unwrap() = at(21, 18, 0);
@@ -526,7 +705,7 @@ mod tests {
 
     #[test]
     fn a_bundle_start_with_no_arguments_records_with_the_menu_bar() {
-        let exe = OsString::from("/Applications/misa.app/Contents/MacOS/misa");
+        let exe = OsString::from("/Applications/Misa.app/Contents/MacOS/misa");
         assert_eq!(
             launch_args(vec![exe.clone()]),
             vec![exe.clone(), "record".into(), "--menu-bar".into()]

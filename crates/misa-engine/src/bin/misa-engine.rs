@@ -126,7 +126,7 @@ async fn doctor_check_system_audio_capture() -> bool {
             eprintln!("  system audio capture: failed");
             eprintln!("    ScreenCaptureKit could not open System Audio for this CLI session.");
             eprintln!(
-                "    macOS grants CLI capture through the terminal app, not the misa app."
+                "    macOS grants CLI capture through the terminal app, not the Misa app."
             );
             eprintln!(
                 "    grant or re-toggle \"{}\" in System Settings > Privacy & Security > Screen & System Audio Recording, then fully restart it.",
@@ -265,6 +265,11 @@ fn main() -> anyhow::Result<()> {
     #[cfg(feature = "heap-prof")]
     let _profiler = dhat::Profiler::new_heap();
 
+    if env::args_os().nth(1).as_deref() == Some(misa_engine::permission_watch::PRINT_MISSING_ARG.as_ref()) {
+        misa_engine::permission_watch::print_missing();
+        return Ok(());
+    }
+
     // Set file descriptor limit early, before any resources are allocated
     set_fd_limit();
 
@@ -305,7 +310,7 @@ fn menu_bar_data_dir(matches: &clap::ArgMatches) -> anyhow::Result<Option<PathBu
 
 #[tracing::instrument(skip(matches))]
 async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
-    debug!("starting misa server");
+    debug!("starting Misa server");
     let record_arg_sources = RecordArgSources::from_cli_matches(&matches);
     let cli = Cli::from_arg_matches(&matches)?;
 
@@ -395,7 +400,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             if facts_ok && system_audio_ok {
                 eprintln!("all checks passed — ready to record");
             } else {
-                eprintln!("some checks failed — fix the issues above before running misa");
+                eprintln!("some checks failed — fix the issues above before running Misa");
                 std::process::exit(1);
             }
             return Ok(());
@@ -614,7 +619,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
 
     if !is_local_ipv4_port_free(config.port) {
         error!(
-            "you're likely already running misa instance in a different environment, e.g. terminal/ide, close it and restart or use different port"
+            "you're likely already running Misa instance in a different environment, e.g. terminal/ide, close it and restart or use different port"
         );
         return Err(anyhow::anyhow!("port already in use"));
     }

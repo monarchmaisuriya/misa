@@ -1,9 +1,9 @@
 //! Validated settings read from `<data dir>/config.toml` at start: how long to
-//! keep media and text, the capture mode, the API port and the excluded apps.
-//! A bad value stops misa at start with a message that names the key, so a
+//! keep media and text, the capture mode, the API port, the excluded apps and
+//! the menu bar icons. A bad value stops misa at start with a message that names the key, so a
 //! typo never silently keeps data longer or shorter than the user asked.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
@@ -77,6 +77,44 @@ impl NotesRunner {
     }
 }
 
+/// What the menu bar shows for one state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuBarIcon {
+    Misa,
+    MisaDimmed,
+    Eye,
+    EyeClosed,
+    CircleFilled,
+    CircleEmpty,
+    /// An image file, as an absolute path.
+    Image(PathBuf),
+}
+
+impl MenuBarIcon {
+    /// The choices that need no file, in menu order.
+    pub const BUILT_IN: [MenuBarIcon; 6] = [
+        MenuBarIcon::Misa,
+        MenuBarIcon::MisaDimmed,
+        MenuBarIcon::Eye,
+        MenuBarIcon::EyeClosed,
+        MenuBarIcon::CircleFilled,
+        MenuBarIcon::CircleEmpty,
+    ];
+
+    /// The value as written in config.toml.
+    pub fn name(&self) -> String {
+        match self {
+            MenuBarIcon::Misa => "misa".to_string(),
+            MenuBarIcon::MisaDimmed => "misa-dimmed".to_string(),
+            MenuBarIcon::Eye => "eye".to_string(),
+            MenuBarIcon::EyeClosed => "eye-closed".to_string(),
+            MenuBarIcon::CircleFilled => "circle-filled".to_string(),
+            MenuBarIcon::CircleEmpty => "circle-empty".to_string(),
+            MenuBarIcon::Image(path) => path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserConfig {
     /// Screenshots and audio files.
@@ -92,6 +130,10 @@ pub struct UserConfig {
     pub excluded_apps: Vec<String>,
     /// `[notes] runner`.
     pub notes_runner: NotesRunner,
+    /// Shown while recording.
+    pub menu_bar_icon_active: MenuBarIcon,
+    /// Shown while starting, paused or waiting for a permission.
+    pub menu_bar_icon_inactive: MenuBarIcon,
 }
 
 impl UserConfig {
@@ -120,6 +162,8 @@ impl Default for UserConfig {
             api_port: None,
             excluded_apps: DEFAULT_EXCLUDED_APPS.iter().map(|s| s.to_string()).collect(),
             notes_runner: NotesRunner::None,
+            menu_bar_icon_active: MenuBarIcon::Misa,
+            menu_bar_icon_inactive: MenuBarIcon::MisaDimmed,
         }
     }
 }
@@ -136,13 +180,15 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 7] = [
+const KNOWN_KEYS: [&str; 9] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
     "continuous_interval_s",
     "api_port",
     "excluded_apps",
+    "menu_bar_icon_active",
+    "menu_bar_icon_inactive",
     "notes",
 ];
 
@@ -209,6 +255,13 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         }
     }
 
+    if let Some(value) = table.get("menu_bar_icon_active") {
+        config.menu_bar_icon_active = parse_menu_bar_icon("menu_bar_icon_active", value)?;
+    }
+    if let Some(value) = table.get("menu_bar_icon_inactive") {
+        config.menu_bar_icon_inactive = parse_menu_bar_icon("menu_bar_icon_inactive", value)?;
+    }
+
     if let Some(value) = table.get("notes") {
         let message = "notes.runner must be none, ollama, claude, codex or opencode";
         let runner = value.as_table().ok_or(message)?.get("runner");
@@ -228,11 +281,13 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
 }
 
 /// One setting changed from the menu bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigChange {
     CaptureMode(CaptureMode),
     KeepMediaDays(KeepDays),
     KeepTextDays(KeepDays),
+    MenuBarIconActive(MenuBarIcon),
+    MenuBarIconInactive(MenuBarIcon),
 }
 
 /// Writes one change into `<data_dir>/config.toml` and returns the new config.
@@ -254,6 +309,8 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
         }
         ConfigChange::KeepMediaDays(days) => ("keep_media_days", keep_days_item(days)),
         ConfigChange::KeepTextDays(days) => ("keep_text_days", keep_days_item(days)),
+        ConfigChange::MenuBarIconActive(icon) => ("menu_bar_icon_active", toml_edit::value(icon.name())),
+        ConfigChange::MenuBarIconInactive(icon) => ("menu_bar_icon_inactive", toml_edit::value(icon.name())),
     };
     doc[key] = value;
     let new_text = doc.to_string();
@@ -284,6 +341,24 @@ fn parse_keep_days(key: &str, value: &toml::Value) -> Result<KeepDays, String> {
         toml::Value::String(s) if s == "forever" => Ok(KeepDays::Forever),
         _ => Err(format!("{} must be 1 to {}, or forever", key, MAX_KEEP_DAYS)),
     }
+}
+
+/// A missing image file is not refused here: the menu bar reports it and shows
+/// the Misa icon, so a moved picture never stops recording.
+fn parse_menu_bar_icon(key: &str, value: &toml::Value) -> Result<MenuBarIcon, String> {
+    let text = value.as_str().unwrap_or_default();
+    if let Some(icon) = MenuBarIcon::BUILT_IN.into_iter().find(|icon| icon.name() == text) {
+        return Ok(icon);
+    }
+    if text.starts_with('/') {
+        return Ok(MenuBarIcon::Image(PathBuf::from(text)));
+    }
+    let names: Vec<String> = MenuBarIcon::BUILT_IN.iter().map(|icon| icon.name()).collect();
+    Err(format!(
+        "{} must be {}, or the full path of an image file",
+        key,
+        names.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -404,6 +479,39 @@ mod tests {
         for bad in ["[notes]\nrunner = \"gpt\"", "[notes]\nrunner = 1", "notes = 1"] {
             assert_eq!(error_for(bad), "notes.runner must be none, ollama, claude, codex or opencode");
         }
+    }
+
+    #[test]
+    fn menu_bar_icons_load_by_name_or_full_path() {
+        let config = parse_user_config("").unwrap();
+        assert_eq!(config.menu_bar_icon_active, MenuBarIcon::Misa);
+        assert_eq!(config.menu_bar_icon_inactive, MenuBarIcon::MisaDimmed);
+
+        for icon in MenuBarIcon::BUILT_IN {
+            let text = format!("menu_bar_icon_active = \"{}\"", icon.name());
+            assert_eq!(parse_user_config(&text).unwrap().menu_bar_icon_active, icon);
+        }
+        let config = parse_user_config("menu_bar_icon_inactive = \"/pictures/away.png\"").unwrap();
+        assert_eq!(config.menu_bar_icon_inactive, MenuBarIcon::Image("/pictures/away.png".into()));
+        assert_eq!(config.menu_bar_icon_active, MenuBarIcon::Misa);
+
+        for bad in ["\"\"", "\"Eye\"", "\"away.png\"", "1"] {
+            assert_eq!(
+                error_for(&format!("menu_bar_icon_inactive = {bad}")),
+                "menu_bar_icon_inactive must be misa, misa-dimmed, eye, eye-closed, circle-filled, circle-empty, or the full path of an image file"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_menu_bar_icons_load_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = MenuBarIcon::Image("/pictures/my \"icon\".png".into());
+        save_config_change(dir.path(), ConfigChange::MenuBarIconActive(image.clone())).unwrap();
+        save_config_change(dir.path(), ConfigChange::MenuBarIconInactive(MenuBarIcon::EyeClosed)).unwrap();
+        let config = load_user_config(dir.path()).unwrap();
+        assert_eq!(config.menu_bar_icon_active, image);
+        assert_eq!(config.menu_bar_icon_inactive, MenuBarIcon::EyeClosed);
     }
 
     #[test]
