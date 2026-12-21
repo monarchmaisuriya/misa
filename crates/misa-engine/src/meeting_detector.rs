@@ -2562,9 +2562,30 @@ async fn db_find_browser_meetings(
     Ok(results)
 }
 
-/// True while the loop must not look for calls: screen locked or paused.
-fn call_scan_suspended() -> bool {
-    crate::sleep_monitor::screen_is_locked() || crate::live_settings::recording_paused()
+/// Ends an open call when recording is paused, so its end time is the pause
+/// and not the resume. A call still running at resume is detected again. If
+/// the call cannot be ended, the state stays and the next pass tries again.
+async fn end_call_for_pause(db: &DatabaseManager, state: MeetingState) -> MeetingState {
+    let (MeetingState::Active { meeting_id, .. } | MeetingState::Ending { meeting_id, .. }) = &state
+    else {
+        return MeetingState::Idle;
+    };
+    let meeting_id = *meeting_id;
+    if meeting_id < 0 {
+        return MeetingState::Idle;
+    }
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    if let Err(e) = db.end_meeting_with_typed_text(meeting_id, &now, true, None).await {
+        error!("meeting v2: failed to end meeting {} on pause: {}", meeting_id, e);
+        return state;
+    }
+    info!("meeting v2: meeting ended by pause (id={})", meeting_id);
+    if let Err(e) =
+        misa_events::send_event("meeting_ended", serde_json::json!({ "meeting_id": meeting_id }))
+    {
+        warn!("meeting v2: failed to emit meeting_ended event: {}", e);
+    }
+    MeetingState::Idle
 }
 
 /// 1. Discovers running meeting app processes
@@ -2782,14 +2803,20 @@ pub async fn run_meeting_detection_loop(
             }
         }
 
+        // A call seen while paused must not be saved.
+        if crate::live_settings::recording_paused() {
+            state = end_call_for_pause(&db, state).await;
+            sync_meeting_flag(false, &in_meeting_flag, &detector);
+            continue;
+        }
+
         // Skip if the screen is locked. AX queries against meeting apps return
         // nothing useful when the user is away from the keyboard, and they are
         // the most expensive operation in this loop on macOS. State stays put
         // — if we were Active, we resume Active on unlock; the next scan
         // re-evaluates from reality. Linux never sets this flag (only wake is
         // tracked there), so this is a no-op on Linux.
-        // Paused works the same way: a call seen while paused must not be saved.
-        if call_scan_suspended() {
+        if crate::sleep_monitor::screen_is_locked() {
             continue;
         }
 
@@ -3423,9 +3450,44 @@ mod tests {
     // Idle scan rate drops; a tracked meeting (any non-Idle state) is never
     // slowed, so detection accuracy can't regress.
 
+    /// Runs the real loop, paused, on a database that holds one open call.
     #[test]
-    fn calls_are_not_looked_for_while_paused() {
-        assert!(crate::live_settings::while_paused(call_scan_suspended));
+    fn pausing_ends_the_open_call_and_leaves_the_call_flag_off() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (ended, in_call) = crate::live_settings::while_paused(|| {
+            runtime.block_on(async {
+                let db =
+                    Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+                let id = db.insert_meeting("Zoom", "ui_scan", None, None).await.unwrap();
+                let in_call = Arc::new(AtomicBool::new(false));
+                let (stop, stopped) = broadcast::channel(1);
+                let detection = tokio::spawn(run_meeting_detection_loop(
+                    db.clone(),
+                    in_call.clone(),
+                    Arc::new(tokio::sync::RwLock::new(None)),
+                    stopped,
+                    Some(Duration::from_millis(10)),
+                    None,
+                    false,
+                    Vec::new(),
+                ));
+                let mut ended = false;
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ended = db.get_meeting_by_id(id).await.unwrap().meeting_end.is_some();
+                    if ended {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let result = (ended, in_call.load(Ordering::Relaxed));
+                stop.send(()).unwrap();
+                detection.await.unwrap();
+                result
+            })
+        });
+        assert!(ended, "the open call was not ended by the pause");
+        assert!(!in_call, "audio would start on resume without a call");
     }
 
     #[test]

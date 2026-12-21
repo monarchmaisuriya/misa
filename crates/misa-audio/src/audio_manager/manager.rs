@@ -137,6 +137,17 @@ pub struct AudioManager {
 }
 
 /// Result of checking / restarting the two central handler tasks.
+/// The output devices to start again once protected content is gone. None when
+/// audio was stopped in the meantime (paused, or the call ended): the next
+/// `start` opens every device itself.
+fn devices_to_restart(stopped: Vec<AudioDevice>, status: AudioManagerStatus) -> Vec<AudioDevice> {
+    if status == AudioManagerStatus::Running {
+        stopped
+    } else {
+        Vec::new()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CentralHandlerRestartResult {
     pub recording_restarted: bool,
@@ -1091,6 +1102,7 @@ impl AudioManager {
     /// Restart SCK-based (Output) audio devices after DRM clears.
     pub async fn start_output_devices(&self) -> Result<()> {
         let devices = std::mem::take(&mut *self.drm_stopped_devices.write().await);
+        let devices = devices_to_restart(devices, self.status().await);
 
         if devices.is_empty() {
             return Ok(());
@@ -1540,6 +1552,13 @@ mod tests {
         assert_eq!(stopped.len(), 1);
         assert_eq!(stopped[0].name, "System Audio");
         assert_eq!(stopped[0].device_type, DeviceType::Output);
+    }
+
+    #[test]
+    fn output_devices_restart_only_while_audio_is_running() {
+        let stopped = vec![AudioDevice::new("System Audio".to_string(), DeviceType::Output)];
+        assert_eq!(devices_to_restart(stopped.clone(), AudioManagerStatus::Running), stopped);
+        assert!(devices_to_restart(stopped, AudioManagerStatus::Stopped).is_empty());
     }
 
     #[tokio::test]
