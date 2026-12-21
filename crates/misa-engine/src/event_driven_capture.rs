@@ -1335,7 +1335,8 @@ pub async fn event_driven_capture_loop(
                         consecutive_capture_errors += 1;
                         state.mark_captured();
                         warn!(
-                            "event capture timed out (trigger={}, monitor={}) — DB pool may be saturated",
+                            "event capture timed out after {:?} (trigger={}, monitor={})",
+                            CAPTURE_OPERATION_TIMEOUT,
                             trigger.as_str(),
                             monitor_id
                         );
