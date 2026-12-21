@@ -43,18 +43,24 @@ impl TrayStatus {
             TrayStatus::Paused => "Paused".to_string(),
             TrayStatus::NeedsPermission(missing) => {
                 let names: Vec<&str> = missing.iter().map(|p| p.label()).collect();
-                format!("Needs permission: {}", names.join(", "))
+                let mut line = format!("Needs permission: {}", names.join(", "));
+                // macOS applies this permission only to a newly started app.
+                if missing.contains(&Permission::ScreenRecording) {
+                    line.push_str(" (after allowing it, quit and reopen misa)");
+                }
+                line
             }
         }
     }
 
-    /// The text shown in the menu bar itself.
+    /// The text shown beside the menu bar icon. While recording, the icon
+    /// stands alone.
     pub fn button_title(&self) -> &'static str {
         match self {
-            TrayStatus::Starting => "misa: starting",
-            TrayStatus::Recording => "misa",
-            TrayStatus::Paused => "misa: paused",
-            TrayStatus::NeedsPermission(_) => "misa: needs permission",
+            TrayStatus::Starting => "Starting",
+            TrayStatus::Recording => "",
+            TrayStatus::Paused => "Paused",
+            TrayStatus::NeedsPermission(_) => "Needs permission",
         }
     }
 }
@@ -340,8 +346,16 @@ mod tests {
             true,
             true,
         );
-        assert_eq!(status.status_line(), "Needs permission: Screen Recording, Input Monitoring");
-        assert_eq!(status.button_title(), "misa: needs permission");
+        assert_eq!(
+            status.status_line(),
+            "Needs permission: Screen Recording, Input Monitoring (after allowing it, quit and reopen misa)"
+        );
+        assert_eq!(
+            TrayStatus::from_state(vec![Permission::Microphone], false, true).status_line(),
+            "Needs permission: Microphone"
+        );
+        assert_eq!(status.button_title(), "Needs permission");
+        assert_eq!(TrayStatus::Recording.button_title(), "");
         assert_eq!(TrayStatus::from_state(vec![], true, true).status_line(), "Paused");
         assert_eq!(TrayStatus::from_state(vec![], false, true).status_line(), "Recording");
         assert_eq!(TrayStatus::from_state(vec![], false, false).status_line(), "Starting");

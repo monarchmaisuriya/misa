@@ -166,8 +166,8 @@ socket2 = "0.5"
 cidre = { git = "https://github.com/yury/cidre.git", rev = "8481f3f0dc7dd39bb5be80d9424bfac0cad3801a", features = ["ax", "ns", "av", "blocks"] }
 tracing-oslog = { workspace = true }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSTimer", "NSDate", "NSObject"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSTimer", "NSData", "NSDate", "NSGeometry", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSControl", "NSView"] }
 
 [package.metadata.cargo-machete]
 # misa-redact is wired into the engine binary (image-PII

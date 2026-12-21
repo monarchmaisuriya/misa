@@ -10,6 +10,8 @@
     <string>misa</string>
     <key>CFBundleExecutable</key>
     <string>misa</string>
+    <key>CFBundleIconFile</key>
+    <string>misa</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>

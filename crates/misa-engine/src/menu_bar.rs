@@ -7,16 +7,19 @@ use crate::recorder_permissions::{missing_permissions, SystemPermissions};
 use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, MenuChoice, MenuEntry, TrayStatus};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn, NSMenu,
-    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSControlStateValueOff,
+    NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
-use objc2_foundation::{MainThreadMarker, NSObject, NSString, NSTimer};
+use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString, NSTimer};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
 const REFRESH_SECONDS: f64 = 5.0;
+
+const ICON_PNG: &[u8] = include_bytes!("../../../app/menu-bar.png");
+const ICON_HEIGHT: f64 = 16.0;
 
 struct MenuState {
     data_dir: PathBuf,
@@ -149,6 +152,17 @@ fn new_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>) -> Retained
     }
 }
 
+/// The icon as a template image: macOS uses only its shape and picks the
+/// colour that fits the menu bar.
+fn icon() -> Option<Retained<NSImage>> {
+    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(ICON_PNG))?;
+    let size = image.size();
+    image.setSize(NSSize::new(ICON_HEIGHT * size.width / size.height, ICON_HEIGHT));
+    image.setTemplate(true);
+    image.setAccessibilityDescription(Some(&NSString::from_str("misa")));
+    Some(image)
+}
+
 /// Shows the icon and runs the AppKit event loop on the main thread. Returns
 /// only if AppKit stops; Quit ends the process from the recorder side.
 pub fn run(data_dir: PathBuf) {
@@ -157,6 +171,10 @@ pub fn run(data_dir: PathBuf) {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    if let Some(button) = status_item.button(mtm) {
+        button.setImage(icon().as_deref());
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
+    }
     let target = MenuTarget::new(mtm, data_dir, status_item);
     target.refresh();
     let target_object: &AnyObject = &target;
@@ -172,4 +190,17 @@ pub fn run(data_dir: PathBuf) {
         )
     };
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_loads_as_a_template_that_fits_the_menu_bar() {
+        let icon = icon().expect("the built-in image can be read");
+        assert!(icon.isTemplate());
+        assert_eq!(icon.size().height, ICON_HEIGHT);
+        assert!((10.0..=24.0).contains(&icon.size().width));
+    }
 }

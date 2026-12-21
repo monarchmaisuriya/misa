@@ -21,6 +21,9 @@ result $? "ad-hoc bundle builds"
 app="$tmp/out/misa.app"
 test -s "$app/Contents/Resources/THIRD_PARTY_LICENSES.md"
 result $? "licence file is in Contents/Resources"
+icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist" 2>/dev/null)
+[ -n "$icon" ] && test -s "$app/Contents/Resources/$icon.icns"
+result $? "the icon named in Info.plist is in Contents/Resources"
 [ "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist" 2>/dev/null)" = "true" ]
 result $? "Info.plist marks a menu-bar-only app"
 [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null)" = "dev.misa.app" ]
