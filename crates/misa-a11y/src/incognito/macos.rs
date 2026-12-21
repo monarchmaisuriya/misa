@@ -9,11 +9,12 @@
 //! entirely.  Arc incognito detection is handled in the tree walker via
 //! `AXIdentifier` (which contains "bigIncognitoBrowserWindow" for incognito).
 //!
-//! For non-Chromium browsers (Firefox, Safari) we fall back to title-based
-//! detection via [`super::titles::is_title_private`].
+//! Every browser's title is checked first for a private marker, via
+//! [`super::titles::is_title_private`].
 
-use std::collections::HashSet;
-use std::process::Command;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -55,21 +56,62 @@ fn applescript_app_name(app_name: &str) -> &str {
     }
 }
 
-/// Batch cache: stores incognito window titles from a single AppleScript call.
+/// Run a script, stopping it after [`APPLESCRIPT_TIMEOUT`].
+fn run_applescript(script: &str) -> io::Result<Output> {
+    let mut child = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let start = Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() >= APPLESCRIPT_TIMEOUT {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output()
+}
+
+/// How long a failed AppleScript call is remembered. A failure usually means
+/// macOS has not been told whether misa may control the browser, and that does
+/// not change from one capture to the next.
+const FAILURE_TTL: Duration = Duration::from_secs(60);
+
+/// The longest an AppleScript call may take. Without a limit, a permission
+/// prompt nobody answers would hold up every capture.
+const APPLESCRIPT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// One browser's private window titles, from a single AppleScript call.
 struct BatchCache {
-    app_name: String,
-    incognito_window_titles: HashSet<String>,
+    /// `None` when the call failed.
+    incognito_window_titles: Option<HashSet<String>>,
     timestamp: Instant,
 }
 
+impl BatchCache {
+    fn is_fresh(&self) -> bool {
+        let ttl = match self.incognito_window_titles {
+            Some(_) => CACHE_TTL,
+            None => FAILURE_TTL,
+        };
+        self.timestamp.elapsed() < ttl
+    }
+}
+
 pub struct MacOSIncognitoDetector {
-    cache: Mutex<Option<BatchCache>>,
+    /// Keyed by lowercased app name.
+    cache: Mutex<HashMap<String, BatchCache>>,
 }
 
 impl MacOSIncognitoDetector {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -115,10 +157,10 @@ end if"#,
             name = as_name,
         );
 
-        let output = match Command::new("osascript").arg("-e").arg(&script).output() {
+        let output = match run_applescript(&script) {
             Ok(o) => o,
             Err(e) => {
-                debug!("incognito: osascript spawn failed for {}: {}", as_name, e);
+                debug!("incognito: osascript did not finish for {}: {}", as_name, e);
                 return None;
             }
         };
@@ -160,45 +202,47 @@ end if"#,
 
     /// Check if a window title belongs to an incognito window, using the
     /// batch cache.  One AppleScript call per browser per TTL interval.
-    fn check_with_cache(&self, app_name: &str, window_title: &str) -> Option<bool> {
-        {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.as_ref() {
-                if entry.app_name.eq_ignore_ascii_case(app_name)
-                    && entry.timestamp.elapsed() < CACHE_TTL
-                {
-                    return Some(entry.incognito_window_titles.contains(window_title));
-                }
-            }
+    fn check_with_cache(&self, app_name: &str, window_title: &str) -> bool {
+        let key = app_name.to_lowercase();
+        // Held during the query, so monitors captured at the same time share
+        // one AppleScript call.
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.get(&key).is_some_and(BatchCache::is_fresh) {
+            cache.insert(
+                key.clone(),
+                BatchCache {
+                    incognito_window_titles: Self::query_incognito_titles(app_name),
+                    timestamp: Instant::now(),
+                },
+            );
         }
-
-        let titles = Self::query_incognito_titles(app_name)?;
-        let is_incognito = titles.contains(window_title);
-
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            *cache = Some(BatchCache {
-                app_name: app_name.to_string(),
-                incognito_window_titles: titles,
-                timestamp: Instant::now(),
-            });
-        }
-        Some(is_incognito)
+        cache[&key]
+            .incognito_window_titles
+            .iter()
+            .flatten()
+            .any(|name| is_same_window_title(window_title, name))
     }
+}
+
+/// Whether a window title belongs to the window AppleScript calls `name`.
+///
+/// AppleScript reports only the page title. The accessibility title adds more
+/// after it, for example "Page - Google Chrome (Incognito)".
+fn is_same_window_title(window_title: &str, name: &str) -> bool {
+    window_title == name
+        || (!name.is_empty()
+            && window_title
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(" - ")))
 }
 
 impl IncognitoDetector for MacOSIncognitoDetector {
     fn is_incognito(&self, app_name: &str, _process_id: i32, window_title: &str) -> bool {
-        // Strategy 1: AppleScript query for Chromium browsers (not Arc).
-        if Self::is_chromium_browser(app_name) {
-            if let Some(is_private) = self.check_with_cache(app_name, window_title) {
-                return is_private;
-            }
-            // AppleScript failed — fall through to title check.
-        }
-
-        // Strategy 2: Localized title matching (all browsers).
+        // The title marker is checked first and is final: AppleScript finding
+        // no match does not prove that a window is normal.
         is_title_private(window_title)
+            || (Self::is_chromium_browser(app_name)
+                && self.check_with_cache(app_name, window_title))
     }
 
     // Arc's is_url_incognito is no longer needed — AXIdentifier handles it.
@@ -247,68 +291,53 @@ mod tests {
 
     #[test]
     fn test_batch_cache_with_window_titles() {
-        let detector = MacOSIncognitoDetector::new();
-
-        {
-            let mut cache = detector.cache.lock().unwrap();
-            *cache = Some(BatchCache {
-                app_name: "Google Chrome".to_string(),
-                incognito_window_titles: {
-                    let mut s = HashSet::new();
-                    s.insert("Secret Page".to_string());
-                    s.insert("Dog".to_string());
-                    s
-                },
-                timestamp: Instant::now(),
-            });
-        }
-
+        let detector = detector_with_private_titles(&["Secret Page", "Dog"]);
         assert!(detector.is_incognito("Google Chrome", 0, "Dog"));
         assert!(detector.is_incognito("Google Chrome", 0, "Secret Page"));
         assert!(!detector.is_incognito("Google Chrome", 0, "GitHub"));
     }
 
-    #[test]
-    fn test_cache_different_app_misses() {
+    fn detector_with_private_titles(titles: &[&str]) -> MacOSIncognitoDetector {
         let detector = MacOSIncognitoDetector::new();
-
-        {
-            let mut cache = detector.cache.lock().unwrap();
-            *cache = Some(BatchCache {
-                app_name: "Google Chrome".to_string(),
-                incognito_window_titles: {
-                    let mut s = HashSet::new();
-                    s.insert("Dog".to_string());
-                    s
-                },
+        detector.cache.lock().unwrap().insert(
+            "google chrome".to_string(),
+            BatchCache {
+                incognito_window_titles: Some(titles.iter().map(|t| t.to_string()).collect()),
                 timestamp: Instant::now(),
-            });
-        }
-
-        // Different app should miss cache
-        let result = detector.check_with_cache("Brave Browser", "Dog");
-        if let Some(val) = result {
-            let _ = val;
-        }
+            },
+        );
+        detector
     }
 
     #[test]
-    fn test_cache_expiry() {
-        let detector = MacOSIncognitoDetector::new();
+    fn title_marker_wins_when_applescript_finds_no_match() {
+        let detector = detector_with_private_titles(&[]);
+        assert!(detector.is_incognito("Google Chrome", 0, "Bank - Google Chrome (Incognito)"));
+        assert!(!detector.is_incognito("Google Chrome", 0, "Docs - Google Chrome"));
+    }
 
-        {
-            let mut cache = detector.cache.lock().unwrap();
-            *cache = Some(BatchCache {
-                app_name: "Google Chrome".to_string(),
-                incognito_window_titles: HashSet::new(),
-                timestamp: Instant::now() - Duration::from_secs(10),
-            });
-        }
+    #[test]
+    fn applescript_name_matches_the_longer_accessibility_title() {
+        let detector = detector_with_private_titles(&["Bank", ""]);
+        assert!(detector.is_incognito("Google Chrome", 0, "Bank - Google Chrome (X)"));
+        assert!(!detector.is_incognito("Google Chrome", 0, "Bankruptcy - Google Chrome"));
+    }
 
-        // Cache is expired — will re-query or fall back
-        let result = detector.check_with_cache("Google Chrome", "Dog");
-        if let Some(val) = result {
-            let _ = val;
-        }
+    #[test]
+    fn a_failed_query_is_remembered_longer_than_an_answer() {
+        let aged = |titles| BatchCache {
+            incognito_window_titles: titles,
+            timestamp: Instant::now() - Duration::from_secs(10),
+        };
+        assert!(!aged(Some(HashSet::new())).is_fresh());
+        assert!(aged(None).is_fresh());
+    }
+
+    #[test]
+    fn a_script_that_never_finishes_is_stopped() {
+        let start = Instant::now();
+        let error = run_applescript("delay 30").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

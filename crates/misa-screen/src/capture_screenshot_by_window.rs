@@ -24,6 +24,9 @@ use crate::monitor::SafeMonitor;
 use crate::monitor::macos_version::use_sck_rs;
 
 #[cfg(target_os = "macos")]
+use misa_a11y::incognito::{private_window_ids, ListedWindow};
+
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 
 const BROWSER_NAMES: [&str; 9] = [
@@ -635,8 +638,10 @@ fn get_all_windows() -> Result<Vec<WindowData>, Box<dyn Error>> {
 #[cfg(target_os = "macos")]
 fn get_all_windows_sck() -> Result<Vec<WindowData>, Box<dyn Error>> {
     let windows = SckWindow::all()?;
+    let private = private_browser_window_ids(&windows);
     Ok(windows
         .into_iter()
+        .filter(|w| !private.contains(&w.raw_id()))
         .filter_map(extract_window_data_sck)
         .collect())
 }
@@ -896,35 +901,42 @@ fn get_all_windows() -> Result<Vec<WindowData>, Box<dyn Error>> {
         .collect())
 }
 
-/// Resolve ignored/included window filters to SCK window IDs (macOS only).
+/// SCK window IDs of private browser windows, focused or not.
+#[cfg(target_os = "macos")]
+fn private_browser_window_ids(windows: &[SckWindow]) -> Vec<u32> {
+    let listed: Vec<ListedWindow> = windows
+        .iter()
+        .filter_map(|w| {
+            Some(ListedWindow {
+                id: w.raw_id(),
+                pid: w.pid().ok()? as i32,
+                app_name: w.app_name().ok()?,
+                title: w.title().unwrap_or_default(),
+                on_screen: w.is_on_screen(),
+            })
+        })
+        .collect();
+    private_window_ids(&listed)
+}
+
+/// Resolve the windows that must not appear in a screenshot to SCK window IDs
+/// (macOS only): private browser windows, and windows ruled out by the filters.
 ///
 /// Enumerates all on-screen windows, checks each against `WindowFilters::is_valid()`,
 /// and returns the SCK window IDs of windows that should be excluded from capture.
 /// These IDs can be passed to `capture_image_excluding()` so ScreenCaptureKit
 /// never renders those windows into the capture buffer.
 ///
-/// Returns an empty vec if no windows match the filters or on error.
+/// Fails when the windows cannot be listed. The caller must then take no
+/// screenshot, because it could show a window that must be left out.
+///
+/// Blocks while it asks each visible browser about its windows.
 #[cfg(target_os = "macos")]
-pub fn get_excluded_sck_window_ids(window_filters: &WindowFilters) -> Vec<u32> {
-    if window_filters.ignore_patterns.is_empty()
-        && window_filters.include_patterns.is_empty()
-        && window_filters.ignored_urls.is_empty()
-    {
-        return Vec::new();
-    }
+pub fn get_excluded_sck_window_ids(window_filters: &WindowFilters) -> anyhow::Result<Vec<u32>> {
+    let windows = SckWindow::all()
+        .map_err(|e| anyhow::anyhow!("failed to list windows to leave out: {}", e))?;
 
-    let windows = match SckWindow::all() {
-        Ok(w) => w,
-        Err(e) => {
-            debug!(
-                "get_excluded_sck_window_ids: failed to enumerate windows: {}",
-                e
-            );
-            return Vec::new();
-        }
-    };
-
-    let mut excluded = Vec::new();
+    let mut excluded = private_browser_window_ids(&windows);
     for w in &windows {
         let app_name = w.app_name().unwrap_or_default();
         let title = w.title().unwrap_or_default();
@@ -948,13 +960,15 @@ pub fn get_excluded_sck_window_ids(window_filters: &WindowFilters) -> Vec<u32> {
         );
     }
 
-    excluded
+    excluded.sort_unstable();
+    excluded.dedup();
+    Ok(excluded)
 }
 
 /// Non-macOS stub — SCK exclusion is not available.
 #[cfg(not(target_os = "macos"))]
-pub fn get_excluded_sck_window_ids(_window_filters: &WindowFilters) -> Vec<u32> {
-    Vec::new()
+pub fn get_excluded_sck_window_ids(_window_filters: &WindowFilters) -> anyhow::Result<Vec<u32>> {
+    Ok(Vec::new())
 }
 
 pub async fn capture_all_visible_windows(

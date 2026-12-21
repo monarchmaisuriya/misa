@@ -287,15 +287,11 @@ static ENHANCED_MODE_CACHE: std::sync::LazyLock<super::enhanced_mode_cache::Enha
 /// macOS tree walker using cidre's AX bindings.
 pub struct MacosTreeWalker {
     config: TreeWalkerConfig,
-    incognito_detector: Box<dyn crate::incognito::IncognitoDetector>,
 }
 
 impl MacosTreeWalker {
     pub fn new(config: TreeWalkerConfig) -> Self {
-        Self {
-            config,
-            incognito_detector: crate::incognito::create_detector(),
-        }
+        Self { config }
     }
 }
 
@@ -375,7 +371,7 @@ impl MacosTreeWalker {
             // Also set AXManualAccessibility — the Chromium-specific flag.
             // Newer Electron builds (and Chrome itself) respond to this without
             // the "screen reader is active" side effects of EnhancedUserInterface.
-            // Some apps (Obsidian in particular — issue #3002) never materialize
+            // Some apps (Obsidian in particular) never materialize
             // their tree under EnhancedUserInterface alone. Idempotent to set
             // both: the better-supported flag wins.
             let ama_attr_name = cf::String::from_str("AXManualAccessibility");
@@ -424,8 +420,7 @@ impl MacosTreeWalker {
         // with "Incognito" in AXIdentifier (e.g. "bigIncognitoBrowserWindow-...").
         // This is more reliable than AppleScript which Arc 1.138+ broke entirely.
         if let Some(ax_id) = get_string_attr(window, ax::attr::id()) {
-            let ax_id_lower = ax_id.to_lowercase();
-            if ax_id_lower.contains("incognito") || ax_id_lower.contains("private") {
+            if crate::incognito::is_identifier_private(&ax_id) {
                 return Ok(TreeWalkResult::Skipped(SkipReason::Incognito));
             }
         }
@@ -433,10 +428,7 @@ impl MacosTreeWalker {
         // Skip incognito / private browsing windows.  Uses the full detector
         // which checks AppleScript window properties for Chromium browsers
         // (Chrome, Edge, etc.) and falls back to localized title matching.
-        if self
-            .incognito_detector
-            .is_incognito(&app_name, 0, &window_name)
-        {
+        if crate::incognito::shared_detector().is_incognito(&app_name, pid, &window_name) {
             return Ok(TreeWalkResult::Skipped(SkipReason::Incognito));
         }
 
@@ -1170,8 +1162,8 @@ fn walk_element(elem: &ax::UiElement, depth: usize, state: &mut WalkState) {
 fn extract_text(elem: &ax::UiElement, role_str: &str, depth: usize, state: &mut WalkState) {
     // Read element bounds once (used for all text extraction paths). The
     // raw screen-absolute frame is also passed to is_on_screen() so we
-    // know whether the captured screenshot actually shows this element —
-    // see issue #2436 for the search-hits-off-screen-text bug this fixes.
+    // know whether the captured screenshot actually shows this element;
+    // without it, search returns text that was off screen.
     let frame = get_element_frame(elem);
     let bounds = frame.and_then(|(x, y, w, h)| normalize_bounds(x, y, w, h, state));
     let on_screen = frame.and_then(|(x, y, w, h)| is_on_screen(x, y, w, h, state));
@@ -1292,7 +1284,7 @@ fn get_element_frame(elem: &ax::UiElement) -> Option<(f64, f64, f64, f64)> {
 
 /// True iff the element's screen-absolute frame intersects the focused
 /// window's screen rect. This is the "is the element actually visible
-/// in the captured pixels?" test that issue #2436 needs to filter
+/// in the captured pixels?" test used to filter
 /// search hits to on-screen text only.
 ///
 /// Returns `None` when window bounds aren't populated (early in the
@@ -1596,7 +1588,7 @@ fn capture_lines_for_node(
     state: &mut WalkState,
 ) -> Option<Vec<super::LineSpan>> {
     // Only spend IPC on visually-present text — off-screen scroll-buffer
-    // content can't be highlighted by the user anyway (issue #2436's premise).
+    // content can't be highlighted by the user anyway.
     if on_screen != Some(true) {
         return None;
     }

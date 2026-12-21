@@ -203,9 +203,11 @@ pub async fn continuous_capture(
             let mut captured = None;
 
             for attempt in 0..=MAX_CAPTURE_RETRIES {
-                match capture_monitor_image(&monitor, &get_excluded_sck_window_ids(&window_filters))
-                    .await
-                {
+                let capture = match get_excluded_sck_window_ids(&window_filters) {
+                    Ok(excluded_ids) => capture_monitor_image(&monitor, &excluded_ids).await,
+                    Err(e) => Err(e),
+                };
+                match capture {
                     Ok(result) => {
                         if attempt > 0 {
                             debug!(

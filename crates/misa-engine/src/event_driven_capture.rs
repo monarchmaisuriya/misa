@@ -1052,18 +1052,12 @@ pub async fn event_driven_capture_loop(
             activity_feed.keyboard_idle_ms(),
         ) {
             last_visual_check = Instant::now();
-            let vc_filters = WindowFilters::new(
-                &capture_params.tree_walker_config.ignored_windows,
-                &capture_params.tree_walker_config.included_windows,
-                &capture_params.tree_walker_config.ignored_urls,
-            );
-            let mut fresh_ids = get_excluded_sck_window_ids(&vc_filters);
-            fresh_ids.sort_unstable();
-            fresh_ids.dedup();
-            if fresh_ids != cached_excluded_ids {
-                cached_excluded_ids = fresh_ids;
+            let fresh_ids = excluded_window_ids(&capture_params.tree_walker_config).await;
+            if let Err(e) = &fresh_ids {
+                debug!("visual check skipped for monitor {}: {}", monitor_id, e);
             }
-            if let Some(ref mut comparer) = frame_comparer {
+            if let (Ok(ids), Some(comparer)) = (fresh_ids, frame_comparer.as_mut()) {
+                cached_excluded_ids = ids;
                 match capture_monitor_image(&monitor, &cached_excluded_ids).await {
                     Ok((image, _dur)) => {
                         let diff = comparer.compare(&image);
@@ -1513,7 +1507,6 @@ fn resolve_capture_metadata(
 /// ~150% CPU for a frame of mostly-useless OCR (gutter line numbers + tab
 /// bar). Same 30s cap keeps the app visible in the timeline while cutting
 /// CPU ~30× — still captures ~2 frames/min of what the user is writing.
-/// See issue #3002.
 ///
 /// Returns `true` if this capture should be skipped (too recent).
 fn terminal_ocr_throttled(app_name: &str) -> bool {
@@ -1591,6 +1584,17 @@ fn bypasses_capture_throttles(trigger: &CaptureTrigger) -> bool {
     )
 }
 
+/// The windows that must not appear in a screenshot. Runs on a blocking thread
+/// because it waits for answers from other apps.
+async fn excluded_window_ids(config: &TreeWalkerConfig) -> Result<Vec<u32>> {
+    let window_filters = WindowFilters::new(
+        &config.ignored_windows,
+        &config.included_windows,
+        &config.ignored_urls,
+    );
+    tokio::task::spawn_blocking(move || get_excluded_sck_window_ids(&window_filters)).await?
+}
+
 /// Perform a single event-driven capture.
 ///
 /// When `previous_content_hash` is `Some` and matches the current accessibility
@@ -1612,16 +1616,7 @@ async fn do_capture(
 
     // Resolve ignored windows to SCK window IDs so ScreenCaptureKit
     // excludes them from the capture buffer (zero overhead, pixel-perfect).
-    // Sort + dedup so the persistent stream isn't needlessly recreated when
-    // transient windows (tooltips, popups) cause ordering changes.
-    let window_filters = WindowFilters::new(
-        &params.tree_walker_config.ignored_windows,
-        &params.tree_walker_config.included_windows,
-        &params.tree_walker_config.ignored_urls,
-    );
-    let mut excluded_ids = get_excluded_sck_window_ids(&window_filters);
-    excluded_ids.sort_unstable();
-    excluded_ids.dedup();
+    let excluded_ids = excluded_window_ids(params.tree_walker_config).await?;
 
     // Take screenshot (with ignored windows excluded at the OS level)
     let (image, capture_dur) = capture_monitor_image(params.monitor, &excluded_ids).await?;
@@ -1945,7 +1940,7 @@ async fn do_capture(
 /// Tries NSWorkspace first: filters `running_apps()` to the one with
 /// `is_active() == true`. This is authoritative at the AppKit level and
 /// works for Electron apps (Obsidian, Discord, …) where the AX sys-wide
-/// query returns empty — see issue #3002. Falls back to AX only for
+/// query returns empty. Falls back to AX only for
 /// edge cases where NSWorkspace reports no active app (space
 /// transitions, post-login).
 ///
@@ -2006,7 +2001,7 @@ fn query_frontmost_app_name_uncached() -> Option<String> {
         return from_ns;
     }
 
-    // AX fallback — the pre-#3002 path. Kept for the edge cases where
+    // AX fallback. Kept for the edge cases where
     // NSWorkspace itself reports no active app.
     let sys = ax::UiElement::sys_wide();
     let app = sys.focused_app().ok()?;

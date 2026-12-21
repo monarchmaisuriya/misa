@@ -31,12 +31,16 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod visible;
 #[cfg(target_os = "windows")]
 mod windows;
 
 mod titles;
 
 pub use titles::is_title_private;
+#[cfg(target_os = "macos")]
+pub use visible::{private_window_ids, ListedWindow};
 
 /// Trait for platform-specific incognito detection.
 ///
@@ -61,6 +65,20 @@ pub fn create_detector() -> Box<dyn IncognitoDetector> {
 
     #[cfg(target_os = "linux")]
     return Box::new(linux::LinuxIncognitoDetector);
+}
+
+/// The detector shared by every capture, so that its cache is shared too.
+pub(crate) fn shared_detector() -> &'static dyn IncognitoDetector {
+    static DETECTOR: std::sync::LazyLock<Box<dyn IncognitoDetector>> =
+        std::sync::LazyLock::new(create_detector);
+    DETECTOR.as_ref()
+}
+
+/// Whether a window's accessibility identifier marks it as private. Arc, for
+/// example, uses "bigIncognitoBrowserWindow-...".
+pub(crate) fn is_identifier_private(identifier: &str) -> bool {
+    let lower = identifier.to_lowercase();
+    lower.contains("incognito") || lower.contains("private")
 }
 
 #[cfg(test)]

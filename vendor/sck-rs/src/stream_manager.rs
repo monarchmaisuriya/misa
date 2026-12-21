@@ -26,9 +26,38 @@ use crate::error::{XCapError, XCapResult};
 
 // ── Frame receiver (ObjC callback) ─────────────────────────────────
 
+/// The newest frame of a stream.
+///
+/// A window that was just excluded is still visible in the frames drawn before
+/// the exclusion took effect, and some of those can arrive late. `restart`
+/// drops the held frame and refuses every frame drawn before the given time.
+#[derive(Default)]
+pub struct FrameLatch {
+    frame: Option<RgbaImage>,
+    drawn_after: f64,
+}
+
+impl FrameLatch {
+    /// `drawn_at` is in seconds on the host clock.
+    pub fn store(&mut self, frame: RgbaImage, drawn_at: f64) {
+        if drawn_at >= self.drawn_after {
+            self.frame = Some(frame);
+        }
+    }
+
+    pub fn restart(&mut self, now: f64) {
+        self.frame = None;
+        self.drawn_after = now;
+    }
+
+    pub fn frame(&self) -> Option<&RgbaImage> {
+        self.frame.as_ref()
+    }
+}
+
 #[repr(C)]
 struct FrameReceiverInner {
-    latest_frame: Arc<Mutex<Option<RgbaImage>>>,
+    latest_frame: Arc<Mutex<FrameLatch>>,
     frame_notify: Arc<tokio::sync::Notify>,
     /// When set, the receiver runs in *push* mode: every delivered frame is
     /// forwarded to this channel (newest dropped on backpressure) instead of
@@ -84,7 +113,7 @@ impl OutputImpl for FrameReceiver {
         }
         // Latch mode (default): keep only the latest frame + wake waiters.
         if let Ok(mut guard) = inner.latest_frame.lock() {
-            *guard = Some(image);
+            guard.store(image, sample_buf.pts().as_secs());
         }
         inner.frame_notify.notify_waiters();
     }
@@ -96,7 +125,7 @@ struct MonitorStream {
     _stream: arc::R<sc::Stream>,
     _output: arc::R<FrameReceiver>,
     _queue: arc::R<dispatch::Queue>,
-    latest_frame: Arc<Mutex<Option<RgbaImage>>>,
+    latest_frame: Arc<Mutex<FrameLatch>>,
     frame_notify: Arc<tokio::sync::Notify>,
     width: u32,
     height: u32,
@@ -114,7 +143,7 @@ impl MonitorStream {
         excluded_window_ids: &[u32],
         frame_tx: Option<tokio::sync::mpsc::Sender<RgbaImage>>,
     ) -> XCapResult<Self> {
-        let latest_frame = Arc::new(Mutex::new(None));
+        let latest_frame = Arc::new(Mutex::new(FrameLatch::default()));
         let frame_notify = Arc::new(tokio::sync::Notify::new());
 
         let inner = FrameReceiverInner {
@@ -205,6 +234,12 @@ impl MonitorStream {
             XCapError::capture_failed(format!("update content filter error: {:?}", e))
         })?;
 
+        // Frames drawn before this point can still show the excluded windows.
+        self.latest_frame
+            .lock()
+            .map_err(|_| XCapError::capture_failed("frame latch lock poisoned"))?
+            .restart(cm::Clock::host_time_clock().time().as_secs());
+
         let mut sorted = new_ids.to_vec();
         sorted.sort_unstable();
         self.excluded_window_ids = sorted;
@@ -218,7 +253,7 @@ impl MonitorStream {
     }
 
     fn latest_frame(&self) -> Option<RgbaImage> {
-        self.latest_frame.lock().ok()?.clone()
+        self.latest_frame.lock().ok()?.frame().cloned()
     }
 
     async fn wait_first_frame(&self, timeout: Duration) -> XCapResult<RgbaImage> {
@@ -226,7 +261,7 @@ impl MonitorStream {
             _ = async {
                 loop {
                     self.frame_notify.notified().await;
-                    if self.latest_frame.lock().ok().map(|g| g.is_some()).unwrap_or(false) {
+                    if self.latest_frame.lock().ok().map(|g| g.frame().is_some()).unwrap_or(false) {
                         break;
                     }
                 }
@@ -298,6 +333,13 @@ static MANAGER: Lazy<StreamManager> = Lazy::new(|| StreamManager {
     streams: Mutex::new(HashMap::new()),
 });
 
+/// How long to wait for the first frame of a new stream.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long to wait for a frame drawn with a changed exclusion list before
+/// starting a new stream.
+const UPDATED_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+
 impl StreamManager {
     /// Get the latest frame for a monitor, creating the stream if needed.
     ///
@@ -339,7 +381,7 @@ impl StreamManager {
                     let notify = ms.frame_notify.clone();
                     let latest = ms.latest_frame.clone();
                     drop(streams);
-                    return Self::wait_for_frame(notify, latest).await;
+                    return Self::wait_for_frame(notify, latest, FIRST_FRAME_TIMEOUT).await;
                 } else {
                     // Exclusions changed — update filter in-place
                     let content = get_shareable_content()?;
@@ -350,13 +392,16 @@ impl StreamManager {
                     {
                         match ms.update_exclusions(excluded_window_ids, sc_display, &content) {
                             Ok(()) => {
-                                if let Some(frame) = ms.latest_frame() {
-                                    return Ok(frame);
-                                }
                                 let notify = ms.frame_notify.clone();
                                 let latest = ms.latest_frame.clone();
                                 drop(streams);
-                                return Self::wait_for_frame(notify, latest).await;
+                                match Self::wait_for_frame(notify, latest, UPDATED_FRAME_TIMEOUT)
+                                    .await
+                                {
+                                    Ok(frame) => return Ok(frame),
+                                    // A new stream always sends a first frame.
+                                    Err(_) => Self::invalidate(monitor_id),
+                                }
                             }
                             Err(e) => {
                                 warn!(
@@ -383,7 +428,7 @@ impl StreamManager {
             let notify = ms.frame_notify.clone();
             let latest = ms.latest_frame.clone();
             drop(streams);
-            Self::wait_for_frame(notify, latest).await
+            Self::wait_for_frame(notify, latest, FIRST_FRAME_TIMEOUT).await
         } else {
             Err(XCapError::capture_failed(
                 "stream disappeared after creation",
@@ -393,34 +438,22 @@ impl StreamManager {
 
     async fn wait_for_frame(
         notify: Arc<tokio::sync::Notify>,
-        latest: Arc<Mutex<Option<RgbaImage>>>,
+        latest: Arc<Mutex<FrameLatch>>,
+        timeout: Duration,
     ) -> XCapResult<RgbaImage> {
-        // Check if frame is already available
-        if let Some(frame) = latest.lock().ok().and_then(|g| g.clone()) {
-            return Ok(frame);
-        }
-
-        tokio::select! {
-            _ = async {
-                loop {
-                    notify.notified().await;
-                    if latest.lock().ok().map(|g| g.is_some()).unwrap_or(false) {
-                        break;
-                    }
+        tokio::time::timeout(timeout, async {
+            loop {
+                // Created before the check, so a frame that arrives in between
+                // still wakes this wait.
+                let next_frame = notify.notified();
+                if let Some(frame) = latest.lock().ok().and_then(|g| g.frame().cloned()) {
+                    return frame;
                 }
-            } => {},
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                return Err(XCapError::capture_failed(
-                    "timeout waiting for first stream frame"
-                ));
+                next_frame.await;
             }
-        }
-
-        latest
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| XCapError::capture_failed("no frame after wait"))
+        })
+        .await
+        .map_err(|_| XCapError::capture_failed("timeout waiting for a stream frame"))
     }
 
     fn create_stream(
