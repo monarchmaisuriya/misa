@@ -36,7 +36,7 @@ pub fn read_token(data_dir: &Path) -> Result<String> {
     let contents = match std::fs::read_to_string(&path) {
         Ok(c) => c,
         Err(e) if e.kind() == ErrorKind::NotFound => bail!(
-            "no API token at {}. Start misa once with this data directory to create it.",
+            "no API token at {}. Start Misa once with this data directory to create it.",
             path.display()
         ),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -44,7 +44,7 @@ pub fn read_token(data_dir: &Path) -> Result<String> {
     let token = contents.trim();
     if token.len() != TOKEN_BYTES * 2 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!(
-            "{} does not hold a valid API token. Delete it and start misa to create a new one.",
+            "{} does not hold a valid API token. Delete it and start Misa to create a new one.",
             path.display()
         );
     }

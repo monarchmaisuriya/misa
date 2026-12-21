@@ -18,7 +18,7 @@ chmod +x "$tmp/misa"
 
 "$build" --binary "$tmp/misa" --out "$tmp/out" --adhoc >/dev/null 2>"$tmp/err"
 result $? "ad-hoc bundle builds"
-app="$tmp/out/misa.app"
+app="$tmp/out/Misa.app"
 test -s "$app/Contents/Resources/THIRD_PARTY_LICENSES.md"
 result $? "licence file is in Contents/Resources"
 icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist" 2>/dev/null)
@@ -28,12 +28,14 @@ result $? "the icon named in Info.plist is in Contents/Resources"
 result $? "Info.plist marks a menu-bar-only app"
 [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null)" = "dev.misa.app" ]
 result $? "bundle id is dev.misa.app"
+[ "$(plutil -extract CFBundleDisplayName raw "$app/Contents/Info.plist" 2>/dev/null)" = "Misa" ]
+result $? "the app is shown as Misa"
 codesign --verify --strict "$app" 2>/dev/null
 result $? "bundle signature verifies"
 
 MISA_SIGNING_IDENTITY="misa identity that does not exist" \
   "$build" --binary "$tmp/misa" --out "$tmp/out2" >/dev/null 2>"$tmp/err2"
-[ $? -ne 0 ] && grep -q "is not in the keychain" "$tmp/err2" && [ ! -e "$tmp/out2/misa.app" ]
+[ $? -ne 0 ] && grep -q "is not in the keychain" "$tmp/err2" && [ ! -e "$tmp/out2/Misa.app" ]
 result $? "missing signing identity fails loudly and builds nothing"
 
 exit $fail

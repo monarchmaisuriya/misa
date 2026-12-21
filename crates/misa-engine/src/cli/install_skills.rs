@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// format: a `SKILL.md` with `name` and `description` front matter.
 pub const SKILL_TEXT: &str = include_str!("../../assets/agent-skill/SKILL.md");
 
-/// The line that marks a file as written by misa.
+/// The line that marks a file as written by Misa.
 pub const SKILL_MARKER: &str =
     "<!-- written by misa install-skills; `misa install-skills --remove` deletes it -->";
 
@@ -163,7 +163,7 @@ pub fn handle_install_skills_command(args: &crate::cli::InstallSkillsArgs) -> Re
             let state = match state {
                 SkillState::Absent => "not installed",
                 SkillState::WrittenByMisa => "installed",
-                SkillState::NotWrittenByMisa => "a file misa did not write is in the way",
+                SkillState::NotWrittenByMisa => "a file Misa did not write is in the way",
             };
             println!("{:<9} {state}: {}", agent.name(), path.display());
         }
@@ -183,7 +183,7 @@ pub fn handle_install_skills_command(args: &crate::cli::InstallSkillsArgs) -> Re
             Outcome::NotInstalled => "not installed",
             Outcome::KeptForeignFile => {
                 kept += 1;
-                "left alone, misa did not write this file"
+                "left alone, Misa did not write this file"
             }
         };
         println!("{:<9} {what}: {}", report.agent.name(), report.path.display());
@@ -196,7 +196,7 @@ pub fn handle_install_skills_command(args: &crate::cli::InstallSkillsArgs) -> Re
         }
     }
     if kept > 0 {
-        bail!("{kept} skill file(s) were not written by misa and were left alone; move them away and run the command again");
+        bail!("{kept} skill file(s) were not written by Misa and were left alone; move them away and run the command again");
     }
     Ok(())
 }
@@ -254,7 +254,7 @@ mod tests {
         for agent in Agent::ALL {
             let file = agent.skill_file(home.path());
             assert!(!file.exists());
-            assert!(!file.parent().unwrap().exists(), "empty misa folder is left");
+            assert!(!file.parent().unwrap().exists(), "empty Misa folder is left");
         }
         let listed = list(home.path(), &Agent::ALL).unwrap();
         assert!(listed.iter().all(|(_, _, s)| *s == SkillState::Absent));
@@ -312,16 +312,16 @@ mod tests {
 
     #[test]
     fn mcp_instructions_never_edit_config_and_name_misa_mcp() {
-        let misa = Path::new("/Applications/misa.app/Contents/MacOS/misa");
+        let misa = Path::new("/Applications/Misa.app/Contents/MacOS/misa");
         let claude = Agent::Claude.mcp_instructions(misa);
         assert_eq!(
             claude,
-            "run: claude mcp add --scope user misa -- /Applications/misa.app/Contents/MacOS/misa mcp"
+            "run: claude mcp add --scope user misa -- /Applications/Misa.app/Contents/MacOS/misa mcp"
         );
         assert!(Agent::Codex.mcp_instructions(misa).contains("[mcp_servers.misa]"));
         assert!(Agent::Opencode
             .mcp_instructions(misa)
-            .contains("\"command\": [\"/Applications/misa.app/Contents/MacOS/misa\", \"mcp\"]"));
+            .contains("\"command\": [\"/Applications/Misa.app/Contents/MacOS/misa\", \"mcp\"]"));
     }
 
     #[test]

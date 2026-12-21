@@ -123,7 +123,7 @@ pub enum OutputFormat {
 #[command(
     author,
     version,
-    about = "misa: power AI by everything you've seen, said or heard",
+    about = "Misa: power AI by everything you've seen, said or heard",
     long_about = None,
     name = "misa"
 )]
@@ -142,7 +142,7 @@ pub enum Command {
     /// Start recording screen, audio, and serve the API
     Record(RecordArgs),
 
-    /// Show misa status (running state, data stats)
+    /// Show Misa status (running state, data stats)
     Status {
         /// Output format
         #[arg(long, default_value_t = false)]
@@ -155,16 +155,16 @@ pub enum Command {
         port: u16,
     },
 
-    /// Search what misa saw on screen and heard in calls (needs misa running)
+    /// Search what Misa saw on screen and heard in calls (needs Misa running)
     Search(SearchArgs),
 
-    /// List recorded moments in a time range (needs misa running)
+    /// List recorded moments in a time range (needs Misa running)
     Timeline(TimelineArgs),
 
     /// Serve search, timeline and get_note as read-only MCP tools over stdin/stdout
     Mcp(McpArgs),
 
-    /// Install the misa skill for Claude Code, Codex and OpenCode, or list or remove it
+    /// Install the Misa skill for Claude Code, Codex and OpenCode, or list or remove it
     InstallSkills(InstallSkillsArgs),
 
     /// Audio device management commands
@@ -303,11 +303,11 @@ pub struct RecordArgs {
     pub data_dir: Option<String>,
 
     /// [macOS] Show the menu-bar icon (pause, capture mode, retention, quit).
-    /// misa.app starts with this on.
+    /// Misa.app starts with this on.
     #[arg(long, default_value_t = false)]
     pub menu_bar: bool,
 
-    /// Enable debug logging for misa modules
+    /// Enable debug logging for Misa modules
     #[arg(long)]
     pub debug: bool,
 
@@ -868,7 +868,7 @@ impl RecordArgs {
         Ok(config)
     }
 
-    /// Settings for this run: the stored settings, or misa's defaults on a
+    /// Settings for this run: the stored settings, or Misa's defaults on a
     /// fresh install, with only the flags actually passed applied on top.
     /// Command-line defaults are never a second source of defaults, because
     /// they once differed (keyboard and clipboard capture on) and a fresh
@@ -1094,10 +1094,10 @@ pub enum DbCommand {
     Check,
     /// Recover a corrupt db.sqlite via SQLite's `.recover` page-level scan.
     /// Snapshots the corrupt file aside, repairs into a sidecar, integrity-checks,
-    /// and atomically swaps in the recovered db. Refuses to run while misa
+    /// and atomically swaps in the recovered db. Refuses to run while Misa
     /// is open (the desktop app would race the swap).
     Recover {
-        /// Run even if the misa HTTP server is reachable. Dangerous —
+        /// Run even if the Misa HTTP server is reachable. Dangerous —
         /// quitting the app cleanly is preferred.
         #[arg(long)]
         force: bool,
@@ -1110,7 +1110,7 @@ pub enum DbCommand {
         /// Actually delete (default is dry-run for safety).
         #[arg(long)]
         apply: bool,
-        /// Run even if the misa HTTP server is reachable.
+        /// Run even if the Misa HTTP server is reachable.
         #[arg(long)]
         force: bool,
     },
@@ -1151,7 +1151,7 @@ pub enum AuthCommand {
 // =============================================================================
 
 /// Filters shared by `misa search` and `misa timeline`. Both ask the running
-/// misa through the local API, the same path the MCP tools use.
+/// Misa through the local API, the same path the MCP tools use.
 #[derive(clap::Args, Clone, Debug)]
 pub struct MomentFilterArgs {
     /// Start of the time range: ISO 8601, relative (`1h ago`), or local
@@ -1183,7 +1183,7 @@ pub struct MomentFilterArgs {
     #[arg(long, value_hint = ValueHint::DirPath)]
     pub data_dir: Option<String>,
 
-    /// Port of the running misa. Default: `api_port` in config.toml, else 3131.
+    /// Port of the running Misa. Default: `api_port` in config.toml, else 3131.
     #[arg(short = 'p', long)]
     pub port: Option<u16>,
 }
@@ -1211,18 +1211,18 @@ pub struct McpArgs {
     #[arg(long, value_hint = ValueHint::DirPath)]
     pub data_dir: Option<String>,
 
-    /// Port of the running misa. Default: `api_port` in config.toml, else 3131.
+    /// Port of the running Misa. Default: `api_port` in config.toml, else 3131.
     #[arg(short = 'p', long)]
     pub port: Option<u16>,
 }
 
 #[derive(Parser, Clone, Debug)]
 pub struct InstallSkillsArgs {
-    /// Show where each agent's misa skill is and whether it is installed.
+    /// Show where each agent's Misa skill is and whether it is installed.
     #[arg(long, conflicts_with = "remove")]
     pub list: bool,
 
-    /// Delete the skill files misa wrote. Files misa did not write stay.
+    /// Delete the skill files Misa wrote. Files Misa did not write stay.
     #[arg(long)]
     pub remove: bool,
 

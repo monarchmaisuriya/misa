@@ -258,7 +258,7 @@ async fn missing_token_says_where_it_looked_and_to_start_misa() {
     assert_eq!(
         err,
         format!(
-            "no API token at {}. Start misa once with this data directory to create it.",
+            "no API token at {}. Start Misa once with this data directory to create it.",
             dir.path().join("token").display()
         )
     );
@@ -277,7 +277,7 @@ async fn misa_not_running_says_so() {
         .to_string();
     assert_eq!(
         err,
-        "misa is not running: nothing answers on 127.0.0.1:1. Open misa.app or run `misa record`, then try again."
+        "Misa is not running: nothing answers on 127.0.0.1:1. Open Misa.app or run `misa record`, then try again."
     );
 }
 
@@ -291,8 +291,8 @@ async fn a_stale_token_says_to_restart_misa() {
         .err()
         .expect("expected an error")
         .to_string();
-    assert!(err.starts_with("misa rejected the token in "), "{err}");
-    assert!(err.contains("quit and reopen misa"), "{err}");
+    assert!(err.starts_with("Misa rejected the token in "), "{err}");
+    assert!(err.contains("quit and reopen Misa"), "{err}");
 }
 
 // ------------------------------------------------------------------- mcp

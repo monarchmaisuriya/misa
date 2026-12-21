@@ -8693,7 +8693,7 @@ LIMIT ? OFFSET ?
                         db = %database_path,
                         detail = %detail,
                         "DATABASE CORRUPTION DETECTED at startup. Recording continues but \
-                         some reads/writes may fail. Quit misa and run \
+                         some reads/writes may fail. Quit Misa and run \
                          `misa db recover` to rebuild the database (it backs up the \
                          original first)."
                     );
@@ -8705,7 +8705,7 @@ LIMIT ? OFFSET ?
                         db = %database_path,
                         error = %e,
                         "startup integrity check could not run (database may be corrupt). \
-                         If problems persist, quit misa and run `misa db recover`."
+                         If problems persist, quit Misa and run `misa db recover`."
                     );
                 }
             }

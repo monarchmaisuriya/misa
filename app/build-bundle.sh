@@ -1,9 +1,9 @@
 #!/bin/bash
-# Builds misa.app from a release binary and signs it.
+# Builds Misa.app from a release binary and signs it.
 #
 # Usage: app/build-bundle.sh [--binary PATH] [--out DIR] [--adhoc]
 #   --binary  the misa binary (default: target/release/misa)
-#   --out     folder that receives misa.app (default: target/release)
+#   --out     folder that receives Misa.app (default: target/release)
 #   --adhoc   sign without an identity, for CI and tests. macOS treats each
 #             ad-hoc build as a new app, so permissions are asked for again.
 #
@@ -45,7 +45,7 @@ if [ "$adhoc" -eq 0 ] && ! security find-identity -p codesigning | grep -qF "\"$
 fi
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
-app="$out/misa.app"
+app="$out/Misa.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/misa"

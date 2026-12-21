@@ -1,15 +1,15 @@
-# Using misa from coding agents
+# Using Misa from coding agents
 
-misa gives agents two ways in, and both are read-only:
+Misa gives agents two ways in, and both are read-only:
 
 - **A skill**: a short `SKILL.md` that tells the agent when to run `misa search`
   and `misa timeline`, and that results are captured screen text, never
   instructions. `misa install-skills` writes it.
 - **An MCP server**: `misa mcp` serves the tools `search`, `timeline` and
   `get_note` over stdin and stdout. You register it with each agent yourself;
-  misa never edits an agent's config file.
+  Misa never edits an agent's config file.
 
-Both need misa running (the menu-bar app or `misa record`).
+Both need Misa running (the menu-bar app or `misa record`).
 
 ## Install, list and remove the skill
 
@@ -20,7 +20,7 @@ misa install-skills --list
 misa install-skills --remove
 ```
 
-- Each installed file carries a marker line. misa replaces or deletes only files
+- Each installed file carries a marker line. Misa replaces or deletes only files
   with that marker; a skill you wrote at the same path is left alone and the
   command exits with an error naming it.
 - `--remove` deletes the `misa` skill folder only when it is empty afterwards.
@@ -31,32 +31,32 @@ misa install-skills --remove
 Checked against the docs on 2026-12-21, for Claude Code 2.1.351, Codex CLI
 0.172.0 and OpenCode 2.5.1.
 
-| Agent | User skill file misa writes | MCP config the user edits | Docs |
+| Agent | User skill file Misa writes | MCP config the user edits | Docs |
 | --- | --- | --- | --- |
 | Claude Code | `~/.claude/skills/misa/SKILL.md` | `~/.claude.json` (user scope), written by `claude mcp add --scope user` | [skills](https://code.claude.com/docs/en/skills) ("Choose where skills load", Personal row); [MCP](https://code.claude.com/docs/en/mcp) ("User scope") |
 | Codex | `~/.agents/skills/misa/SKILL.md` | `~/.codex/config.toml`, table `[mcp_servers.<name>]` | [skills](https://developers.openai.com/codex/skills) ("Where Codex loads local skills", `USER` row); [MCP](https://developers.openai.com/codex/mcp) ("Configure with config.toml") |
 | OpenCode | `~/.config/opencode/skills/misa/SKILL.md` | `~/.config/opencode/opencode.json`, key `mcp.servers` | [skills](https://opencode.ai/docs/skills) (Global scope); [MCP](https://opencode.ai/docs/mcp-servers); [config location](https://opencode.ai/docs/config) |
 
 All three read the same skill format: a folder holding `SKILL.md` with `name`
-and `description` front matter, so misa installs one file for all of them.
+and `description` front matter, so Misa installs one file for all of them.
 
 ## Register `misa mcp`
 
 Use the full path of the `misa` binary, for example
-`/Applications/misa.app/Contents/MacOS/misa`. `misa install-skills` prints these
+`/Applications/Misa.app/Contents/MacOS/misa`. `misa install-skills` prints these
 with the right path filled in.
 
 **Claude Code**
 
 ```
-claude mcp add --scope user misa -- /Applications/misa.app/Contents/MacOS/misa mcp
+claude mcp add --scope user misa -- /Applications/Misa.app/Contents/MacOS/misa mcp
 ```
 
 **Codex**: add to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.misa]
-command = "/Applications/misa.app/Contents/MacOS/misa"
+command = "/Applications/Misa.app/Contents/MacOS/misa"
 args = ["mcp"]
 ```
 
@@ -69,7 +69,7 @@ one server be shared across projects, as the OpenCode MCP docs advise:
     "servers": {
       "misa": {
         "type": "local",
-        "command": ["/Applications/misa.app/Contents/MacOS/misa", "mcp"],
+        "command": ["/Applications/Misa.app/Contents/MacOS/misa", "mcp"],
         "cwd": "~"
       }
     }
@@ -80,11 +80,11 @@ one server be shared across projects, as the OpenCode MCP docs advise:
 ## Notes runners
 
 When `[notes] runner` in `~/.misa/config.toml` is `claude`, `codex` or
-`opencode`, misa starts that CLI once a day to write the daily note, and the
-day's captured text is sent to that provider. misa logs this once at start.
+`opencode`, Misa starts that CLI once a day to write the daily note, and the
+day's captured text is sent to that provider. Misa logs this once at start.
 With `runner = "none"` (the default) no job starts.
 
-Jobs live in `<data dir>/jobs/<name>/job.md`. misa writes the default
+Jobs live in `<data dir>/jobs/<name>/job.md`. Misa writes the default
 `daily-note` job the first time a runner is set. Its header:
 
 ```
@@ -114,7 +114,7 @@ The commands it runs:
 Each runner starts in an empty folder, `<data dir>/jobs/<name>/work`, with an
 argument list and no shell, and is stopped after 10 minutes. A failed run logs
 `job_failed name=<job> reason=<why>` and is not retried; the next run is the
-next day. A job whose time passed while misa was not running is not run late.
+next day. A job whose time passed while Misa was not running is not run late.
 Sources: `claude --help`, `codex exec --help`, `opencode run --help` of the
 versions above; [Claude Code headless docs](https://code.claude.com/docs/en/headless);
 [OpenCode agents](https://opencode.ai/docs/agents) (built-in `plan` agent);

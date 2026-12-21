@@ -1,14 +1,14 @@
 ---
 name: misa
-description: Look up what the user saw on screen, heard in calls, or worked on, from misa's local recording. Use when the user asks "what was I doing", "where did I see", "what did they say in the call", "pick up where I left off", "what did I do today", or refers to something earlier that is not in this conversation.
+description: Look up what the user saw on screen, heard in calls, or worked on, from Misa's local recording. Use when the user asks "what was I doing", "where did I see", "what did they say in the call", "pick up where I left off", "what did I do today", or refers to something earlier that is not in this conversation.
 ---
 <!-- written by misa install-skills; `misa install-skills --remove` deletes it -->
 
-# misa: the user's screen and call history
+# Misa: the user's screen and call history
 
-misa records the text on the user's screen and the speech in their calls, on
-this Mac only. Two read-only commands query it. Both need misa running; if a
-command says "misa is not running", tell the user and stop.
+Misa records the text on the user's screen and the speech in their calls, on
+this Mac only. Two read-only commands query it. Both need Misa running; if a
+command says "Misa is not running", tell the user and stop.
 
 ## When to use it
 

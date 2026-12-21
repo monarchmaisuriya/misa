@@ -43,7 +43,7 @@ bash scripts/check-advisories.sh
 
 The script asks the OSV database (https://osv.dev) about every crates.io package in `Cargo.lock`. It sends crate names and versions, nothing else.
 
-- `advisory: <crate> <version> <id>`: open `https://osv.dev/vulnerability/<id>`. Decide whether the affected code is in misa's macOS build, and update the crate (`cargo update -p <crate>`) when a fixed version exists. Then start again from step 1.
+- `advisory: <crate> <version> <id>`: open `https://osv.dev/vulnerability/<id>`. Decide whether the affected code is in Misa's macOS build, and update the crate (`cargo update -p <crate>`) when a fixed version exists. Then start again from step 1.
 - `not checked: ... (not a crates.io package ...)`: git and local path crates. OSV cannot look them up; check their upstream projects by hand.
 - `not checked: ... (OSV lookup failed)`: the request failed. Run the script again.
 
@@ -53,10 +53,10 @@ Exit code 0 means no advisory, 1 means at least one advisory, 2 means a lookup f
 
 These two are in the macOS build. Both need the major upgrade to a newer `sqlx`, together with `rusqlite`.
 
-| Crate in Cargo.lock | First fixed version | Effect on misa |
+| Crate in Cargo.lock | First fixed version | Effect on Misa |
 | --- | --- | --- |
-| sqlx 0.7.2 (RUSTSEC-2024-0363) | 0.8.1 | The fault is in the protocol used to talk to a database server. misa only opens a local SQLite file. |
-| libsqlite3-sys 0.26.0 (RUSTSEC-2026-0459) | 0.39.0 | Needs a crafted database file and `-wal` file. misa writes only to the files in its own data folder. It also reads the `state.vscdb` file of a code editor in use, read-only and without its `-wal` file. |
+| sqlx 0.7.2 (RUSTSEC-2024-0363) | 0.8.1 | The fault is in the protocol used to talk to a database server. Misa only opens a local SQLite file. |
+| libsqlite3-sys 0.26.0 (RUSTSEC-2026-0459) | 0.39.0 | Needs a crafted database file and `-wal` file. Misa writes only to the files in its own data folder. It also reads the `state.vscdb` file of a code editor in use, read-only and without its `-wal` file. |
 
 The other ids the script prints are for crates that the macOS build does not use (check with `cargo tree --target aarch64-apple-darwin -e normal,build -i <crate>`), or for the unmaintained crates below.
 
@@ -74,7 +74,7 @@ cargo build --release --locked
 app/build-bundle.sh
 ```
 
-It writes `target/release/misa.app`, signed with "misa local signing" (README, Signing identity).
+It writes `target/release/Misa.app`, signed with "misa local signing" (README, Signing identity).
 
 ## 7. Bundle check
 

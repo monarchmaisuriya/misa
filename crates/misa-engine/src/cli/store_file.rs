@@ -129,10 +129,10 @@ fn store_encryption_key() -> Result<[u8; 32]> {
     match misa_secrets::keychain::get_key() {
         misa_secrets::keychain::KeyResult::Found(key) => Ok(key),
         misa_secrets::keychain::KeyResult::AccessDenied => bail!(
-            "store.bin is encrypted, but keychain access was denied. Grant misa keychain access or disable store encryption in the app, then try again."
+            "store.bin is encrypted, but keychain access was denied. Grant Misa keychain access or disable store encryption in the app, then try again."
         ),
         misa_secrets::keychain::KeyResult::NotFound => bail!(
-            "store.bin is encrypted, but the misa keychain key was not found. Open the app once or disable store encryption, then try again."
+            "store.bin is encrypted, but the Misa keychain key was not found. Open the app once or disable store encryption, then try again."
         ),
         misa_secrets::keychain::KeyResult::Unavailable => bail!(
             "store.bin is encrypted, but this system keychain is unavailable. Disable store encryption in the app, then try again."

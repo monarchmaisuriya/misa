@@ -74,13 +74,13 @@ fn find_ffmpeg_path_internal() -> Option<PathBuf> {
     let found = find_ffmpeg_in(&ffmpeg_candidates());
     if found.is_none() {
         error!(
-            "ffmpeg and ffprobe not found next to misa, on PATH, or in /opt/homebrew/bin or /usr/local/bin; install them with: brew install ffmpeg"
+            "ffmpeg and ffprobe not found next to Misa, on PATH, or in /opt/homebrew/bin or /usr/local/bin; install them with: brew install ffmpeg"
         );
     }
     found
 }
 
-/// Places to look for ffmpeg, in order. misa never downloads ffmpeg and never
+/// Places to look for ffmpeg, in order. Misa never downloads ffmpeg and never
 /// edits shell files: an app opened from Finder may not have Homebrew on PATH,
 /// so Homebrew's fixed folders are listed after PATH.
 fn ffmpeg_candidates() -> Vec<PathBuf> {

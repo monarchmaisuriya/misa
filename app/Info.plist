@@ -5,9 +5,9 @@
     <key>CFBundleIdentifier</key>
     <string>dev.misa.app</string>
     <key>CFBundleName</key>
-    <string>misa</string>
+    <string>Misa</string>
     <key>CFBundleDisplayName</key>
-    <string>misa</string>
+    <string>Misa</string>
     <key>CFBundleExecutable</key>
     <string>misa</string>
     <key>CFBundleIconFile</key>
@@ -25,8 +25,8 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>misa records audio during calls and keeps it on this Mac so you can search it later.</string>
+    <string>Misa records audio during calls and keeps it on this Mac so you can search it later.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>misa records your screen and keeps it on this Mac so you can search what you saw.</string>
+    <string>Misa records your screen and keeps it on this Mac so you can search what you saw.</string>
 </dict>
 </plist>

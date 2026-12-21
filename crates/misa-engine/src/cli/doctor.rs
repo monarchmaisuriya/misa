@@ -45,7 +45,7 @@ pub fn render_doctor(facts: &DoctorFacts) -> (Vec<String>, bool) {
                 check(format!("{label}: granted"), true)
             }
             PermissionStatus::NotDetermined | PermissionStatus::Denied => check(
-                format!("{label}: missing (allow misa in System Settings > Privacy & Security > {label})"),
+                format!("{label}: missing (allow Misa in System Settings > Privacy & Security > {label})"),
                 false,
             ),
         }
@@ -96,9 +96,9 @@ pub fn render_doctor(facts: &DoctorFacts) -> (Vec<String>, bool) {
 
     // Not listening only means misa is not running, which is not a fault.
     let listening = if facts.port_listening {
-        "listening (misa is running)"
+        "listening (Misa is running)"
     } else {
-        "not listening (misa is not running)"
+        "not listening (Misa is not running)"
     };
     check(format!("api port {}: {listening}", facts.port), true);
 
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(line_with(&lines, "database size:"), "  database size: 3.0 MB");
         assert_eq!(line_with(&lines, "data folder mode:"), "  data folder mode: 0700 ok");
         assert_eq!(line_with(&lines, "token file mode:"), "  token file mode: 0600 ok");
-        assert_eq!(line_with(&lines, "api port 3131:"), "  api port 3131: listening (misa is running)");
+        assert_eq!(line_with(&lines, "api port 3131:"), "  api port 3131: listening (Misa is running)");
         assert_eq!(line_with(&lines, "ffmpeg:"), "  ffmpeg: ok");
         assert_eq!(line_with(&lines, "notes runner:"), "  notes runner: ollama");
     }
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(line_with(&lines, "last audio chunk:"), "  last audio chunk: none yet (audio records only during calls)");
         assert_eq!(line_with(&lines, "database size:"), "  database size: no database yet");
         assert_eq!(line_with(&lines, "token file mode:"), "  token file mode: no token yet (made on first start)");
-        assert_eq!(line_with(&lines, "api port 3131:"), "  api port 3131: not listening (misa is not running)");
+        assert_eq!(line_with(&lines, "api port 3131:"), "  api port 3131: not listening (Misa is not running)");
     }
 
     #[test]

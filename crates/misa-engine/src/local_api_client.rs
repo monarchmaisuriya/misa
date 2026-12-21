@@ -73,7 +73,7 @@ impl MomentFilter {
     }
 }
 
-/// The port of the running misa: the flag when given, else `api_port` from
+/// The port of the running Misa: the flag when given, else `api_port` from
 /// `<data dir>/config.toml`, else the default port. Same order as `misa record`.
 pub fn resolve_api_port(data_dir: &Path, port_flag: Option<u16>) -> Result<u16> {
     if let Some(port) = port_flag {
@@ -116,7 +116,7 @@ pub fn authorized_get(
 /// The message shown when nothing answers on the API port.
 pub fn not_running_message(port: u16) -> String {
     format!(
-        "misa is not running: nothing answers on 127.0.0.1:{port}. Open misa.app or run `misa record`, then try again."
+        "Misa is not running: nothing answers on 127.0.0.1:{port}. Open Misa.app or run `misa record`, then try again."
     )
 }
 
@@ -132,7 +132,7 @@ impl ApiTransport for HttpTransport {
                 if e.is_connect() {
                     anyhow!(not_running_message(self.port))
                 } else {
-                    anyhow!("could not read from misa on 127.0.0.1:{}: {e}", self.port)
+                    anyhow!("could not read from Misa on 127.0.0.1:{}: {e}", self.port)
                 }
             })?;
             let status = response.status().as_u16();
@@ -149,7 +149,7 @@ pub struct LocalApiClient {
 }
 
 impl LocalApiClient {
-    /// Talks to misa over HTTP on `127.0.0.1:<port>`. Proxy settings are
+    /// Talks to Misa over HTTP on `127.0.0.1:<port>`. Proxy settings are
     /// ignored so the request never leaves the machine.
     pub fn over_http(data_dir: PathBuf, port: u16) -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -233,9 +233,9 @@ impl LocalApiClient {
         let (status, body) = self.transport.send(request).await?;
         match status {
             200..=299 => serde_json::from_slice(&body)
-                .context("misa answered with results this version of the command cannot read"),
+                .context("Misa answered with results this version of the command cannot read"),
             401 => bail!(
-                "misa rejected the token in {}. The file changed after misa started: quit and reopen misa, then try again.",
+                "Misa rejected the token in {}. The file changed after Misa started: quit and reopen Misa, then try again.",
                 token_path(&self.data_dir).display()
             ),
             _ => {
@@ -243,7 +243,7 @@ impl LocalApiClient {
                     .ok()
                     .and_then(|v| v["error"].as_str().map(String::from))
                     .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-                bail!("misa answered {status}: {message}")
+                bail!("Misa answered {status}: {message}")
             }
         }
     }

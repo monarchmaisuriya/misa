@@ -45,8 +45,8 @@ pub fn acquire_instance_lock(data_dir: &Path) -> Result<InstanceLock, String> {
         let mut owner = String::new();
         let _ = file.read_to_string(&mut owner);
         return Err(match owner.trim().parse::<u32>() {
-            Ok(pid) => format!("misa is already running (pid {})", pid),
-            Err(_) => "misa is already running".to_string(),
+            Ok(pid) => format!("Misa is already running (pid {})", pid),
+            Err(_) => "Misa is already running".to_string(),
         });
     }
 
@@ -76,7 +76,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = acquire_instance_lock(dir.path()).unwrap();
         let message = acquire_instance_lock(dir.path()).err().unwrap();
-        assert_eq!(message, format!("misa is already running (pid {})", std::process::id()));
+        assert_eq!(message, format!("Misa is already running (pid {})", std::process::id()));
 
         drop(first);
         assert!(acquire_instance_lock(dir.path()).is_ok());

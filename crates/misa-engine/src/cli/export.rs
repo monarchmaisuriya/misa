@@ -52,7 +52,7 @@ pub async fn handle_export_command(args: &ExportArgs) -> anyhow::Result<()> {
     let db_path = base_dir.join("db.sqlite");
     if !db_path.exists() {
         anyhow::bail!(
-            "no misa database at {}. run `misa record` first.",
+            "no Misa database at {}. run `misa record` first.",
             db_path.display()
         );
     }

@@ -301,7 +301,7 @@ fn server_is_running() -> bool {
 fn ensure_app_quit(force: bool) -> Result<()> {
     if !force && server_is_running() {
         bail!(
-            "misa is currently running (port {} is open). quit the app from the menubar first, or pass --force to override (only safe if you know nothing is writing to the db).",
+            "Misa is currently running (port {} is open). quit the app from the menubar first, or pass --force to override (only safe if you know nothing is writing to the db).",
             misa_config::DEFAULT_API_PORT
         );
     }
@@ -387,7 +387,7 @@ fn integrity_check(db_path: &Path) -> Result<()> {
         Ok(())
     } else {
         eprintln!("  ✗ corruption detected:\n{result}");
-        eprintln!("\n  next step: quit the misa app, then run `misa db recover`");
+        eprintln!("\n  next step: quit the Misa app, then run `misa db recover`");
         std::process::exit(1)
     }
 }
@@ -508,7 +508,7 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
     println!("    snapshot:    {}", snapshot.display());
     println!("    pre-recover: {}", pre.display());
     println!();
-    println!("    next: start misa — it will rebuild WAL/SHM on first open.");
+    println!("    next: start Misa — it will rebuild WAL/SHM on first open.");
     println!("    once you've confirmed everything works, run:");
     println!("        misa db cleanup --apply");
     println!("    to reclaim disk from the snapshot + pre-recover archives.");
