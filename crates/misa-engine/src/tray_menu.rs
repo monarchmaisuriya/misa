@@ -702,6 +702,7 @@ mod tests {
                 claude: runner.clone(),
                 codex: runner.clone(),
                 opencode: runner,
+                search_path: std::env::var_os("PATH").unwrap_or_default(),
                 ollama_port: 1,
             },
             timeout: std::time::Duration::from_secs(10),

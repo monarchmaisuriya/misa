@@ -7,6 +7,7 @@
 //! that takes longer than its timeout is killed; there is no retry.
 
 use misa_config::NotesRunner;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -21,6 +22,8 @@ pub struct RunnerPrograms {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub opencode: PathBuf,
+    /// The PATH the programs are looked up on and run with.
+    pub search_path: OsString,
     /// Ollama's port on 127.0.0.1.
     pub ollama_port: u16,
 }
@@ -31,9 +34,26 @@ impl Default for RunnerPrograms {
             claude: "claude".into(),
             codex: "codex".into(),
             opencode: "opencode".into(),
+            search_path: search_path(
+                std::env::var_os("PATH").as_deref(),
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            ),
             ollama_port: 11434,
         }
     }
+}
+
+/// `path` followed by the folders the runners are usually installed in. An
+/// app opened from Finder gets a PATH with only the system folders.
+fn search_path(path: Option<&OsStr>, home: Option<&Path>) -> OsString {
+    let mut folders: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    if let Some(home) = home {
+        folders.push(home.join(".local/bin"));
+        folders.push(home.join(".opencode/bin"));
+    }
+    folders.push("/opt/homebrew/bin".into());
+    folders.push("/usr/local/bin".into());
+    std::env::join_paths(folders).unwrap_or_else(|_| path.unwrap_or_default().to_os_string())
 }
 
 /// One child-process run: program, arguments, text for stdin, and the file
@@ -129,7 +149,7 @@ pub async fn run_runner(
         }
         _ => {
             let call = invocation(runner, prompt, programs, work_dir).expect("an agent CLI runner");
-            run_child(runner.name(), &call, work_dir, timeout).await?
+            run_child(runner.name(), &call, &programs.search_path, work_dir, timeout).await?
         }
     };
     if reply.trim().is_empty() {
@@ -141,11 +161,13 @@ pub async fn run_runner(
 async fn run_child(
     name: &str,
     call: &Invocation,
+    search_path: &OsStr,
     work_dir: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
     let mut child = tokio::process::Command::new(&call.program)
         .args(&call.args)
+        .env("PATH", search_path)
         .current_dir(work_dir)
         .stdin(if call.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -266,6 +288,7 @@ pub(crate) mod tests {
             claude: program.to_path_buf(),
             codex: program.to_path_buf(),
             opencode: program.to_path_buf(),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
             ollama_port: 1,
         }
     }
@@ -344,6 +367,26 @@ pub(crate) mod tests {
             .unwrap()
             .success();
         assert!(!alive, "the hanging runner {pid} is still running");
+    }
+
+    #[tokio::test]
+    async fn a_runner_in_the_home_folder_is_found_with_the_path_finder_gives() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_script(&bin, "fake-claude-in-home", "#!/bin/sh\ncat > /dev/null\nprintf 'a note'\n");
+        let finder_path = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
+        let mut programs = all_fake(Path::new("fake-claude-in-home"));
+
+        programs.search_path = finder_path.to_os_string();
+        let err = run_runner(NotesRunner::Claude, None, "Date: x", &programs, home.path(), RUNNER_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "fake-claude-in-home not found; install it or put it on PATH");
+
+        programs.search_path = search_path(Some(finder_path), Some(home.path()));
+        let reply = run_runner(NotesRunner::Claude, None, "Date: x", &programs, home.path(), RUNNER_TIMEOUT).await;
+        assert_eq!(reply, Ok("a note".to_string()));
     }
 
     #[tokio::test]
