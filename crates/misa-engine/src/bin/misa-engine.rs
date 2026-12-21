@@ -30,7 +30,9 @@ use misa_engine::{
     hot_frame_cache::HotFrameCache,
     start_meeting_watcher, start_power_manager, start_sleep_monitor, start_speaker_identification,
     start_ui_recording,
-    vision_manager::{start_monitor_watcher, stop_monitor_watcher, VisionManager},
+    vision_manager::{
+        run_until_shutdown, start_monitor_watcher, stop_monitor_watcher, VisionManager,
+    },
     watch_pid, ResourceMonitor, SCServer,
 };
 use misa_screen::monitor::list_monitors;
@@ -843,22 +845,13 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         let shutdown_tx_clone2 = shutdown_tx_clone.clone();
         let runtime = &tokio::runtime::Handle::current();
         let h = runtime.spawn(async move {
-            let mut shutdown_rx = shutdown_tx_clone2.subscribe();
-
-            // Start VisionManager
-            if let Err(e) = vm_clone.start().await {
-                error!("Failed to start VisionManager: {:?}", e);
-                return;
-            }
-
-            // Start MonitorWatcher for dynamic detection (with audio DRM pause support)
-            if let Err(e) = start_monitor_watcher(vm_clone.clone(), audio_manager_for_drm).await {
-                error!("Failed to start monitor watcher: {:?}", e);
-            }
-
-            // Wait for shutdown signal
-            let _ = shutdown_rx.recv().await;
-            info!("received shutdown signal for VisionManager");
+            run_until_shutdown(
+                vm_clone.start(),
+                // Dynamic monitor detection (with audio DRM pause support)
+                start_monitor_watcher(vm_clone.clone(), audio_manager_for_drm),
+                shutdown_tx_clone2.subscribe(),
+            )
+            .await;
 
             // Stop monitor watcher and VisionManager
             let _ = stop_monitor_watcher().await;

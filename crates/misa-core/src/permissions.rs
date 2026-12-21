@@ -130,12 +130,9 @@ pub fn preflight_check(need_screen: bool, need_audio: bool) -> bool {
 ///   result is always reliable; a `false` can be a false negative (known bug for CLI
 ///   binaries on fresh TCC cache paths, e.g. via `npx`).
 /// - `capture_probe`: `CGWindowListCreateImage` — real capture attempt. Reliable on
-///   macOS ≤ 14 and in CLI. On macOS 15+ inside a Tauri app, Apple changed it to
-///   return the calling app's own windows even without permission → always non-NULL →
-///   false positive. Do NOT use in Tauri on macOS 15+ release builds.
+///   macOS ≤ 14. From macOS 15 it returns an image even without permission.
 ///
-/// See `check_screen_recording` and `check_screen_recording_tauri` for how these
-/// are combined per context.
+/// `screen_recording_granted` combines them.
 #[cfg(target_os = "macos")]
 mod macos_screen_recording {
     use core_graphics::geometry::{CGPoint, CGRect, CGSize};
@@ -209,38 +206,28 @@ mod macos_screen_recording {
     }
 }
 
-/// CLI: always uses `preflight() || capture_probe()` on every macOS version.
 #[cfg(target_os = "macos")]
 pub fn check_screen_recording() -> PermissionStatus {
-    if macos_screen_recording::preflight() || macos_screen_recording::capture_probe() {
+    if screen_recording_granted(
+        macos_screen_recording::preflight(),
+        macos_screen_recording::is_sequoia_or_later(),
+        macos_screen_recording::capture_probe,
+    ) {
         PermissionStatus::Granted
     } else {
         PermissionStatus::Denied
     }
 }
 
-/// Tauri app: on release builds on macOS 15+, skips `capture_probe()` to avoid a false
-/// positive — Apple changed `CGWindowListCreateImage` to return the app's own windows
-/// even without Screen Recording permission, so a non-NULL result no longer implies access.
-/// Dev builds (`debug_assertions`) skip this restriction: devs already have permissions
-/// and benefit from the full probe chain to avoid false-negative preflight stalls.
+/// From macOS 15 the probe succeeds without permission, so only the preflight
+/// answer counts there.
 #[cfg(target_os = "macos")]
-pub fn check_screen_recording_tauri() -> PermissionStatus {
-    let ok = if macos_screen_recording::is_sequoia_or_later() && !cfg!(debug_assertions) {
-        macos_screen_recording::preflight()
-    } else {
-        macos_screen_recording::preflight() || macos_screen_recording::capture_probe()
-    };
-    if ok {
-        PermissionStatus::Granted
-    } else {
-        PermissionStatus::Denied
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn check_screen_recording_tauri() -> PermissionStatus {
-    PermissionStatus::NotNeeded
+fn screen_recording_granted(
+    preflight: bool,
+    sequoia_or_later: bool,
+    capture_probe: impl FnOnce() -> bool,
+) -> bool {
+    preflight || (!sequoia_or_later && capture_probe())
 }
 
 #[cfg(target_os = "macos")]
@@ -319,14 +306,17 @@ pub fn check_accessibility() -> PermissionStatus {
 mod tests {
     use super::*;
 
-    /// Either probe returning true means permission is granted.
     #[test]
-    fn probe_implies_granted() {
-        if macos_screen_recording::preflight() || macos_screen_recording::capture_probe() {
-            assert_eq!(check_screen_recording(), PermissionStatus::Granted);
-            // tests run with debug_assertions → check_screen_recording_tauri uses full probe chain
-            assert_eq!(check_screen_recording_tauri(), PermissionStatus::Granted);
-        }
+    fn from_macos_15_a_successful_probe_does_not_mean_granted() {
+        assert!(!screen_recording_granted(false, true, || true));
+        assert!(screen_recording_granted(true, true, || false));
+    }
+
+    #[test]
+    fn before_macos_15_either_answer_means_granted() {
+        assert!(screen_recording_granted(false, false, || true));
+        assert!(screen_recording_granted(true, false, || false));
+        assert!(!screen_recording_granted(false, false, || false));
     }
 
     /// Sanity: repeated probing must not leak, hang, or destabilise.
