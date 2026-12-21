@@ -56,7 +56,7 @@ pub async fn run_call_audio_gate(
         if in_call == recording {
             continue;
         }
-        let action = if in_call { "start" } else { "stop" };
+        let (action, done) = if in_call { ("start", "started") } else { ("stop", "stopped") };
         let result = if in_call {
             audio.start().await
         } else {
@@ -65,7 +65,7 @@ pub async fn run_call_audio_gate(
         match result {
             Ok(()) => {
                 recording = in_call;
-                info!("call audio: {action}ed audio capture");
+                info!("call audio: {done} audio capture");
             }
             Err(e) => warn!("call audio: failed to {action} audio capture: {e}"),
         }

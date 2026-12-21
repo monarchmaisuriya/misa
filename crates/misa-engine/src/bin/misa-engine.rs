@@ -1075,6 +1075,12 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             .italic()
     );
 
+    // Audio saved before a restart or during an earlier call may still wait for
+    // its transcript, so this worker runs from launch, not only from a call.
+    if !config.disable_audio {
+        audio_manager.start_transcription_sweep().await;
+    }
+
     // Audio is recorded only during calls: the gate starts audio capture when
     // the meeting detector reports a call and stops it when the call ends or
     // recording is paused.

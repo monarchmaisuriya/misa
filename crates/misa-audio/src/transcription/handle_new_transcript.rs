@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     core::engine::AudioTranscriptionEngine, metrics::AudioPipelineMetrics,
-    transcription::process_transcription_result,
+    transcription::{next_message, process_transcription_result},
 };
 use misa_db::DatabaseManager;
 use tracing::{debug, error, info};
@@ -45,7 +45,7 @@ pub async fn handle_new_transcript(
     // could incorrectly trim device B's content.
     let mut prev_transcript_by_device: HashMap<String, String> = HashMap::new();
     let mut prev_id_by_device: HashMap<String, i64> = HashMap::new();
-    while let Ok(mut transcription) = transcription_receiver.recv() {
+    while let Some(mut transcription) = next_message(&transcription_receiver).await {
         // Heartbeat: record that the consumer is alive and processing, even when
         // VAD filters everything. The health check uses this to distinguish
         // "silence, nothing to write" from "pipeline stalled, writes blocked".

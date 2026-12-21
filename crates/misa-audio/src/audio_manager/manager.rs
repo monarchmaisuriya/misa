@@ -6,7 +6,7 @@ use std::{
     panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -35,6 +35,7 @@ use crate::{
     transcription::{
         engine::TranscriptionEngine,
         handle_new_transcript,
+        next_message,
         stt::{process_audio_input, SAMPLE_RATE},
         whisper::model::get_cached_whisper_model_path,
     },
@@ -134,6 +135,223 @@ pub struct AudioManager {
     /// The device monitor must never auto-start devices in this set.
     /// Cleared on global start/stop but preserved across reconnects.
     user_disabled_devices: Arc<RwLock<HashSet<String>>>,
+    /// Audio clips being written to disk and the database right now.
+    /// Stopping waits for them, so a clip never ends up without its row.
+    saves_in_progress: Arc<AtomicUsize>,
+    /// Shared by every copy: stops all audio work when the last copy is dropped.
+    _stop_when_unused: Arc<StopWhenUnused>,
+}
+
+/// Copies of `AudioManager` share their background tasks, so one copy going
+/// away must not stop them. This is dropped once, with the last copy.
+struct StopWhenUnused {
+    device_manager: Arc<DeviceManager>,
+    recording_handles: Arc<RecordingHandlesMap>,
+    recording_receiver_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+    transcription_receiver_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+    reconciliation_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+}
+
+/// Time between two passes of the background transcription worker, and before the first.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Transcribes saved audio that has no transcript yet, outside calls.
+struct TranscriptionSweep {
+    db: Arc<DatabaseManager>,
+    engine: Arc<RwLock<Option<TranscriptionEngine>>>,
+    on_insert: Option<crate::transcription::AudioInsertCallback>,
+    options: Arc<RwLock<AudioManagerOptions>>,
+    segmentation_manager: Arc<SegmentationManager>,
+    metrics: Arc<AudioPipelineMetrics>,
+    meeting_detector: Arc<RwLock<Option<Arc<MeetingDetector>>>>,
+}
+
+impl TranscriptionSweep {
+    async fn run(self) {
+        loop {
+            tokio::time::sleep(SWEEP_INTERVAL).await;
+            // Contain a panic inside a sweep so it cannot kill this long-lived
+            // worker. The sweep stays on this task, so shutdown still cancels
+            // an in-flight sweep at its next await. The locks it holds are
+            // tokio::sync locks, which do not poison.
+            if let Err(panic) = AssertUnwindSafe(self.sweep_once()).catch_unwind().await {
+                let reason = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown cause");
+                error!(
+                    "reconciliation: sweep panicked, worker continues: {}",
+                    reason
+                );
+            }
+        }
+    }
+
+    async fn sweep_once(&self) {
+        let detector = self.meeting_detector.read().await.clone();
+        if let Some(detector) = detector {
+            detector.check_grace_period().await;
+            if detector.is_in_audio_session() {
+                debug!("reconciliation: skipping background sweep during active audio session");
+                return;
+            }
+        }
+
+        let options = self.options.read().await.clone();
+        if options.transcription_mode != TranscriptionMode::Batch {
+            return;
+        }
+        let Some(engine) = self.ready_engine(&options).await else {
+            return;
+        };
+
+        let count = super::reconciliation::reconcile_untranscribed(
+            &self.db,
+            &engine,
+            self.on_insert.as_ref(),
+            options.transcription_engine.clone(),
+            Some(self.segmentation_manager.clone()),
+            options.output_path.as_deref(),
+            Some(self.metrics.clone()),
+        )
+        .await;
+        if count > 0 {
+            info!("reconciliation: transcribed {} orphaned chunks", count);
+        }
+    }
+
+    /// The loaded speech model, or None while it is not usable. Returns a copy,
+    /// so a call that starts during a sweep never waits for the engine lock.
+    /// The model is loaded here only when audio is waiting for it.
+    async fn ready_engine(&self, options: &AudioManagerOptions) -> Option<TranscriptionEngine> {
+        let config = &options.transcription_engine;
+        if **config == AudioTranscriptionEngine::Disabled {
+            return None;
+        }
+        if let Some(engine) = self.engine.read().await.clone() {
+            if engine.config() != AudioTranscriptionEngine::Disabled {
+                return Some(engine);
+            }
+            // The model is still downloading: a new attempt would start a second download.
+            get_cached_whisper_model_path(config)?;
+        }
+        if !super::reconciliation::has_untranscribed(&self.db).await {
+            return None;
+        }
+
+        match TranscriptionEngine::new(
+            config.clone(),
+            options.languages.clone(),
+            options.vocabulary.clone(),
+        )
+        .await
+        {
+            Ok(engine) => {
+                *self.engine.write().await = Some(engine.clone());
+                (engine.config() != AudioTranscriptionEngine::Disabled).then_some(engine)
+            }
+            Err(e) => {
+                warn!("reconciliation: the speech model could not be loaded: {}", e);
+                None
+            }
+        }
+    }
+}
+
+/// Counts one clip as being saved until dropped.
+struct SaveInProgress(Arc<AtomicUsize>);
+
+impl SaveInProgress {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for SaveInProgress {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Writes one clip to disk and adds its database row. Returns the file path.
+async fn save_audio_clip(
+    audio: AudioInput,
+    out: PathBuf,
+    db: Arc<DatabaseManager>,
+) -> Option<String> {
+    let resampled = if audio.sample_rate != SAMPLE_RATE {
+        match resample(audio.data.as_ref(), audio.sample_rate, SAMPLE_RATE) {
+            Ok(r) => r,
+            Err(e) => {
+                error!("failed to resample for early persist: {:?}", e);
+                audio.data.as_ref().to_vec()
+            }
+        }
+    } else {
+        audio.data.as_ref().to_vec()
+    };
+    let capture_dt = chrono::DateTime::from_timestamp(audio.capture_timestamp as i64, 0);
+    let path = get_new_file_path_with_timestamp(&audio.device.to_string(), &out, capture_dt);
+    let path_buf = PathBuf::from(&path);
+    let write_result = tokio::task::spawn_blocking(move || {
+        write_audio_to_file(&resampled, SAMPLE_RATE, &path_buf, false)
+    })
+    .await;
+
+    match write_result {
+        Ok(Ok(())) => {
+            debug!("audio persisted to disk: {}", path);
+            // Insert into DB immediately so retranscribe can find this audio
+            // even if transcription is deferred. No transcription yet — just the chunk.
+            // Use the original capture timestamp so audio appears at the correct
+            // position on the timeline, not when processing happened.
+            // Retry DB insertion with backoff to survive transient pool saturation.
+            // Without this, audio files are written to disk but orphaned from the DB,
+            // causing silent data loss on the timeline.
+            let mut inserted = false;
+            for retry in 0..3u32 {
+                match db.insert_audio_chunk(&path, capture_dt).await {
+                    Ok(_) => {
+                        inserted = true;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "failed to insert audio chunk into db (attempt {}/3): {:?}",
+                            retry + 1,
+                            e
+                        );
+                        if retry < 2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                500 * (retry as u64 + 1),
+                            ))
+                            .await;
+                        }
+                    }
+                }
+            }
+            if !inserted {
+                // path is a structured field so log aggregation groups the
+                // issue across different devices; otherwise every
+                // device name creates a new issue.
+                error!(
+                    audio_chunk_path = %path,
+                    "audio chunk DB insert failed after 3 retries, data may be missing from timeline"
+                );
+            }
+            Some(path)
+        }
+        Ok(Err(e)) => {
+            error!("failed to persist audio before deferral: {:?}", e);
+            None
+        }
+        Err(e) => {
+            error!("audio persistence worker failed: {}", e);
+            None
+        }
+    }
 }
 
 /// Result of checking / restarting the two central handler tasks.
@@ -195,16 +413,27 @@ impl AudioManager {
         let (transcription_sender, transcription_receiver) =
             crossbeam::channel::bounded(channel_config.transcription_capacity);
 
-        let recording_handles = DashMap::new();
-
         let meeting_detector = options.meeting_detector.clone();
         let (meeting_audio_tx, _) = broadcast::channel(MEETING_AUDIO_FRAME_BUFFER);
         let meeting_audio_tap =
             MeetingAudioTap::new(meeting_audio_tx, Arc::new(AtomicBool::new(false)));
 
+        let device_manager = Arc::new(device_manager);
+        let recording_handles: Arc<RecordingHandlesMap> = Arc::new(DashMap::new());
+        let recording_receiver_handle = Arc::new(RwLock::new(None));
+        let transcription_receiver_handle = Arc::new(RwLock::new(None));
+        let reconciliation_handle = Arc::new(RwLock::new(None));
+        let stop_when_unused = StopWhenUnused {
+            device_manager: device_manager.clone(),
+            recording_handles: recording_handles.clone(),
+            recording_receiver_handle: recording_receiver_handle.clone(),
+            transcription_receiver_handle: transcription_receiver_handle.clone(),
+            reconciliation_handle: reconciliation_handle.clone(),
+        };
+
         let manager = Self {
             options: Arc::new(RwLock::new(options)),
-            device_manager: Arc::new(device_manager),
+            device_manager,
             segmentation_manager,
             status: Arc::new(status),
             db,
@@ -213,9 +442,9 @@ impl AudioManager {
             recording_receiver: Arc::new(recording_receiver),
             transcription_receiver: Arc::new(transcription_receiver),
             transcription_sender: Arc::new(transcription_sender),
-            recording_handles: Arc::new(recording_handles),
-            recording_receiver_handle: Arc::new(RwLock::new(None)),
-            transcription_receiver_handle: Arc::new(RwLock::new(None)),
+            recording_handles,
+            recording_receiver_handle,
+            transcription_receiver_handle,
             meeting_streaming_handle: Arc::new(RwLock::new(None)),
             metrics: Arc::new(AudioPipelineMetrics::new()),
             meeting_detector: Arc::new(RwLock::new(meeting_detector)),
@@ -223,9 +452,11 @@ impl AudioManager {
             transcription_paused: Arc::new(AtomicBool::new(false)),
             on_transcription_insert: None,
             engine: Arc::new(RwLock::new(None)),
-            reconciliation_handle: Arc::new(RwLock::new(None)),
+            reconciliation_handle,
             drm_stopped_devices: Arc::new(RwLock::new(Vec::new())),
             user_disabled_devices: Arc::new(RwLock::new(HashSet::new())),
+            saves_in_progress: Arc::new(AtomicUsize::new(0)),
+            _stop_when_unused: Arc::new(stop_when_unused),
         };
 
         Ok(manager)
@@ -307,78 +538,7 @@ impl AudioManager {
             }
         }
 
-        // Spawn reconciliation sweep for orphaned audio chunks (batch mode only)
-        if self.options.read().await.transcription_mode == TranscriptionMode::Batch {
-            let db = self.db.clone();
-            let engine_ref = self.engine.clone();
-            let on_insert_bg = self.on_transcription_insert.clone();
-            let options_ref = self.options.clone();
-            let seg_mgr = self.segmentation_manager.clone();
-            let output_path_bg = self.options.read().await.output_path.clone();
-            let metrics_bg = self.metrics.clone();
-            let meeting_detector_bg = self.meeting_detector().await;
-            let handle = tokio::spawn(async move {
-                // Wait for model to load + initial recordings
-                tokio::time::sleep(Duration::from_secs(120)).await;
-                loop {
-                    // Contain a panic inside a sweep so it cannot kill this
-                    // long-lived worker (a single panic used to
-                    // stop the loop permanently, silently piling up pending
-                    // chunks until the app was restarted). The sweep stays on
-                    // this task, so shutdown still cancels an in-flight sweep at
-                    // its next await. The locks it holds are tokio::sync locks,
-                    // which do not poison, so a caught panic releases them
-                    // cleanly.
-                    let swept = AssertUnwindSafe(async {
-                        if let Some(detector) = &meeting_detector_bg {
-                            detector.check_grace_period().await;
-                            if detector.is_in_audio_session() {
-                                debug!(
-                                    "reconciliation: skipping background sweep during active audio session"
-                                );
-                                return;
-                            }
-                        }
-
-                        let engine_guard = engine_ref.read().await;
-                        if let Some(ref transcription_engine) = *engine_guard {
-                            let opts = options_ref.read().await;
-                            let audio_engine = opts.transcription_engine.clone();
-                            drop(opts);
-
-                            let count = super::reconciliation::reconcile_untranscribed(
-                                &db,
-                                transcription_engine,
-                                on_insert_bg.as_ref(),
-                                audio_engine,
-                                Some(seg_mgr.clone()),
-                                output_path_bg.as_deref(),
-                                Some(metrics_bg.clone()),
-                            )
-                            .await;
-                            if count > 0 {
-                                info!("reconciliation: transcribed {} orphaned chunks", count);
-                            }
-                        }
-                    })
-                    .catch_unwind()
-                    .await;
-                    if let Err(panic) = swept {
-                        let reason = panic
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("unknown cause");
-                        error!(
-                            "reconciliation: sweep panicked, worker continues: {}",
-                            reason
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_secs(120)).await;
-                }
-            });
-            *self.reconciliation_handle.write().await = Some(handle);
-        }
+        self.start_transcription_sweep().await;
 
         start_device_monitor(self_arc.clone(), self.device_manager.clone()).await?;
 
@@ -397,6 +557,31 @@ impl AudioManager {
         info!("audio manager started");
 
         Ok(())
+    }
+
+    /// Start the background worker that transcribes saved audio (batch mode).
+    /// One worker serves the whole life of the app: it outlives each call, so
+    /// audio still waiting when a call ends or the app restarts is transcribed.
+    /// Does nothing when the worker is already running or audio is disabled.
+    pub async fn start_transcription_sweep(&self) {
+        if self.options.read().await.is_disabled {
+            return;
+        }
+        let mut handle = self.reconciliation_handle.write().await;
+        if handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        // Holds no copy of the manager, so it cannot keep the manager alive.
+        let sweep = TranscriptionSweep {
+            db: self.db.clone(),
+            engine: self.engine.clone(),
+            on_insert: self.on_transcription_insert.clone(),
+            options: self.options.clone(),
+            segmentation_manager: self.segmentation_manager.clone(),
+            metrics: self.metrics.clone(),
+            meeting_detector: self.meeting_detector.clone(),
+        };
+        *handle = Some(tokio::spawn(sweep.run()));
     }
 
     pub async fn restart(&self) -> Result<()> {
@@ -421,7 +606,7 @@ impl AudioManager {
         self.recording_handles.clear();
         self.device_manager.stop_all_devices().await?;
 
-        // Drain the channel: wait until the pipeline handler has consumed all queued chunks
+        // Drain the channel: wait until the pipeline handler has consumed and saved all queued chunks
         // (or a hard timeout expires). The early persist — file write + DB insert — happens
         // at the very start of each chunk's processing, before any deferral decision.
         // A 5s window is enough: the persist itself takes <100ms per chunk.
@@ -429,7 +614,9 @@ impl AudioManager {
         const DRAIN_POLL: Duration = Duration::from_millis(100);
         let drain_start = std::time::Instant::now();
         while drain_start.elapsed() < DRAIN_TIMEOUT {
-            if self.recording_receiver.is_empty() {
+            if self.recording_receiver.is_empty()
+                && self.saves_in_progress.load(Ordering::SeqCst) == 0
+            {
                 break;
             }
             tokio::time::sleep(DRAIN_POLL).await;
@@ -714,6 +901,7 @@ impl AudioManager {
         let meeting_detector = self.meeting_detector().await;
         let meeting_audio_tap = self.meeting_audio_tap.clone();
         let db = self.db.clone();
+        let saves_in_progress = self.saves_in_progress.clone();
         let shared_engine = self.engine.clone();
         let on_insert_session = self.on_transcription_insert.clone();
 
@@ -743,7 +931,7 @@ impl AudioManager {
             let max_deferral_secs = super::reconciliation::MAX_BATCH_DURATION_SECS;
             let mut deferral_started: Option<std::time::Instant> = None;
 
-            while let Ok(audio) = whisper_receiver.recv() {
+            while let Some(audio) = next_message(&whisper_receiver).await {
                 metrics.record_chunk_received();
                 debug!("received audio from device: {:?}", audio.device.name);
 
@@ -766,83 +954,19 @@ impl AudioManager {
 
                 // ALWAYS persist audio to disk immediately, before any deferral.
                 // This ensures audio survives app restarts and can be retranscribed later.
+                // The save runs on its own task: stopping this receiver cancels it at
+                // any await, and a clip on disk without its row is never transcribed.
                 let persisted_file_path = if let Some(ref out) = output_path {
-                    let resampled = if audio.sample_rate != SAMPLE_RATE {
-                        match resample(audio.data.as_ref(), audio.sample_rate, SAMPLE_RATE) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                error!("failed to resample for early persist: {:?}", e);
-                                audio.data.as_ref().to_vec()
-                            }
-                        }
-                    } else {
-                        audio.data.as_ref().to_vec()
-                    };
-                    let capture_dt =
-                        chrono::DateTime::from_timestamp(audio.capture_timestamp as i64, 0);
-                    let path = get_new_file_path_with_timestamp(
-                        &audio.device.to_string(),
-                        out,
-                        capture_dt,
-                    );
-                    let path_buf = PathBuf::from(&path);
-                    let write_result = tokio::task::spawn_blocking(move || {
-                        write_audio_to_file(&resampled, SAMPLE_RATE, &path_buf, false)
+                    let save = SaveInProgress::new(&saves_in_progress);
+                    let clip = save_audio_clip(audio.clone(), out.clone(), db.clone());
+                    let saved = tokio::spawn(async move {
+                        let _save = save;
+                        clip.await
+                    });
+                    saved.await.unwrap_or_else(|e| {
+                        error!("audio save task failed: {}", e);
+                        None
                     })
-                    .await;
-
-                    match write_result {
-                        Ok(Ok(())) => {
-                            debug!("audio persisted to disk: {}", path);
-                            // Insert into DB immediately so retranscribe can find this audio
-                            // even if transcription is deferred. No transcription yet — just the chunk.
-                            // Use the original capture timestamp so audio appears at the correct
-                            // position on the timeline, not when processing happened.
-                            // Retry DB insertion with backoff to survive transient pool saturation.
-                            // Without this, audio files are written to disk but orphaned from the DB,
-                            // causing silent data loss on the timeline.
-                            let mut inserted = false;
-                            for retry in 0..3u32 {
-                                match db.insert_audio_chunk(&path, capture_dt).await {
-                                    Ok(_) => {
-                                        inserted = true;
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "failed to insert audio chunk into db (attempt {}/3): {:?}",
-                                            retry + 1,
-                                            e
-                                        );
-                                        if retry < 2 {
-                                            tokio::time::sleep(std::time::Duration::from_millis(
-                                                500 * (retry as u64 + 1),
-                                            ))
-                                            .await;
-                                        }
-                                    }
-                                }
-                            }
-                            if !inserted {
-                                // path is a structured field so log aggregation groups the
-                                // issue across different devices; otherwise every
-                                // device name creates a new issue.
-                                error!(
-                                    audio_chunk_path = %path,
-                                    "audio chunk DB insert failed after 3 retries, data may be missing from timeline"
-                                );
-                            }
-                            Some(path)
-                        }
-                        Ok(Err(e)) => {
-                            error!("failed to persist audio before deferral: {:?}", e);
-                            None
-                        }
-                        Err(e) => {
-                            error!("audio persistence worker failed: {}", e);
-                            None
-                        }
-                    }
                 } else {
                     None
                 };
@@ -1482,7 +1606,7 @@ async fn run_meeting_speaker_constraint_loop(
     }
 }
 
-impl Drop for AudioManager {
+impl Drop for StopWhenUnused {
     fn drop(&mut self) {
         let rec = self.recording_handles.clone();
         let recording = self.recording_receiver_handle.clone();
@@ -1630,5 +1754,129 @@ mod tests {
             !is_drm_blocked,
             "after DRM clears, device should not be blocked"
         );
+    }
+
+    // ── Lifecycle of copies, the transcription sweep and clip saving ──
+
+    async fn manager_without_devices(output: &std::path::Path) -> AudioManager {
+        let db = DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .expect("in-memory database");
+        let options = AudioManagerOptions {
+            is_disabled: true,
+            use_system_default_audio: false,
+            vad_engine: VadEngineEnum::WebRtc,
+            transcription_engine: Arc::new(AudioTranscriptionEngine::Disabled),
+            output_path: Some(output.to_path_buf()),
+            ..Default::default()
+        };
+        AudioManager::new(options, Arc::new(db))
+            .await
+            .expect("audio manager")
+    }
+
+    fn microphone_clip(seconds: usize) -> AudioInput {
+        AudioInput {
+            data: Arc::new(vec![0.01; seconds * SAMPLE_RATE as usize]),
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            device: Arc::new(AudioDevice::new("Test Mic".to_string(), DeviceType::Input)),
+            capture_timestamp: Utc::now().timestamp() as u64,
+        }
+    }
+
+    async fn saved_clips(manager: &AudioManager) -> usize {
+        let now = Utc::now();
+        manager
+            .db
+            .get_reconciliation_candidate_chunks(
+                now - chrono::Duration::hours(1),
+                now + chrono::Duration::hours(1),
+                10,
+            )
+            .await
+            .expect("pending clips")
+            .len()
+    }
+
+    async fn wait_for_saved_clip(manager: &AudioManager) -> bool {
+        for _ in 0..100 {
+            if saved_clips(manager).await == 1 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_one_copy_leaves_the_transcription_sweep_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        let sweep = tokio::spawn(std::future::pending::<()>());
+        let sweep_state = sweep.abort_handle();
+        *manager.reconciliation_handle.write().await = Some(sweep);
+
+        drop(manager.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!sweep_state.is_finished(), "a dropped copy ended the sweep");
+
+        drop(manager);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(sweep_state.is_finished(), "the last copy must end the sweep");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clip_sent_after_a_receiver_restart_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        let stopped = manager.start_audio_receiver_handler().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stopped.abort();
+        let current = manager.start_audio_receiver_handler().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        manager.recording_sender.send(microphone_clip(1)).unwrap();
+
+        assert!(wait_for_saved_clip(&manager).await, "the clip has no database row");
+        current.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_a_receiver_mid_save_still_records_the_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        let receiver = manager.start_audio_receiver_handler().await.unwrap();
+
+        manager.recording_sender.send(microphone_clip(120)).unwrap();
+        while manager.metrics.chunks_received.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        receiver.abort();
+
+        assert!(wait_for_saved_clip(&manager).await, "the clip has no database row");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_audio_keeps_the_one_transcription_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        manager.options.write().await.is_disabled = false;
+
+        manager.start_transcription_sweep().await;
+        let sweep_id = || async {
+            let handle = manager.reconciliation_handle.read().await;
+            handle.as_ref().filter(|h| !h.is_finished()).map(|h| h.id())
+        };
+        let first = sweep_id().await;
+        assert!(first.is_some());
+
+        *manager.status.write().await = AudioManagerStatus::Running;
+        manager.stop().await.unwrap();
+        manager.start_transcription_sweep().await;
+        assert_eq!(sweep_id().await, first, "the same worker must keep running");
+
+        manager.shutdown().await.unwrap();
+        assert!(sweep_id().await.is_none(), "shutdown must end the worker");
     }
 }

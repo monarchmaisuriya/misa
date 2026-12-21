@@ -12,6 +12,18 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperState};
 /// white noise at 0.1 amplitude (RMS~0.071), normal speech (RMS~0.05-0.3).
 const MIN_RMS_ENERGY: f32 = 0.015;
 
+/// The speech model takes 16 kHz mono audio.
+const SAMPLES_PER_SECOND: usize = 16_000;
+
+/// Energy of the loudest second. The average over a whole clip is too low when
+/// someone speaks briefly between pauses, and a clip judged silent is deleted.
+fn loudest_second_rms(audio: &[f32]) -> f32 {
+    audio
+        .chunks(SAMPLES_PER_SECOND)
+        .map(|second| (second.iter().map(|s| s * s).sum::<f32>() / second.len() as f32).sqrt())
+        .fold(0.0, f32::max)
+}
+
 /// Processes audio data using the Whisper model to generate transcriptions.
 ///
 /// # Returns
@@ -25,10 +37,10 @@ pub async fn process_with_whisper(
     // Pre-check: if audio energy is too low, skip transcription entirely.
     // Whisper hallucinates on silence/near-silence (e.g. "Thank you.", "So, let's go.")
     // and its internal no_speech_prob is unreliable (reports 0.0 on pure silence).
-    let rms = (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt();
+    let rms = loudest_second_rms(audio);
     if rms < MIN_RMS_ENERGY {
         debug!(
-            "audio RMS {:.6} below threshold {:.6}, skipping whisper",
+            "loudest second has RMS {:.6}, below threshold {:.6}, skipping whisper",
             rms, MIN_RMS_ENERGY
         );
         return Ok(String::new());
@@ -101,4 +113,22 @@ pub async fn process_with_whisper(
     }
 
     Ok(transcript)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brief_speech_in_a_quiet_clip_is_worth_transcribing() {
+        let mut clip = vec![0.0_f32; 30 * SAMPLES_PER_SECOND];
+        clip[10 * SAMPLES_PER_SECOND..12 * SAMPLES_PER_SECOND].fill(0.05);
+        assert!(loudest_second_rms(&clip) >= MIN_RMS_ENERGY);
+    }
+
+    #[test]
+    fn steady_room_noise_is_not_worth_transcribing() {
+        let clip = vec![0.007_f32; 30 * SAMPLES_PER_SECOND];
+        assert!(loudest_second_rms(&clip) < MIN_RMS_ENERGY);
+    }
 }

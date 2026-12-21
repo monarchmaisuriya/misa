@@ -98,6 +98,23 @@ fn replace_with_merged_audio(
     Ok(())
 }
 
+/// Whether any saved audio is old enough to be transcribed by the next sweep.
+pub(super) async fn has_untranscribed(db: &DatabaseManager) -> bool {
+    let now = chrono::Utc::now();
+    let since = now - chrono::Duration::hours(RECONCILIATION_LOOKBACK_HOURS);
+    let older_than = now - chrono::Duration::seconds(RECONCILIATION_FRESHNESS_DELAY_SECS);
+    match db
+        .get_reconciliation_candidate_chunks(since, older_than, 1)
+        .await
+    {
+        Ok(chunks) => !chunks.is_empty(),
+        Err(e) => {
+            error!("reconciliation: failed to look for untranscribed audio: {}", e);
+            false
+        }
+    }
+}
+
 /// Finds audio chunks with no transcription row (orphans), groups consecutive
 /// chunks from the same device, concatenates them, and transcribes the batch.
 ///
@@ -115,9 +132,11 @@ pub async fn reconcile_untranscribed(
     data_dir: Option<&Path>,
     metrics: Option<Arc<AudioPipelineMetrics>>,
 ) -> usize {
-    // Nothing to reconcile when transcription is disabled — skip entirely
-    // to avoid the silent-audio deletion path nuking audio files.
-    if *audio_engine == AudioTranscriptionEngine::Disabled {
+    // Nothing to reconcile when transcription is disabled or the model is not
+    // loaded yet: the empty text would mark speech as silent and delete its file.
+    if *audio_engine == AudioTranscriptionEngine::Disabled
+        || transcription_engine.config() == AudioTranscriptionEngine::Disabled
+    {
         return 0;
     }
 
@@ -1544,5 +1563,37 @@ mod tests {
 
         let updated = backfill_missing_speakers(&db, segmentation_manager, 24, 50).await;
         assert_eq!(updated, 0);
+    }
+
+    #[tokio::test]
+    async fn audio_waits_while_the_speech_model_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Test Mic (input)_clip.mp4");
+        write_audio_to_file(&vec![0.01; 16_000], 16_000, &path, false).unwrap();
+        let db = misa_db::DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        db.insert_audio_chunk(path.to_str().unwrap(), Some(now - chrono::Duration::hours(3)))
+            .await
+            .unwrap();
+
+        reconcile_untranscribed(
+            &db,
+            &TranscriptionEngine::Disabled,
+            None,
+            Arc::new(AudioTranscriptionEngine::WhisperLargeV3Turbo),
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        let waiting = db
+            .get_reconciliation_candidate_chunks(now - chrono::Duration::hours(4), now, 10)
+            .await
+            .unwrap();
+        assert_eq!(waiting.len(), 1, "the clip must stay pending");
+        assert!(path.exists(), "the audio file must be kept");
     }
 }
