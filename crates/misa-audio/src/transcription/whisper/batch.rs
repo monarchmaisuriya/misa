@@ -1,7 +1,9 @@
 use super::detect_language;
+use super::language_parts::{join_same_language, part_language, split_at_pauses};
 use crate::transcription::VocabularyEntry;
 use anyhow::Result;
 use misa_core::Language;
+use std::ops::Range;
 use tracing::debug;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperState};
 
@@ -13,7 +15,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperState};
 const MIN_RMS_ENERGY: f32 = 0.015;
 
 /// The speech model takes 16 kHz mono audio.
-const SAMPLES_PER_SECOND: usize = 16_000;
+pub(super) const SAMPLES_PER_SECOND: usize = 16_000;
 
 /// Energy of the loudest second. The average over a whole clip is too low when
 /// someone speaks briefly between pauses, and a clip judged silent is deleted.
@@ -46,13 +48,74 @@ pub async fn process_with_whisper(
         return Ok(String::new());
     }
 
+    let mut transcript = String::new();
+    for (language, range) in language_runs(audio, &languages, whisper_state)? {
+        let text = transcribe_in_language(&audio[range], language, whisper_state, vocabulary)?;
+        if !transcript.is_empty() && !text.starts_with(char::is_whitespace) {
+            transcript.push(' ');
+        }
+        transcript.push_str(&text);
+    }
+    Ok(transcript)
+}
+
+/// The language of each stretch of `audio`, in order and without gaps.
+///
+/// Whisper takes one language per run and writes everything in it. With two or
+/// more `languages` named, each short part gets its own. With none named the
+/// audio keeps one language: over all of whisper's languages, a few seconds of
+/// speech are too little to tell and come out as Russian or Urdu.
+fn language_runs(
+    audio: &[f32],
+    languages: &[Language],
+    whisper_state: &mut WhisperState,
+) -> Result<Vec<(Option<&'static str>, Range<usize>)>> {
+    let main = detect_language(language_probabilities(audio, whisper_state)?, languages.to_vec());
+    let Some(main_language) = main.filter(|_| languages.len() > 1) else {
+        return Ok(vec![(main, 0..audio.len())]);
+    };
+    let mut parts = Vec::new();
+    for range in split_at_pauses(audio) {
+        let part = &audio[range.clone()];
+        let language = if loudest_second_rms(part) < MIN_RMS_ENERGY {
+            None
+        } else {
+            let probabilities = language_probabilities(part, whisper_state)?;
+            Some(part_language(&probabilities, main_language, languages))
+        };
+        parts.push((language, range));
+    }
+    Ok(join_same_language(parts, main_language)
+        .into_iter()
+        .map(|(language, range)| (Some(language), range))
+        .collect())
+}
+
+/// Whisper's probability for each language id, from the first 30 seconds.
+fn language_probabilities(audio: &[f32], whisper_state: &mut WhisperState) -> Result<Vec<f32>> {
+    whisper_state.pcm_to_mel(&at_least_one_second(audio), 2)?;
+    let (_, probabilities) = whisper_state.lang_detect(0, 2)?;
+    Ok(probabilities)
+}
+
+/// Whisper refuses audio shorter than a second.
+fn at_least_one_second(audio: &[f32]) -> Vec<f32> {
+    let mut audio = audio.to_vec();
+    if audio.len() < SAMPLES_PER_SECOND {
+        audio.resize(SAMPLES_PER_SECOND, 0.0);
+    }
+    audio
+}
+
+fn transcribe_in_language(
+    audio: &[f32],
+    language: Option<&str>,
+    whisper_state: &mut WhisperState,
+    vocabulary: &[VocabularyEntry],
+) -> Result<String> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
 
-    let mut audio = audio.to_vec();
-
-    if audio.len() < 16000 {
-        audio.resize(16000, 0.0);
-    }
+    let audio = at_least_one_second(audio);
 
     params.set_n_threads(2);
     params.set_print_special(false);
@@ -72,10 +135,7 @@ pub async fn process_with_whisper(
     // Log-probability threshold: low-confidence segments are dropped
     params.set_logprob_thold(-2.0);
 
-    whisper_state.pcm_to_mel(&audio, 2)?;
-    let (_, lang_tokens) = whisper_state.lang_detect(0, 2)?;
-    let lang = detect_language(lang_tokens, languages);
-    params.set_language(lang);
+    params.set_language(language);
     params.set_debug_mode(false);
     params.set_translate(false);
 

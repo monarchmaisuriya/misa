@@ -319,6 +319,15 @@ impl RecordingConfig {
         }
     }
 
+    /// Languages to expect in calls: `--language`, else `spoken_languages`.
+    fn call_languages(&self) -> Vec<Language> {
+        if self.languages.is_empty() {
+            self.user_config.spoken_languages.clone()
+        } else {
+            self.languages.clone()
+        }
+    }
+
     /// Build an `AudioManagerBuilder` pre-configured from this config.
     /// The caller can chain additional builder methods (e.g. `.realtime()`, `.meeting_detector()`)
     /// before calling `.build(db)`.
@@ -331,7 +340,7 @@ impl RecordingConfig {
             .is_disabled(self.disable_audio)
             .audio_chunk_duration(Duration::from_secs(self.audio_chunk_duration))
             .vad_engine(VadEngineEnum::Silero)
-            .languages(self.languages.clone())
+            .languages(self.call_languages())
             .transcription_engine(self.audio_transcription_engine.clone())
             .enabled_devices(audio_devices)
             .use_system_default_audio(self.use_system_default_audio)
@@ -408,6 +417,20 @@ mod tests {
             assert!(matches_any(&ui_events, app, ""), "{app} not excluded from UI events");
         }
         assert!(!matches_any(&screen, "safari", "news"));
+    }
+
+    #[test]
+    fn spoken_languages_apply_unless_given_on_the_command_line() {
+        let user = misa_config::parse_user_config("spoken_languages = [\"english\", \"hindi\"]").unwrap();
+        let mut from_file = build(&misa_config::RecordingSettings::default());
+        from_file.apply_user_config(user.clone(), false);
+        assert_eq!(from_file.call_languages(), [Language::English, Language::Hindi]);
+        let mut from_cli = build(&misa_config::RecordingSettings {
+            languages: vec!["de".to_string()],
+            ..Default::default()
+        });
+        from_cli.apply_user_config(user, false);
+        assert_eq!(from_cli.call_languages(), [Language::German]);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Validated settings read from `<data dir>/config.toml` at start: how long to
-//! keep media and text, the capture mode, the API port, the excluded apps and
-//! the menu bar icons. A bad value stops misa at start with a message that names the key, so a
+//! keep media and text, the capture mode, the API port, the excluded apps,
+//! the spoken languages and the menu bar icons. A bad value stops misa at start with a message that names the key, so a
 //! typo never silently keeps data longer or shorter than the user asked.
 
+use misa_core::Language;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "config.toml";
@@ -128,6 +129,8 @@ pub struct UserConfig {
     /// `DEFAULT_EXCLUDED_APPS` plus any `excluded_apps` from config.toml. The
     /// config list adds to the defaults; it cannot remove a password manager.
     pub excluded_apps: Vec<String>,
+    /// Languages spoken in calls. Empty: one language is detected per recording.
+    pub spoken_languages: Vec<Language>,
     /// `[notes] runner`.
     pub notes_runner: NotesRunner,
     /// Shown while recording.
@@ -161,6 +164,7 @@ impl Default for UserConfig {
             continuous_interval_s: 2,
             api_port: None,
             excluded_apps: DEFAULT_EXCLUDED_APPS.iter().map(|s| s.to_string()).collect(),
+            spoken_languages: Vec::new(),
             notes_runner: NotesRunner::None,
             menu_bar_icon_active: MenuBarIcon::Misa,
             menu_bar_icon_inactive: MenuBarIcon::MisaDimmed,
@@ -180,13 +184,14 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 9] = [
+const KNOWN_KEYS: [&str; 10] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
     "continuous_interval_s",
     "api_port",
     "excluded_apps",
+    "spoken_languages",
     "menu_bar_icon_active",
     "menu_bar_icon_inactive",
     "notes",
@@ -251,6 +256,17 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
                 .any(|known| known.eq_ignore_ascii_case(name))
             {
                 config.excluded_apps.push(name.to_string());
+            }
+        }
+    }
+
+    if let Some(value) = table.get("spoken_languages") {
+        let message = "spoken_languages must be a list of languages, for example [\"english\", \"hindi\"]";
+        for item in value.as_array().ok_or(message)? {
+            let language: Language = item.as_str().ok_or(message)?.parse()
+                .map_err(|e| format!("{message}: {e}"))?;
+            if !config.spoken_languages.contains(&language) {
+                config.spoken_languages.push(language);
             }
         }
     }
@@ -469,6 +485,17 @@ mod tests {
             error_for("excluded_apps = \"Signal\""),
             "excluded_apps must be a list of app names"
         );
+    }
+
+    #[test]
+    fn spoken_languages_load_by_name_or_code() {
+        assert!(parse_user_config("").unwrap().spoken_languages.is_empty());
+        let config = parse_user_config("spoken_languages = [\"English\", \"hi\", \"hindi\"]").unwrap();
+        assert_eq!(config.spoken_languages, [Language::English, Language::Hindi]);
+        for bad in ["\"hindi\"", "[1]", "[\"hinglish\"]"] {
+            let error = error_for(&format!("spoken_languages = {bad}"));
+            assert!(error.starts_with("spoken_languages must be a list of languages"), "{error}");
+        }
     }
 
     #[test]
