@@ -28,6 +28,8 @@ use misa_engine::{
     },
     crash_log,
     hot_frame_cache::HotFrameCache,
+    meaning_worker::start_meaning_worker,
+    shared_meaning_model::{MeaningSearch, SharedMeaningModel},
     start_meeting_watcher, start_power_manager, start_sleep_monitor, start_speaker_identification,
     start_ui_recording,
     vision_manager::{
@@ -268,6 +270,10 @@ fn main() -> anyhow::Result<()> {
     if env::args_os().nth(1).as_deref() == Some(misa_engine::permission_watch::PRINT_MISSING_ARG.as_ref()) {
         misa_engine::permission_watch::print_missing();
         return Ok(());
+    }
+
+    if let Some(result) = misa_engine::meaning_process::run_job(&env::args_os().collect::<Vec<_>>()) {
+        return result;
     }
 
     // Set file descriptor limit early, before any resources are allocated
@@ -824,6 +830,18 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         info!("snapshot compaction disabled via --disable-snapshot-compaction");
     }
 
+    let meaning_model = Arc::new(SharedMeaningModel::in_own_process(
+        env::current_exe()?,
+        misa_meaning::default_model_dir()?,
+    ));
+    start_meaning_worker(
+        db.clone(),
+        meaning_model.clone(),
+        live_config_rx.clone(),
+        power_manager.clone(),
+        shutdown_tx.subscribe(),
+    );
+
     // Create VisionManager for event-driven capture on all monitors
     let (handle, capture_trigger_tx, input_activity, linker_tx) = if !config.disable_vision {
         let vision_config =
@@ -902,6 +920,10 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     );
     server.vision_metrics = vision_metrics;
     server.audio_metrics = audio_manager.metrics.clone();
+    server.meaning_search = Some(MeaningSearch {
+        model: meaning_model,
+        config: live_config_rx.clone(),
+    });
 
     let encryption_requested =
         config.encrypt_secrets || misa_secrets::is_encryption_requested(&local_data_dir);

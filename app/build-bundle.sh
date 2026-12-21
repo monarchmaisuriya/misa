@@ -1,8 +1,10 @@
 #!/bin/bash
-# Builds Misa.app from a release binary and signs it.
+# Builds Misa.app from the release binaries and signs it. The timeline window is
+# an app of its own inside it, at Contents/Helpers/Misa Timeline.app.
 #
-# Usage: app/build-bundle.sh [--binary PATH] [--out DIR] [--adhoc]
+# Usage: app/build-bundle.sh [--binary PATH] [--window-binary PATH] [--out DIR] [--adhoc]
 #   --binary  the misa binary (default: target/release/misa)
+#   --window-binary  the timeline window (default: target/release/misa-timeline)
 #   --out     folder that receives Misa.app (default: target/release)
 #   --adhoc   sign without an identity, for CI and tests. macOS treats each
 #             ad-hoc build as a new app, so permissions are asked for again.
@@ -17,22 +19,26 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 identity="${MISA_SIGNING_IDENTITY:-misa local signing}"
 binary="$root/target/release/misa"
+window_binary="$root/target/release/misa-timeline"
 out="$root/target/release"
 adhoc=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --binary) binary="$2"; shift 2 ;;
+    --window-binary) window_binary="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --adhoc) adhoc=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
-if [ ! -f "$binary" ]; then
-  echo "error: no binary at $binary (build it with: cargo build --release)" >&2
-  exit 1
-fi
+for needed in "$binary" "$window_binary"; do
+  if [ ! -f "$needed" ]; then
+    echo "error: no binary at $needed (build it with: cargo build --release)" >&2
+    exit 1
+  fi
+done
 
 # No -v here: -v lists only identities whose certificate is trusted, and a
 # self-signed certificate is not, so -v would hide it. codesign itself fails
@@ -56,11 +62,22 @@ plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
 cp "$root/THIRD_PARTY_LICENSES.md" "$app/Contents/Resources/"
 cp "$root/LICENSE" "$app/Contents/Resources/"
 
+window="$app/Contents/Helpers/Misa Timeline.app"
+mkdir -p "$window/Contents/MacOS" "$window/Contents/Resources"
+cp "$window_binary" "$window/Contents/MacOS/misa-timeline"
+cp "$here/window-Info.plist" "$window/Contents/Info.plist"
+cp "$here/misa.icns" "$window/Contents/Resources/"
+plutil -replace CFBundleShortVersionString -string "$version" "$window/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$version" "$window/Contents/Info.plist"
+
 if [ "$adhoc" -eq 1 ]; then
   sign_as="-"
 else
   sign_as="$identity"
 fi
+# The inner app first: the outer signature covers it. It needs no entitlement,
+# because it never records.
+codesign --force --sign "$sign_as" --options runtime "$window"
 codesign --force --sign "$sign_as" --options runtime --entitlements "$here/misa.entitlements" "$app"
-codesign --verify --strict "$app"
+codesign --verify --deep --strict "$app"
 echo "built $app"

@@ -11,6 +11,7 @@ use crate::routes::{
     health::health_check,
     search::{search, timeline},
 };
+use crate::shared_meaning_model::MeaningSearch;
 use moka::future::Cache as MokaCache;
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -75,6 +76,8 @@ pub struct AppState {
     pub vision_metrics: Arc<misa_screen::PipelineMetrics>,
     /// Audio pipeline metrics (shared across all devices)
     pub audio_metrics: Arc<misa_audio::metrics::AudioPipelineMetrics>,
+    /// `None` when this program does not search by meaning.
+    pub meaning_search: Option<MeaningSearch>,
 }
 
 pub struct SCServer {
@@ -85,6 +88,7 @@ pub struct SCServer {
     audio_disabled: bool,
     pub vision_metrics: Arc<misa_screen::PipelineMetrics>,
     pub audio_metrics: Arc<misa_audio::metrics::AudioPipelineMetrics>,
+    pub meaning_search: Option<MeaningSearch>,
     /// Every request must carry `Authorization: Bearer <api_token>`.
     api_token: String,
 }
@@ -119,6 +123,7 @@ impl SCServer {
             audio_manager,
             vision_metrics: Arc::new(misa_screen::PipelineMetrics::new()),
             audio_metrics,
+            meaning_search: None,
             api_token,
         }
     }
@@ -156,6 +161,7 @@ impl SCServer {
                 .build(),
             vision_metrics: self.vision_metrics.clone(),
             audio_metrics: self.audio_metrics.clone(),
+            meaning_search: self.meaning_search.clone(),
         });
 
         // No CORS layer: the API sends no Access-Control-Allow-Origin header,

@@ -14,11 +14,13 @@ use std::path::PathBuf;
 use crate::cli::{McpArgs, MomentFilterArgs, SearchArgs, TimelineArgs};
 use crate::local_api_client::{resolve_api_port, LocalApiClient, MomentFilter};
 use crate::mcp_server::McpServer;
-use crate::routes::content::ContentItem;
+use crate::routes::content::{ContentItem, MatchedBy};
 use crate::routes::search::SearchResponse;
 
 /// Longest snippet printed per result, in characters.
 const SNIPPET_CHARS: usize = 160;
+/// Longest passage printed for a match by meaning, in characters.
+const PASSAGE_CHARS: usize = 400;
 
 pub async fn handle_search_command(args: &SearchArgs) -> Result<()> {
     let (api, filter) = client_and_filter(&args.filter)?;
@@ -68,6 +70,9 @@ fn print_response(response: &SearchResponse, query: Option<&str>, json: bool) ->
         println!("{}", serde_json::to_string(response)?);
     } else if response.data.is_empty() {
         eprintln!("no results");
+        if let Some(note) = &response.meaning_note {
+            eprintln!("{note}");
+        }
     } else {
         print!("{}", format_response_text(response, query));
     }
@@ -75,22 +80,28 @@ fn print_response(response: &SearchResponse, query: Option<&str>, json: bool) ->
 }
 
 /// The moments as `format_moments_text` prints them, then one line naming the
-/// matches the answer leaves out.
+/// matches the answer leaves out, and one for moments not yet searchable by
+/// meaning.
 pub fn format_response_text(response: &SearchResponse, query: Option<&str>) -> String {
     let mut out = format_moments_text(&response.data, query);
     if let Some(left_out) = &response.left_out {
         out.push_str(&left_out.message);
         out.push('\n');
     }
+    if let Some(note) = &response.meaning_note {
+        out.push_str(note);
+        out.push('\n');
+    }
     out
 }
 
 /// Two lines per moment: `<local time>  <app> - <window>`, then an indented
-/// snippet of its text centred on the first match of `query`.
+/// snippet of its text centred on the first match of `query`. A moment found by
+/// meaning shows the passage that is near the question instead.
 pub fn format_moments_text(items: &[ContentItem], query: Option<&str>) -> String {
     let mut out = String::new();
     for item in items {
-        let (timestamp, heading, text) = match item {
+        let (timestamp, mut heading, text) = match item {
             ContentItem::OCR(c) => (
                 c.timestamp,
                 format!("{} - {}", c.app_name, c.window_name),
@@ -121,10 +132,36 @@ pub fn format_moments_text(items: &[ContentItem], query: Option<&str>) -> String
                 continue;
             }
         };
+        let (matched_by, matched_text) = match item {
+            ContentItem::OCR(c) => (c.matched_by, c.matched_text.as_deref()),
+            ContentItem::Audio(c) => (c.matched_by, c.matched_text.as_deref()),
+            _ => (None, None),
+        };
+        if matched_by == Some(MatchedBy::Meaning) {
+            heading.push_str(" (by meaning)");
+        }
+        let shown = match matched_text {
+            Some(passage) if !holds_phrase(text, query) => start_of(passage),
+            _ => snippet(text, query),
+        };
         let local = timestamp.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S");
-        out.push_str(&format!("{local}  {heading}\n    {}\n", snippet(text, query)));
+        out.push_str(&format!("{local}  {heading}\n    {shown}\n"));
     }
     out
+}
+
+/// True when `text` holds the words of `query` together, in any case.
+fn holds_phrase(text: &str, query: Option<&str>) -> bool {
+    query.is_some_and(|q| one_line(text).to_lowercase().contains(&one_line(q).to_lowercase()))
+}
+
+/// The first `PASSAGE_CHARS` characters of `text`, on one line.
+fn start_of(text: &str) -> String {
+    let flat = one_line(text);
+    match flat.char_indices().nth(PASSAGE_CHARS) {
+        Some((end, _)) => format!("{}...", &flat[..end]),
+        None => flat,
+    }
 }
 
 /// `text` with every run of spaces and line breaks as one space.

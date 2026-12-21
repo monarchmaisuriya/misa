@@ -1,0 +1,51 @@
+# split (tune sets the similarity floor, held is only scored, exact is for words), languages, question, id of the right moment.
+tune	en-en	the chat about pricing	price
+held	en-en	who is on holiday next week	leave
+tune	en-en	the program stopped with an array error	crash
+held	en-en	discussion about recruiting a candidate	hire
+tune	en-en	apartment lease renewal	rent
+held	en-en	why is the database so slow	slowdb
+tune	en-en	my plane ticket to Dubai	flight
+held	en-en	a customer who may leave us	unhappy
+tune	en-en	healthy eating plan	diet
+held	en-en	feedback on the brand icon	logo
+tune	en-en	the launch is being postponed	delay
+held	en-en	how to stop leaking secrets	password
+tune	en-en	a present for someone	gift
+held	en-en	we are spending too much on servers	budget
+tune	hi-hi	उच्च रक्तचाप के लिए सलाह	hi_doctor
+held	hi-hi	स्कूल का भुगतान कब करना है	hi_school
+tune	hi-hi	रेल यात्रा की बुकिंग	hi_train
+held	hi-hi	वेतन वृद्धि से निराशा	hi_salary
+tune	hi-hi	विवाह समारोह की जगह	hi_wedding
+held	hi-hi	एप्लिकेशन क्रैश होने की शिकायत	hi_bug
+tune	hi-hi	होम लोन की बात	hi_house
+held	hi-hi	रिफंड माँगने वाला व्यक्ति	hi_customer
+tune	hi-hi	खराब मौसम के कारण दफ्तर नहीं जाना	hi_rain
+held	hi-hi	इम्तिहान की तैयारी	hi_exam
+tune	en-hi	grocery list	hi_shop
+held	en-hi	who won the cricket game	hi_cricket
+tune	en-hi	meeting moved to a different time	hi_meeting
+held	en-hi	the car broke down	hi_car
+tune	en-hi	someone is resigning	hi_job
+held	en-hi	how to cook paneer curry	hi_recipe
+tune	en-hi	customer wants money back for a damaged product	hi_customer
+held	en-hi	advice from the doctor about blood pressure	hi_doctor
+tune	hi-en	समझौता खत्म करने की शर्तें	contract
+held	hi-en	नए कर्मचारी का पहला हफ्ता	onboard
+tune	hi-en	रात में सर्वर बंद हो गया था	outage
+held	hi-en	आयकर रिटर्न भरने की आखिरी तारीख	tax
+tune	hi-en	भाषण की तैयारी	talk
+held	hi-en	कॉल में आवाज़ साफ नहीं आ रही थी	noise
+tune	hi-en	व्यायाम का समय	gym
+held	hi-en	ग्राहकों का निजी डेटा मिटाने का नियम	privacy
+exact	words	KX-48213	x04
+exact	words	PAY-1907	x05
+exact	words	Shingo La	x06
+exact	words	Peppermint	x07
+exact	words	Halvorsen	x08
+exact	words	Meenakshi	x09
+exact	words	ledger-api	x10
+exact	words	E0502	x03
+exact	words	deprecated glob	x02
+exact	words	release profile	x01

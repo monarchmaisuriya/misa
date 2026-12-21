@@ -27,6 +27,15 @@ pub struct DoctorFacts {
     pub port_listening: bool,
     pub ffmpeg_found: bool,
     pub notes_runner: Result<NotesRunner, String>,
+    pub search_by_meaning: Result<SearchByMeaning, String>,
+}
+
+/// How much of the record search by meaning covers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchByMeaning {
+    Off,
+    ModelNotDownloaded,
+    Ready { waiting: i64 },
 }
 
 /// The lines to print, and whether every check passed.
@@ -118,6 +127,23 @@ pub fn render_doctor(facts: &DoctorFacts) -> (Vec<String>, bool) {
         Err(e) => check(format!("notes runner: config.toml is invalid: {e}"), false),
     }
 
+    match &facts.search_by_meaning {
+        Ok(SearchByMeaning::Off) => check(
+            "search by meaning: off (set search_by_meaning = true in config.toml)".to_string(),
+            true,
+        ),
+        // Misa downloads the model by itself, so this is not a fault.
+        Ok(SearchByMeaning::ModelNotDownloaded) => check(
+            "search by meaning: model not downloaded yet (Misa downloads it while running)".to_string(),
+            true,
+        ),
+        Ok(SearchByMeaning::Ready { waiting: 0 }) => check("search by meaning: ready".to_string(), true),
+        Ok(SearchByMeaning::Ready { waiting }) => {
+            check(format!("search by meaning: ready, {waiting} moments waiting"), true)
+        }
+        Err(e) => check(format!("search by meaning: cannot tell: {e}"), false),
+    }
+
     (lines, ok)
 }
 
@@ -158,20 +184,44 @@ pub async fn gather_doctor_facts(data_dir: &Path, port: u16, probe: &impl Permis
         .is_ok(),
         ffmpeg_found: misa_core::find_ffmpeg_path().is_some(),
         notes_runner: misa_config::load_user_config(data_dir).map(|c| c.notes_runner),
+        search_by_meaning: search_by_meaning(data_dir, &db_path).await,
     }
 }
 
-/// Opened read-only so the doctor never changes the database it reports on.
+async fn search_by_meaning(data_dir: &Path, db_path: &Path) -> Result<SearchByMeaning, String> {
+    if !misa_config::load_user_config(data_dir)?.search_by_meaning {
+        return Ok(SearchByMeaning::Off);
+    }
+    let model_dir = misa_meaning::default_model_dir().map_err(|e| e.to_string())?;
+    if !misa_meaning::ModelFiles::in_dir(model_dir).are_present() {
+        return Ok(SearchByMeaning::ModelNotDownloaded);
+    }
+    if !db_path.exists() {
+        return Ok(SearchByMeaning::Ready { waiting: 0 });
+    }
+    let waiting = read_value(db_path, "SELECT COUNT(*) FROM meaning_pending").await?;
+    Ok(SearchByMeaning::Ready { waiting })
+}
+
 async fn latest_timestamp(db_path: &Path, table: &str) -> Result<Option<String>, String> {
+    read_value(db_path, &format!("SELECT MAX(timestamp) FROM {table}")).await
+}
+
+/// Opened read-only so the doctor never changes the database it reports on.
+async fn read_value<T>(db_path: &Path, sql: &str) -> Result<T, String>
+where
+    T: Send + Unpin + sqlx::Type<sqlx::Sqlite> + for<'r> sqlx::Decode<'r, sqlx::Sqlite>,
+    (T,): for<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow>,
+{
     use sqlx::Connection;
     let options = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path).read_only(true);
     let mut conn = sqlx::SqliteConnection::connect_with(&options).await.map_err(|e| e.to_string())?;
-    let latest: Option<String> = sqlx::query_scalar(&format!("SELECT MAX(timestamp) FROM {table}"))
+    let value: T = sqlx::query_scalar(sql)
         .fetch_one(&mut conn)
         .await
         .map_err(|e| e.to_string())?;
     let _ = conn.close().await;
-    Ok(latest)
+    Ok(value)
 }
 
 #[cfg(unix)]
@@ -219,6 +269,7 @@ mod tests {
             port_listening: true,
             ffmpeg_found: true,
             notes_runner: Ok(NotesRunner::Ollama),
+            search_by_meaning: Ok(SearchByMeaning::Ready { waiting: 0 }),
         }
     }
 
@@ -303,6 +354,34 @@ mod tests {
         let (lines, ok) = render_doctor(&facts);
         assert!(!ok);
         assert_eq!(line_with(&lines, "ffmpeg:"), "  ffmpeg: missing (install with: brew install ffmpeg)");
+    }
+
+    #[test]
+    fn search_by_meaning_says_what_it_covers() {
+        for (state, line, passes) in [
+            (Ok(SearchByMeaning::Ready { waiting: 0 }), "ready", true),
+            (Ok(SearchByMeaning::Ready { waiting: 312 }), "ready, 312 moments waiting", true),
+            (
+                Ok(SearchByMeaning::Off),
+                "off (set search_by_meaning = true in config.toml)",
+                true,
+            ),
+            (
+                Ok(SearchByMeaning::ModelNotDownloaded),
+                "model not downloaded yet (Misa downloads it while running)",
+                true,
+            ),
+            (Err("disk error".to_string()), "cannot tell: disk error", false),
+        ] {
+            let mut facts = healthy();
+            facts.search_by_meaning = state;
+            let (lines, ok) = render_doctor(&facts);
+            assert_eq!(
+                line_with(&lines, "search by meaning:"),
+                format!("  search by meaning: {line}")
+            );
+            assert_eq!(ok, passes, "{line}");
+        }
     }
 
     #[test]

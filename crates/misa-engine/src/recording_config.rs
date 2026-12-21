@@ -257,6 +257,9 @@ impl RecordingConfig {
             pause_extraction_on_input_ms: settings.pause_extraction_on_input_ms,
             encrypt_secrets: false, // desktop app handles keychain via Tauri commands
         };
+        // Misa never records its own timeline window. This is not part of the
+        // user's list, so config.toml cannot remove it.
+        config.ignored_windows.push(format!("{}::", misa_core::TIMELINE_APP_NAME));
         // Password managers are excluded even before config.toml is read.
         config.apply_user_config(misa_config::UserConfig::default(), true);
         config
@@ -386,9 +389,10 @@ impl RecordingConfig {
 mod tests {
     use super::*;
 
-    /// The user's ignored windows followed by the default excluded apps.
-    fn with_password_managers(ignored: &[String]) -> Vec<String> {
+    /// The user's ignored windows, then what is always left out.
+    fn with_always_ignored(ignored: &[String]) -> Vec<String> {
         let mut all = ignored.to_vec();
+        all.push("Misa Timeline::".to_string());
         all.extend(misa_config::DEFAULT_EXCLUDED_APPS.iter().map(|a| a.to_string()));
         all
     }
@@ -412,11 +416,13 @@ mod tests {
         // The screen capture gate uses the vision list (lowercased app, window).
         let screen = WindowPattern::parse_list(&vision.ignored_windows);
         let ui_events = WindowPattern::parse_list(&ui.excluded_windows);
-        for app in ["1password", "bitwarden", "keychain access", "keepassxc", "signal"] {
+        for app in ["1password", "bitwarden", "keychain access", "keepassxc", "signal", "misa timeline"] {
             assert!(matches_any(&screen, app, "any window"), "{app} not excluded");
             assert!(matches_any(&ui_events, app, ""), "{app} not excluded from UI events");
         }
         assert!(!matches_any(&screen, "safari", "news"));
+        // A page about the timeline is not the timeline.
+        assert!(!matches_any(&screen, "safari", "misa timeline"));
     }
 
     #[test]
@@ -475,8 +481,8 @@ mod tests {
         assert!(!ui.record_keyboard_events);
         assert!(!ui.record_clipboard_events);
         assert!(ui.capture_window_focus);
-        assert_eq!(ui.ignored_windows, with_password_managers(&settings.ignored_windows));
-        assert_eq!(ui.excluded_windows, with_password_managers(&settings.ignored_windows));
+        assert_eq!(ui.ignored_windows, with_always_ignored(&settings.ignored_windows));
+        assert_eq!(ui.excluded_windows, with_always_ignored(&settings.ignored_windows));
         assert_eq!(ui.included_windows, settings.included_windows);
         assert!(ui.capture_on_keystroke);
         assert!(!ui.capture_on_clipboard);
@@ -547,7 +553,7 @@ mod tests {
 
         assert_eq!(config.ignored_urls, settings.ignored_urls);
         assert_eq!(vision.output_path, "capture-output");
-        assert_eq!(vision.ignored_windows, with_password_managers(&settings.ignored_windows));
+        assert_eq!(vision.ignored_windows, with_always_ignored(&settings.ignored_windows));
         assert_eq!(vision.included_windows, settings.included_windows);
         assert_eq!(vision.monitor_ids, settings.monitor_ids);
         assert!(!vision.use_all_monitors);

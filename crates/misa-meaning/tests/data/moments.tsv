@@ -1,0 +1,205 @@
+# Made-up moments: id, kind (screen or call), app, text.
+price	call	Call	How much should we charge for this? I was thinking nine dollars a month and maybe a yearly option.
+leave	screen	Slack	I won't be in from Thursday, back the week after. Priya covers support while I am away.
+crash	screen	Terminal	thread 'main' panicked at src/player.rs:88 index out of bounds: the len is 3 but the index is 3
+hire	call	Call	She did really well in the second round, honestly I would make her an offer before someone else does.
+rent	screen	Mail	The landlord wants the deposit raised by two months and the new agreement signed before the 5th.
+slowdb	screen	Chrome	Query took 41 seconds. Sequential scan on orders, no index on customer_id. Consider adding one.
+flight	screen	Safari	Booking confirmed. Departing BOM 06:15, arriving DXB 08:05. Seat 14A. One bag of 23 kg included.
+unhappy	call	Call	They said the last three releases broke their checkout and they are looking at other vendors now.
+diet	screen	Notes	No sugar on weekdays, protein with every meal, stop eating after eight, weigh in every Sunday.
+logo	screen	Figma	Round the corners a little more and make the blue warmer. The mark looks too sharp next to the text.
+delay	call	Call	We are not going to make the twentieth. Realistically the first week of next month if testing goes well.
+password	screen	Notes	Rotate the shared credentials every quarter and stop pasting them into chat threads.
+gift	screen	Safari	Wireless headphones, engraved case. Add a birthday card? Delivery by Friday to a different address.
+bikerepair	screen	Messages	The front wheel wobbles when I brake. Can you look at it on Saturday morning?
+standup	call	Call	Yesterday I finished the import job, today I am on the retry logic, nothing is blocking me.
+budget	screen	Numbers	Cloud spend is up 38 percent since August, most of it from storage we never clean up.
+hi_doctor	call	Call	डॉक्टर ने कहा है कि ब्लड प्रेशर ज़्यादा है, नमक कम करना होगा और रोज़ आधा घंटा टहलना होगा।
+hi_school	call	Call	बच्चों की फीस इस महीने के आखिर तक जमा करनी है, नहीं तो जुर्माना लगेगा।
+hi_train	call	Call	टिकट कन्फर्म नहीं हुई है, अभी भी वेटिंग में है, शायद बस से जाना पड़े।
+hi_salary	call	Call	इस साल तनख्वाह में सिर्फ पाँच प्रतिशत की बढ़ोतरी मिली, मुझे इससे ज़्यादा की उम्मीद थी।
+hi_wedding	call	Call	शादी के लिए हॉल देख लिया है, तीन सौ मेहमान आ सकते हैं, खाना अलग से मंगवाना होगा।
+hi_bug	call	Call	ऐप खोलते ही बंद हो जाता है, पुराने फोन पर ही ऐसा होता है, नए वाले पर ठीक चलता है।
+hi_house	call	Call	नया मकान स्टेशन के पास है लेकिन कीमत बहुत ज़्यादा है, बैंक से कर्ज़ लेना पड़ेगा।
+hi_customer	call	Call	ग्राहक कह रहा है कि सामान टूटा हुआ मिला और उसे अपने पैसे वापस चाहिए।
+hi_rain	call	Call	बहुत तेज़ बारिश हो रही है, सड़क पर पानी भर गया है, मैं घर से ही काम करूँगा।
+hi_exam	call	Call	परीक्षा अगले सोमवार से है और अभी आधी पढ़ाई बाकी है, रात को जागना पड़ेगा।
+hi_shop	screen	Notes	दूध, चावल, आलू, टमाटर, हल्दी, साबुन, दो पैकेट बिस्कुट
+hi_cricket	screen	Safari	भारत ने आखिरी ओवर में मैच जीत लिया, कप्तान ने नाबाद नब्बे रन बनाए।
+hi_meeting	call	Call	कल की बैठक अब शाम पाँच बजे होगी, सबको नया समय बता देना।
+hi_car	call	Call	गाड़ी स्टार्ट नहीं हो रही, शायद बैटरी खत्म हो गई है, मैकेनिक को बुलाया है।
+hi_job	call	Call	मैं यह नौकरी छोड़ रहा हूँ, अगले महीने दूसरी कंपनी में शुरू करूँगा।
+hi_recipe	screen	Chrome	प्याज़ को सुनहरा होने तक भूनें, फिर मसाले और पनीर डालकर दस मिनट धीमी आँच पर पकाएँ।
+contract	screen	Preview	Either party may end this agreement with thirty days of written notice. Unused fees are not returned.
+onboard	screen	Notion	First week: get laptop access, meet the team, ship one tiny change, read the runbooks.
+outage	screen	Slack	Everything was down from 02:10 to 02:55. A full disk on the primary stopped all writes.
+tax	screen	Safari	File before 31 July to avoid the late fee. Upload Form 16 and the interest certificate from your bank.
+talk	screen	Keynote	Three things to say: why we started, what we got wrong, where we go next. Keep it under ten minutes.
+noise	call	Call	I can hardly hear you, there is an echo, can you mute and join again with headphones?
+gym	screen	Calendar	Leg day 07:00, rest Wednesday, swim Friday evening
+privacy	screen	Chrome	Users must be able to download their data and ask for it to be erased within 30 days.
+x01	screen	Terminal	cargo build finished release profile optimized in 2m 14s
+x02	screen	Terminal	npm warn deprecated glob@7.2.3 no longer supported
+x03	screen	Terminal	error E0502 cannot borrow buffer as mutable because it is also borrowed as immutable
+x04	screen	Mail	Your order KX-48213 has shipped and should arrive on Tuesday
+x05	screen	Jira	PAY-1907 Refund webhook fires twice when the bank times out
+x06	screen	Chrome	The Zanskar trek itinerary, day four crosses Shingo La at 5,090 metres
+x07	screen	Notes	Wifi at the studio is called Peppermint-5G
+x08	screen	Preview	Invoice 2024-0091 from Halvorsen Printing for business cards
+x09	call	Call	Ask Meenakshi about the Tirupur warehouse keys
+x10	screen	Chrome	kubectl rollout undo deployment/ledger-api
+f01	screen	Slack	Can someone review the header change? It only touches the mobile view.
+f02	screen	Slack	Lunch is here, second floor kitchen.
+f03	screen	Slack	Reminder to fill in your timesheet before you log off.
+f04	screen	Slack	The new office chairs arrived, pick one with your name on it.
+f05	screen	Slack	Welcome to the channel! Introduce yourself in a thread.
+f06	screen	Slack	Who has the spare projector cable from the big room?
+f07	screen	Slack	Merged. The docs site will update in about five minutes.
+f08	screen	Slack	Happy anniversary, six years at the company today!
+f09	screen	Slack	Friday quiz night, teams of four, sign up below.
+f10	screen	Slack	I moved the design files into the shared drive.
+f11	screen	Mail	Your weekly newsletter: five essays about cities and walking.
+f12	screen	Mail	A new sign-in to your account was noticed from a Mac in Pune.
+f13	screen	Mail	Thanks for attending the webinar, here is the recording.
+f14	screen	Mail	Your library books are due on Monday, renew them online.
+f15	screen	Mail	We updated our terms. No action is needed.
+f16	screen	Mail	Your electricity bill for November is ready to view.
+f17	screen	Mail	Survey: how was your stay at the Lakeview hotel?
+f18	screen	Mail	The parking permit for the basement has been approved.
+f19	screen	Mail	Meeting notes attached, please correct any mistakes.
+f20	screen	Mail	Your subscription to the photo storage plan was renewed.
+f21	screen	Chrome	How to centre a div with flexbox, twelve answers
+f22	screen	Chrome	List of moons of Saturn and their diameters
+f23	screen	Chrome	Best way to clean a cast iron pan without soap
+f24	screen	Chrome	Weather: clear sky, 24 degrees, light wind from the west
+f25	screen	Chrome	Python datetime strftime format codes
+f26	screen	Chrome	History of the printing press in Europe
+f27	screen	Chrome	Keyboard shortcuts for the text editor
+f28	screen	Chrome	Compare two folders and show different files
+f29	screen	Chrome	A guide to choosing running shoes for flat feet
+f30	screen	Chrome	How rainbows form and why they are curved
+f31	screen	Chrome	Used cameras for sale near you, sorted by distance
+f32	screen	Chrome	Convert miles to kilometres
+f33	screen	Chrome	Learn the ukulele: first three chords
+f34	screen	Chrome	What is a monad, explained with boxes
+f35	screen	Chrome	Train a puppy to sit in five short sessions
+f36	screen	Chrome	Museum opening hours and ticket desk
+f37	screen	Chrome	How to fold a fitted sheet
+f38	screen	Chrome	Volcano erupts on a small island, no one hurt
+f39	screen	Chrome	Growing basil on a windowsill in winter
+f40	screen	Chrome	Review of a mechanical keyboard with quiet switches
+f41	screen	Code	fn parse_header(input: &str) -> Option<Header>
+f42	screen	Code	const theme = { spacing: 8, radius: 4 }
+f43	screen	Code	SELECT count(*) FROM sessions WHERE ended_at IS NULL
+f44	screen	Code	def test_empty_list_returns_zero(): assert total([]) == 0
+f45	screen	Code	TODO replace the hard coded colour with a variable
+f46	screen	Code	import { useState } from 'react'
+f47	screen	Code	docker compose up --build web worker
+f48	screen	Code	git log --oneline --graph --all
+f49	screen	Code	impl Display for Temperature, print one decimal place
+f50	screen	Code	body { font-family: serif; line-height: 1.6 }
+f51	call	Call	Can you see my screen? Okay, I will start from the first slide.
+f52	call	Call	Let us wait two more minutes for the others to join.
+f53	call	Call	I will send the link in the chat after this.
+f54	call	Call	The weekend was good, we went to the beach with the dog.
+f55	call	Call	Could you scroll down a bit? Yes, that table there.
+f56	call	Call	I think the second diagram is easier to follow than the first one.
+f57	call	Call	My sister is visiting, so we are cooking a big dinner tonight.
+f58	call	Call	The coffee machine on our floor is broken again.
+f59	call	Call	We could name it something shorter, two syllables at most.
+f60	call	Call	The workshop had about forty people and most of them stayed to the end.
+f61	call	Call	I started reading that book you told me about, the one on whales.
+f62	call	Call	Let me share the document, you should have edit access now.
+f63	call	Call	The photographer comes at eleven, wear something plain.
+f64	call	Call	We painted the living room green and I am still not sure about it.
+f65	call	Call	The new intern set up the test devices on the shelf.
+f66	call	Call	I would put the search box on the left, people look there first.
+f67	call	Call	The neighbour's cat keeps sleeping on our balcony.
+f68	call	Call	Next time let us record the demo before the meeting.
+f69	call	Call	They want the report as a spreadsheet and not as slides.
+f70	call	Call	I lost my charger again, can I borrow yours for an hour?
+f71	screen	Notion	Style guide: write short sentences, use the active voice.
+f72	screen	Notion	Reading list for the book club, votes close on Sunday.
+f73	screen	Notion	Glossary of terms used in the warehouse app
+f74	screen	Notion	Ideas for the autumn campaign: postcards, a short film, a map
+f75	screen	Notion	Office plants and who waters them
+f76	screen	Notion	How we name branches and tags
+f77	screen	Notion	Packing list for the trade fair stand
+f78	screen	Notion	Interview questions for user research on the signup page
+f79	screen	Notion	Templates for release announcements
+f80	screen	Notion	List of fonts we are allowed to use
+f81	screen	Messages	I am outside, which gate should I use?
+f82	screen	Messages	Happy birthday! Hope you have a lovely day.
+f83	screen	Messages	Can you pick up bread on the way home?
+f84	screen	Messages	The film starts at nine, I have the tickets.
+f85	screen	Messages	Did you water the plants?
+f86	screen	Messages	Call me when you are free, nothing urgent.
+f87	screen	Messages	Look at this sunset from the terrace
+f88	screen	Messages	The keys are under the blue pot.
+f89	screen	Messages	We are ordering pizza, any preferences?
+f90	screen	Messages	Running ten minutes late, start without me.
+f91	screen	Music	Evening jazz playlist, 42 songs
+f92	screen	Music	Now playing: rain sounds for focus
+f93	screen	Maps	22 minutes by car, light traffic on the bridge
+f94	screen	Maps	Petrol stations along the route
+f95	screen	Photos	Album: garden, spring, 118 photos
+f96	screen	Finder	Downloads folder, 34 items, 2.1 GB available
+f97	screen	Settings	Display brightness, night mode, true tone
+f98	screen	Calendar	Dentist 16:30, bring the insurance card
+f99	screen	Calendar	Parent teacher evening at the primary school
+g01	screen	Calendar	Quarterly planning, whole team, room Neem
+g02	screen	Numbers	Attendance sheet for the pottery class
+g03	screen	Numbers	Survey results by age group and city
+g04	screen	Preview	User manual for a washing machine, page 14
+g05	screen	Preview	Floor plan of the exhibition hall
+g06	screen	Figma	Icon set: arrow, bell, folder, heart
+g07	screen	Figma	Empty state illustration with a sleeping fox
+g08	screen	Figma	Colour tokens for dark mode, contrast 4.8 to 1
+g09	screen	Keynote	Agenda slide: welcome, demo, questions
+g10	screen	Safari	Chess puzzle, white to move and mate in two
+g11	screen	Safari	How to descale a kettle with vinegar
+g12	screen	Safari	Bus timetable for route 332
+g13	screen	Safari	Crossword clue: river in northern Italy, two letters
+g14	screen	Safari	Learn to knit a scarf, beginner pattern
+g15	screen	Safari	Documentary about deep sea fish
+h01	call	Call	आपकी आवाज़ साफ आ रही है, चलिए शुरू करते हैं।
+h02	call	Call	मैं आपको लिंक भेज देता हूँ, आप देख लीजिए।
+h03	call	Call	आज दोपहर में क्या खाया? मैंने तो बस सैंडविच खाया।
+h04	call	Call	यह वाला रंग अच्छा लग रहा है, इसी को रखते हैं।
+h05	call	Call	दादी ने अचार भेजा है, आकर ले जाना।
+h06	call	Call	फिल्म अच्छी थी लेकिन थोड़ी लंबी लगी।
+h07	call	Call	कुत्ते को घुमाने ले जा रहा हूँ, बाद में बात करते हैं।
+h08	call	Call	पहला पन्ना ठीक है, दूसरे पन्ने पर तस्वीर बड़ी कर दो।
+h09	call	Call	मेरा चार्जर ऑफिस में रह गया।
+h10	call	Call	इस किताब की कहानी एक छोटे गाँव के बारे में है।
+h11	screen	Safari	सूर्य ग्रहण कब और कहाँ दिखाई देगा
+h12	screen	Safari	गुलाब के पौधे की देखभाल कैसे करें
+h13	screen	Messages	जन्मदिन की बहुत बहुत शुभकामनाएँ!
+h14	screen	Messages	मैं नीचे खड़ा हूँ, जल्दी आओ।
+h15	screen	Messages	घर पहुँचकर फोन कर देना।
+h16	screen	Mail	आपका बिजली का बिल तैयार है।
+h17	screen	Mail	पुस्तकालय की किताब लौटाने की तारीख बढ़ा दी गई है।
+h18	call	Call	गाने की आवाज़ थोड़ी कम कर दो।
+h19	call	Call	छुट्टियों में पहाड़ों पर घूमने का मन है।
+h20	call	Call	नई टीम के साथ पहला दिन अच्छा रहा।
+h21	call	Call	इस बटन को ऊपर ले जाओ, नीचे दिखता नहीं है।
+h22	call	Call	पौधों में पानी डालना मत भूलना।
+h23	call	Call	मेरी बहन कल दिल्ली से आ रही है।
+h24	call	Call	चाय बनाऊँ या कॉफी पिओगे?
+h25	call	Call	यह रिपोर्ट मुझे एक्सेल में चाहिए।
+h26	screen	Chrome	योग के दस आसान आसन
+h27	screen	Chrome	ताजमहल का इतिहास और बनाने वाले
+h28	screen	Chrome	मोबाइल की स्क्रीन कैसे साफ करें
+h29	call	Call	दीवार पर घड़ी थोड़ी टेढ़ी लगी है।
+h30	call	Call	अगली बार डेमो पहले से रिकॉर्ड कर लेंगे।
+n01	screen	Messages	Tomatoes cost twice as much as last week at the market.
+n02	screen	Safari	Flight simulator with a realistic cockpit, beginner lessons
+n03	call	Call	The doctor in that series is my favourite character.
+n04	screen	Mail	Your candidate profile was viewed four times this week.
+n05	screen	Chrome	Leave no trace: how to camp without damaging the forest
+n06	screen	Notes	Crash course in watercolour, bring two brushes
+n07	call	Call	हमारे स्कूल के दिनों में मैदान बहुत बड़ा था।
+n08	call	Call	नौकरी के साथ साथ संगीत सीखना आसान नहीं है।
+n09	screen	Slack	Logo stickers are at the front desk, take as many as you like.
+n10	screen	Chrome	The train museum has a new steam engine on show.

@@ -6,7 +6,7 @@ use axum::{
 use oasgen::{oasgen, OaSchema};
 
 use chrono::{DateTime, Utc};
-use misa_db::{ContentType, SearchResult};
+use misa_db::{ContentType, DatabaseManager, SearchResult};
 
 use futures::future::{try_join, try_join_all};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -25,8 +25,11 @@ use crate::server::AppState;
 use crate::video_utils::extract_frame;
 
 use super::content::{
-    AudioContent, ContentItem, InputContent, MemoryContent, OCRContent, PaginationInfo, UiContent,
+    AudioContent, ContentItem, InputContent, MatchedBy, MemoryContent, OCRContent, PaginationInfo,
+    UiContent,
 };
+
+mod combined;
 
 // Update the SearchQuery struct
 #[derive(OaSchema, Deserialize)]
@@ -162,6 +165,9 @@ pub struct SearchResponse {
     /// `data`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<LeftOut>,
+    /// Present when search by meaning is on but could not cover everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning_note: Option<String>,
 }
 
 /// Matches that are not in an answer, so a reader never takes a page for the
@@ -247,6 +253,8 @@ pub fn search_result_to_content_item(
             focused: ocr.focused,
             device_name: ocr.device_name.clone(),
             text_source: ocr.text_source.clone(),
+            matched_by: None,
+            matched_text: None,
         }),
         SearchResult::Audio(audio) => {
             let transcription = truncate(audio.transcription.clone());
@@ -271,6 +279,8 @@ pub fn search_result_to_content_item(
                 meeting_id: audio.meeting_id,
                 provider: audio.provider.clone(),
                 model: audio.model.clone(),
+                matched_by: None,
+                matched_text: None,
             })
         }
         SearchResult::UI(ui) => ContentItem::UI(UiContent {
@@ -430,6 +440,144 @@ pub(crate) async fn timeline(
         .map(JsonResponse)
 }
 
+/// What a search found, before Misa's own windows are hidden.
+struct Found {
+    /// The rows of one page.
+    rows: Vec<FoundRow>,
+    /// Every match, on this page or not.
+    total: usize,
+    /// How many of `total` are calls.
+    audio_total: usize,
+    note: Option<String>,
+}
+
+struct FoundRow {
+    result: SearchResult,
+    /// `None` when only words were searched.
+    matched: Option<Match>,
+}
+
+struct Match {
+    by: MatchedBy,
+    /// The text near the question, for a match by meaning.
+    passage: Option<String>,
+}
+
+fn content_item(row: FoundRow, max_content_length: Option<usize>) -> ContentItem {
+    let mut item = search_result_to_content_item(&row.result, max_content_length);
+    if let Some(Match { by, passage }) = row.matched {
+        let passage = passage.map(|text| match max_content_length {
+            Some(max) => truncate_middle(&text, max),
+            None => text,
+        });
+        match &mut item {
+            ContentItem::OCR(screen) => {
+                screen.matched_by = Some(by);
+                screen.matched_text = passage;
+            }
+            ContentItem::Audio(call) => {
+                call.matched_by = Some(by);
+                call.matched_text = passage;
+            }
+            _ => {}
+        }
+    }
+    item
+}
+
+async fn words_only(db: &DatabaseManager, query: &SearchQuery) -> Result<Found, sqlx::Error> {
+    let (results, total) = try_join(
+        find_by_words(db, query, query.pagination.limit, query.pagination.offset),
+        count_by_words(db, query, query.content_type.clone()),
+    )
+    .await?;
+    let audio_shown = results
+        .iter()
+        .filter(|r| matches!(r, SearchResult::Audio(_)))
+        .count();
+
+    // How many calls matched. A mixed search has one total for both kinds, so
+    // its calls are counted on their own, and only when the page is not
+    // everything.
+    let audio_total = match query.content_type {
+        ContentType::Audio => total,
+        ContentType::All
+            if total > results.len()
+                && query.focused.is_none()
+                && query.browser_url.is_none()
+                && misa_db::mixed_search_includes_audio(
+                    query.app_name.as_deref(),
+                    query.window_name.as_deref(),
+                    query.frame_name.as_deref(),
+                ) =>
+        {
+            count_by_words(db, query, ContentType::Audio).await?
+        }
+        _ => audio_shown,
+    };
+    let rows = results
+        .into_iter()
+        .map(|result| FoundRow { result, matched: None })
+        .collect();
+    Ok(Found { rows, total, audio_total, note: None })
+}
+
+async fn find_by_words(
+    db: &DatabaseManager,
+    query: &SearchQuery,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<SearchResult>, sqlx::Error> {
+    db.search_with_tags(
+        query.q.as_deref().unwrap_or(""),
+        query.content_type.clone(),
+        limit,
+        offset,
+        query.start_time,
+        query.end_time,
+        query.app_name.as_deref(),
+        query.window_name.as_deref(),
+        query.min_length,
+        query.max_length,
+        query.speaker_ids.clone(),
+        query.frame_name.as_deref(),
+        query.browser_url.as_deref(),
+        query.focused,
+        query.speaker_name.as_deref(),
+        query.device_name.as_deref(),
+        query.machine_id.as_deref(),
+        query.on_screen,
+        query.tags.as_deref().unwrap_or(&[]),
+    )
+    .await
+}
+
+/// How many moments of `kind` match the words and filters of `query`.
+async fn count_by_words(
+    db: &DatabaseManager,
+    query: &SearchQuery,
+    kind: ContentType,
+) -> Result<usize, sqlx::Error> {
+    db.count_search_results_with_tags(
+        query.q.as_deref().unwrap_or(""),
+        kind,
+        query.start_time,
+        query.end_time,
+        query.app_name.as_deref(),
+        query.window_name.as_deref(),
+        query.min_length,
+        query.max_length,
+        query.speaker_ids.clone(),
+        query.frame_name.as_deref(),
+        query.browser_url.as_deref(),
+        query.focused,
+        query.speaker_name.as_deref(),
+        query.on_screen,
+        query.tags.as_deref().unwrap_or(&[]),
+    )
+    .await
+}
+
 async fn run_search(
     state: &AppState,
     query: SearchQuery,
@@ -453,7 +601,9 @@ async fn run_search(
     );
 
     // Check cache first (only for queries without frame extraction)
-    let cache_key = compute_search_cache_key(&query);
+    let meaning = combined::meaning_search_for(state, &query);
+    // The setting can change while the program runs, and changes the answer.
+    let cache_key = compute_search_cache_key(&query) ^ u64::from(meaning.is_some());
     if !query.include_frames {
         if let Some(cached) = state.search_cache.get(&cache_key).await {
             debug!("search cache hit for key {}", cache_key);
@@ -461,54 +611,12 @@ async fn run_search(
         }
     }
 
-    let query_str = query.q.as_deref().unwrap_or("");
-
-    let content_type = query.content_type.clone();
-    let tags = query.tags.as_deref().unwrap_or(&[]);
-
-    let (results, total) = timeout(
-        Duration::from_secs(30),
-        try_join(
-            state.db.search_with_tags(
-                query_str,
-                content_type.clone(),
-                query.pagination.limit,
-                query.pagination.offset,
-                query.start_time,
-                query.end_time,
-                query.app_name.as_deref(),
-                query.window_name.as_deref(),
-                query.min_length,
-                query.max_length,
-                query.speaker_ids.clone(),
-                query.frame_name.as_deref(),
-                query.browser_url.as_deref(),
-                query.focused,
-                query.speaker_name.as_deref(),
-                query.device_name.as_deref(),
-                query.machine_id.as_deref(),
-                query.on_screen,
-                tags,
-            ),
-            state.db.count_search_results_with_tags(
-                query_str,
-                content_type.clone(),
-                query.start_time,
-                query.end_time,
-                query.app_name.as_deref(),
-                query.window_name.as_deref(),
-                query.min_length,
-                query.max_length,
-                query.speaker_ids.clone(),
-                query.frame_name.as_deref(),
-                query.browser_url.as_deref(),
-                query.focused,
-                query.speaker_name.as_deref(),
-                query.on_screen,
-                tags,
-            ),
-        ),
-    )
+    let found = timeout(Duration::from_secs(30), async {
+        match meaning {
+            Some(meaning) => combined::search(state, meaning, &query).await,
+            None => words_only(&state.db, &query).await,
+        }
+    })
     .await
     .map_err(|_| {
         warn!("search query timed out after 30s");
@@ -524,61 +632,16 @@ async fn run_search(
             JsonResponse(json!({"error": format!("failed to perform search operations: {}", e)})),
         )
     })?;
+    let Found { rows, total, audio_total, note: meaning_note } = found;
 
     // Rows this page holds, counted before Misa's own windows are hidden, so
     // hidden rows are not reported as left out.
-    let audio_shown = results
+    let audio_shown = rows
         .iter()
-        .filter(|r| matches!(r, SearchResult::Audio(_)))
+        .filter(|row| matches!(row.result, SearchResult::Audio(_)))
         .count();
-    let screen_shown = results.len() - audio_shown;
-
-    // How many calls matched. A mixed search has one total for both kinds, so
-    // its calls are counted on their own, and only when the page is not
-    // everything.
-    let audio_total = match content_type {
-        ContentType::Audio => total,
-        ContentType::All
-            if total > results.len()
-                && query.focused.is_none()
-                && query.browser_url.is_none()
-                && misa_db::mixed_search_includes_audio(
-                    query.app_name.as_deref(),
-                    query.window_name.as_deref(),
-                    query.frame_name.as_deref(),
-                ) =>
-        {
-            state
-                .db
-                .count_search_results_with_tags(
-                    query_str,
-                    ContentType::Audio,
-                    query.start_time,
-                    query.end_time,
-                    None,
-                    None,
-                    query.min_length,
-                    query.max_length,
-                    query.speaker_ids.clone(),
-                    None,
-                    None,
-                    None,
-                    query.speaker_name.as_deref(),
-                    None,
-                    tags,
-                )
-                .await
-                .map_err(|e| {
-                    error!("failed to count matching calls: {}", e);
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        JsonResponse(json!({"error": format!("failed to count matching calls: {}", e)})),
-                    )
-                })?
-        }
-        _ => audio_shown,
-    };
-    let left_out = match content_type {
+    let screen_shown = rows.len() - audio_shown;
+    let left_out = match query.content_type {
         ContentType::Input | ContentType::Memory => None,
         _ => LeftOut::new(
             total
@@ -588,10 +651,10 @@ async fn run_search(
         ),
     };
 
-    let mut content_items: Vec<ContentItem> = results
-        .iter()
+    let mut content_items: Vec<ContentItem> = rows
+        .into_iter()
         // Filter out misa results at display time
-        .filter(|result| match result {
+        .filter(|row| match &row.result {
             SearchResult::OCR(ocr) => !is_misa_app(&ocr.app_name),
             SearchResult::Audio(_) => true, // Audio doesn't have app_name
             SearchResult::UI(ui) => !is_misa_app(&ui.app_name),
@@ -601,7 +664,7 @@ async fn run_search(
                 .is_none_or(|app| !is_misa_app(app)),
             SearchResult::Memory(_) => true,
         })
-        .map(|result| search_result_to_content_item(result, query.max_content_length))
+        .map(|row| content_item(row, query.max_content_length))
         .collect();
 
     if query.include_frames {
@@ -645,10 +708,12 @@ async fn run_search(
             total: total as i64,
         },
         left_out,
+        meaning_note,
     };
 
-    // Cache the result (only for queries without frame extraction)
-    if !query.include_frames {
+    // Cache the result (only for queries without frame extraction). An answer
+    // with a note is a gap that can close at any moment.
+    if !query.include_frames && response.meaning_note.is_none() {
         state
             .search_cache
             .insert(cache_key, Arc::new(response.clone()))

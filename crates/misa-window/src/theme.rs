@@ -1,0 +1,111 @@
+//! Colours and icons.
+
+use gpui::{rgb, svg, AssetSource, Hsla, Result, SharedString, Styled, Svg, Window, WindowAppearance};
+use std::borrow::Cow;
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub background: Hsla,
+    /// Behind the list and the player.
+    pub panel: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    /// Behind something the pointer is on.
+    pub hover: Hsla,
+    /// Behind the open row, or a button being pressed.
+    pub open: Hsla,
+    /// The thin line around a surface.
+    pub line: Hsla,
+    /// Around what the keyboard is on: the only colour in the window.
+    pub focus: Hsla,
+}
+
+impl Theme {
+    pub const LIGHT: fn() -> Self = || Self {
+        background: rgb(0xffffff).into(),
+        panel: rgb(0xfafafa).into(),
+        text: rgb(0x171717).into(),
+        muted: rgb(0x4d4d4d).into(),
+        hover: rgb(0xf2f2f2).into(),
+        open: rgb(0xebebeb).into(),
+        line: rgb(0xebebeb).into(),
+        focus: rgb(0x0070f7).into(),
+    };
+    pub const DARK: fn() -> Self = || Self {
+        background: rgb(0x0a0a0a).into(),
+        panel: rgb(0x000000).into(),
+        text: rgb(0xededed).into(),
+        muted: rgb(0xa1a1a1).into(),
+        hover: rgb(0x1a1a1a).into(),
+        open: rgb(0x1f1f1f).into(),
+        line: rgb(0x2e2e2e).into(),
+        focus: rgb(0x50a8ff).into(),
+    };
+
+    pub fn of(window: &Window) -> Self {
+        #[cfg(test)]
+        if tests::DARK.get() {
+            return Self::DARK();
+        }
+        match window.appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::DARK(),
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::LIGHT(),
+        }
+    }
+}
+
+pub struct Icons;
+
+macro_rules! icons {
+    ($($name:literal),*) => {
+        impl AssetSource for Icons {
+            fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+                Ok(match path {
+                    $($name => Some(Cow::Borrowed(include_bytes!(concat!("../icons/", $name, ".svg")).as_slice())),)*
+                    _ => None,
+                })
+            }
+
+            fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+                Ok(vec![$($name.into()),*])
+            }
+        }
+    };
+}
+icons!("back", "forward", "search", "list", "play", "pause");
+
+pub fn icon(name: &'static str, color: Hsla) -> Svg {
+    svg().path(name).size_4().flex_none().text_color(color)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use gpui::Rgba;
+
+    thread_local! {
+        /// A test window is always light, so tests choose the dark look here.
+        pub static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn contrast(front: Hsla, back: Hsla) -> f32 {
+        let brightness = |color: Hsla| {
+            let color = Rgba::from(color);
+            let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        };
+        let (a, b) = (brightness(front) + 0.05, brightness(back) + 0.05);
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn text_stays_readable_on_every_surface() {
+        for theme in [Theme::LIGHT(), Theme::DARK()] {
+            for back in [theme.background, theme.panel, theme.hover, theme.open] {
+                assert!(contrast(theme.text, back) >= 7.0);
+                assert!(contrast(theme.muted, back) >= 4.5, "{}", contrast(theme.muted, back));
+                assert!(contrast(theme.focus, back) >= 3.0, "{}", contrast(theme.focus, back));
+            }
+        }
+    }
+}

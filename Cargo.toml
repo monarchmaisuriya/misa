@@ -67,9 +67,10 @@ opt-level = 0
 opt-level = 2      # Optimize all dependencies (faster runtime, same compile time)
 debug = false      # deps don't need debug symbols — keeps target/ from ballooning
 
-# Scaffold for a compiler bug, rust-lang/rust#159433 (regression in 1.97): the
-# debug check on enum values aborts when cidre turns a negative macOS status
-# code into an error value (cidre os.rs, Status::result). Release builds are
-# not affected. Remove this block once a Rust release with the fix is in use.
+# Scaffold for a compiler bug, rust-lang/rust#159433 (regression in 1.97, still
+# there in 1.100.1): the debug check on enum values aborts when cidre turns a
+# negative macOS status code into an error value (cidre os.rs, Status::result).
+# Release builds are not affected. Remove this block once a Rust release with
+# the fix is in use.
 [profile.dev.package.cidre]
 debug-assertions = false

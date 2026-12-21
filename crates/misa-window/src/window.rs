@@ -1,0 +1,578 @@
+//! The window: the open moment's picture, the day under it, and search.
+
+mod draw;
+mod pictures;
+#[cfg(test)]
+mod tests;
+
+use crate::day::{bounds_of, date_of, Day, Filter};
+use crate::picture::{read_pictures, Picture};
+use crate::search::{search, Answer};
+use crate::sound::Sound;
+use crate::text_field::{self, Changed, TextField};
+use chrono::{DateTime, Days, Local, NaiveDate, Utc};
+use gpui::{
+    actions, prelude::*, Bounds, Context, Entity, FocusHandle, KeyBinding, Pixels, ScrollStrategy,
+    Subscription, Task, UniformListScrollHandle, Window,
+};
+use misa_db::{CallLine, DayMoment, DayMomentKind, DayReader, Moment};
+use pictures::Pictures;
+use std::cell::Cell;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Handle;
+
+actions!(
+    timeline,
+    [
+        Quit, Close, Back, Forward, Up, Down, PlayOrPause, Find, Leave, ToggleList, DayBefore, DayAfter,
+        Today, NextControl, PreviousControl
+    ]
+);
+
+/// How often the open moment is checked while the day plays.
+const BEAT: Duration = Duration::from_millis(50);
+/// A picture stays this long at normal speed.
+const PICTURE_STAYS: Duration = Duration::from_millis(500);
+/// A call without sound stays this long at normal speed.
+const SILENT_CALL_STAYS: Duration = Duration::from_secs(2);
+const TYPING_ENDS: Duration = Duration::from_millis(300);
+const SPEEDS: [u32; 3] = [1, 2, 4];
+
+pub fn keys() -> Vec<KeyBinding> {
+    let window = Some("Timeline");
+    // Where typing and pressing a button do not need the key.
+    let free = Some("Timeline && !TextField && !Button");
+    let mut keys = vec![
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", Close, window),
+        KeyBinding::new("left", Back, window),
+        KeyBinding::new("right", Forward, window),
+        KeyBinding::new("up", Up, window),
+        KeyBinding::new("down", Down, window),
+        KeyBinding::new("space", PlayOrPause, free),
+        KeyBinding::new("cmd-f", Find, window),
+        KeyBinding::new("escape", Leave, window),
+        KeyBinding::new("cmd-l", ToggleList, window),
+        KeyBinding::new("cmd-[", DayBefore, window),
+        KeyBinding::new("cmd-]", DayAfter, window),
+        KeyBinding::new("cmd-t", Today, window),
+        KeyBinding::new("tab", NextControl, window),
+        KeyBinding::new("shift-tab", PreviousControl, window),
+    ];
+    keys.extend(text_field::keys());
+    keys
+}
+
+enum Loaded {
+    Loading,
+    Ready,
+    /// This Mac has no recordings yet.
+    NoRecordings,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Closed,
+    Moments,
+    Filters,
+    Results,
+}
+
+enum Search {
+    Asking,
+    Answered(Answer),
+    MisaStopped,
+    Failed,
+}
+
+/// What the open call moment holds, once read.
+struct Call {
+    /// `None` when they could not be read.
+    lines: Option<Vec<CallLine>>,
+    files: Vec<PathBuf>,
+}
+
+pub struct Timeline {
+    data_dir: Arc<Path>,
+    /// Runs what must not hold up drawing.
+    background: Handle,
+    reader: Option<Arc<DayReader>>,
+    sound: Box<dyn Sound>,
+    focus: FocusHandle,
+    question: Entity<TextField>,
+
+    day: Day,
+    loaded: Loaded,
+    /// The last recorded day before an empty one.
+    day_before: Option<NaiveDate>,
+    side: Side,
+    rows: UniformListScrollHandle,
+
+    search: Search,
+    result: Option<usize>,
+
+    pictures: Pictures,
+    call: Option<Call>,
+    /// How far into the open call the sound is.
+    into_call: Duration,
+    /// The open call's sound is loaded in the player.
+    sounding: bool,
+
+    /// Runs while the day plays.
+    playing: Option<Task<()>>,
+    /// How long the open moment has been shown while playing.
+    stayed: Duration,
+    speed: usize,
+    moving_forward: bool,
+
+    strip: Rc<Cell<Bounds<Pixels>>>,
+    scrubbing: bool,
+
+    loading_day: Task<()>,
+    loading_call: Task<()>,
+    loading_pictures: Option<Task<()>>,
+    asking: Task<()>,
+    _watching: Vec<Subscription>,
+}
+
+fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+impl Timeline {
+    pub fn new(
+        data_dir: PathBuf,
+        background: Handle,
+        sound: Box<dyn Sound>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let question = cx.new(|cx| TextField::new("Search", cx));
+        let watching = vec![
+            cx.subscribe_in(&question, window, |this, _, _: &Changed, window, cx| this.ask(window, cx)),
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                // Today goes on while the window is in the background.
+                if window.is_window_active() && this.day.date == today() {
+                    this.refresh(window, cx);
+                }
+            }),
+        ];
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut timeline = Self {
+            data_dir: data_dir.into(),
+            background,
+            reader: None,
+            sound,
+            focus,
+            question,
+            day: Day::new(today(), Vec::new()),
+            loaded: Loaded::Loading,
+            day_before: None,
+            side: Side::Closed,
+            rows: UniformListScrollHandle::new(),
+            search: Search::Asking,
+            result: None,
+            pictures: Pictures::default(),
+            call: None,
+            into_call: Duration::ZERO,
+            sounding: false,
+            playing: None,
+            stayed: Duration::ZERO,
+            speed: 0,
+            moving_forward: false,
+            strip: Rc::default(),
+            scrubbing: false,
+            loading_day: Task::ready(()),
+            loading_call: Task::ready(()),
+            loading_pictures: None,
+            asking: Task::ready(()),
+            _watching: watching,
+        };
+        timeline.load(today(), None, window, cx);
+        timeline
+    }
+
+    /// Runs `work` away from the window, then `then` with its result.
+    fn away<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let work = self.background.spawn(work);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = work.await {
+                // The window may have closed.
+                let _ = this.update_in(cx, |this, window, cx| {
+                    then(this, result, window, cx);
+                    cx.notify();
+                });
+            }
+        })
+    }
+
+    // ---- The day ----
+
+    fn load(&mut self, date: NaiveDate, wanted: Option<Moment>, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(cx);
+        self.loaded = Loaded::Loading;
+        self.day = Day::new(date, Vec::new());
+        self.pictures.hide();
+        self.call = None;
+        self.loading_day = self.read(date, window, cx, move |this, moments, before, window, cx| {
+            this.day = Day::new(date, moments);
+            this.day_before = before;
+            this.loaded = Loaded::Ready;
+            this.moving_forward = false;
+            if let Some(wanted) = wanted {
+                this.day.open_the(wanted);
+            }
+            this.opened(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Takes in what was recorded since the day was loaded.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.loaded, Loaded::Ready | Loaded::NoRecordings) || self.playing.is_some() {
+            return;
+        }
+        let date = self.day.date;
+        self.loading_day = self.read(date, window, cx, |this, moments, before, window, cx| {
+            let was = this.day.open_moment().cloned();
+            this.day.refresh(moments);
+            this.day_before = before;
+            this.loaded = Loaded::Ready;
+            if this.day.open_moment() != was.as_ref() {
+                this.opened(window, cx);
+            }
+        });
+    }
+
+    fn read(
+        &self,
+        date: NaiveDate,
+        window: &Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<DayMoment>, Option<NaiveDate>, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let (reader, data_dir) = (self.reader.clone(), self.data_dir.clone());
+        let read = async move {
+            let reader = match reader {
+                Some(reader) => reader,
+                None => match DayReader::open(&data_dir).await? {
+                    Some(reader) => Arc::new(reader),
+                    None => return Ok(None),
+                },
+            };
+            let (from, until) = bounds_of(date);
+            let moments = reader.moments(from, until).await?;
+            let before = if moments.is_empty() { reader.last_before(from).await? } else { None };
+            anyhow::Ok(Some((reader, moments, before.map(date_of))))
+        };
+        self.away(read, window, cx, move |this, read, window, cx| match read {
+            Ok(Some((reader, moments, before))) => {
+                this.reader = Some(reader);
+                then(this, moments, before, window, cx);
+            }
+            Ok(None) => this.loaded = Loaded::NoRecordings,
+            Err(error) => {
+                eprintln!("could not read the recorded day: {error:#}");
+                this.loaded = Loaded::Failed;
+            }
+        })
+    }
+
+    fn move_day(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let date = match forward {
+            true => self.day.date.checked_add_days(Days::new(1)).filter(|&date| date <= today()),
+            false => self.day.date.checked_sub_days(Days::new(1)),
+        };
+        if let Some(date) = date {
+            self.load(date, None, window, cx);
+        }
+    }
+
+    // ---- The open moment ----
+
+    /// Another moment is open: shows its picture and reads its call.
+    fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sound.stop();
+        self.sounding = false;
+        self.stayed = Duration::ZERO;
+        self.into_call = Duration::ZERO;
+        self.call = None;
+        self.loading_call = Task::ready(());
+        if self.side == Side::Moments && !self.day.is_empty() {
+            self.rows.scroll_to_item(self.day.open_position(), ScrollStrategy::Nearest);
+        }
+        if let (Some(reader), Some(DayMomentKind::Call { clips })) =
+            (self.reader.clone(), self.day.open_moment().map(|moment| moment.kind.clone()))
+        {
+            let read = async move {
+                let lines = Some(reader.call_lines(&clips).await?);
+                let files = reader.sound_files(&clips).await?;
+                anyhow::Ok(Call { lines, files })
+            };
+            self.loading_call = self.away(read, window, cx, |this, call, _, _| match call {
+                Ok(call) => this.call = Some(call),
+                Err(error) => {
+                    eprintln!("could not read a call: {error:#}");
+                    this.call = Some(Call { lines: None, files: Vec::new() });
+                }
+            });
+        }
+        self.load_pictures(window, cx);
+        cx.notify();
+    }
+
+    fn open(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let was = self.day.open_position();
+        self.day.open(position);
+        if self.day.open_position() != was {
+            self.moving_forward = position > was;
+            self.opened(window, cx);
+        }
+    }
+
+    fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.moving_forward = forward;
+        if self.day.step(forward) {
+            self.opened(window, cx);
+        }
+    }
+
+    fn set_filter(&mut self, filter: Filter, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(cx);
+        self.day.set_filter(filter);
+        self.side = Side::Moments;
+        self.opened(window, cx);
+    }
+
+    fn open_picture(&self) -> Option<i64> {
+        self.day.picture(chrono::Duration::from_std(self.into_call).unwrap_or_default())
+    }
+
+    /// Reads the open picture first, then the ones the reader is moving towards.
+    fn load_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open_picture();
+        self.pictures.show(open);
+        let Some(reader) = self.reader.clone() else { return };
+        if self.loading_pictures.is_some() {
+            return;
+        }
+        let wanted = self.pictures.missing(open, &self.day.pictures_ahead(self.moving_forward, pictures::AHEAD));
+        if wanted.is_empty() {
+            return;
+        }
+        let read = async move { read_pictures(&reader, &wanted).await };
+        self.loading_pictures = Some(self.away(read, window, cx, |this, read, window, cx| {
+            this.loading_pictures = None;
+            for gone in this.pictures.keep(read) {
+                cx.drop_image(gone, Some(window));
+            }
+            this.load_pictures(window, cx);
+        }));
+    }
+
+    // ---- Playing ----
+
+    fn speed(&self) -> u32 {
+        SPEEDS[self.speed]
+    }
+
+    fn next_speed(&mut self, cx: &mut Context<Self>) {
+        self.speed = (self.speed + 1) % SPEEDS.len();
+        self.sound.set_speed(self.speed() as f32);
+        cx.notify();
+    }
+
+    fn play_or_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playing.take().is_some() {
+            self.sound.pause();
+            cx.notify();
+            return;
+        }
+        if self.day.is_empty() {
+            return;
+        }
+        self.moving_forward = true;
+        if self.sounding {
+            self.sound.resume();
+        } else if self.day.open_position() + 1 == self.day.len() && self.call.is_none() {
+            self.day.open(0);
+            self.opened(window, cx);
+        }
+        self.playing = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(BEAT).await;
+            if this.update_in(cx, |this, window, cx| this.beat(window, cx)).is_err() {
+                break;
+            }
+        }));
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.playing = None;
+        self.sound.stop();
+        self.sounding = false;
+        self.stayed = Duration::ZERO;
+        self.into_call = Duration::ZERO;
+        cx.notify();
+    }
+
+    /// One beat of playing: stays on the open moment, or moves on.
+    fn beat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A picture that is still being read gets its full time once it shows.
+        if self.open_picture().is_some_and(|id| self.pictures.get(id).is_none()) {
+            return;
+        }
+        let Some(open) = self.day.open_moment().cloned() else { return self.stop(cx) };
+        let moved = match open.kind {
+            DayMomentKind::Screen { .. } => {
+                self.stayed += BEAT * self.speed();
+                if self.stayed < PICTURE_STAYS {
+                    return;
+                }
+                self.day.step(true)
+            }
+            DayMomentKind::Call { .. } => {
+                let Some(call) = &self.call else { return };
+                if !self.sounding && self.stayed.is_zero() && !call.files.is_empty() {
+                    self.sounding = self.sound.play(&call.files, self.speed() as f32);
+                }
+                if self.sounding {
+                    if let Some(position) = self.sound.position() {
+                        self.into_call = position;
+                        self.load_pictures(window, cx);
+                        return cx.notify();
+                    }
+                } else {
+                    self.stayed += BEAT * self.speed();
+                    if self.stayed < SILENT_CALL_STAYS {
+                        return;
+                    }
+                }
+                let heard = chrono::Duration::from_std(self.into_call).unwrap_or_default();
+                self.day.step_past_call(open.at + heard)
+            }
+        };
+        match moved {
+            true => self.opened(window, cx),
+            false => self.stop(cx),
+        }
+    }
+
+    // ---- Search ----
+
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let question = self.question.read(cx).text().trim().to_string();
+        self.result = None;
+        if question.is_empty() {
+            self.asking = Task::ready(());
+            if self.side == Side::Results {
+                self.side = Side::Closed;
+            }
+            return cx.notify();
+        }
+        if self.side != Side::Results || !matches!(self.search, Search::Answered(_)) {
+            self.search = Search::Asking;
+        }
+        self.side = Side::Results;
+        let (background, data_dir) = (self.background.clone(), self.data_dir.clone());
+        // Replacing the task drops the question before it.
+        self.asking = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(TYPING_ENDS).await;
+            let asked = background.spawn(async move { search(&data_dir, &question).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.search = match asked {
+                    Ok(Ok(Some(answer))) => Search::Answered(answer),
+                    Ok(Ok(None)) => Search::MisaStopped,
+                    Ok(Err(error)) => {
+                        eprintln!("search failed: {error:#}");
+                        Search::Failed
+                    }
+                    Err(_) => Search::Failed,
+                };
+                this.rows.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    fn open_result(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Search::Answered(answer) = &self.search else { return };
+        let Some(found) = answer.found.get(position) else { return };
+        let (moment, date) = (found.moment, date_of(found.at));
+        self.result = Some(position);
+        self.rows.scroll_to_item(position, ScrollStrategy::Nearest);
+        if date == self.day.date && matches!(self.loaded, Loaded::Ready) && self.day.open_the(moment) {
+            self.stop(cx);
+            self.opened(window, cx);
+        } else {
+            self.load(date, Some(moment), window, cx);
+        }
+    }
+
+    fn up_or_down(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side == Side::Results {
+            let next = match (self.result, down) {
+                (None, _) => 0,
+                (Some(at), true) => at + 1,
+                (Some(at), false) => at.saturating_sub(1),
+            };
+            self.open_result(next, window, cx);
+        } else {
+            self.step(down, window, cx);
+        }
+    }
+
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.side {
+            Side::Results => self.question.update(cx, |question, cx| question.clear(window, cx)),
+            Side::Filters => self.side = Side::Moments,
+            Side::Moments | Side::Closed => self.side = Side::Closed,
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        self.side = match self.side {
+            Side::Closed | Side::Results => Side::Moments,
+            Side::Moments | Side::Filters => Side::Closed,
+        };
+        if self.side == Side::Moments && !self.day.is_empty() {
+            self.rows.scroll_to_item(self.day.open_position(), ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    // ---- The strip ----
+
+    /// Opens the moment nearest to `x` on the strip.
+    fn scrub(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.strip.get();
+        let Some((first, last)) = self.day.span().filter(|_| bounds.size.width > Pixels::ZERO) else { return };
+        let part = ((x - bounds.left()) / bounds.size.width).clamp(0.0, 1.0);
+        let into = (last - first).num_milliseconds() as f64 * f64::from(part);
+        let time = first + chrono::Duration::milliseconds(into as i64);
+        self.open(self.day.nearest(time), window, cx);
+    }
+
+    fn part_of_day(&self, time: DateTime<Utc>) -> f32 {
+        self.day.span().map_or(0.0, |(first, last)| {
+            let whole = (last - first).num_milliseconds().max(1) as f32;
+            (time - first).num_milliseconds() as f32 / whole
+        })
+    }
+}

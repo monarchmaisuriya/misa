@@ -6,7 +6,8 @@ use misa_config::DbConfig;
 use sqlite_vec::sqlite3_vec_init;
 use sqlx::migrate::MigrateDatabase;
 use sqlx::pool::PoolConnection;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::Arguments;
 use sqlx::Column;
 use sqlx::ConnectOptions;
 use sqlx::Connection;
@@ -20,7 +21,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use zerocopy::AsBytes;
 
@@ -209,7 +210,7 @@ pub struct DatabaseManager {
     /// These queries can take 60+ seconds on large DBs with legacy data,
     /// starving the pool for writes and fast reads. By capping at 2 concurrent
     /// heavy reads, we guarantee 25+ connections remain available for normal ops.
-    heavy_read_semaphore: Arc<Semaphore>,
+    pub(crate) heavy_read_semaphore: Arc<Semaphore>,
     /// Write coalescing queue. Hot-path writes are submitted here and
     /// batched into single transactions every 100ms.
     write_queue: crate::write_queue::WriteQueue,
@@ -272,6 +273,155 @@ pub fn mixed_search_includes_audio(
     frame_name: Option<&str>,
 ) -> bool {
     app_name.is_none() && window_name.is_none() && frame_name.is_none()
+}
+
+/// The columns and joins behind every screen result; `screen_result` reads them.
+const SCREEN_SELECT: &str = "SELECT
+            frames.id as frame_id,
+            COALESCE(frames.full_text, ocr_text.text, frames.accessibility_text, '') as ocr_text,
+            ocr_text.text_json,
+            frames.timestamp,
+            frames.name as frame_name,
+            COALESCE(frames.snapshot_path, video_chunks.file_path) as file_path,
+            frames.offset_index,
+            frames.app_name,
+            COALESCE(ocr_text.ocr_engine, '') as ocr_engine,
+            frames.window_name,
+            COALESCE(video_chunks.device_name, frames.device_name) as device_name,
+            GROUP_CONCAT(tags.name, ',') as tags,
+            frames.browser_url,
+            frames.focused,
+            frames.text_source
+        FROM frames
+        LEFT JOIN video_chunks ON frames.video_chunk_id = video_chunks.id
+        LEFT JOIN ocr_text ON frames.id = ocr_text.frame_id
+        LEFT JOIN vision_tags ON frames.id = vision_tags.vision_id
+        LEFT JOIN tags ON vision_tags.tag_id = tags.id";
+
+fn screen_result(raw: OCRResultRaw) -> OCRResult {
+    OCRResult {
+        frame_id: raw.frame_id,
+        ocr_text: raw.ocr_text,
+        text_json: raw.text_json,
+        timestamp: raw.timestamp,
+        frame_name: raw.frame_name,
+        file_path: raw.file_path,
+        offset_index: raw.offset_index,
+        app_name: raw.app_name,
+        ocr_engine: raw.ocr_engine,
+        window_name: raw.window_name,
+        device_name: raw.device_name,
+        tags: raw
+            .tags
+            .map(|t| t.split(',').map(String::from).collect())
+            .unwrap_or_default(),
+        browser_url: raw.browser_url,
+        focused: raw.focused,
+        text_source: raw.text_source,
+    }
+}
+
+/// Which lines of recorded calls a search returns. The list and its count share
+/// these conditions, so a total always matches the rows of its pages.
+#[derive(Default)]
+struct CallLineFilter<'a> {
+    query: &'a str,
+    start_time: Option<DateTime<Utc>>,
+    end_time: Option<DateTime<Utc>>,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    speaker_ids: Option<Vec<i64>>,
+    speaker_name: Option<&'a str>,
+    device_name: Option<&'a str>,
+    machine_id: Option<&'a str>,
+    /// Match only clips carrying ALL of these tags. Empty = no tag filter.
+    tags: &'a [String],
+    /// Only lines of these clips.
+    clip_ids: Option<&'a [i64]>,
+}
+
+impl<'a> CallLineFilter<'a> {
+    /// The conditions, and their values in the same order.
+    fn conditions(&self) -> (String, SqliteArguments<'a>) {
+        let mut conditions = vec![
+            "(speakers.id IS NULL OR speakers.hallucination = 0)",
+            "audio_chunks.file_path NOT LIKE 'cloud://%'",
+        ];
+        let mut values = SqliteArguments::default();
+        let json = |ids: &[i64]| serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string());
+
+        // A match returns every line of its clip, so a hit is read in context.
+        if !self.query.is_empty() {
+            conditions.push("audio_transcriptions.audio_chunk_id IN (SELECT at_inner.audio_chunk_id FROM audio_transcriptions_fts JOIN audio_transcriptions at_inner ON at_inner.id = audio_transcriptions_fts.rowid WHERE audio_transcriptions_fts MATCH ? ORDER BY audio_transcriptions_fts.rank LIMIT 5000)");
+            values.add(crate::text_normalizer::sanitize_fts5_query(self.query));
+        }
+        if let Some(ids) = self.clip_ids {
+            conditions
+                .push("audio_transcriptions.audio_chunk_id IN (SELECT value FROM json_each(?))");
+            values.add(json(ids));
+        }
+        if let Some(start) = self.start_time {
+            conditions.push("audio_transcriptions.timestamp >= ?");
+            values.add(start);
+        }
+        if let Some(end) = self.end_time {
+            conditions.push("audio_transcriptions.timestamp <= ?");
+            values.add(end);
+        }
+        if let Some(min) = self.min_length {
+            conditions.push("COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) >= ?");
+            values.add(min as i64);
+        }
+        if let Some(max) = self.max_length {
+            conditions.push("COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) <= ?");
+            values.add(max as i64);
+        }
+        if let Some(ids) = self.speaker_ids.as_deref().filter(|ids| !ids.is_empty()) {
+            conditions.push("audio_transcriptions.speaker_id IN (SELECT value FROM json_each(?))");
+            values.add(json(ids));
+        }
+        if let Some(name) = self.speaker_name {
+            conditions.push(
+                "(speakers.name LIKE '%' || ? || '%' COLLATE NOCASE
+                  OR EXISTS (
+                    SELECT 1
+                    FROM diarization_segments ds_name
+                    WHERE ds_name.audio_chunk_id = audio_transcriptions.audio_chunk_id
+                      AND audio_transcriptions.start_time IS NOT NULL
+                      AND audio_transcriptions.end_time IS NOT NULL
+                      AND ABS(ds_name.start_time - audio_transcriptions.start_time) < 0.05
+                      AND ABS(ds_name.end_time - audio_transcriptions.end_time) < 0.05
+                      AND ds_name.provider_speaker_label LIKE '%' || ? || '%' COLLATE NOCASE
+                  ))",
+            );
+            values.add(name);
+            values.add(name);
+        }
+        if let Some(device) = self.device_name {
+            conditions.push("audio_transcriptions.device LIKE '%' || ? || '%'");
+            values.add(device);
+        }
+        if let Some(machine) = self.machine_id {
+            conditions.push("audio_chunks.machine_id = ?");
+            values.add(machine);
+        }
+        if !self.tags.is_empty() {
+            conditions.push(
+                "audio_chunks.id IN (
+                    SELECT a_inner.audio_chunk_id
+                    FROM audio_tags a_inner
+                    JOIN tags t_inner ON a_inner.tag_id = t_inner.id
+                    WHERE t_inner.name IN (SELECT value FROM json_each(?))
+                    GROUP BY a_inner.audio_chunk_id
+                    HAVING COUNT(DISTINCT t_inner.name) = json_array_length(?)
+                )",
+            );
+            let tags = serde_json::to_string(self.tags).unwrap_or_else(|_| "[]".to_string());
+            values.add(tags.clone());
+            values.add(tags);
+        }
+        (conditions.join(" AND "), values)
+    }
 }
 
 impl DatabaseManager {
@@ -3704,27 +3854,7 @@ impl DatabaseManager {
 
         let sql = format!(
             r#"
-        SELECT
-            frames.id as frame_id,
-            COALESCE(frames.full_text, ocr_text.text, frames.accessibility_text, '') as ocr_text,
-            ocr_text.text_json,
-            frames.timestamp,
-            frames.name as frame_name,
-            COALESCE(frames.snapshot_path, video_chunks.file_path) as file_path,
-            frames.offset_index,
-            frames.app_name,
-            COALESCE(ocr_text.ocr_engine, '') as ocr_engine,
-            frames.window_name,
-            COALESCE(video_chunks.device_name, frames.device_name) as device_name,
-            GROUP_CONCAT(tags.name, ',') as tags,
-            frames.browser_url,
-            frames.focused,
-            frames.text_source
-        FROM frames
-        LEFT JOIN video_chunks ON frames.video_chunk_id = video_chunks.id
-        LEFT JOIN ocr_text ON frames.id = ocr_text.frame_id
-        LEFT JOIN vision_tags ON frames.id = vision_tags.vision_id
-        LEFT JOIN tags ON vision_tags.tag_id = tags.id
+        {SCREEN_SELECT}
         {fts_join}
         WHERE 1=1
             {fts_condition}
@@ -3745,7 +3875,7 @@ impl DatabaseManager {
                 HAVING COUNT(DISTINCT t.name) = json_array_length(?12)
             ))
         GROUP BY frames.id
-        ORDER BY frames.timestamp DESC
+        ORDER BY frames.timestamp DESC, frames.id DESC
         LIMIT ?10 OFFSET ?11
         "#,
             fts_join = if has_fts {
@@ -3783,29 +3913,7 @@ impl DatabaseManager {
             .fetch_all(&self.pool)
             .await?;
 
-        Ok(raw_results
-            .into_iter()
-            .map(|raw| OCRResult {
-                frame_id: raw.frame_id,
-                ocr_text: raw.ocr_text,
-                text_json: raw.text_json,
-                timestamp: raw.timestamp,
-                frame_name: raw.frame_name,
-                file_path: raw.file_path,
-                offset_index: raw.offset_index,
-                app_name: raw.app_name,
-                ocr_engine: raw.ocr_engine,
-                window_name: raw.window_name,
-                device_name: raw.device_name,
-                tags: raw
-                    .tags
-                    .map(|t| t.split(',').map(String::from).collect())
-                    .unwrap_or_default(),
-                browser_url: raw.browser_url,
-                focused: raw.focused,
-                text_source: raw.text_source,
-            })
-            .collect())
+        Ok(raw_results.into_iter().map(screen_result).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3827,21 +3935,21 @@ impl DatabaseManager {
         tags: &[String],
     ) -> Result<Vec<AudioResult>, sqlx::Error> {
         let fetch_limit = limit.saturating_add(offset);
+        let background = CallLineFilter {
+            query,
+            start_time,
+            end_time,
+            min_length,
+            max_length,
+            speaker_ids: speaker_ids.clone(),
+            speaker_name,
+            device_name,
+            machine_id,
+            tags,
+            ..Default::default()
+        };
         let (mut background_results, mut live_results) = tokio::try_join!(
-            self.search_background_audio(
-                query,
-                fetch_limit,
-                0,
-                start_time,
-                end_time,
-                min_length,
-                max_length,
-                speaker_ids.clone(),
-                speaker_name,
-                device_name,
-                machine_id,
-                tags,
-            ),
+            self.search_background_audio(&background, fetch_limit, 0),
             self.search_live_meeting_transcripts(
                 query,
                 fetch_limit,
@@ -3867,21 +3975,11 @@ impl DatabaseManager {
             .collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn search_background_audio(
         &self,
-        query: &str,
+        filter: &CallLineFilter<'_>,
         limit: u32,
         offset: u32,
-        start_time: Option<DateTime<Utc>>,
-        end_time: Option<DateTime<Utc>>,
-        min_length: Option<usize>,
-        max_length: Option<usize>,
-        speaker_ids: Option<Vec<i64>>,
-        speaker_name: Option<&str>,
-        device_name: Option<&str>,
-        machine_id: Option<&str>,
-        tags: &[String],
     ) -> Result<Vec<AudioResult>, sqlx::Error> {
         // base query for audio search
         let base_sql = String::from(
@@ -3964,119 +4062,19 @@ impl DatabaseManager {
              LEFT JOIN audio_tags ON audio_chunks.id = audio_tags.audio_chunk_id
              LEFT JOIN tags ON audio_tags.tag_id = tags.id",
         );
-        // build where clause conditions in order
-        let mut conditions = Vec::new();
-        if !query.is_empty() {
-            conditions.push("audio_transcriptions.audio_chunk_id IN (SELECT at_inner.audio_chunk_id FROM audio_transcriptions_fts JOIN audio_transcriptions at_inner ON at_inner.id = audio_transcriptions_fts.rowid WHERE audio_transcriptions_fts MATCH ? ORDER BY audio_transcriptions_fts.rank LIMIT 5000)");
-        }
-        if start_time.is_some() {
-            conditions.push("audio_transcriptions.timestamp >= ?");
-        }
-        if end_time.is_some() {
-            conditions.push("audio_transcriptions.timestamp <= ?");
-        }
-        if min_length.is_some() {
-            conditions.push("COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) >= ?");
-        }
-        if max_length.is_some() {
-            conditions.push("COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) <= ?");
-        }
-        conditions.push("(speakers.id IS NULL OR speakers.hallucination = 0)");
-        conditions.push("audio_chunks.file_path NOT LIKE 'cloud://%'");
-        if speaker_ids.is_some() {
-            conditions.push("(json_array_length(?) = 0 OR audio_transcriptions.speaker_id IN (SELECT value FROM json_each(?)))");
-        }
-        if speaker_name.is_some() {
-            conditions.push(
-                "(speakers.name LIKE '%' || ? || '%' COLLATE NOCASE
-                  OR EXISTS (
-                    SELECT 1
-                    FROM diarization_segments ds_name
-                    WHERE ds_name.audio_chunk_id = audio_transcriptions.audio_chunk_id
-                      AND audio_transcriptions.start_time IS NOT NULL
-                      AND audio_transcriptions.end_time IS NOT NULL
-                      AND ABS(ds_name.start_time - audio_transcriptions.start_time) < 0.05
-                      AND ABS(ds_name.end_time - audio_transcriptions.end_time) < 0.05
-                      AND ds_name.provider_speaker_label LIKE '%' || ? || '%' COLLATE NOCASE
-                  ))",
-            );
-        }
-        if device_name.is_some() {
-            conditions.push("audio_transcriptions.device LIKE '%' || ? || '%'");
-        }
-        if machine_id.is_some() {
-            conditions.push("audio_chunks.machine_id = ?");
-        }
-        if !tags.is_empty() {
-            conditions.push(
-                "audio_chunks.id IN (
-                    SELECT a_inner.audio_chunk_id
-                    FROM audio_tags a_inner
-                    JOIN tags t_inner ON a_inner.tag_id = t_inner.id
-                    WHERE t_inner.name IN (SELECT value FROM json_each(?))
-                    GROUP BY a_inner.audio_chunk_id
-                    HAVING COUNT(DISTINCT t_inner.name) = json_array_length(?)
-                )",
-            );
-        }
-
-        let where_clause = if conditions.is_empty() {
-            "WHERE 1=1".to_owned()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
-        };
-
-        // complete sql with group, order, limit and offset
+        let (conditions, mut values) = filter.conditions();
+        values.add(limit as i64);
+        values.add(offset as i64);
         let sql = format!(
-            "{} {} GROUP BY audio_transcriptions.audio_chunk_id, audio_transcriptions.offset_index ORDER BY audio_transcriptions.timestamp DESC LIMIT ? OFFSET ?",
-            base_sql, where_clause
+            "{base_sql} WHERE {conditions}
+             GROUP BY audio_transcriptions.audio_chunk_id, audio_transcriptions.offset_index
+             ORDER BY audio_transcriptions.timestamp DESC, audio_transcriptions.audio_chunk_id,
+                      audio_transcriptions.offset_index
+             LIMIT ? OFFSET ?"
         );
 
-        // prepare binding for speaker_ids (if any)
-        let speaker_ids_json = speaker_ids.as_ref().map_or_else(
-            || "[]".to_string(),
-            |ids| serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()),
-        );
-
-        let mut query_builder = sqlx::query_as::<_, AudioResultRaw>(&sql);
-
-        // bind parameters in the same order as added to the where clause
-        if !query.is_empty() {
-            query_builder = query_builder.bind(crate::text_normalizer::sanitize_fts5_query(query));
-        }
-        if let Some(start) = start_time {
-            query_builder = query_builder.bind(start);
-        }
-        if let Some(end) = end_time {
-            query_builder = query_builder.bind(end);
-        }
-        if let Some(min) = min_length {
-            query_builder = query_builder.bind(min as i64);
-        }
-        if let Some(max) = max_length {
-            query_builder = query_builder.bind(max as i64);
-        }
-        if speaker_ids.is_some() {
-            query_builder = query_builder
-                .bind(&speaker_ids_json)
-                .bind(&speaker_ids_json);
-        }
-        if let Some(name) = speaker_name {
-            query_builder = query_builder.bind(name).bind(name);
-        }
-        if let Some(dev) = device_name {
-            query_builder = query_builder.bind(dev);
-        }
-        if let Some(mid) = machine_id {
-            query_builder = query_builder.bind(mid);
-        }
-        let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_string());
-        if !tags.is_empty() {
-            query_builder = query_builder.bind(&tags_json).bind(&tags_json);
-        }
-        query_builder = query_builder.bind(limit as i64).bind(offset as i64);
-
-        let results_raw: Vec<AudioResultRaw> = query_builder.fetch_all(&self.pool).await?;
+        let results_raw: Vec<AudioResultRaw> =
+            sqlx::query_as_with(&sql, values).fetch_all(&self.pool).await?;
 
         // map raw results into audio result type
         let futures: Vec<_> = results_raw
@@ -4140,6 +4138,81 @@ impl DatabaseManager {
             .collect();
 
         Ok(try_join_all(futures).await?.into_iter().collect())
+    }
+
+    async fn count_background_audio(
+        &self,
+        filter: &CallLineFilter<'_>,
+    ) -> Result<i64, sqlx::Error> {
+        let (conditions, values) = filter.conditions();
+        let sql = format!(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM audio_transcriptions
+                 JOIN audio_chunks ON audio_transcriptions.audio_chunk_id = audio_chunks.id
+                 LEFT JOIN speakers ON audio_transcriptions.speaker_id = speakers.id
+                 WHERE {conditions}
+                 GROUP BY audio_transcriptions.audio_chunk_id, audio_transcriptions.offset_index
+             )"
+        );
+        sqlx::query_scalar_with(&sql, values).fetch_one(&self.pool).await
+    }
+
+    /// The screens with these ids, in no particular order.
+    pub async fn screens_by_id(&self, ids: &[i64]) -> Result<Vec<OCRResult>, sqlx::Error> {
+        let sql = format!(
+            "{SCREEN_SELECT} WHERE frames.id IN (SELECT value FROM json_each(?1)) GROUP BY frames.id"
+        );
+        let rows: Vec<OCRResultRaw> = sqlx::query_as(&sql)
+            .bind(serde_json::to_string(ids).map_err(|e| SqlxError::Protocol(e.to_string()))?)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(screen_result).collect())
+    }
+
+    /// The lines of these clips that search shows, in spoken order within a clip.
+    pub async fn call_lines_by_clip(&self, ids: &[i64]) -> Result<Vec<AudioResult>, sqlx::Error> {
+        let filter = CallLineFilter { clip_ids: Some(ids), ..Default::default() };
+        let mut lines = self.search_background_audio(&filter, u32::MAX, 0).await?;
+        lines.sort_by_key(|line| (line.audio_chunk_id, line.offset_index));
+        Ok(lines)
+    }
+
+    /// Those of `ids` whose text, app or window holds the words of `query`.
+    pub async fn screens_with_words(
+        &self,
+        query: &str,
+        ids: &[i64],
+    ) -> Result<HashSet<i64>, sqlx::Error> {
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT rowid FROM frames_fts
+             WHERE frames_fts MATCH ?1 AND rowid IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(crate::text_normalizer::sanitize_fts5_query(query))
+        .bind(serde_json::to_string(ids).map_err(|e| SqlxError::Protocol(e.to_string()))?)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// How many rows of a word search for `query` in this time range are lines
+    /// of the clip `id`.
+    pub async fn count_call_lines_with_words(
+        &self,
+        query: &str,
+        id: i64,
+        start_time: Option<DateTime<Utc>>,
+        end_time: Option<DateTime<Utc>>,
+    ) -> Result<usize, sqlx::Error> {
+        let count = self
+            .count_background_audio(&CallLineFilter {
+                query,
+                start_time,
+                end_time,
+                clip_ids: Some(&[id]),
+                ..Default::default()
+            })
+            .await?;
+        Ok(count as usize)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4700,16 +4773,40 @@ impl DatabaseManager {
             }
         }
 
-        let has_speaker_id_filter = speaker_ids.as_ref().is_some_and(|ids| !ids.is_empty());
-        let json_array = if let Some(ids) = speaker_ids {
-            if !ids.is_empty() {
-                serde_json::to_string(&ids).unwrap_or_default()
-            } else {
-                "[]".to_string()
+        if content_type == ContentType::Audio {
+            // Mirror `search_with_tags`: speech has no app or window.
+            if app_name.is_some() || window_name.is_some() {
+                return Ok(0);
             }
-        } else {
-            "[]".to_string()
-        };
+            let has_speaker_id_filter = speaker_ids.as_ref().is_some_and(|ids| !ids.is_empty());
+            let background_count = self
+                .count_background_audio(&CallLineFilter {
+                    query,
+                    start_time,
+                    end_time,
+                    min_length,
+                    max_length,
+                    speaker_ids,
+                    speaker_name,
+                    tags,
+                    ..Default::default()
+                })
+                .await?;
+            let live_count = self
+                .count_live_meeting_transcript_results(
+                    query,
+                    start_time,
+                    end_time,
+                    min_length,
+                    max_length,
+                    has_speaker_id_filter,
+                    speaker_name,
+                    tags,
+                )
+                .await?;
+            return Ok((background_count + live_count) as usize);
+        }
+
         // Build unified FTS query for frames_fts
         let mut fts_parts = Vec::new();
 
@@ -4781,58 +4878,6 @@ impl DatabaseManager {
                     ""
                 }
             ),
-            ContentType::Audio => format!(
-                r#"SELECT COUNT(DISTINCT audio_transcriptions.id)
-                   FROM {table}
-                   {speaker_join}
-                   WHERE {match_condition}
-                       AND (?2 IS NULL OR audio_transcriptions.timestamp >= ?2)
-                       AND (?3 IS NULL OR audio_transcriptions.timestamp <= ?3)
-                       AND (?4 IS NULL OR COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) >= ?4)
-                       AND (?5 IS NULL OR COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) <= ?5)
-                       AND (json_array_length(?6) = 0 OR audio_transcriptions.speaker_id IN (SELECT value FROM json_each(?6)))
-                       {speaker_name_condition}
-                       {tag_filter}
-                "#,
-                table = if query.is_empty() {
-                    "audio_transcriptions"
-                } else {
-                    "audio_transcriptions_fts JOIN audio_transcriptions ON audio_transcriptions.id = audio_transcriptions_fts.rowid"
-                },
-                speaker_join = if speaker_name.is_some() {
-                    "LEFT JOIN speakers ON audio_transcriptions.speaker_id = speakers.id"
-                } else {
-                    ""
-                },
-                speaker_name_condition = if speaker_name.is_some() {
-                    "AND speakers.name LIKE '%' || ?7 || '%' COLLATE NOCASE"
-                } else {
-                    ""
-                },
-                // Tag filter binds after the conditional speaker-name param,
-                // so its placeholder is ?8 when a name filter is present, ?7
-                // otherwise. Empty tag slice = no clause (and no bind).
-                tag_filter = if tags.is_empty() {
-                    String::new()
-                } else {
-                    let n = if speaker_name.is_some() { 8 } else { 7 };
-                    format!(
-                        "AND audio_transcriptions.audio_chunk_id IN (
-                            SELECT a_inner.audio_chunk_id
-                            FROM audio_tags a_inner
-                            JOIN tags t_inner ON a_inner.tag_id = t_inner.id
-                            WHERE t_inner.name IN (SELECT value FROM json_each(?{n}))
-                            GROUP BY a_inner.audio_chunk_id
-                            HAVING COUNT(DISTINCT t_inner.name) = json_array_length(?{n})
-                        )"
-                    )
-                },
-                match_condition = if query.is_empty() {
-                    "1=1"
-                } else {
-                    "audio_transcriptions_fts MATCH ?1"
-                }
-            ),
             ContentType::Memory => {
                 let start_str = start_time.map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
                 let end_str = end_time.map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
@@ -4901,9 +4946,7 @@ impl DatabaseManager {
             _ => return Ok(0),
         };
 
-        // Serialized tag filter, shared by the OCR and Audio count paths.
-        // Empty array short-circuits the SQL guards (OCR) or omits the clause
-        // entirely (Audio), so no-tag callers behave exactly as before.
+        // An empty array short-circuits the tag guard in the SQL.
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_string());
 
         let count: i64 = match content_type {
@@ -4919,40 +4962,6 @@ impl DatabaseManager {
                     .bind(&tags_json)
                     .fetch_one(&self.pool)
                     .await?
-            }
-            ContentType::Audio => {
-                let sanitized_audio = if query.is_empty() {
-                    "*".to_owned()
-                } else {
-                    crate::text_normalizer::sanitize_fts5_query(query)
-                };
-                let mut query_builder = sqlx::query_scalar(&sql)
-                    .bind(&sanitized_audio)
-                    .bind(start_time)
-                    .bind(end_time)
-                    .bind(min_length.map(|l| l as i64))
-                    .bind(max_length.map(|l| l as i64))
-                    .bind(&json_array);
-                if let Some(name) = speaker_name {
-                    query_builder = query_builder.bind(name);
-                }
-                if !tags.is_empty() {
-                    query_builder = query_builder.bind(&tags_json);
-                }
-                let background_count: i64 = query_builder.fetch_one(&self.pool).await?;
-                let live_count = self
-                    .count_live_meeting_transcript_results(
-                        query,
-                        start_time,
-                        end_time,
-                        min_length,
-                        max_length,
-                        has_speaker_id_filter,
-                        speaker_name,
-                        tags,
-                    )
-                    .await?;
-                background_count + live_count
             }
             _ => return Ok(0),
         };

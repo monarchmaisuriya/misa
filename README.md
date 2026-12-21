@@ -13,24 +13,25 @@ Nothing is sent anywhere unless you turn on a cloud notes runner (see [Notes job
 - **Audio, only during calls.** Misa records and transcribes your microphone and the sound your Mac plays only while it detects a call (for example Zoom, Teams, Meet, Slack, FaceTime). Outside a call it records no audio. Detection takes a moment, so the first seconds of a call can be missed.
 - **Secrets are redacted.** Before text is saved, Misa replaces passwords, API keys, tokens and similar secrets with a placeholder. When it finds a secret in a screen's text, it does not save that screenshot at all; it keeps only the redacted text.
 - **Some windows are skipped.** Password managers (1Password, Bitwarden, Keychain Access, Passwords, Dashlane, LastPass, KeePassXC) are skipped, and so are private browser windows, including one that is only visible beside the window you are using. Misa recognises a private window by the marker the browser puts in its accessibility title. If a browser does not answer, or Misa lacks the Accessibility permission, all of that browser's windows are left out of the screenshot. While a private window is in front, Misa also ignores typing, clicks and copied text, and stores only the browser's name. This was tried with Chrome and Safari on an English Mac; other browsers and languages are matched from a list of known markers. macOS may ask once whether Misa may control your browser; Misa uses that only as a second check for private windows. You can add more apps (see [Configuration](#configuration)).
+- **Search by meaning runs on your Mac.** A small model (Granite Embedding 97M Multilingual) turns recorded text into numbers, so that "the chat about pricing" finds a call that said "how much should we charge", in English, in Hindi and across the two. Misa downloads the model once (415 MB) from Hugging Face; the request carries no recorded data. The model runs in a helper process, so Activity Monitor shows a second `misa` while it works. Set `search_by_meaning = false` to turn this off and download nothing (see [Configuration](#configuration)).
 - **Speech is transcribed on your Mac** with the Whisper speech model. Misa downloads the model (about 874 MB) from Hugging Face the first time it needs it. Calls are written in English by default, whatever language is spoken. **The model was not made to translate:** other languages come out as rough English that can lose or change the meaning. To get the words as they were said, choose "Write calls in" > "The language spoken" in the menu. If you mix languages in a call, also name them with `spoken_languages` (see [Configuration](#configuration)): Misa then picks one of them for every 3 to 6 seconds of speech.
 
 ## Requirements
 
 - macOS 13 or newer on Apple Silicon (M1 or later).
-- Rust 1.98.1 or newer, to build. `rust-toolchain.toml` pins 1.98.1, and rustup installs it for you.
+- Rust 1.100.1 or newer, to build. `rust-toolchain.toml` pins 1.100.1, and rustup installs it for you.
 - ffmpeg, installed separately: `brew install ffmpeg`. Misa runs it as a separate program and does not ship it. Misa never downloads ffmpeg. It looks next to itself, on PATH, then in `/opt/homebrew/bin` and `/usr/local/bin`; if none has both `ffmpeg` and `ffprobe`, recording of video fails and `misa doctor` says so.
 - Network access during the first build: the build downloads ONNX Runtime 1.22.0 (a library that runs the speech models). To build offline, unpack the ONNX Runtime package for `aarch64-apple-darwin` and set `ORT_LIB_LOCATION` to its `lib` folder.
 
 ## Build and install
 
-1. Build the binary:
+1. Build the binaries:
 
    ```sh
    cargo build --release
    ```
 
-   The binary is `target/release/misa`.
+   They are `target/release/misa` and `target/release/misa-timeline` (the timeline window).
 
 2. Create the signing identity once (see [Signing identity](#signing-identity) below). macOS ties permissions to the app's signature. A stable signature means you grant permissions once, and they survive rebuilds.
 
@@ -40,7 +41,7 @@ Nothing is sent anywhere unless you turn on a cloud notes runner (see [Notes job
    app/build-bundle.sh
    ```
 
-   This writes `target/release/Misa.app`, signed with the "misa local signing" identity. Options: `--binary <path>` uses another binary, `--out <folder>` writes the bundle elsewhere, and `--adhoc` signs without the identity (macOS then asks for permissions again after each rebuild). Set `MISA_SIGNING_IDENTITY` to use a certificate with another name.
+   This writes `target/release/Misa.app`, signed with the "misa local signing" identity. Options: `--binary <path>` and `--window-binary <path>` use other binaries, `--out <folder>` writes the bundle elsewhere, and `--adhoc` signs without the identity (macOS then asks for permissions again after each rebuild). Set `MISA_SIGNING_IDENTITY` to use a certificate with another name.
 
 4. Move `Misa.app` to `/Applications` and open it. Misa appears in the menu bar. Opened with no arguments, it runs `misa record --menu-bar`.
 
@@ -92,6 +93,25 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 `misa doctor` shows which permissions are missing.
 
+## Timeline window
+
+"Open Timeline" in the menu opens a window that shows one day: every screen and call in a list, the picture or the call's words beside it, and a strip of the whole day below. Play shows the screens one after another and plays the sound of a call.
+
+| Key | What it does |
+| --- | --- |
+| Left, Right, Up, Down | Go to the moment before or after |
+| Space | Play or pause |
+| Cmd F | Search. Results come from every day |
+| Escape | Leave the search |
+| Cmd [, Cmd ], Cmd T | Day before, day after, today |
+| Cmd L | Show or hide the list |
+| Cmd W, Cmd Q | Close the window |
+
+- The window is a separate program. It reads the recordings and changes nothing. Closing it, or a crash in it, does not stop a recording.
+- It works while Misa is not running, except for search.
+- Misa never takes a screenshot of it, so old screens are not recorded again.
+- **If you replay a call while you are in another call, the replay is recorded** as part of that call, because Misa records everything your Mac plays during a call.
+
 ## Commands
 
 The binary inside the app is `/Applications/Misa.app/Contents/MacOS/misa`. The examples below call it `misa`.
@@ -100,7 +120,7 @@ The binary inside the app is `/Applications/Misa.app/Contents/MacOS/misa`. The e
 | --- | --- |
 | `misa record` | Records the screen and call audio, and serves the local API on port 3131. The app runs this for you. |
 | `misa status` | Shows whether Misa is running, with data stats. |
-| `misa search <query>` | Searches screen text and call transcripts. Needs Misa running. |
+| `misa search <query>` | Searches screen text and call transcripts, by words and by meaning. Needs Misa running. |
 | `misa timeline` | Lists recorded moments in a time range, by default from the start of today until now. Needs Misa running. |
 | `misa mcp` | Serves `search`, `timeline` and `get_note` as read-only MCP tools over stdin and stdout, for coding agents. |
 | `misa install-skills` | Installs the Misa skill for Claude Code, Codex and OpenCode. `--list` shows where each one is, `--remove` deletes the files Misa wrote, and `--agent claude`, `codex` or `opencode` limits it to one agent. |
@@ -114,6 +134,7 @@ Filters for `misa search` and `misa timeline`:
 - `--app <name>`: only moments from that app, for example `Terminal`.
 - `--type screen` or `--type audio`: only screen text or only call transcripts. The default is both.
 - `--limit <n>`: 1 to 200 results, default 20. When more moments match, the last line counts the screen moments and call transcripts left out (`left_out` in JSON).
+- A result marked `(by meaning)` was found by its meaning; the line below it is the passage nearest to your question. Results by words and by meaning take turns in the list.
 - `--json`: print the API's JSON answer instead of text.
 
 Every command that reads data also takes `--data-dir <folder>`. Commands that talk to the running Misa take `-p` or `--port`.
@@ -154,6 +175,7 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `excluded_apps` | the password managers listed above | A list of app names. They are added to the defaults; a default cannot be removed. |
 | `transcript_language` | `"english"` | The language calls are written in: a language name or code, or `"spoken"` for the language each speaker uses. A choice in the menu applies from the next recording that is transcribed; after an edit of this file, restart Misa. Stored transcripts stay as they are. |
 | `spoken_languages` | `[]` | Used when `transcript_language` is `"spoken"`: a list of the languages spoken in your calls, for example `["english", "hindi"]`. Speech is then written only in these languages, and a switch between them inside a call is followed. A switch inside one sentence can still come out in one language. Empty: one language is detected for each recording. Restart Misa after a change. |
+| `search_by_meaning` | `true` | `true` or `false`. Finds moments by meaning as well as by words. `false` also stops the model download. Restart Misa after a change. |
 | `menu_bar_icon_active` | `"misa"` | `"misa"`, `"misa-dimmed"`, `"eye"`, `"eye-closed"`, `"circle-filled"`, `"circle-empty"`, or the full path of an image file |
 | `menu_bar_icon_inactive` | `"misa-dimmed"` | The same as `menu_bar_icon_active` |
 | `[notes] runner` | `"none"` | `"none"`, `"ollama"`, `"claude"`, `"codex"`, `"opencode"` |
@@ -212,7 +234,7 @@ Everything is in `~/.misa`, which Misa keeps at mode 0700 (only your user can op
 4. Delete `/Applications/Misa.app`.
 5. Delete `~/.misa`. This deletes everything Misa recorded.
 6. In System Settings > Privacy & Security, remove Misa from Screen Recording, Microphone, Accessibility (or "Device Control and Data Access") and Input Monitoring.
-7. Optional: in Keychain Access, delete the "misa local signing" certificate, and the `com.misa.app` key if you used `--encrypt-secrets`. Delete the Whisper model from your Hugging Face cache folder.
+7. Optional: in Keychain Access, delete the "misa local signing" certificate, and the `com.misa.app` key if you used `--encrypt-secrets`. Delete the Whisper model from your Hugging Face cache folder, and the search model in `~/Library/Caches/misa/meaning`.
 
 ## Licence
 

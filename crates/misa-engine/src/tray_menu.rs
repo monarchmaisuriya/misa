@@ -9,8 +9,8 @@
 use crate::permission_watch::PermissionState;
 use crate::recorder_permissions::Permission;
 use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, MenuBarIcon, TranscriptLanguage, UserConfig};
-use misa_core::Language;
-use std::ffi::OsString;
+use misa_core::{Language, TIMELINE_APP_NAME};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,7 @@ pub enum MenuChoice {
     Change(ConfigChange),
     /// Asks the user for an image file.
     PickIconImage(IconState),
+    OpenTimeline,
     OpenNotesFolder,
     Quit,
 }
@@ -205,6 +206,7 @@ pub fn menu_entries(
         });
     }
     entries.push(MenuEntry::Separator);
+    entries.push(item_with_symbol("Open Timeline", "clock.arrow.circlepath", MenuChoice::OpenTimeline));
     entries.push(item_with_symbol("Open notes folder", "folder", MenuChoice::OpenNotesFolder));
     entries.push(item_with_symbol("Quit Misa", "power", MenuChoice::Quit));
     entries
@@ -306,6 +308,8 @@ pub trait RecorderControls {
     fn set_paused(&self, paused: bool);
     /// Hands the saved config to the running recorder.
     fn apply_config(&self, config: UserConfig);
+    /// Opens the timeline window on the recordings in `data_dir`.
+    fn open_timeline(&self, data_dir: &Path) -> Result<(), String>;
     fn open_folder(&self, path: &Path) -> Result<(), String>;
     /// Lets the user pick an image file; None when they cancel.
     fn pick_image(&self) -> Option<PathBuf>;
@@ -333,6 +337,11 @@ pub fn apply_menu_choice(
                 let config = save_config_change(data_dir, state.change(MenuBarIcon::Image(image)))?;
                 controls.apply_config(config);
             }
+        }
+        MenuChoice::OpenTimeline => {
+            let data_dir = std::path::absolute(data_dir)
+                .map_err(|e| format!("no full path for {}: {}", data_dir.display(), e))?;
+            controls.open_timeline(&data_dir)?;
         }
         MenuChoice::OpenNotesFolder => {
             let folder = notes_folder(data_dir);
@@ -364,6 +373,29 @@ fn copy_icon_image(data_dir: &Path, state: IconState, source: &Path) -> Result<P
     let copy = folder.join(copy_name);
     std::fs::copy(source, &copy).map_err(|e| format!("failed to copy {}: {}", source.display(), e))?;
     Ok(copy)
+}
+
+/// The timeline window's app, packed inside the app that holds `program`.
+fn timeline_app(program: &Path) -> Result<PathBuf, String> {
+    let app = program
+        .ancestors()
+        .nth(2)
+        .map(|contents| contents.join("Helpers").join(format!("{TIMELINE_APP_NAME}.app")))
+        .filter(|app| app.is_dir());
+    app.ok_or_else(|| format!("{TIMELINE_APP_NAME}.app is missing: it is part of Misa.app, and this is {}", program.display()))
+}
+
+/// Runs macOS's `open`, which brings an app that is already open to the front.
+fn run_open(arguments: &[&OsStr]) -> Result<(), String> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(arguments)
+        .status()
+        .map_err(|e| format!("failed to run open: {}", e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("open {:?} failed: {}", arguments, status))
+    }
 }
 
 pub fn notes_folder(data_dir: &Path) -> PathBuf {
@@ -405,16 +437,17 @@ impl RecorderControls for LiveRecorder {
         crate::live_settings::publish_config(config);
     }
 
+    fn open_timeline(&self, data_dir: &Path) -> Result<(), String> {
+        // The command in a terminal can be a link to the program in the app.
+        let program = std::env::current_exe()
+            .and_then(|program| program.canonicalize())
+            .map_err(|e| format!("failed to find this program: {}", e))?;
+        let app = timeline_app(&program)?;
+        run_open(&[app.as_os_str(), "--args".as_ref(), "--data-dir".as_ref(), data_dir.as_os_str()])
+    }
+
     fn open_folder(&self, path: &Path) -> Result<(), String> {
-        let status = std::process::Command::new("open")
-            .arg(path)
-            .status()
-            .map_err(|e| format!("failed to run open: {}", e))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("open {} failed: {}", path.display(), status))
-        }
+        run_open(&[path.as_os_str()])
     }
 
     fn pick_image(&self) -> Option<PathBuf> {
@@ -443,6 +476,7 @@ mod tests {
         paused: RefCell<Option<bool>>,
         applied: RefCell<Vec<UserConfig>>,
         opened: RefCell<Vec<PathBuf>>,
+        timelines: RefCell<Vec<PathBuf>>,
         picked: Option<PathBuf>,
         quit: RefCell<bool>,
     }
@@ -453,6 +487,10 @@ mod tests {
         }
         fn apply_config(&self, config: UserConfig) {
             self.applied.borrow_mut().push(config);
+        }
+        fn open_timeline(&self, data_dir: &Path) -> Result<(), String> {
+            self.timelines.borrow_mut().push(data_dir.to_path_buf());
+            Ok(())
         }
         fn open_folder(&self, path: &Path) -> Result<(), String> {
             self.opened.borrow_mut().push(path.to_path_buf());
@@ -604,6 +642,7 @@ mod tests {
         assert_eq!(entries[0], MenuEntry::Label("Recording".to_string()));
         assert!(is_enabled(find_item(&entries, "Stop")));
         assert!(!has_item(&entries, "Start"));
+        assert!(is_enabled(find_item(&entries, "Open Timeline")));
         assert!(is_enabled(find_item(&entries, "Open notes folder")));
         assert!(is_enabled(find_item(&entries, "Quit Misa")));
 
@@ -709,6 +748,9 @@ mod tests {
         apply_menu_choice(dir.path(), MenuChoice::Resume, &controls).unwrap();
         assert_eq!(*controls.paused.borrow(), Some(false));
 
+        apply_menu_choice(dir.path(), MenuChoice::OpenTimeline, &controls).unwrap();
+        assert_eq!(*controls.timelines.borrow(), vec![dir.path().to_path_buf()]);
+
         apply_menu_choice(dir.path(), MenuChoice::OpenNotesFolder, &controls).unwrap();
         let notes = dir.path().join("notes");
         assert!(notes.is_dir());
@@ -716,6 +758,18 @@ mod tests {
 
         apply_menu_choice(dir.path(), MenuChoice::Quit, &controls).unwrap();
         assert!(*controls.quit.borrow());
+    }
+
+    #[test]
+    fn the_timeline_opens_from_inside_the_app_and_is_named_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("Misa.app/Contents/MacOS/misa");
+        let missing = timeline_app(&program).unwrap_err();
+        assert!(missing.contains("Misa Timeline.app is missing"), "{missing}");
+
+        let app = dir.path().join("Misa.app/Contents/Helpers/Misa Timeline.app");
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(timeline_app(&program), Ok(app));
     }
 
     /// Records that fail to load on the first day and load on every later day.

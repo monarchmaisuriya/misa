@@ -60,7 +60,7 @@ These two are in the macOS build. Both need the major upgrade to a newer `sqlx`,
 
 The other ids the script prints are for crates that the macOS build does not use (check with `cargo tree --target aarch64-apple-darwin -e normal,build -i <crate>`), or for the unmaintained crates below.
 
-Also flagged as unmaintained, with no fixed version: bincode, chrono, humantime, number_prefix, paste, ttf-parser, unsafe-libyaml, zbus_names, zvariant, zvariant_derive.
+Also flagged as unmaintained, with no fixed version: bincode, chrono, fxhash, humantime, number_prefix, paste, ttf-parser, unsafe-libyaml, zbus_names, zvariant, zvariant_derive.
 
 ## 5. Release build
 
@@ -83,6 +83,12 @@ bash scripts/check-bundle.sh
 ```
 
 Every line must start with `ok`.
+
+```sh
+bash scripts/check-recorder-deps.sh
+```
+
+It must print `check-recorder-deps: ok`: the recorder does not depend on the window library.
 
 ## 8. Commit, tag and push
 

@@ -10,6 +10,10 @@ pub mod window_pattern;
 pub mod video;
 pub use ffmpeg::{ffmpeg_cmd, ffmpeg_cmd_async, find_ffmpeg_path};
 
+/// The name of the timeline window's app. The recorder leaves its windows out
+/// by this name, so the window must use it too.
+pub const TIMELINE_APP_NAME: &str = "Misa Timeline";
+
 mod language;
 #[cfg(feature = "security")]
 pub mod pii_removal;

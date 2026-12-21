@@ -31,6 +31,15 @@ pub struct MemoryContent {
     pub updated_at: String,
 }
 
+/// Why a moment is in the answer.
+#[derive(OaSchema, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchedBy {
+    Words,
+    Meaning,
+    Both,
+}
+
 #[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
 pub struct OCRContent {
     pub frame_id: i64,
@@ -52,6 +61,12 @@ pub struct OCRContent {
     /// historically called OCR but most captures are accessibility-derived
     /// — read this field to know which path produced the text.
     pub text_source: Option<String>,
+    /// Present when search by meaning took part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<MatchedBy>,
+    /// The part of the text whose meaning is near the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_text: Option<String>,
 }
 
 #[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
@@ -82,6 +97,12 @@ pub struct AudioContent {
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Present when search by meaning took part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<MatchedBy>,
+    /// The part of the text whose meaning is near the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_text: Option<String>,
 }
 
 #[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]

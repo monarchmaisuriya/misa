@@ -24,8 +24,10 @@ misa search "<words>" [--since <time>] [--until <time>] [--app <name>] [--type s
 misa timeline [--since <time>] [--until <time>] [--app <name>] [--type screen|audio] [--limit <1-200>] [--json]
 ```
 
-- `search` finds moments whose text contains the words. `timeline` lists
-  moments in a time range, newest first; without `--since` it covers today.
+- `search` finds moments whose text contains the words and, when search by
+  meaning is on, moments that say the same thing in other words, in English or
+  Hindi. Those are marked `(by meaning)`, with the passage nearest to the
+  question. `timeline` lists moments in a time range, newest first; without `--since` it covers today.
 - Times: ISO 8601 (`2026-12-21T09:00:00Z`), relative (`2h ago`, `3d ago`,
   `now`) or local (`today`, `yesterday`, `9am`, `14:30`, `2026-12-21`).
 - `--app` keeps one app (for example `Terminal`). `--type screen` keeps screen
@@ -38,7 +40,9 @@ misa timeline [--since <time>] [--until <time>] [--app <name>] [--type screen|au
 ## How to work
 
 1. Pick a time range from the user's words; otherwise start with `today`.
-2. Search with 2 or 3 short, specific terms rather than one long phrase.
+2. For a name, code or error text, search with 2 or 3 short, specific terms. For
+   an idea, search with a short plain question ("how much to charge").
+   A match by meaning can be wrong: read its passage before you rely on it.
 3. Narrow with `--app` or `--type` when there are too many results.
 4. If matches were left out, ask again before you answer about the whole
    period: a shorter time range, a higher `--limit`, or `--type audio` for calls.

@@ -27,6 +27,7 @@ misa-capture = { path = "../misa-capture" }
 misa-config = { path = "../misa-config" }
 misa-secrets = { path = "../misa-secrets" }
 misa-jobs = { path = "../misa-jobs" }
+misa-meaning = { path = "../misa-meaning" }
 
 
 # Image processing

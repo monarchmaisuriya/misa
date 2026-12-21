@@ -54,6 +54,18 @@ pub struct PowerManagerHandle {
 }
 
 impl PowerManagerHandle {
+    /// Reports `state` for good, whatever this Mac's power state is.
+    #[cfg(test)]
+    pub(crate) fn fixed(state: PowerState) -> Arc<Self> {
+        let (profile_tx, profile_rx) = watch::channel(PowerProfile::performance());
+        Arc::new(Self {
+            profile_tx,
+            profile_rx,
+            state: Arc::new(RwLock::new(state)),
+            user_pref: Arc::new(RwLock::new(PowerMode::default())),
+        })
+    }
+
     /// Get a new receiver for power profile updates.
     /// Each subsystem should hold its own receiver.
     pub fn subscribe(&self) -> watch::Receiver<PowerProfile> {

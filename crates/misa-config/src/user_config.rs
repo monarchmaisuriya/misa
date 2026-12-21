@@ -1,6 +1,6 @@
 //! Validated settings read from `<data dir>/config.toml` at start: how long to
 //! keep media and text, the capture mode, the API port, the excluded apps,
-//! the transcript language, the spoken languages and the menu bar icons. A bad value stops misa at start with a message that names the key, so a
+//! the transcript language, the spoken languages, search by meaning and the menu bar icons. A bad value stops misa at start with a message that names the key, so a
 //! typo never silently keeps data longer or shorter than the user asked.
 
 use misa_core::Language;
@@ -154,6 +154,9 @@ pub struct UserConfig {
     pub spoken_languages: Vec<Language>,
     /// `[notes] runner`.
     pub notes_runner: NotesRunner,
+    /// Find moments by meaning as well as by words. The search model is
+    /// downloaded once, unless this is off.
+    pub search_by_meaning: bool,
     /// Shown while recording.
     pub menu_bar_icon_active: MenuBarIcon,
     /// Shown while starting, paused or waiting for a permission.
@@ -196,6 +199,7 @@ impl Default for UserConfig {
             transcript_language: TranscriptLanguage::Always(Language::English),
             spoken_languages: Vec::new(),
             notes_runner: NotesRunner::None,
+            search_by_meaning: true,
             menu_bar_icon_active: MenuBarIcon::Misa,
             menu_bar_icon_inactive: MenuBarIcon::MisaDimmed,
         }
@@ -214,7 +218,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 11] = [
+const KNOWN_KEYS: [&str; 12] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -223,6 +227,7 @@ const KNOWN_KEYS: [&str; 11] = [
     "excluded_apps",
     "transcript_language",
     "spoken_languages",
+    "search_by_meaning",
     "menu_bar_icon_active",
     "menu_bar_icon_inactive",
     "notes",
@@ -308,6 +313,11 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
                 config.spoken_languages.push(language);
             }
         }
+    }
+
+    if let Some(value) = table.get("search_by_meaning") {
+        config.search_by_meaning =
+            value.as_bool().ok_or("search_by_meaning must be true or false")?;
     }
 
     if let Some(value) = table.get("menu_bar_icon_active") {
@@ -424,6 +434,19 @@ mod tests {
 
     fn error_for(text: &str) -> String {
         parse_user_config(text).expect_err(text)
+    }
+
+    #[test]
+    fn search_by_meaning_is_on_unless_turned_off() {
+        assert!(parse_user_config("").unwrap().search_by_meaning);
+        let parsed = |value: &str| {
+            parse_user_config(&format!("search_by_meaning = {value}")).map(|c| c.search_by_meaning)
+        };
+        assert_eq!(parsed("true"), Ok(true));
+        assert_eq!(parsed("false"), Ok(false));
+        for value in ["\"yes\"", "1", "\"\""] {
+            assert_eq!(parsed(value), Err("search_by_meaning must be true or false".to_string()));
+        }
     }
 
     #[test]
