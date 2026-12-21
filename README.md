@@ -86,9 +86,9 @@ macOS asks for these the first time Misa needs them. You can also grant them in 
 | Accessibility (named "Device Control and Data Access" on macOS 27.2) | To read screen text directly from apps (faster and more exact than reading pixels), and to notice that you are active. |
 | Input Monitoring | To notice keyboard and mouse use. Without it, Misa thinks you are away and stops capturing the screen 60 seconds after it starts. Allowing Accessibility can be enough: Misa may then work without appearing in the Input Monitoring list. |
 
-Pause in the menu stops everything Misa records: screenshots, call audio, clicks, window changes and new calls. Pausing during a call ends that call; if it is still going when you resume, Misa detects it again.
+Stop in the menu stops everything Misa records: screenshots, call audio, clicks, window changes and new calls. The same item then reads Start. Stopping during a call ends that call; if it is still going when you choose Start, Misa detects it again.
 
-After you allow a permission, Misa closes and opens itself again within a few seconds, because a permission works only in a newly started app. While paused, it waits until you resume. If you started Misa from a terminal, the menu asks you to quit and reopen it.
+After you allow a permission, Misa closes and opens itself again within a few seconds, because a permission works only in a newly started app. While stopped, it waits until you choose Start. If you started Misa from a terminal, the menu asks you to quit and reopen it.
 
 `misa doctor` shows which permissions are missing.
 
@@ -157,7 +157,7 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 
 `0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for" and "Menu bar icon" menus write to this file.
 
-The active icon shows while Misa records. The inactive icon shows while it starts, is paused, or waits for a permission. "Choose image..." copies your picture (PNG, PDF, SVG, ICNS, TIFF or JPEG) into `~/.misa/icons`. A picture keeps its own colours; if its file name ends in `Template` (`awayTemplate.png`), macOS uses only its shape and matches the menu bar colour. If a picture cannot be read, the menu names it and the Misa icon shows instead.
+The active icon shows while Misa records. The inactive icon shows while it starts, is stopped, or waits for a permission. "Choose image..." copies your picture (PNG, PDF, SVG, ICNS, TIFF or JPEG) into `~/.misa/icons`. A picture keeps its own colours; if its file name ends in `Template` (`awayTemplate.png`), macOS uses only its shape and matches the menu bar colour. If a picture cannot be read, the menu names it and the Misa icon shows instead.
 
 Example:
 

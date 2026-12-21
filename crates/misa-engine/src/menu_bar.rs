@@ -179,6 +179,7 @@ impl MenuTarget {
                 }
                 MenuEntry::Item {
                     title,
+                    symbol,
                     choice,
                     checked,
                     enabled,
@@ -188,6 +189,7 @@ impl MenuTarget {
                     // SAFETY: MenuTarget implements `choose:`, and the status
                     // item keeps the target alive while the menu exists.
                     unsafe { item.setTarget(Some(target)) };
+                    item.setImage(symbol.and_then(load_symbol).as_deref());
                     item.setTag(choices.len() as isize);
                     choices.push(choice.clone());
                     item.setEnabled(*enabled);
@@ -198,8 +200,9 @@ impl MenuTarget {
                     });
                     item
                 }
-                MenuEntry::Submenu { title, entries } => {
+                MenuEntry::Submenu { title, symbol, entries } => {
                     let item = new_item(mtm, title, None);
+                    item.setImage(symbol.and_then(load_symbol).as_deref());
                     let submenu = self.build_menu(mtm, entries, choices);
                     item.setSubmenu(Some(&submenu));
                     item
@@ -223,20 +226,22 @@ fn new_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>) -> Retained
     }
 }
 
+fn load_symbol(name: &str) -> Option<Retained<NSImage>> {
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+}
+
 /// Loads an icon at menu bar size. The built-in ones are template images:
 /// macOS uses only their shape and picks the colour that fits the menu bar. An
 /// image file keeps its own colours unless its name ends in `Template`.
 fn load_icon(icon: &MenuBarIcon) -> Option<Retained<NSImage>> {
     let from_bytes = |bytes: &[u8]| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes));
-    let symbol =
-        |name: &str| NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None);
     let image = match icon {
         MenuBarIcon::Misa => from_bytes(ICON_PNG),
         MenuBarIcon::MisaDimmed => from_bytes(DIMMED_ICON_PNG),
-        MenuBarIcon::Eye => symbol("eye"),
-        MenuBarIcon::EyeClosed => symbol("eye.slash"),
-        MenuBarIcon::CircleFilled => symbol("circle.fill"),
-        MenuBarIcon::CircleEmpty => symbol("circle"),
+        MenuBarIcon::Eye => load_symbol("eye"),
+        MenuBarIcon::EyeClosed => load_symbol("eye.slash"),
+        MenuBarIcon::CircleFilled => load_symbol("circle.fill"),
+        MenuBarIcon::CircleEmpty => load_symbol("circle"),
         MenuBarIcon::Image(path) => std::fs::read(path).ok().and_then(|bytes| from_bytes(&bytes)),
     }?;
     let size = image.size();
@@ -310,6 +315,18 @@ mod tests {
             assert!(icon.isTemplate(), "{choice:?}");
             assert_eq!(icon.size().height, ICON_HEIGHT, "{choice:?}");
             assert!((10.0..=24.0).contains(&icon.size().width), "{choice:?} {:?}", icon.size());
+        }
+    }
+
+    #[test]
+    fn every_main_menu_item_has_a_symbol_that_macos_can_draw() {
+        let config = misa_config::UserConfig::default();
+        for paused in [false, true] {
+            for entry in menu_entries(&TrayStatus::Recording, paused, Some(&config), None, None) {
+                if let MenuEntry::Item { title, symbol, .. } | MenuEntry::Submenu { title, symbol, .. } = entry {
+                    assert!(symbol.and_then(load_symbol).is_some(), "{title}: {symbol:?}");
+                }
+            }
         }
     }
 

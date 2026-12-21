@@ -51,7 +51,7 @@ impl TrayStatus {
         match self {
             TrayStatus::Starting => "Starting".to_string(),
             TrayStatus::Recording => "Recording".to_string(),
-            TrayStatus::Paused => "Paused".to_string(),
+            TrayStatus::Paused => "Stopped".to_string(),
             TrayStatus::NeedsPermission(missing) => {
                 let names: Vec<&str> = missing.iter().map(|p| p.label()).collect();
                 format!("Needs permission: {}", names.join(", "))
@@ -107,12 +107,15 @@ pub enum MenuEntry {
     Label(String),
     Item {
         title: String,
+        /// The system symbol shown before the title.
+        symbol: Option<&'static str>,
         choice: MenuChoice,
         checked: bool,
         enabled: bool,
     },
     Submenu {
         title: String,
+        symbol: Option<&'static str>,
         entries: Vec<MenuEntry>,
     },
     Separator,
@@ -138,13 +141,17 @@ pub fn menu_entries(
     }
     entries.extend([
         MenuEntry::Separator,
-        item("Pause", MenuChoice::Pause, false, !paused),
-        item("Resume", MenuChoice::Resume, false, paused),
+        if paused {
+            item_with_symbol("Start", "play.fill", MenuChoice::Resume)
+        } else {
+            item_with_symbol("Stop", "stop.fill", MenuChoice::Pause)
+        },
     ]);
     if let Some(config) = config {
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::Submenu {
             title: "Capture mode".to_string(),
+            symbol: Some("camera"),
             entries: vec![
                 capture_mode_item("Changes", CaptureMode::Changes, config),
                 capture_mode_item("Continuous", CaptureMode::Continuous, config),
@@ -152,6 +159,7 @@ pub fn menu_entries(
         });
         entries.push(MenuEntry::Submenu {
             title: "Keep media for".to_string(),
+            symbol: Some("photo"),
             entries: KEEP_CHOICES
                 .iter()
                 .map(|days| {
@@ -167,6 +175,7 @@ pub fn menu_entries(
         });
         entries.push(MenuEntry::Submenu {
             title: "Keep text for".to_string(),
+            symbol: Some("doc.text"),
             entries: KEEP_CHOICES
                 .iter()
                 .map(|days| {
@@ -182,6 +191,7 @@ pub fn menu_entries(
         });
         entries.push(MenuEntry::Submenu {
             title: "Menu bar icon".to_string(),
+            symbol: Some("menubar.rectangle"),
             entries: vec![
                 icon_submenu("When recording", IconState::Active, &config.menu_bar_icon_active),
                 icon_submenu("When not recording", IconState::Inactive, &config.menu_bar_icon_inactive),
@@ -189,17 +199,28 @@ pub fn menu_entries(
         });
     }
     entries.push(MenuEntry::Separator);
-    entries.push(item("Open notes folder", MenuChoice::OpenNotesFolder, false, true));
-    entries.push(item("Quit Misa", MenuChoice::Quit, false, true));
+    entries.push(item_with_symbol("Open notes folder", "folder", MenuChoice::OpenNotesFolder));
+    entries.push(item_with_symbol("Quit Misa", "power", MenuChoice::Quit));
     entries
 }
 
 fn item(title: &str, choice: MenuChoice, checked: bool, enabled: bool) -> MenuEntry {
     MenuEntry::Item {
         title: title.to_string(),
+        symbol: None,
         choice,
         checked,
         enabled,
+    }
+}
+
+fn item_with_symbol(title: &str, symbol: &'static str, choice: MenuChoice) -> MenuEntry {
+    MenuEntry::Item {
+        title: title.to_string(),
+        symbol: Some(symbol),
+        choice,
+        checked: false,
+        enabled: true,
     }
 }
 
@@ -225,6 +246,7 @@ fn icon_submenu(title: &str, state: IconState, current: &MenuBarIcon) -> MenuEnt
     entries.push(item("Choose image...", MenuChoice::PickIconImage(state), own_image, true));
     MenuEntry::Submenu {
         title: title.to_string(),
+        symbol: None,
         entries,
     }
 }
@@ -420,11 +442,15 @@ mod tests {
             .unwrap_or_else(|| panic!("no item {wanted}"))
     }
 
+    fn has_item(entries: &[MenuEntry], wanted: &str) -> bool {
+        entries.iter().any(|e| matches!(e, MenuEntry::Item { title, .. } if title == wanted))
+    }
+
     fn submenu<'a>(entries: &'a [MenuEntry], wanted: &str) -> &'a [MenuEntry] {
         entries
             .iter()
             .find_map(|e| match e {
-                MenuEntry::Submenu { title, entries } if title == wanted => Some(entries.as_slice()),
+                MenuEntry::Submenu { title, entries, .. } if title == wanted => Some(entries.as_slice()),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no submenu {wanted}"))
@@ -456,7 +482,7 @@ mod tests {
             "Needs permission: Microphone"
         );
         let line = |paused, started| TrayStatus::from_state(missing(vec![]), paused, started, true).status_line();
-        assert_eq!(line(true, true), "Paused");
+        assert_eq!(line(true, true), "Stopped");
         assert_eq!(line(false, true), "Recording");
         assert_eq!(line(false, false), "Starting");
     }
@@ -545,8 +571,8 @@ mod tests {
         let config = UserConfig::default();
         let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
         assert_eq!(entries[0], MenuEntry::Label("Recording".to_string()));
-        assert!(is_enabled(find_item(&entries, "Pause")));
-        assert!(!is_enabled(find_item(&entries, "Resume")));
+        assert!(is_enabled(find_item(&entries, "Stop")));
+        assert!(!has_item(&entries, "Start"));
         assert!(is_enabled(find_item(&entries, "Open notes folder")));
         assert!(is_enabled(find_item(&entries, "Quit Misa")));
 
@@ -583,10 +609,10 @@ mod tests {
     }
 
     #[test]
-    fn paused_menu_offers_resume_and_settings_wait_for_the_recorder() {
+    fn a_stopped_menu_offers_only_start_and_settings_wait_for_the_recorder() {
         let entries = menu_entries(&TrayStatus::Paused, true, None, None, None);
-        assert!(!is_enabled(find_item(&entries, "Pause")));
-        assert!(is_enabled(find_item(&entries, "Resume")));
+        assert!(is_enabled(find_item(&entries, "Start")));
+        assert!(!has_item(&entries, "Stop"));
         assert!(!entries.iter().any(|e| matches!(e, MenuEntry::Submenu { .. })));
     }
 
