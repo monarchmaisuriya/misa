@@ -2562,6 +2562,11 @@ async fn db_find_browser_meetings(
     Ok(results)
 }
 
+/// True while the loop must not look for calls: screen locked or paused.
+fn call_scan_suspended() -> bool {
+    crate::sleep_monitor::screen_is_locked() || crate::live_settings::recording_paused()
+}
+
 /// 1. Discovers running meeting app processes
 /// 2. Scans their AX trees for call control signals (on a blocking thread)
 /// 3. Advances the state machine
@@ -2783,7 +2788,8 @@ pub async fn run_meeting_detection_loop(
         // — if we were Active, we resume Active on unlock; the next scan
         // re-evaluates from reality. Linux never sets this flag (only wake is
         // tracked there), so this is a no-op on Linux.
-        if crate::sleep_monitor::screen_is_locked() {
+        // Paused works the same way: a call seen while paused must not be saved.
+        if call_scan_suspended() {
             continue;
         }
 
@@ -3416,6 +3422,11 @@ mod tests {
     // These pin the CPU optimisation: with apps open but no recent audio the
     // Idle scan rate drops; a tracked meeting (any non-Idle state) is never
     // slowed, so detection accuracy can't regress.
+
+    #[test]
+    fn calls_are_not_looked_for_while_paused() {
+        assert!(crate::live_settings::while_paused(call_scan_suspended));
+    }
 
     #[test]
     fn idle_with_apps_and_audio_scans_at_fast_idle_rate() {

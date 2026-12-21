@@ -584,7 +584,7 @@ pub async fn start_ui_recording(
             let recv_timeout =
                 next_ui_event_recv_timeout(&batch, last_flush, batch_timeout, &scroll_burst);
 
-            match handle.recv_timeout(recv_timeout) {
+            match handle.recv_timeout(recv_timeout).and_then(drop_while_paused) {
                 Some(event) => {
                     let db_event = event.to_db_insert(Some(session_id.clone()));
                     let app_lower = db_event
@@ -787,6 +787,11 @@ pub async fn start_ui_recording(
 // Dead code below removed: TreeWalkerMetrics, run_tree_walker, constants.
 // Tree walker is disabled — paired_capture.rs handles accessibility capture.
 // Keeping this comment as a tombstone for git blame.
+
+/// While paused, an event is neither saved nor allowed to trigger a capture.
+fn drop_while_paused<T>(event: T) -> Option<T> {
+    (!crate::live_settings::recording_paused()).then_some(event)
+}
 
 fn should_record_input_event(
     db_event: &InsertUiEvent,
@@ -1071,6 +1076,15 @@ mod event_batch_tests {
             element_bounds: None,
             frame_id: None,
         }
+    }
+
+    #[test]
+    fn events_are_dropped_while_paused_and_kept_after_resume() {
+        crate::live_settings::while_paused(|| {
+            assert!(drop_while_paused(evt()).is_none());
+            crate::live_settings::set_user_paused(false);
+            assert!(drop_while_paused(evt()).is_some());
+        });
     }
 
     #[test]

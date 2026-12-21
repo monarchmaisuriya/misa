@@ -27,8 +27,9 @@ pub fn set_user_paused(paused: bool) {
     USER_PAUSED.store(paused, Ordering::SeqCst);
 }
 
-/// True when screen capture must stop: paused by the user or outside the
-/// work-hours schedule.
+/// True when nothing may be recorded: paused by the user or outside the
+/// work-hours schedule. Everything that saves what the user does checks this:
+/// screen capture, call audio, input and window events, and call detection.
 pub fn recording_paused() -> bool {
     user_paused() || crate::schedule_monitor::schedule_paused()
 }
@@ -75,6 +76,18 @@ pub fn last_note_failure() -> Option<String> {
     LAST_NOTE_FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Runs `check` with recording paused, then resumes. Tests share one process,
+/// so only one of them may change the pause at a time.
+#[cfg(test)]
+pub(crate) fn while_paused<T>(check: impl FnOnce() -> T) -> T {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    set_user_paused(true);
+    let result = check();
+    set_user_paused(false);
+    result
+}
+
 /// Asks the recorder to shut down as it does on Ctrl-C. A request made before
 /// the recorder waits is kept, not lost.
 pub fn request_quit() {
@@ -92,10 +105,11 @@ mod tests {
 
     #[test]
     fn user_pause_pauses_recording() {
-        set_user_paused(true);
-        assert!(recording_paused());
-        set_user_paused(false);
-        assert_eq!(recording_paused(), crate::schedule_monitor::schedule_paused());
+        while_paused(|| {
+            assert!(recording_paused());
+            set_user_paused(false);
+            assert_eq!(recording_paused(), crate::schedule_monitor::schedule_paused());
+        });
     }
 
     #[test]
