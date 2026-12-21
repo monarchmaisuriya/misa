@@ -3,7 +3,8 @@ name = "misa-a11y"
 version = "0.1.0"
 edition = "2021"
 description = "Accessibility and UI event capture for misa - keyboard, mouse, clipboard"
-license = "MIT"
+license-file.workspace = true
+publish = false
 
 [features]
 default = []

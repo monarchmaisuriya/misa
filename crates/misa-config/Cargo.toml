@@ -4,7 +4,8 @@ version.workspace = true
 authors.workspace = true
 description = "Shared recording configuration for misa (app, CLI, and engine)"
 repository.workspace = true
-license.workspace = true
+license-file.workspace = true
+publish = false
 edition.workspace = true
 
 [dependencies]

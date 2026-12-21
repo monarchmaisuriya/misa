@@ -3,7 +3,8 @@ name = "misa-capture"
 version = "0.1.0"
 edition = "2021"
 description = "Paired screenshot + accessibility-tree capture, persisted to the misa DB. Shared by the engine binary and the SDK."
-license = "MIT"
+license-file.workspace = true
+publish = false
 
 [dependencies]
 misa-a11y = { path = "../misa-a11y" }

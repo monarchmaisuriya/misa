@@ -4,7 +4,8 @@ version.workspace = true
 authors.workspace = true
 description = "Async PII redaction reconciliation pipeline (off the capture hot path) for misa — covers OCR, accessibility, audio transcripts, clipboard."
 repository.workspace = true
-license.workspace = true
+license-file.workspace = true
+publish = false
 edition.workspace = true
 
 [dependencies]

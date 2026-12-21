@@ -4,7 +4,8 @@ version = { workspace = true }
 authors = { workspace = true }
 description = "Scheduled note jobs for misa: job files, runners and the daily note"
 repository = { workspace = true }
-license = { workspace = true }
+license-file.workspace = true
+publish = false
 edition = { workspace = true }
 
 [dependencies]
