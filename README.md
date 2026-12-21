@@ -1,3 +1,5 @@
+<img src="app/icon.png" alt="Misa icon" width="128" height="128">
+
 # Misa
 
 Misa is a local memory of your screen and your calls, for macOS. It saves the text on your screen and the words spoken in your calls, on your own Mac. Coding agents such as Claude Code, Codex and OpenCode can then search that memory: "what was the error in the terminal an hour ago?", "what did we decide in the 3 pm call?".
