@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSImage, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength,
 };
-use objc2_foundation::{MainThreadMarker, NSArray, NSData, NSObject, NSSize, NSString, NSTimer};
+use objc2_foundation::{MainThreadMarker, NSArray, NSData, NSObject, NSObjectProtocol, NSSize, NSString, NSTimer};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,8 @@ const DIMMED_ICON_PNG: &[u8] = include_bytes!("../../../app/menu-bar-dimmed.png"
 const ICON_HEIGHT: f64 = 14.0;
 /// Keeps a wide image from pushing other icons off the menu bar.
 const ICON_MAX_WIDTH: f64 = 40.0;
+/// `NSMenuItem.ImageVisibility.visible`, which the AppKit bindings do not have yet.
+const IMAGE_VISIBLE: isize = 1;
 /// The file kinds "Choose image..." offers.
 const IMAGE_EXTENSIONS: [&str; 7] = ["png", "pdf", "svg", "icns", "tiff", "jpg", "jpeg"];
 
@@ -189,7 +191,7 @@ impl MenuTarget {
                     // SAFETY: MenuTarget implements `choose:`, and the status
                     // item keeps the target alive while the menu exists.
                     unsafe { item.setTarget(Some(target)) };
-                    item.setImage(symbol.and_then(load_symbol).as_deref());
+                    show_symbol(&item, *symbol);
                     item.setTag(choices.len() as isize);
                     choices.push(choice.clone());
                     item.setEnabled(*enabled);
@@ -202,7 +204,7 @@ impl MenuTarget {
                 }
                 MenuEntry::Submenu { title, symbol, entries } => {
                     let item = new_item(mtm, title, None);
-                    item.setImage(symbol.and_then(load_symbol).as_deref());
+                    show_symbol(&item, *symbol);
                     let submenu = self.build_menu(mtm, entries, choices);
                     item.setSubmenu(Some(&submenu));
                     item
@@ -223,6 +225,17 @@ fn new_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>) -> Retained
             action,
             &NSString::from_str(""),
         )
+    }
+}
+
+/// Puts a symbol beside the item's title. From macOS 27 on, AppKit hides menu
+/// item images unless each item asks for its own to stay visible.
+fn show_symbol(item: &NSMenuItem, symbol: Option<&str>) {
+    let Some(image) = symbol.and_then(load_symbol) else { return };
+    item.setImage(Some(&image));
+    if item.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+        // SAFETY: the property takes an NSInteger enum.
+        unsafe { msg_send![item, setPreferredImageVisibility: IMAGE_VISIBLE] }
     }
 }
 
@@ -327,6 +340,19 @@ mod tests {
                     assert!(symbol.and_then(load_symbol).is_some(), "{title}: {symbol:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn menu_item_symbols_ask_macos_to_stay_visible() {
+        // SAFETY: the test only builds an item; nothing is shown on screen.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let item = new_item(mtm, "Start", None);
+        show_symbol(&item, Some("play.fill"));
+        assert!(item.image().is_some());
+        if item.respondsToSelector(sel!(preferredImageVisibility)) {
+            let visibility: isize = unsafe { msg_send![&item, preferredImageVisibility] };
+            assert_eq!(visibility, IMAGE_VISIBLE);
         }
     }
 
