@@ -1,0 +1,16 @@
+[package]
+# Named `humantime` so `[patch.crates-io]` in the workspace manifest can stand in
+# for the unmaintained humantime 2.4.0 that console-subscriber 0.5.0 depends on
+# (developer console builds only). It provides only `Duration` and its `FromStr`.
+name = "humantime"
+version = "2.4.1"
+authors = { workspace = true }
+description = "Duration parsing for console-subscriber, kept from humantime 2.4.0"
+repository = { workspace = true }
+license-file.workspace = true
+edition = { workspace = true }
+publish = false
+
+[lib]
+name = "humantime"
+path = "src/lib.rs"

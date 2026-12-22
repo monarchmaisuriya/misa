@@ -12,7 +12,7 @@ repository = "https://github.com/thomasgruebl/rusty-tesseract"
 [dependencies]
 subprocess = "0.2.8"
 substring = "1.4.5"
-image = "0.25.0"
+image = { version = "0.25.0", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 thiserror = "1.0.40"
 tempfile = "3.4.0"
 log = "0.4"

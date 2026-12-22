@@ -14,7 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # Image handling - same as xcap
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 
 # Apple frameworks bindings (pure Rust, no Swift)
 # Using upstream cidre - includes SCContentFilter initializers from PR #51

@@ -2638,7 +2638,7 @@ dependencies = [
  "memmap2",
  "slotmap",
  "tinyvec",
- "ttf-parser",
+ "ttf-parser 0.25.1",
 ]
 
 [[package]]
@@ -3101,7 +3101,7 @@ dependencies = [
  "taffy",
  "thiserror 2.0.21",
  "tiny-skia-path",
- "ttf-parser",
+ "ttf-parser 0.25.2",
  "unicode-segmentation",
  "url",
  "usvg",
@@ -3419,7 +3419,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec 1.16.7",
  "swash",
- "ttf-parser",
+ "ttf-parser 0.25.2",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
@@ -3730,9 +3730,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "humantime"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+version = "2.4.1"
 
 [[package]]
 name = "hybrid-array"
@@ -4015,7 +4013,6 @@ dependencies = [
  "qoi",
  "ravif",
  "rayon",
- "rgb",
  "tiff",
  "zune-core",
  "zune-jpeg",
@@ -9555,6 +9552,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
+]
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.2"
+dependencies = [
+ "skrifa 0.50.0",
 ]
 
 [[package]]

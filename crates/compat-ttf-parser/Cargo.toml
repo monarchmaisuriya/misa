@@ -1,0 +1,18 @@
+[package]
+# Named `ttf-parser` so `[patch.crates-io]` in the workspace manifest can stand in
+# for the unmaintained ttf-parser 0.25.1 that gpui 0.3.0 depends on. It provides only
+# the part of that crate's API gpui calls (`Face::parse` and `Face::glyph_index`).
+name = "ttf-parser"
+version = "0.25.2"
+authors = { workspace = true }
+description = "Font face check and character lookup for gpui, built on skrifa"
+repository = { workspace = true }
+license-file.workspace = true
+publish = false
+edition = { workspace = true }
+
+[lib]
+name = "ttf_parser"
+
+[dependencies]
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }

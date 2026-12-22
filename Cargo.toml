@@ -22,7 +22,7 @@ tracing-appender = { version = "0.2.3" }
 tokio = { version = "1.15", features = ["full", "tracing"] }
 crossbeam = "0.8.4"
 dashmap = "6.1.0"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 criterion = { version = "0.5.1", features = ["async_tokio"] }
 cc = "1.0"
 once_cell = "1.20.2"
@@ -64,3 +64,8 @@ debug = false      # deps don't need debug symbols — keeps target/ from balloo
 # the fix is in use.
 [profile.dev.package.cidre]
 debug-assertions = false
+
+# Maintained stand-ins for unmaintained crates that dependencies still ask for.
+[patch.crates-io]
+ttf-parser = { path = "crates/compat-ttf-parser" }
+humantime = { path = "crates/compat-humantime" }

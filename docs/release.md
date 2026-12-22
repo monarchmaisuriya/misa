@@ -56,13 +56,14 @@ Each flagged crate below has no fixed version that Misa can move to. Misa's own 
 | Flagged crate | Pulled in by | In the macOS app? | Why it stays |
 | --- | --- | --- | --- |
 | chrono (RUSTSEC-2026-0543, unmaintained) | Misa's own crates, sqlx, tracing-subscriber | yes | Replacing it changes how every timestamp is stored and read, so it needs its own planned migration. |
-| paste (RUSTSEC-2024-0436, unmaintained) | rav1e, the AVIF encoder that image turns on by default | yes | gpui, arboard and xcap turn on image's default formats, so Misa cannot turn AVIF off. No known fault. |
-| humantime (RUSTSEC-2026-0542, unmaintained because chrono is) | console-subscriber 0.5.0, the newest | no, only in a developer build with `--features debug-console` | The tokio console needs console-subscriber, and its newest release still needs humantime. Goes with the chrono migration. |
-| ttf-parser (RUSTSEC-2026-0192, unmaintained) | fontdb 0.23 through cosmic-text 0.19 and gpui 0.3.0 | yes, timeline window | gpui 0.3.0 is the newest release. No known fault. |
+| paste (RUSTSEC-2024-0436, unmaintained) | rav1e, image's AVIF encoder, listed in `Cargo.lock` only | no, no build compiles it | Misa turns image's default features off, and no dependency turns `avif` on, so `cargo tree -i paste --target all --all-features` finds nothing. Cargo still keeps the optional crate's lockfile entry. |
+| ttf-parser 0.25.1 (RUSTSEC-2026-0192, unmaintained) | fontdb 0.23 through cosmic-text 0.19, used only by gpui's web renderer | no, web (wasm) build only | gpui itself uses `crates/compat-ttf-parser` on every platform. fontdb's newest release still needs ttf-parser. |
 | quick-xml 0.39.4 (RUSTSEC-2026-0194, -0195) | zbus_xml through atspi | no, Linux only | atspi 0.30.0, the newest, keeps the same chain. The faults need crafted XML; atspi parses fixed D-Bus interface files. |
 | zbus_names, zvariant, zvariant_derive (RUSTSEC-2026-0370 to -0372, unmaintained) | zbus 5 through atspi | no, Linux only | atspi 0.30.0, the newest, still needs zbus 5. |
 
 The other lines the script prints are `not checked` lines for crates that live in this repository or come from git.
+
+Two crates that dependencies ask for are replaced by small copies in this repository, through `[patch.crates-io]` in `Cargo.toml`: `crates/compat-ttf-parser` (for gpui) and `crates/compat-humantime` (for console-subscriber in the developer build). Each keeps the old crate's answers for every input; the image crate is built without its AVIF encoder, which removes paste.
 
 ## 5. Release build
 
