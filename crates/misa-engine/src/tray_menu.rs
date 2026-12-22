@@ -126,13 +126,15 @@ pub enum MenuEntry {
 /// The whole menu. The settings submenus appear once the recorder has
 /// published its config. `last_note_failure` names the note job whose last
 /// run failed (see `live_settings::last_note_failure`). `unreadable_icon` is
-/// the chosen image file when it could not be shown.
+/// the chosen image file when it could not be shown. `login_needs_approval`
+/// is true when the user turned Misa's login item off in System Settings.
 pub fn menu_entries(
     status: &TrayStatus,
     paused: bool,
     config: Option<&UserConfig>,
     last_note_failure: Option<&str>,
     unreadable_icon: Option<&Path>,
+    login_needs_approval: bool,
 ) -> Vec<MenuEntry> {
     let mut entries = vec![MenuEntry::Label(status.status_line())];
     if let Some(job) = last_note_failure {
@@ -204,6 +206,16 @@ pub fn menu_entries(
                 icon_submenu("When not recording", IconState::Inactive, &config.menu_bar_icon_inactive),
             ],
         });
+        entries.push(MenuEntry::Item {
+            title: "Start at login".to_string(),
+            symbol: Some("sunrise"),
+            choice: MenuChoice::Change(ConfigChange::StartAtLogin(!config.start_at_login)),
+            checked: config.start_at_login,
+            enabled: true,
+        });
+        if config.start_at_login && login_needs_approval {
+            entries.push(MenuEntry::Label(LOGIN_ITEM_NEEDS_APPROVAL.to_string()));
+        }
     }
     entries.push(MenuEntry::Separator);
     entries.push(item_with_symbol("Open Timeline", "clock.arrow.circlepath", MenuChoice::OpenTimeline));
@@ -211,6 +223,10 @@ pub fn menu_entries(
     entries.push(item_with_symbol("Quit Misa", "power", MenuChoice::Quit));
     entries
 }
+
+/// Shown when macOS will not open Misa at login because the user turned it
+/// off in System Settings; only the user can turn it back on there.
+pub const LOGIN_ITEM_NEEDS_APPROVAL: &str = "Allow Misa in System Settings > General > Login Items";
 
 fn item(title: &str, choice: MenuChoice, checked: bool, enabled: bool) -> MenuEntry {
     MenuEntry::Item {
@@ -314,6 +330,8 @@ pub trait RecorderControls {
     /// Lets the user pick an image file; None when they cancel.
     fn pick_image(&self) -> Option<PathBuf>;
     fn quit(&self);
+    /// Registers or removes Misa's login item to match the setting.
+    fn set_start_at_login(&self, on: bool) -> Result<(), String>;
 }
 
 /// Carries out one menu choice. A settings change is written to config.toml
@@ -328,8 +346,15 @@ pub fn apply_menu_choice(
         MenuChoice::Pause => controls.set_paused(true),
         MenuChoice::Resume => controls.set_paused(false),
         MenuChoice::Change(change) => {
+            let start_at_login = match change {
+                ConfigChange::StartAtLogin(on) => Some(on),
+                _ => None,
+            };
             let config = save_config_change(data_dir, change)?;
             controls.apply_config(config);
+            if let Some(on) = start_at_login {
+                controls.set_start_at_login(on)?;
+            }
         }
         MenuChoice::PickIconImage(state) => {
             if let Some(source) = controls.pick_image() {
@@ -457,6 +482,16 @@ impl RecorderControls for LiveRecorder {
         None
     }
 
+    fn set_start_at_login(&self, on: bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return crate::login_item::match_setting(on);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = on;
+            Ok(())
+        }
+    }
+
     fn quit(&self) {
         crate::live_settings::request_quit();
         std::thread::spawn(|| {
@@ -479,6 +514,7 @@ mod tests {
         timelines: RefCell<Vec<PathBuf>>,
         picked: Option<PathBuf>,
         quit: RefCell<bool>,
+        start_at_login: RefCell<Vec<bool>>,
     }
 
     impl RecorderControls for FakeControls {
@@ -501,6 +537,10 @@ mod tests {
         }
         fn quit(&self) {
             *self.quit.borrow_mut() = true;
+        }
+        fn set_start_at_login(&self, on: bool) -> Result<(), String> {
+            self.start_at_login.borrow_mut().push(on);
+            Ok(())
         }
     }
 
@@ -591,7 +631,7 @@ mod tests {
             menu_bar_icon_inactive: MenuBarIcon::Image("/pictures/away.png".into()),
             ..UserConfig::default()
         };
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, false);
         let icons = submenu(&entries, "Menu bar icon");
         let recording = submenu(icons, "When recording");
         assert!(is_checked(find_item(recording, "Misa")));
@@ -607,7 +647,7 @@ mod tests {
     #[test]
     fn an_icon_image_that_cannot_be_shown_is_named_in_the_menu() {
         let path = Path::new("/pictures/away.png");
-        let entries = menu_entries(&TrayStatus::Paused, true, None, None, Some(path));
+        let entries = menu_entries(&TrayStatus::Paused, true, None, None, Some(path), false);
         assert_eq!(entries[1], MenuEntry::Label("Cannot show the icon image: /pictures/away.png".to_string()));
     }
 
@@ -638,7 +678,7 @@ mod tests {
     #[test]
     fn menu_has_every_item_with_the_current_choices_checked() {
         let config = UserConfig::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, false);
         assert_eq!(entries[0], MenuEntry::Label("Recording".to_string()));
         assert!(is_enabled(find_item(&entries, "Stop")));
         assert!(!has_item(&entries, "Start"));
@@ -667,7 +707,7 @@ mod tests {
     #[test]
     fn the_transcript_language_menu_saves_the_choice_and_shows_a_configured_language() {
         let titles_and_checks = |config: &UserConfig| -> Vec<(String, bool)> {
-            let entries = menu_entries(&TrayStatus::Recording, false, Some(config), None, None);
+            let entries = menu_entries(&TrayStatus::Recording, false, Some(config), None, None, false);
             submenu(&entries, "Write calls in")
                 .iter()
                 .map(|e| match e {
@@ -687,7 +727,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let controls = FakeControls::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, false);
         let spoken = find_item(submenu(&entries, "Write calls in"), "The language spoken");
         let MenuEntry::Item { choice, .. } = spoken else { panic!() };
         apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
@@ -697,9 +737,41 @@ mod tests {
     }
 
     #[test]
+    fn start_at_login_is_checked_from_the_config_and_a_click_saves_and_applies_the_opposite() {
+        let dir = tempfile::tempdir().unwrap();
+        let controls = FakeControls::default();
+        let config = UserConfig::default();
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, false);
+        let item = find_item(&entries, "Start at login");
+        assert!(is_checked(item) && is_enabled(item));
+        let MenuEntry::Item { choice, .. } = item else { panic!() };
+        apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
+        let saved = misa_config::load_user_config(dir.path()).unwrap();
+        assert!(!saved.start_at_login);
+        assert_eq!(*controls.applied.borrow(), vec![saved.clone()]);
+        assert_eq!(*controls.start_at_login.borrow(), vec![false]);
+
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&saved), None, None, false);
+        assert!(!is_checked(find_item(&entries, "Start at login")));
+    }
+
+    #[test]
+    fn a_login_item_turned_off_in_system_settings_is_named_only_while_the_setting_is_on() {
+        let note = MenuEntry::Label(LOGIN_ITEM_NEEDS_APPROVAL.to_string());
+        let mut config = UserConfig::default();
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, true);
+        assert!(entries.contains(&note));
+        config.start_at_login = false;
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, true);
+        assert!(!entries.contains(&note));
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&UserConfig::default()), None, None, false);
+        assert!(!entries.contains(&note));
+    }
+
+    #[test]
     fn keep_choices_that_would_keep_text_shorter_than_media_are_disabled() {
         let config = UserConfig::default(); // media 14, text 90
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None);
+        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, false);
         let media = submenu(&entries, "Keep media for");
         assert!(is_enabled(find_item(media, "90 days")));
         assert!(!is_enabled(find_item(media, "365 days")));
@@ -712,7 +784,7 @@ mod tests {
 
     #[test]
     fn a_stopped_menu_offers_only_start_and_settings_wait_for_the_recorder() {
-        let entries = menu_entries(&TrayStatus::Paused, true, None, None, None);
+        let entries = menu_entries(&TrayStatus::Paused, true, None, None, None, false);
         assert!(is_enabled(find_item(&entries, "Start")));
         assert!(!has_item(&entries, "Stop"));
         assert!(!entries.iter().any(|e| matches!(e, MenuEntry::Submenu { .. })));
@@ -833,7 +905,7 @@ mod tests {
         };
         let menu = || {
             let failure = crate::live_settings::last_note_failure();
-            menu_entries(&TrayStatus::Recording, false, None, failure.as_deref(), None)
+            menu_entries(&TrayStatus::Recording, false, None, failure.as_deref(), None, false)
         };
 
         *clock.0.lock().unwrap() = at(21, 18, 0);

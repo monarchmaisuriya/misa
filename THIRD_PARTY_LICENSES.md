@@ -281,7 +281,7 @@ It covers the crates built into the macOS binary (target `aarch64-apple-darwin`)
 
 Licence counts:
 
-- MIT License (MIT): 473 crates
+- MIT License (MIT): 474 crates
 - Apache License 2.0 (Apache-2.0): 27 crates
 - Unicode License v3 (Unicode-3.0): 22 crates
 - Mozilla Public License 2.0 (MPL-2.0): 15 crates
@@ -8076,6 +8076,7 @@ Used by:
 - objc2-metal 0.3.2
 - objc2-quartz-core 0.3.2
 - objc2-security 0.3.2
+- objc2-service-management 0.3.2
 - objc2-uniform-type-identifiers 0.3.2
 - objc2-user-notifications 0.3.2
 - objc2 0.5.3

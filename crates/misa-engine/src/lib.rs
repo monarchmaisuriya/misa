@@ -17,6 +17,8 @@ pub mod daily_records;
 pub mod data_folder;
 pub mod live_settings;
 pub mod local_api_client;
+#[cfg(target_os = "macos")]
+pub mod login_item;
 pub mod logging;
 pub mod mcp_server;
 pub mod meaning_process;

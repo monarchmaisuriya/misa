@@ -176,11 +176,12 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `transcript_language` | `"english"` | The language calls are written in: a language name or code, or `"spoken"` for the language each speaker uses. A choice in the menu applies from the next recording that is transcribed; after an edit of this file, restart Misa. Stored transcripts stay as they are. |
 | `spoken_languages` | `[]` | Used when `transcript_language` is `"spoken"`: a list of the languages spoken in your calls, for example `["english", "hindi"]`. Speech is then written only in these languages, and a switch between them inside a call is followed. A switch inside one sentence can still come out in one language. Empty: one language is detected for each recording. Restart Misa after a change. |
 | `search_by_meaning` | `true` | `true` or `false`. Finds moments by meaning as well as by words. `false` also stops the model download. Restart Misa after a change. |
+| `start_at_login` | `true` | `true` or `false`. macOS opens Misa when you log in. If you turn Misa off in System Settings > General > Login Items, Misa leaves it off and its menu says where to turn it back on. |
 | `menu_bar_icon_active` | `"misa"` | `"misa"`, `"misa-dimmed"`, `"eye"`, `"eye-closed"`, `"circle-filled"`, `"circle-empty"`, or the full path of an image file |
 | `menu_bar_icon_inactive` | `"misa-dimmed"` | The same as `menu_bar_icon_active` |
 | `[notes] runner` | `"none"` | `"none"`, `"ollama"`, `"claude"`, `"codex"`, `"opencode"` |
 
-`0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for", "Write calls in" and "Menu bar icon" menus write to this file.
+`0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for", "Write calls in" and "Menu bar icon" menus, and the "Start at login" item, write to this file.
 
 The active icon shows while Misa records. The inactive icon shows while it starts, is stopped, or waits for a permission. "Choose image..." copies your picture (PNG, PDF, SVG, ICNS, TIFF or JPEG) into `~/.misa/icons`. A picture keeps its own colours; if its file name ends in `Template` (`awayTemplate.png`), macOS uses only its shape and matches the menu bar colour. If a picture cannot be read, the menu names it and the Misa icon shows instead.
 

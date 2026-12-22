@@ -157,6 +157,8 @@ pub struct UserConfig {
     /// Find moments by meaning as well as by words. The search model is
     /// downloaded once, unless this is off.
     pub search_by_meaning: bool,
+    /// Ask macOS to open Misa when the user logs in.
+    pub start_at_login: bool,
     /// Shown while recording.
     pub menu_bar_icon_active: MenuBarIcon,
     /// Shown while starting, paused or waiting for a permission.
@@ -200,6 +202,7 @@ impl Default for UserConfig {
             spoken_languages: Vec::new(),
             notes_runner: NotesRunner::None,
             search_by_meaning: true,
+            start_at_login: true,
             menu_bar_icon_active: MenuBarIcon::Misa,
             menu_bar_icon_inactive: MenuBarIcon::MisaDimmed,
         }
@@ -218,7 +221,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 12] = [
+const KNOWN_KEYS: [&str; 13] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -228,6 +231,7 @@ const KNOWN_KEYS: [&str; 12] = [
     "transcript_language",
     "spoken_languages",
     "search_by_meaning",
+    "start_at_login",
     "menu_bar_icon_active",
     "menu_bar_icon_inactive",
     "notes",
@@ -320,6 +324,10 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
             value.as_bool().ok_or("search_by_meaning must be true or false")?;
     }
 
+    if let Some(value) = table.get("start_at_login") {
+        config.start_at_login = value.as_bool().ok_or("start_at_login must be true or false")?;
+    }
+
     if let Some(value) = table.get("menu_bar_icon_active") {
         config.menu_bar_icon_active = parse_menu_bar_icon("menu_bar_icon_active", value)?;
     }
@@ -354,6 +362,7 @@ pub enum ConfigChange {
     TranscriptLanguage(TranscriptLanguage),
     MenuBarIconActive(MenuBarIcon),
     MenuBarIconInactive(MenuBarIcon),
+    StartAtLogin(bool),
 }
 
 /// Writes one change into `<data_dir>/config.toml` and returns the new config.
@@ -378,6 +387,7 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
         ConfigChange::TranscriptLanguage(choice) => ("transcript_language", toml_edit::value(choice.name())),
         ConfigChange::MenuBarIconActive(icon) => ("menu_bar_icon_active", toml_edit::value(icon.name())),
         ConfigChange::MenuBarIconInactive(icon) => ("menu_bar_icon_inactive", toml_edit::value(icon.name())),
+        ConfigChange::StartAtLogin(on) => ("start_at_login", toml_edit::value(on)),
     };
     doc[key] = value;
     let new_text = doc.to_string();
@@ -446,6 +456,29 @@ mod tests {
         assert_eq!(parsed("false"), Ok(false));
         for value in ["\"yes\"", "1", "\"\""] {
             assert_eq!(parsed(value), Err("search_by_meaning must be true or false".to_string()));
+        }
+    }
+
+    #[test]
+    fn start_at_login_is_on_unless_turned_off() {
+        assert!(parse_user_config("").unwrap().start_at_login);
+        let parsed = |value: &str| {
+            parse_user_config(&format!("start_at_login = {value}")).map(|c| c.start_at_login)
+        };
+        assert_eq!(parsed("true"), Ok(true));
+        assert_eq!(parsed("false"), Ok(false));
+        for value in ["\"yes\"", "1", "\"\""] {
+            assert_eq!(parsed(value), Err("start_at_login must be true or false".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_saved_start_at_login_choice_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        for on in [false, true] {
+            let saved = save_config_change(dir.path(), ConfigChange::StartAtLogin(on)).unwrap();
+            assert_eq!(saved.start_at_login, on);
+            assert_eq!(load_user_config(dir.path()).unwrap(), saved);
         }
     }
 

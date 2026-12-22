@@ -121,6 +121,7 @@ impl MenuTarget {
             config.as_ref(),
             last_note_failure.as_deref(),
             self.ivars().unreadable_icon.borrow().as_deref(),
+            crate::login_item::needs_approval(),
         );
 
         let mut choices = Vec::new();
@@ -299,6 +300,13 @@ pub fn run(data_dir: PathBuf) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+    // A config.toml that cannot be read is reported by the recorder; the
+    // login item then follows the default.
+    let start_at_login = misa_config::load_user_config(&data_dir).unwrap_or_default().start_at_login;
+    if let Err(e) = crate::login_item::match_setting(start_at_login) {
+        tracing::warn!("menu bar: {}", e);
+    }
+
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     let target = MenuTarget::new(mtm, data_dir, status_item);
     target.refresh();
@@ -335,7 +343,7 @@ mod tests {
     fn every_main_menu_item_has_a_symbol_that_macos_can_draw() {
         let config = misa_config::UserConfig::default();
         for paused in [false, true] {
-            for entry in menu_entries(&TrayStatus::Recording, paused, Some(&config), None, None) {
+            for entry in menu_entries(&TrayStatus::Recording, paused, Some(&config), None, None, false) {
                 if let MenuEntry::Item { title, symbol, .. } | MenuEntry::Submenu { title, symbol, .. } = entry {
                     assert!(symbol.and_then(load_symbol).is_some(), "{title}: {symbol:?}");
                 }
