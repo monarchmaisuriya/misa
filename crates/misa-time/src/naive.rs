@@ -11,10 +11,11 @@ use crate::format::{self, DelayedFormat, ParseResult};
 use crate::offset::{FixedOffset, MappedLocalTime, TimeZone, Utc};
 use crate::{expect, DateTime, Datelike, Days, TimeDelta, Timelike, Weekday};
 
-/// The first year chrono can represent (`i32::MIN >> 13`).
-pub(crate) const MIN_YEAR: i32 = i32::MIN >> 13;
-/// The last year chrono can represent (`i32::MAX >> 13`).
-pub(crate) const MAX_YEAR: i32 = i32::MAX >> 13;
+/// The first year chrono accepts. chrono keeps one spare year below it for
+/// offsets applied to `NaiveDate::MIN`; here that is the day before, `BEFORE_MIN`.
+pub(crate) const MIN_YEAR: i32 = (i32::MIN >> 13) + 1;
+/// The last year chrono accepts, one below the most its date type could hold.
+pub(crate) const MAX_YEAR: i32 = (i32::MAX >> 13) - 1;
 
 /// Days from 1970-01-01 to the given proleptic Gregorian date.
 pub(crate) const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
@@ -887,5 +888,29 @@ impl fmt::Display for NaiveDateTime {
         write_date(f, self.date)?;
         fmt::Write::write_char(f, ' ')?;
         write_time(f, self.time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DateTime, NaiveDate, Utc};
+
+    /// chrono 0.4.44 keeps one spare year at each end of its range, so its
+    /// limits are -262143-01-01 and +262142-12-31. Misa must refuse the same
+    /// dates and instants chrono refused.
+    #[test]
+    fn the_supported_range_ends_where_chronos_does() {
+        assert_eq!(NaiveDate::MIN.to_string(), "-262143-01-01");
+        assert_eq!(NaiveDate::MAX.to_string(), "+262142-12-31");
+        assert!(NaiveDate::from_ymd_opt(-262143, 1, 1).is_some());
+        assert!(NaiveDate::from_ymd_opt(-262144, 12, 31).is_none());
+        assert!(NaiveDate::from_ymd_opt(262142, 12, 31).is_some());
+        assert!(NaiveDate::from_ymd_opt(262143, 1, 1).is_none());
+
+        assert!(DateTime::from_timestamp(-8_334_601_228_800, 0).is_some());
+        assert!(DateTime::from_timestamp(-8_334_601_228_801, 0).is_none());
+        assert!(DateTime::from_timestamp(8_210_266_876_799, 0).is_some());
+        assert!(DateTime::from_timestamp(8_210_266_876_800, 0).is_none());
+        assert_eq!(DateTime::from_timestamp(-8_334_601_228_800, 0), Some(DateTime::<Utc>::MIN_UTC));
     }
 }
