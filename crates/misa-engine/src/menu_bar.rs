@@ -12,7 +12,7 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSImage, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem,
+    NSImage, NSMenu, NSMenuItem, NSMenuItemBadge, NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSData, NSObject, NSObjectProtocol, NSSize, NSString, NSTimer};
@@ -201,6 +201,9 @@ impl MenuTarget {
                     } else {
                         NSControlStateValueOff
                     });
+                    if *checked {
+                        show_check_after_title(&item);
+                    }
                     item
                 }
                 MenuEntry::Submenu { title, symbol, entries } => {
@@ -238,6 +241,19 @@ fn show_symbol(item: &NSMenuItem, symbol: Option<&str>) {
         // SAFETY: the property takes an NSInteger enum.
         unsafe { msg_send![item, setPreferredImageVisibility: IMAGE_VISIBLE] }
     }
+}
+
+/// Moves a checked item's check mark from the left of its title to the right.
+/// The item keeps its on state, so VoiceOver still reads it as checked. Menu
+/// item badges arrive in macOS 14; on macOS 13 the check stays on the left.
+fn show_check_after_title(item: &NSMenuItem) {
+    if !item.respondsToSelector(sel!(setBadge:)) {
+        return;
+    }
+    let badge = NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &NSString::from_str("✓"));
+    // SAFETY: a nil on-state image is allowed and means no image is drawn.
+    unsafe { item.setOnStateImage(None) };
+    item.setBadge(Some(&badge));
 }
 
 fn load_symbol(name: &str) -> Option<Retained<NSImage>> {
