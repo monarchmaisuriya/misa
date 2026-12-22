@@ -7,6 +7,7 @@ use gpui::{px, size, HeadlessAppContext, Keystroke, WindowHandle};
 use image::{Rgb, RgbImage};
 use misa_db::DatabaseManager;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 fn date() -> NaiveDate {
@@ -142,6 +143,8 @@ struct Shown {
     cx: HeadlessAppContext,
     window: WindowHandle<Timeline>,
     sound: Rc<RefCell<Told>>,
+    /// What the window is told about another app on the microphone.
+    microphone: Arc<AtomicBool>,
     _folder: Folder,
     _runtime: tokio::runtime::Runtime,
 }
@@ -159,13 +162,16 @@ impl Shown {
         cx.allow_parking();
         cx.update(|cx| cx.bind_keys(keys()));
         let sound = Rc::new(RefCell::new(Told::default()));
+        let microphone = Arc::new(AtomicBool::new(false));
         let (path, handle, speaker) = (folder.path().to_path_buf(), runtime.handle().clone(), FakeSound(sound.clone()));
+        let in_use = microphone.clone();
+        let check: MicrophoneCheck = Arc::new(move || Ok(in_use.load(Ordering::SeqCst)));
         let window = cx
             .open_window(size(px(width), px(height)), move |window, cx| {
-                cx.new(|cx| Timeline::new(path, handle, Box::new(speaker), window, cx))
+                cx.new(|cx| Timeline::new(path, handle, Box::new(speaker), check, window, cx))
             })
             .unwrap();
-        let mut shown = Self { cx, window, sound, _folder: folder, _runtime: runtime };
+        let mut shown = Self { cx, window, sound, microphone, _folder: folder, _runtime: runtime };
         shown.until("today to load", |this| !matches!(this.loaded, Loaded::Loading));
         shown
     }
@@ -523,6 +529,49 @@ fn a_call_whose_sound_cannot_play_does_not_hold_up_the_day() {
     shown.wait(SILENT_CALL_STAYS + BEAT);
     assert_eq!(shown.position(), 7);
     assert_eq!(shown.sound.borrow().said, ["play 2 at 1"], "it is tried once");
+}
+
+#[test]
+fn a_call_plays_without_sound_while_another_app_uses_the_microphone() {
+    let mut shown = Shown::at(6);
+    shown.sound.borrow_mut().works = true;
+    shown.microphone.store(true, Ordering::SeqCst);
+    shown.wait(CALL_CHECK);
+    shown.until("the call check", |this| this.quiet);
+    shown.press("space");
+    shown.wait(SILENT_CALL_STAYS + BEAT);
+    assert_eq!(shown.position(), 7);
+    assert!(shown.sound.borrow().said.is_empty(), "{:?}", shown.sound.borrow().said);
+}
+
+#[test]
+fn a_playing_call_goes_silent_when_a_call_starts_and_stays_silent() {
+    let mut shown = Shown::at(6);
+    *shown.sound.borrow_mut() = Told { works: true, position: Some(Duration::from_secs(12)), said: vec![] };
+    shown.press("space");
+    shown.wait(BEAT * 2);
+    shown.act(|this, _, cx| this.calls_checked(Ok(true), Ok(false), cx));
+    assert!(!shown.act(|this, _, _| this.sounding));
+    shown.press("space");
+    shown.press("space");
+    assert_eq!(shown.sound.borrow().said, ["play 2 at 1", "pause"], "it is not resumed");
+    shown.wait(SILENT_CALL_STAYS + BEAT);
+    assert_eq!(shown.position(), 7);
+}
+
+#[test]
+fn a_failed_call_check_keeps_the_last_answer() {
+    let mut shown = Shown::at(6);
+    let quiet_after = |shown: &mut Shown, recording: Result<bool, String>, microphone: Result<bool, String>| {
+        shown.act(move |this, _, cx| {
+            this.calls_checked(recording, microphone, cx);
+            this.quiet
+        })
+    };
+    assert!(quiet_after(&mut shown, Ok(true), Ok(false)));
+    assert!(quiet_after(&mut shown, Err("locked".into()), Ok(false)), "an unread call row keeps it quiet");
+    assert!(!quiet_after(&mut shown, Ok(false), Err("no Core Audio".into())), "an unchecked microphone counts as free");
+    assert!(quiet_after(&mut shown, Err("locked".into()), Ok(true)), "a used microphone is quiet without the call row");
 }
 
 #[test]

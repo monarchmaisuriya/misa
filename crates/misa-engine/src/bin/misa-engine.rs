@@ -1118,6 +1118,16 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             audio_manager: audio_manager.clone(),
             pause_on_drm_content: config.pause_on_drm_content,
         };
+        // Wakes call detection as soon as another app opens the microphone,
+        // and keeps the last 30 s of microphone sound in memory meanwhile,
+        // except while recording is paused or the screen is locked.
+        let pre_roll_audio = audio_manager.clone();
+        misa_audio::core::mic_watcher::spawn_mic_watcher(detector.clone(), move |onset| {
+            let audio = pre_roll_audio.clone();
+            let allowed = !misa_engine::live_settings::recording_paused()
+                && !misa_config::should_pause_audio_for_lock();
+            async move { audio.set_mic_takers(onset.filter(|_| allowed)).await }
+        });
         tokio::spawn(misa_engine::call_audio_gate::run_call_audio_gate(
             detector,
             capture,
@@ -1189,7 +1199,8 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     let notes_runner = config.user_config.notes_runner;
     if notes_runner == misa_config::NotesRunner::None {
         info!("note jobs: off (notes runner none)");
-    } else {
+    }
+    {
         let records = misa_engine::daily_records::DailyRecords(
             misa_engine::local_api_client::LocalApiClient::over_http(
                 local_data_dir.clone(),

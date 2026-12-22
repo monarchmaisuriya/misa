@@ -1,5 +1,4 @@
 use anyhow::Result;
-use base64::{engine::general_purpose, Engine as _};
 use misa_time::NaiveDateTime;
 use misa_time::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
@@ -14,7 +13,6 @@ use std::io::Cursor;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -99,69 +97,6 @@ struct Tags {
 #[derive(Debug, Deserialize)]
 struct Stream {
     r_frame_rate: String,
-}
-
-pub async fn extract_frame(file_path: &str, offset_index: i64) -> Result<String> {
-    let ffmpeg_path = find_ffmpeg_path().expect("failed to find ffmpeg path");
-
-    let offset_seconds = offset_index as f64 / 1000.0;
-    let offset_str = format!("{:.3}", offset_seconds);
-
-    debug!(
-        "extracting frame from {} at offset {}",
-        file_path, offset_str
-    );
-
-    let mut command = ffmpeg_cmd_async(ffmpeg_path);
-    command
-        .args([
-            "-ss",
-            &offset_str,
-            "-i",
-            file_path,
-            "-vf",
-            "scale=iw*0.75:ih*0.75", // Scale down to 75% of original size
-            "-vframes",
-            "1",
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "mjpeg", // Use JPEG instead of PNG for smaller size
-            "-q:v",
-            "10", // Compression quality (2-31, lower is better quality)
-            "-",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    debug!("ffmpeg command: {:?}", command);
-
-    let mut child = command.spawn()?;
-    let mut stdout = child.stdout.take().expect("failed to open stdout");
-    let mut stderr = child.stderr.take().expect("failed to open stderr");
-
-    let mut frame_data = Vec::new();
-    stdout.read_to_end(&mut frame_data).await?;
-
-    let status = child.wait().await?;
-    if !status.success() {
-        let mut error_message = String::new();
-        stderr.read_to_string(&mut error_message).await?;
-        info!("ffmpeg error: {}", error_message);
-        return Err(anyhow::anyhow!("ffmpeg process failed: {}", error_message));
-    }
-
-    if frame_data.is_empty() {
-        return Err(anyhow::anyhow!("failed to extract frame: no data received"));
-    }
-
-    Ok(general_purpose::STANDARD.encode(frame_data))
 }
 
 #[derive(Deserialize)]

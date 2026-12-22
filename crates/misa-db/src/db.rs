@@ -8834,10 +8834,22 @@ LIMIT ? OFFSET ?
         title: Option<&str>,
         attendees: Option<&str>,
     ) -> Result<i64, SqlxError> {
+        self.insert_meeting_started_at(meeting_app, detection_source, title, attendees, misa_time::Utc::now())
+            .await
+    }
+
+    /// Like [`Self::insert_meeting`], for a call whose sound was kept from
+    /// before it was detected.
+    pub async fn insert_meeting_started_at(
+        &self,
+        meeting_app: &str,
+        detection_source: &str,
+        title: Option<&str>,
+        attendees: Option<&str>,
+        started: DateTime<Utc>,
+    ) -> Result<i64, SqlxError> {
         let mut tx = self.begin_immediate_with_retry().await?;
-        let now = misa_time::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
+        let now = started.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let id = sqlx::query(
             "INSERT INTO meetings (meeting_start, meeting_app, detection_source, title, attendees) VALUES (?1, ?2, ?3, ?4, ?5)",
         )

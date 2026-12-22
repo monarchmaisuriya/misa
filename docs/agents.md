@@ -113,8 +113,14 @@ The commands it runs:
 
 Each runner starts in an empty folder, `<data dir>/jobs/<name>/work`, with an
 argument list and no shell, and is stopped after 10 minutes. A failed run logs
-`job_failed name=<job> reason=<why>` and is not retried; the next run is the
-next day. A job whose time passed while Misa was not running is not run late.
+`job_failed name=<job> reason=<why>` and is tried again at most 3 times in
+all, 30 minutes apart. A note missed while Misa was not running (the Mac was off
+or asleep) is written later for its own date, for up to the last 7 days since
+Misa first saw the job; a missed day with nothing recorded is skipped. A day
+whose time passed while the job was disabled, or while `[notes] runner` was
+`none`, is not made up. Each job
+keeps this in `<data dir>/jobs/<name>/progress.json`, so a restart never writes
+a day twice, and a note you delete is not written again.
 Sources: `claude --help`, `codex exec --help`, `opencode run --help` of the
 versions above; [Claude Code headless docs](https://code.claude.com/docs/en/headless);
 [OpenCode agents](https://opencode.ai/docs/agents) (built-in `plan` agent);

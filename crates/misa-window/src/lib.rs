@@ -11,6 +11,6 @@ mod text_field;
 mod theme;
 mod window;
 
-pub use sound::{Sound, Speakers};
+pub use sound::{microphone_in_use, Sound, Speakers};
 pub use theme::Icons;
-pub use window::{keys, Quit, Timeline};
+pub use window::{keys, MicrophoneCheck, Quit, Timeline};

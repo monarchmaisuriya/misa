@@ -201,3 +201,25 @@ async fn browser_origin_gets_no_cors_allow_header() {
         .is_none());
     assert!(!response.status().is_success());
 }
+
+async fn body_json(response: Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn search_refuses_to_return_pictures() {
+    let router = test_router().await;
+    for value in ["true", "1", "yes"] {
+        let uri = format!("/search?include_frames={value}");
+        let response = send(&router, &uri, Some(&local_host()), Some(&bearer()), None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = body_json(response).await;
+        assert_eq!(
+            body["error"],
+            "pictures are not available through the API; search returns text only"
+        );
+    }
+}

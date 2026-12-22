@@ -202,6 +202,13 @@ impl DayReader {
         Ok(lines.into_iter().map(|(_, line)| line).collect())
     }
 
+    /// True while Misa is recording a call: the call's row has no end yet.
+    pub async fn call_in_progress(&self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM meetings WHERE meeting_end IS NULL)")
+            .fetch_one(&self.pool)
+            .await
+    }
+
     /// The sound files of clips that were recorded together. Files deleted by
     /// age are left out.
     pub async fn sound_files(&self, clips: &[i64]) -> Result<Vec<PathBuf>, sqlx::Error> {
@@ -254,6 +261,24 @@ mod tests {
             let error = sqlx::query(change).execute(&reader.pool).await.unwrap_err().to_string();
             assert!(error.contains("readonly"), "{change}: {error}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_call_is_in_progress_until_its_row_has_an_end() {
+        let dir = std::env::temp_dir().join(format!("day-reader-call-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = DatabaseManager::new(path.to_str().unwrap(), Default::default()).await.unwrap();
+        let reader = DayReader::open(&dir).await.unwrap().unwrap();
+        assert!(!reader.call_in_progress().await.unwrap());
+        sqlx::query("INSERT INTO meetings (meeting_start, meeting_app) VALUES ('2026-12-22T10:00:00Z', 'zoom')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(reader.call_in_progress().await.unwrap());
+        sqlx::query("UPDATE meetings SET meeting_end = '2026-12-22T10:30:00Z'").execute(&db.pool).await.unwrap();
+        assert!(!reader.call_in_progress().await.unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -7,7 +7,7 @@
 //! The detection loop calls `set_v2_in_meeting(true/false)` and both
 //! `is_in_meeting()` and `is_in_audio_session()` simply return that flag.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
@@ -42,6 +42,9 @@ pub struct MeetingDetector {
     /// detection loop can wake immediately and scan instead of waiting out a
     /// slow idle interval.
     audio_onset: Notify,
+    /// Unix seconds when another app most recently took the microphone, while
+    /// one still holds it; 0 when none does.
+    microphone_taken_at: AtomicI64,
 }
 
 impl Default for MeetingDetector {
@@ -56,6 +59,7 @@ impl MeetingDetector {
             v2_override: AtomicBool::new(false),
             last_audio_activity_ms: AtomicU64::new(0),
             audio_onset: Notify::new(),
+            microphone_taken_at: AtomicI64::new(0),
         }
     }
 
@@ -115,11 +119,37 @@ impl MeetingDetector {
         last != 0 && now_ms().saturating_sub(last) < window_ms
     }
 
+    /// True while a call is plausible from sound alone: audio flowed within
+    /// the last `window_ms`, or another app holds the microphone now. The
+    /// detection loop scans at the fast idle rate while this holds, so a call
+    /// whose app opened the microphone is confirmed without a slow wait.
+    pub fn call_sound_within(&self, window_ms: u64) -> bool {
+        self.audio_active_within(window_ms) || self.microphone_taken_at().is_some()
+    }
+
     /// Resolves on the next quiet->active audio transition. The detection loop
     /// selects on this so a call that just started is picked up immediately,
     /// without waiting out a slow idle interval.
     pub async fn wait_for_audio_onset(&self) {
         self.audio_onset.notified().await;
+    }
+
+    /// Another app started reading the microphone at `at` (Unix seconds).
+    /// Wakes the detection loop. The wake is stored when nobody is waiting,
+    /// so one that lands during a scan is not lost.
+    pub fn on_microphone_taken(&self, at: i64) {
+        self.microphone_taken_at.store(at, Ordering::Relaxed);
+        self.audio_onset.notify_one();
+    }
+
+    /// No other app holds the microphone any more.
+    pub fn on_microphone_released(&self) {
+        self.microphone_taken_at.store(0, Ordering::Relaxed);
+    }
+
+    /// Unix seconds when another app took the microphone, while it holds it.
+    pub fn microphone_taken_at(&self) -> Option<i64> {
+        Some(self.microphone_taken_at.load(Ordering::Relaxed)).filter(|at| *at != 0)
     }
 
     /// No-op kept for audio pipeline compatibility.
@@ -188,5 +218,28 @@ mod tests {
         detector.on_audio_activity(&crate::core::device::DeviceType::Input, true);
         detector.set_v2_in_meeting(false);
         assert!(detector.audio_active_within(45_000));
+    }
+
+    #[tokio::test]
+    async fn a_microphone_wake_sent_before_anyone_waits_is_kept() {
+        let detector = MeetingDetector::new();
+        detector.on_microphone_taken(1_000);
+        tokio::time::timeout(std::time::Duration::from_secs(1), detector.wait_for_audio_onset())
+            .await
+            .expect("the wake was lost");
+        assert_eq!(detector.microphone_taken_at(), Some(1_000));
+        assert!(!detector.audio_active_within(45_000), "a microphone wake is not audio activity");
+        detector.on_microphone_released();
+        assert_eq!(detector.microphone_taken_at(), None);
+    }
+
+    #[test]
+    fn a_held_microphone_counts_as_call_sound_until_released() {
+        let detector = MeetingDetector::new();
+        assert!(!detector.call_sound_within(45_000));
+        detector.on_microphone_taken(1_000_000);
+        assert!(detector.call_sound_within(45_000));
+        detector.on_microphone_released();
+        assert!(!detector.call_sound_within(45_000));
     }
 }

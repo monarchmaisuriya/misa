@@ -10,6 +10,11 @@ use std::time::Duration;
 /// The player raises the speed up to this without distorting speech badly.
 const FASTEST: f32 = 2.0;
 
+/// True when an app other than Misa reads the microphone, as in a call.
+pub fn microphone_in_use() -> Result<bool, String> {
+    misa_mic::other_apps_on_microphone().map(|apps| !apps.is_empty())
+}
+
 pub trait Sound {
     /// Plays `files` at the same time, from the start. False when none can play.
     fn play(&mut self, files: &[PathBuf], speed: f32) -> bool;

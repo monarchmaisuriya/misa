@@ -10,7 +10,7 @@ Nothing is sent anywhere unless you turn on a cloud notes runner (see [Notes job
 
 - **Screen, only while you are active.** Misa takes a screenshot and reads the screen text only when you used the keyboard or mouse in the last 60 seconds. When you step away, it stops, even if the screen keeps changing (a video, a scrolling log).
 - **Two capture modes.** `changes` (the default) captures when something changes: you switch apps, click, pause typing, scroll, copy, or the screen changes. `continuous` captures every few seconds while you are active.
-- **Audio, only during calls.** Misa records and transcribes your microphone and the sound your Mac plays only while it detects a call (for example Zoom, Teams, Meet, Slack, FaceTime). Outside a call it records no audio. Detection takes a moment, so the first seconds of a call can be missed.
+- **Audio, only during calls.** Misa records and transcribes your microphone and the sound your Mac plays only while it detects a call (for example Zoom, Teams, Meet, Slack, FaceTime). Outside a call no audio is saved. On macOS 14.4 and later, while another app uses the microphone, Misa keeps the last 30 seconds of microphone sound in memory, so the first seconds of a call are kept once the call is confirmed. If no call follows, that sound is dropped without being written to disk. macOS shows its orange microphone dot for Misa while it does this.
 - **Secrets are redacted.** Before text is saved, Misa replaces passwords, API keys, tokens and similar secrets with a placeholder. When it finds a secret in a screen's text, it does not save that screenshot at all; it keeps only the redacted text.
 - **Some windows are skipped.** Password managers (1Password, Bitwarden, Keychain Access, Passwords, Dashlane, LastPass, KeePassXC) are skipped, and so are private browser windows, including one that is only visible beside the window you are using. Misa recognises a private window by the marker the browser puts in its accessibility title. If a browser does not answer, or Misa lacks the Accessibility permission, all of that browser's windows are left out of the screenshot. While a private window is in front, Misa also ignores typing, clicks and copied text, and stores only the browser's name. This was tried with Chrome and Safari on an English Mac; other browsers and languages are matched from a list of known markers. macOS may ask once whether Misa may control your browser; Misa uses that only as a second check for private windows. You can add more apps (see [Configuration](#configuration)).
 - **Search by meaning runs on your Mac.** A small model (Granite Embedding 97M Multilingual) turns recorded text into numbers, so that "the chat about pricing" finds a call that said "how much should we charge", in English, in Hindi and across the two. Misa downloads the model once (415 MB) from Hugging Face; the request carries no recorded data. The model runs in a helper process, so Activity Monitor shows a second `misa` while it works. Set `search_by_meaning = false` to turn this off and download nothing (see [Configuration](#configuration)).
@@ -110,7 +110,7 @@ After you allow a permission, Misa closes and opens itself again within a few se
 - The window is a separate program. It reads the recordings and changes nothing. Closing it, or a crash in it, does not stop a recording.
 - It works while Misa is not running, except for search.
 - Misa never takes a screenshot of it, so old screens are not recorded again.
-- **If you replay a call while you are in another call, the replay is recorded** as part of that call, because Misa records everything your Mac plays during a call.
+- **Replay has no sound while a call is being recorded**, or while another app uses the microphone, so a replay never ends up in another call's recording. The player shows "Sound off during a call", and the day keeps playing without sound.
 
 ## Commands
 
@@ -159,7 +159,7 @@ Misa can write a daily note from what it saw that day. This is **off by default*
   - `claude`, `codex` or `opencode`: the command line tool of that name, which must be installed and logged in. Misa looks for it on PATH, then in `~/.local/bin`, `~/.opencode/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. **These are cloud runners: when a note job runs, that day's screen text and call transcripts are sent to the provider.** Misa writes this notice to its log when it starts.
 - The default job, `~/.misa/jobs/daily-note/job.md`, runs at 18:00 and writes `~/.misa/notes/daily/<date>.md`. Edit the file to change the time, the prompt, the runner or the model. Each folder under `~/.misa/jobs/` with a `job.md` file is a job.
 - A note is written from every word of your calls and a short preview of each window, listed at most once every 5 minutes. After 200,000 characters the rest of the day is left out.
-- A job that misses its time (the Mac was asleep, Misa was not running) does not run later, and a failed job is not retried. The menu shows "Last note failed: <job>" until a later note is written. "Open notes folder" in the menu opens `~/.misa/notes`.
+- A note missed while the Mac was off or asleep is written later, for its own date, for up to the last 7 days (a missed day with nothing recorded is skipped). Days when the job was disabled, or notes were off, are not made up. A failed note is tried up to 3 times, 30 minutes apart. A note you delete is not written again. The menu shows "Last note failed: <job>" until a later note is written. "Open notes folder" in the menu opens `~/.misa/notes`.
 
 ## Configuration
 
@@ -223,8 +223,8 @@ Everything is in `~/.misa`, which Misa keeps at mode 0700 (only your user can op
 - **Any program running as your user can read `~/.misa`.** The folder mode keeps other users out, not other programs of yours (an install script, a compromised agent). This is the same exposure as your browser history. Use FileVault to encrypt the disk.
 - **Redaction works by patterns.** It catches secrets with a known shape (keys, tokens, passwords in common formats, card numbers). It does not redact names or postal addresses, and it can miss a secret with an unusual shape.
 - **The image redactor is off.** Misa does not blur secrets inside screenshots. It drops the whole screenshot when the screen text holds a secret, but a secret that appears only as pixels, with no readable text, stays in the screenshot.
-- **Audio is recorded only during detected calls.** Detection works from app names and window text, so it can miss a call, or the first seconds of one.
-- **The local API listens on 127.0.0.1 only** and needs the token for every request. A program that holds the token can ask for screenshots (`include_frames=true` on `/search`). The agent tools (`misa mcp` and the skill) return text only.
+- **Audio is recorded only during detected calls.** Detection works from app names and window text, so it can miss a call in an app it has no rules for. The first seconds of a call are kept for your microphone only, not for the sound your Mac plays, and only on macOS 14.4 and later.
+- **The local API listens on 127.0.0.1 only** and needs the token for every request. It returns text only: screenshots never leave Misa through it, and `/search` refuses `include_frames=true` with HTTP 400. The agent tools (`misa mcp` and the skill) return text only too.
 - **macOS on Apple Silicon only.** The source still holds Windows and Linux code paths, but they are not built or tested.
 
 ## Uninstall

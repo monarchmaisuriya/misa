@@ -39,6 +39,8 @@ const BEAT: Duration = Duration::from_millis(50);
 const PICTURE_STAYS: Duration = Duration::from_millis(500);
 /// A call without sound stays this long at normal speed.
 const SILENT_CALL_STAYS: Duration = Duration::from_secs(2);
+/// How often the window checks whether a call is being recorded.
+const CALL_CHECK: Duration = Duration::from_secs(2);
 const TYPING_ENDS: Duration = Duration::from_millis(300);
 const SPEEDS: [u32; 3] = [1, 2, 4];
 
@@ -103,6 +105,13 @@ pub struct Timeline {
     background: Handle,
     reader: Option<Arc<DayReader>>,
     sound: Box<dyn Sound>,
+    /// True when an app other than Misa reads the microphone.
+    microphone_in_use: MicrophoneCheck,
+    /// Replay makes no sound: a call is being recorded, and the speakers
+    /// would reach its microphone.
+    quiet: bool,
+    /// A failed call check was already reported.
+    told_check_failed: bool,
     focus: FocusHandle,
     question: Entity<TextField>,
 
@@ -138,7 +147,10 @@ pub struct Timeline {
     loading_pictures: Option<Task<()>>,
     asking: Task<()>,
     _watching: Vec<Subscription>,
+    _watching_calls: Task<()>,
 }
+
+pub type MicrophoneCheck = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 
 fn today() -> NaiveDate {
     Local::now().date_naive()
@@ -149,6 +161,7 @@ impl Timeline {
         data_dir: PathBuf,
         background: Handle,
         sound: Box<dyn Sound>,
+        microphone_in_use: MicrophoneCheck,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -170,6 +183,9 @@ impl Timeline {
             background,
             reader: None,
             sound,
+            microphone_in_use,
+            quiet: false,
+            told_check_failed: false,
             focus,
             question,
             day: Day::new(today(), Vec::new()),
@@ -194,7 +210,9 @@ impl Timeline {
             loading_pictures: None,
             asking: Task::ready(()),
             _watching: watching,
+            _watching_calls: Task::ready(()),
         };
+        timeline._watching_calls = Self::watch_calls(window, cx);
         timeline.load(today(), None, window, cx);
         timeline
     }
@@ -446,7 +464,7 @@ impl Timeline {
             }
             DayMomentKind::Call { .. } => {
                 let Some(call) = &self.call else { return };
-                if !self.sounding && self.stayed.is_zero() && !call.files.is_empty() {
+                if !self.quiet && !self.sounding && self.stayed.is_zero() && !call.files.is_empty() {
                     self.sounding = self.sound.play(&call.files, self.speed() as f32);
                 }
                 if self.sounding {
@@ -469,6 +487,68 @@ impl Timeline {
             true => self.opened(window, cx),
             false => self.stop(cx),
         }
+    }
+
+    // ---- Calls being recorded ----
+
+    /// Checks every few seconds whether a call is being recorded, so replay
+    /// never plays into that call's microphone.
+    fn watch_calls(window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(CALL_CHECK).await;
+            let Ok(check) = this.update(cx, |this, _| {
+                let (reader, microphone_in_use) = (this.reader.clone(), this.microphone_in_use.clone());
+                this.background.spawn(async move {
+                    let recording = match reader {
+                        Some(reader) => reader.call_in_progress().await.map_err(|error| error.to_string()),
+                        None => Ok(false),
+                    };
+                    (recording, microphone_in_use())
+                })
+            }) else {
+                break;
+            };
+            let (recording, microphone) = check.await.unwrap_or_else(|error| (Err(error.to_string()), Ok(false)));
+            if this.update(cx, |this, cx| this.calls_checked(recording, microphone, cx)).is_err() {
+                break;
+            }
+        })
+    }
+
+    /// A call row Misa can't read keeps the last answer. A microphone that
+    /// can't be checked counts as free: without it Misa records no sound
+    /// outside a confirmed call, and that call has a row.
+    fn calls_checked(&mut self, recording: Result<bool, String>, microphone: Result<bool, String>, cx: &mut Context<Self>) {
+        let microphone = microphone.unwrap_or_else(|error| {
+            self.tell_check_failed(&error);
+            false
+        });
+        match recording {
+            Ok(recording) => self.set_quiet(recording || microphone, cx),
+            // The microphone alone is enough to go quiet; without it, keep
+            // the last answer until the call row can be read again.
+            Err(_) if microphone => self.set_quiet(true, cx),
+            Err(error) => self.tell_check_failed(&error),
+        }
+    }
+
+    fn tell_check_failed(&mut self, error: &str) {
+        if !std::mem::replace(&mut self.told_check_failed, true) {
+            eprintln!("could not check for a call being recorded: {error}");
+        }
+    }
+
+    fn set_quiet(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        if quiet == self.quiet {
+            return;
+        }
+        self.quiet = quiet;
+        // The open call goes on without sound, like a call whose sound is gone.
+        if quiet && self.sounding {
+            self.sound.stop();
+            self.sounding = false;
+        }
+        cx.notify();
     }
 
     // ---- Search ----

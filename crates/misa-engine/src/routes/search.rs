@@ -7,7 +7,7 @@ use axum::{
 use misa_time::{DateTime, Utc};
 use misa_db::{ContentType, DatabaseManager, SearchResult};
 
-use futures::future::{try_join, try_join_all};
+use futures::future::try_join;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::{
@@ -21,7 +21,6 @@ use tokio::time::timeout;
 use tracing::{debug, error, warn};
 
 use crate::server::AppState;
-use crate::video_utils::extract_frame;
 
 use super::content::{
     AudioContent, ContentItem, InputContent, MatchedBy, MemoryContent, OCRContent, PaginationInfo,
@@ -246,7 +245,6 @@ pub fn search_result_to_content_item(
             app_name: ocr.app_name.clone(),
             window_name: ocr.window_name.clone(),
             tags: ocr.tags.clone(),
-            frame: None,
             frame_name: Some(ocr.frame_name.clone()),
             browser_url: ocr.browser_url.clone(),
             focused: ocr.focused,
@@ -574,6 +572,10 @@ async fn count_by_words(
     .await
 }
 
+/// Screenshots never leave Misa through the API; agents get text only.
+const PICTURES_REFUSED: &str =
+    "pictures are not available through the API; search returns text only";
+
 async fn run_search(
     state: &AppState,
     query: SearchQuery,
@@ -596,15 +598,19 @@ async fn run_search(
         query.focused,
     );
 
-    // Check cache first (only for queries without frame extraction)
+    if query.include_frames {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            JsonResponse(json!({ "error": PICTURES_REFUSED })),
+        ));
+    }
+
     let meaning = combined::meaning_search_for(state, &query);
     // The setting can change while the program runs, and changes the answer.
     let cache_key = compute_search_cache_key(&query) ^ u64::from(meaning.is_some());
-    if !query.include_frames {
-        if let Some(cached) = state.search_cache.get(&cache_key).await {
-            debug!("search cache hit for key {}", cache_key);
-            return Ok((*cached).clone());
-        }
+    if let Some(cached) = state.search_cache.get(&cache_key).await {
+        debug!("search cache hit for key {}", cache_key);
+        return Ok((*cached).clone());
     }
 
     let found = timeout(Duration::from_secs(30), async {
@@ -647,7 +653,7 @@ async fn run_search(
         ),
     };
 
-    let mut content_items: Vec<ContentItem> = rows
+    let content_items: Vec<ContentItem> = rows
         .into_iter()
         // Filter out misa results at display time
         .filter(|row| match &row.result {
@@ -663,37 +669,6 @@ async fn run_search(
         .map(|row| content_item(row, query.max_content_length))
         .collect();
 
-    if query.include_frames {
-        debug!("extracting frames for ocr content");
-        let frame_futures: Vec<_> = content_items
-            .iter()
-            .filter_map(|item| {
-                if let ContentItem::OCR(ocr_content) = item {
-                    Some(extract_frame(
-                        &ocr_content.file_path,
-                        ocr_content.offset_index,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let frames = match try_join_all(frame_futures).await {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::warn!("failed to extract some frames: {}", e);
-                vec![]
-            }
-        };
-
-        for (item, frame) in content_items.iter_mut().zip(frames.into_iter()) {
-            if let ContentItem::OCR(ref mut ocr_content) = item {
-                ocr_content.frame = Some(frame);
-            }
-        }
-    }
-
     debug!("search completed: found {} results", total);
 
     let response = SearchResponse {
@@ -707,9 +682,8 @@ async fn run_search(
         meaning_note,
     };
 
-    // Cache the result (only for queries without frame extraction). An answer
-    // with a note is a gap that can close at any moment.
-    if !query.include_frames && response.meaning_note.is_none() {
+    // An answer with a note is a gap that can close at any moment.
+    if response.meaning_note.is_none() {
         state
             .search_cache
             .insert(cache_key, Arc::new(response.clone()))
@@ -772,6 +746,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_answer_has_no_picture_field() {
+        let result = SearchResult::OCR(misa_db::OCRResult {
+            frame_id: 1,
+            frame_name: "frame".into(),
+            ocr_text: "text".into(),
+            text_json: String::new(),
+            timestamp: Utc::now(),
+            file_path: "/tmp/video.mp4".into(),
+            offset_index: 0,
+            app_name: "App".into(),
+            ocr_engine: String::new(),
+            window_name: "Window".into(),
+            tags: vec![],
+            browser_url: None,
+            focused: None,
+            device_name: "monitor".into(),
+            text_source: None,
+        });
+        let item = serde_json::to_value(search_result_to_content_item(&result, None)).unwrap();
+        assert!(item["content"].get("frame").is_none(), "{item}");
+        assert_eq!(item["content"]["text"], "text");
+    }
 
     fn timeline_query(limit: u32, content_type: Option<TimelineContentType>) -> TimelineQuery {
         TimelineQuery {

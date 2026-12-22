@@ -5024,6 +5024,7 @@ dependencies = [
  "misa-core",
  "misa-db",
  "misa-events",
+ "misa-mic",
  "misa-time",
  "ndarray",
  "objc",
@@ -5260,6 +5261,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "misa-mic"
+version = "0.4.15"
+dependencies = [
+ "cidre 0.15.1 (git+https://github.com/yury/cidre.git?rev=8481f3f0dc7dd39bb5be80d9424bfac0cad3801a)",
+]
+
+[[package]]
 name = "misa-redact"
 version = "0.4.15"
 dependencies = [
@@ -5358,6 +5366,7 @@ dependencies = [
  "misa-config",
  "misa-core",
  "misa-db",
+ "misa-mic",
  "misa-time",
  "objc2 0.6.4",
  "objc2-avf-audio",

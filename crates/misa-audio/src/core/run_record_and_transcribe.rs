@@ -141,6 +141,7 @@ pub async fn run_record_and_transcribe(
     is_running: Arc<AtomicBool>,
     metrics: Arc<AudioPipelineMetrics>,
     live_audio_tap: Option<MeetingAudioTap>,
+    pre_roll: Option<super::pre_roll::PreRollSamples>,
 ) -> Result<()> {
     let mut receiver = audio_stream.subscribe().await;
     let device_name = audio_stream.device.to_string();
@@ -164,6 +165,28 @@ pub async fn run_record_and_transcribe(
     let max_samples = audio_samples_len + overlap_samples;
     let mut collected_audio = Vec::new();
     let mut segment_start_time = now_epoch_secs();
+    // The first segment may start with sound kept before the call was
+    // confirmed. It gets room for a full segment of live sound after it.
+    let mut segment_cap = max_samples;
+    if let Some(pre_roll) = pre_roll {
+        info!(
+            "{}: starting with {:.1} s of sound from before the call was confirmed",
+            device_name,
+            pre_roll.samples.len() as f64 / pre_roll.sample_rate as f64
+        );
+        if let Some(tap) = live_audio_tap.as_ref() {
+            if tap.is_active() {
+                tap.send(meeting_frame_from_recorder_output(
+                    pre_roll.samples.clone(),
+                    &audio_stream,
+                    (pre_roll.start_epoch * 1000.0) as u64,
+                ));
+            }
+        }
+        segment_start_time = pre_roll.start_epoch as u64;
+        segment_cap += pre_roll.samples.len();
+        collected_audio = pre_roll.samples;
+    }
     let stream_start = Instant::now();
     // Tracks the last time we received a buffer with non-zero audio.
     // None until the first real (non-zero) buffer arrives. Used to detect
@@ -233,7 +256,7 @@ pub async fn run_record_and_transcribe(
             ));
         }
 
-        while collected_audio.len() < max_samples && is_running.load(Ordering::Relaxed) {
+        while collected_audio.len() < segment_cap && is_running.load(Ordering::Relaxed) {
             match recv_audio_chunk(
                 &mut receiver,
                 &audio_stream,
@@ -282,6 +305,7 @@ pub async fn run_record_and_transcribe(
         )
         .await?;
         segment_start_time = now_epoch_secs();
+        segment_cap = max_samples;
     }
 
     // Flush remaining audio on exit
@@ -535,6 +559,49 @@ mod tests {
         assert_eq!(frame.samples.as_ref(), &samples);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_segment_starts_with_the_pre_roll_and_its_time() {
+        let sample_rate = 100_u32;
+        let device = AudioDevice::new("Test Mic".to_string(), DeviceType::Input);
+        let (audio_stream, tx) =
+            AudioStream::from_sender_for_test(Arc::new(device.clone()), sample_rate, 1);
+        let (whisper_tx, whisper_rx) = crossbeam::channel::bounded::<AudioInput>(4);
+        let is_running = Arc::new(AtomicBool::new(true));
+        let pre_roll = super::super::pre_roll::PreRollSamples {
+            device,
+            sample_rate,
+            start_epoch: 1_000.0,
+            samples: vec![0.5; 150],
+        };
+        let pipeline = tokio::spawn(run_record_and_transcribe(
+            Arc::new(audio_stream),
+            Duration::from_secs(1),
+            Arc::new(whisper_tx),
+            is_running.clone(),
+            Arc::new(AudioPipelineMetrics::new()),
+            None,
+            Some(pre_roll),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..5 {
+            tx.send(vec![0.1; 100]).expect("send live chunk");
+        }
+        let first = tokio::task::spawn_blocking(move || whisper_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .expect("receiver task")
+            .expect("first segment");
+        assert_eq!(first.capture_timestamp, 1_000, "the segment is dated at the pre-roll's start");
+        assert_eq!(&first.data[..150], &[0.5; 150][..], "the pre-roll comes first");
+        assert!(
+            first.data.len() >= 150 + 100,
+            "the pre-roll doesn't use up the first segment: {} samples",
+            first.data.len()
+        );
+        is_running.store(false, Ordering::Relaxed);
+        tx.send(vec![0.1; 10]).ok();
+        let _ = tokio::time::timeout(Duration::from_secs(5), pipeline).await;
+    }
+
     #[test]
     fn output_silent_buffers_do_not_trigger_input_reconnect_watchdog() {
         assert!(!should_reconnect_after_silent_input(
@@ -608,6 +675,7 @@ mod tests {
                     is_running,
                     metrics,
                     Some(meeting_tap),
+                    None,
                 )
                 .await
             }
@@ -687,6 +755,7 @@ mod tests {
                     whisper_tx,
                     is_running,
                     metrics,
+                    None,
                     None,
                 )
                 .await

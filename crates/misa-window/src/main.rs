@@ -1,7 +1,8 @@
 use gpui::{point, prelude::*, px, size, App, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions};
 use misa_core::TIMELINE_APP_NAME;
-use misa_window::{keys, Icons, Quit, Speakers, Timeline};
+use misa_window::{keys, microphone_in_use, Icons, Quit, Speakers, Timeline};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn data_dir() -> anyhow::Result<PathBuf> {
     let mut arguments = std::env::args_os().skip(1);
@@ -41,7 +42,7 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         };
         let opening = cx.open_window(options, |window, cx| {
-            cx.new(|cx| Timeline::new(data_dir, background, Box::<Speakers>::default(), window, cx))
+            cx.new(|cx| Timeline::new(data_dir, background, Box::<Speakers>::default(), Arc::new(microphone_in_use), window, cx))
         });
         cx.spawn(async move |cx| match opening.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),

@@ -352,6 +352,20 @@ impl Timeline {
                     .on_click(press(cx, |this, window, cx| this.play_or_pause(window, cx))),
             )
             .child(self.strip(theme, cx))
+            .when(self.quiet, |bar| {
+                let line = "Sound off during a call";
+                bar.child(
+                    div()
+                        .id("quiet")
+                        .role(Role::Status)
+                        .aria_label(line)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child(line),
+                )
+            })
             .child(
                 pressable("speed", format!("Speed {}", self.speed()), theme)
                     .h_8()

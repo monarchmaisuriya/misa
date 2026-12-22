@@ -1,25 +1,43 @@
 //! Runs each enabled job when the local clock passes its time.
 //!
-//! A job runs when its time falls after the previous check and at or before
-//! the current one, so a job whose time passed while misa was off is not run
-//! late, and a restart does not run it twice. Failures are logged as
-//! `job_failed name=<job> reason=<why>` and not retried. Every outcome also
-//! goes to the `OutcomeReporter` the caller passes in, so the menu bar can
-//! show that the last note failed.
+//! Each job keeps `<jobs dir>/<name>/progress.json`: the day misa first saw
+//! the job, the days already done, and failed tries per day. A day is owed
+//! when it is one of the last 7 days, on or after the first day seen, its
+//! time has passed, and it is not done. So a note missed while the Mac was
+//! off or asleep is written later, for its own date, and a restart never
+//! writes a day twice. A note deleted after it was written is not written
+//! again, and a note already on disk is kept. A day whose time passed while
+//! the job was disabled, or while `[notes] runner` was `none`, is not owed:
+//! each check that sees the job off moves its first owed day past now. A
+//! missed day with nothing
+//! recorded is skipped. A failed day is tried at most 3 times, 30 minutes
+//! apart, and the count survives a restart. Failures are logged as
+//! `job_failed name=<job> reason=<why>`. Every outcome also goes to the
+//! `OutcomeReporter` the caller passes in, so the menu bar can show that the
+//! last note failed.
 
 use crate::job_file::{ensure_default_jobs, read_jobs, JobFile};
 use crate::runner::{run_runner, RunnerPrograms};
-use misa_time::{DateTime, Local, NaiveDate};
+use misa_time::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use futures::future::BoxFuture;
 use misa_config::NotesRunner;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
 /// How often the scheduler looks at the clock.
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Days, today included, that a missed note is still written for.
+const CATCH_UP_DAYS: i64 = 7;
+
+/// Most tries for one day's note.
+const MAX_TRIES: u32 = 3;
+
+/// Least time between two tries for one day's note.
+const RETRY_GAP: TimeDelta = TimeDelta::minutes(30);
 
 /// Most characters of records put in one prompt. Keeps the prompt well under
 /// the 1 MiB argument limit of macOS, since `opencode` takes it as an argument.
@@ -61,36 +79,148 @@ impl JobSettings {
     }
 }
 
-/// Enabled jobs whose time on some day falls in `(after, until]`.
-pub fn jobs_due<'a>(
-    jobs: &'a [JobFile],
-    after: DateTime<Local>,
-    until: DateTime<Local>,
-) -> Vec<&'a JobFile> {
-    jobs.iter()
-        .filter(|job| job.enabled)
-        .filter(|job| {
-            let mut day = after.date_naive();
-            while day <= until.date_naive() {
-                if let Some(at) = day.and_time(job.schedule).and_local_timezone(Local).earliest() {
-                    if at > after && at <= until {
-                        return true;
-                    }
-                }
-                day = day.succ_opt().expect("date in range");
-            }
-            false
-        })
-        .collect()
+/// The days whose note is owed, oldest first: the last `CATCH_UP_DAYS` days
+/// up to `today`, on or after `first_seen`, not done, whose time has passed.
+pub fn days_owed(
+    schedule: NaiveTime,
+    first_seen: NaiveDate,
+    done: &BTreeSet<NaiveDate>,
+    today: NaiveDate,
+    now: DateTime<Local>,
+) -> Vec<NaiveDate> {
+    let mut owed = Vec::new();
+    let mut day = today - TimeDelta::days(CATCH_UP_DAYS - 1);
+    while day <= today {
+        let passed = due_at(day, schedule).is_some_and(|at| at <= now);
+        if day >= first_seen && !done.contains(&day) && passed {
+            owed.push(day);
+        }
+        day = day.succ_opt().expect("date in range");
+    }
+    owed
 }
 
-/// Runs one job for `day` and returns the note it wrote.
+/// When `day`'s run is due. A time that a clock change skips that day runs at
+/// the first valid minute after it.
+fn due_at(day: NaiveDate, schedule: NaiveTime) -> Option<DateTime<Local>> {
+    first_valid_instant(day.and_time(schedule), |at| at.and_local_timezone(Local).earliest())
+}
+
+/// The first of `start` and the 180 minutes after it that `resolve` accepts.
+/// A clock change skips at most a few hours.
+fn first_valid_instant<T>(start: NaiveDateTime, resolve: impl Fn(NaiveDateTime) -> Option<T>) -> Option<T> {
+    (0..=180).find_map(|minute| resolve(start + TimeDelta::minutes(minute)))
+}
+
+/// A job's record of the days it wrote and the tries that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Progress {
+    first_seen: NaiveDate,
+    done: BTreeSet<NaiveDate>,
+    /// Day to (failed tries, Unix seconds of the last one).
+    tries: BTreeMap<NaiveDate, (u32, i64)>,
+}
+
+const DATE_FORMAT: &str = "%Y-%m-%d";
+
+impl Progress {
+    fn new(first_seen: NaiveDate) -> Self {
+        Self { first_seen, done: BTreeSet::new(), tries: BTreeMap::new() }
+    }
+
+    fn path(jobs_dir: &Path, job: &JobFile) -> PathBuf {
+        jobs_dir.join(&job.name).join("progress.json")
+    }
+
+    /// `None` when the job has no progress file yet.
+    fn load(path: &Path) -> Result<Option<Self>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        Self::parse(&text).map(Some).map_err(|why| format!("{} is not valid: {why}", path.display()))
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let date = |v: &serde_json::Value| {
+            v.as_str()
+                .and_then(|s| NaiveDate::parse_from_str(s, DATE_FORMAT).ok())
+                .ok_or_else(|| format!("{v} is not a YYYY-MM-DD date"))
+        };
+        let mut progress = Self::new(date(&value["first_seen"])?);
+        for day in value["done"].as_array().ok_or("done is not a list")? {
+            progress.done.insert(date(day)?);
+        }
+        for (day, tries) in value["tries"].as_object().ok_or("tries is not a map")? {
+            let day = date(&serde_json::Value::String(day.clone()))?;
+            let count = tries["count"].as_u64().ok_or("a try count is missing")?;
+            let last = tries["last"].as_i64().ok_or("a last try time is missing")?;
+            progress.tries.insert(day, (u32::try_from(count).unwrap_or(u32::MAX), last));
+        }
+        Ok(progress)
+    }
+
+    fn to_json(&self) -> String {
+        let text = |day: &NaiveDate| day.format(DATE_FORMAT).to_string();
+        let tries: serde_json::Map<String, serde_json::Value> = self
+            .tries
+            .iter()
+            .map(|(day, (count, last))| (text(day), serde_json::json!({ "count": count, "last": last })))
+            .collect();
+        let value = serde_json::json!({
+            "first_seen": text(&self.first_seen),
+            "done": self.done.iter().map(text).collect::<Vec<_>>(),
+            "tries": tries,
+        });
+        serde_json::to_string_pretty(&value).expect("progress is plain JSON")
+    }
+
+    /// Drops days too old to be owed again.
+    fn forget_before(&mut self, oldest: NaiveDate) {
+        self.done.retain(|day| *day >= oldest);
+        self.tries.retain(|day, _| *day >= oldest);
+    }
+
+    /// Whether `day` may be tried at `now`: under `MAX_TRIES` failed tries,
+    /// the last one at least `RETRY_GAP` ago.
+    fn may_try(&self, day: NaiveDate, now: DateTime<Local>) -> bool {
+        match self.tries.get(&day) {
+            None => true,
+            Some((count, last)) => *count < MAX_TRIES && now.timestamp() - last >= RETRY_GAP.num_seconds(),
+        }
+    }
+}
+
+/// Writes `text` to `path` through a temporary file, so a crash never leaves
+/// half a file at `path`.
+fn write_whole(path: &Path, text: &str) -> Result<(), String> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, text).map_err(|e| format!("writing {}: {e}", temporary.display()))?;
+    std::fs::rename(&temporary, path).map_err(|e| format!("moving {} into place: {e}", path.display()))
+}
+
+fn note_path(settings: &JobSettings, job: &JobFile, day: NaiveDate) -> PathBuf {
+    settings
+        .data_dir
+        .join("notes")
+        .join(&job.output)
+        .join(format!("{}.md", day.format(DATE_FORMAT)))
+}
+
+/// Runs one job for `day` and returns the note it wrote. With
+/// `skip_if_empty`, a day with nothing recorded starts no runner and gives
+/// `None`.
 pub async fn run_job(
     job: &JobFile,
     settings: &JobSettings,
     records: &dyn RecordSource,
     day: NaiveDate,
-) -> Result<PathBuf, String> {
+    skip_if_empty: bool,
+) -> Result<Option<PathBuf>, String> {
     let runner = settings.runner_for(job);
     if runner == NotesRunner::None {
         return Err("no runner: set [notes] runner in config.toml or runner in job.md".into());
@@ -99,6 +229,9 @@ pub async fn run_job(
         .day_records(day)
         .await
         .map_err(|e| format!("reading the day's records: {e}"))?;
+    if skip_if_empty && text.trim().is_empty() {
+        return Ok(None);
+    }
     let prompt = build_prompt(day, &job.prompt, &text);
 
     let work_dir = settings.jobs_dir().join(&job.name).join("work");
@@ -114,15 +247,11 @@ pub async fn run_job(
     )
     .await?;
 
-    let note = settings
-        .data_dir
-        .join("notes")
-        .join(&job.output)
-        .join(format!("{}.md", day.format("%Y-%m-%d")));
+    let note = note_path(settings, job, day);
     std::fs::create_dir_all(note.parent().expect("note has a folder"))
         .map_err(|e| format!("creating the notes folder: {e}"))?;
-    std::fs::write(&note, reply).map_err(|e| format!("writing {}: {e}", note.display()))?;
-    Ok(note)
+    write_whole(&note, &reply)?;
+    Ok(Some(note))
 }
 
 /// Starts with `Date:`, so an agent CLI never reads the prompt as a flag.
@@ -167,19 +296,16 @@ pub struct Scheduler {
     settings: JobSettings,
     clock: Arc<dyn Clock>,
     records: Arc<dyn RecordSource>,
-    last_check: DateTime<Local>,
     reported_invalid: HashSet<(String, String)>,
     report: OutcomeReporter,
 }
 
 impl Scheduler {
     pub fn new(settings: JobSettings, clock: Arc<dyn Clock>, records: Arc<dyn RecordSource>) -> Self {
-        let last_check = clock.now();
         Self {
             settings,
             clock,
             records,
-            last_check,
             reported_invalid: HashSet::new(),
             report: Arc::new(|_| {}),
         }
@@ -205,52 +331,140 @@ impl Scheduler {
         }
     }
 
-    /// Runs every job that came due since the last check. Returns the notes
-    /// written.
+    /// Runs every job for every day it owes, oldest day first. Returns the
+    /// notes written.
     pub async fn tick(&mut self) -> Vec<PathBuf> {
         let now = self.clock.now();
         let mut jobs = Vec::new();
         for job in read_jobs(&self.settings.jobs_dir()) {
             match job {
                 Ok(job) => jobs.push(job),
-                Err((name, reason)) => {
-                    if self.reported_invalid.insert((name.clone(), reason.clone())) {
-                        let reason = format!("invalid job.md: {reason}");
-                        warn!("job_failed name={name} reason={reason}");
-                        (self.report)(JobOutcome::Failed { name, reason });
-                    }
-                }
+                Err((name, reason)) => self.report_invalid(name, format!("invalid job.md: {reason}")),
             }
         }
         let mut written = Vec::new();
-        for job in jobs_due(&jobs, self.last_check, now) {
-            match run_job(job, &self.settings, self.records.as_ref(), now.date_naive()).await {
-                Ok(note) => {
+        for job in &jobs {
+            if self.is_on(job) {
+                written.extend(self.run_owed_days(job, now).await);
+            } else {
+                self.owe_nothing_until_after(job, now);
+            }
+        }
+        written
+    }
+
+    /// Whether `job` writes notes now: enabled, with notes on and a runner.
+    fn is_on(&self, job: &JobFile) -> bool {
+        job.enabled
+            && self.settings.config_runner != NotesRunner::None
+            && self.settings.runner_for(job) != NotesRunner::None
+    }
+
+    /// The job is off at `now`: no day whose time has passed by `now` is
+    /// owed later, so turning it on never writes the days it was off.
+    fn owe_nothing_until_after(&mut self, job: &JobFile, now: DateTime<Local>) {
+        let path = Progress::path(&self.settings.jobs_dir(), job);
+        let today = now.date_naive();
+        let first_owed = if due_at(today, job.schedule).is_some_and(|at| at <= now) {
+            today.succ_opt().expect("date in range")
+        } else {
+            today
+        };
+        let mut progress = match Progress::load(&path) {
+            Ok(Some(progress)) => progress,
+            Ok(None) => Progress::new(first_owed),
+            Err(reason) => {
+                self.report_invalid(job.name.clone(), reason);
+                return;
+            }
+        };
+        if progress.first_seen >= first_owed && path.exists() {
+            return;
+        }
+        progress.first_seen = progress.first_seen.max(first_owed);
+        if let Err(reason) = write_whole(&path, &progress.to_json()) {
+            self.report_invalid(job.name.clone(), reason);
+        }
+    }
+
+    /// Logs and reports a problem that stops a job, once per problem.
+    fn report_invalid(&mut self, name: String, reason: String) {
+        if self.reported_invalid.insert((name.clone(), reason.clone())) {
+            warn!("job_failed name={name} reason={reason}");
+            (self.report)(JobOutcome::Failed { name, reason });
+        }
+    }
+
+    async fn run_owed_days(&mut self, job: &JobFile, now: DateTime<Local>) -> Vec<PathBuf> {
+        let today = now.date_naive();
+        let path = Progress::path(&self.settings.jobs_dir(), job);
+        let mut progress = match Progress::load(&path) {
+            Ok(Some(progress)) => progress,
+            Ok(None) => Progress::new(today),
+            Err(reason) => {
+                self.report_invalid(job.name.clone(), reason);
+                return Vec::new();
+            }
+        };
+        let before = progress.clone();
+        let mut written = Vec::new();
+        for day in days_owed(job.schedule, progress.first_seen, &progress.done, today, now) {
+            if !progress.may_try(day, now) {
+                continue;
+            }
+            if note_path(&self.settings, job, day).exists() {
+                progress.done.insert(day);
+                continue;
+            }
+            let catching_up = day < today;
+            match run_job(job, &self.settings, self.records.as_ref(), day, catching_up).await {
+                Ok(Some(note)) => {
                     info!("job_done name={} note={}", job.name, note.display());
                     (self.report)(JobOutcome::Done { name: job.name.clone(), note: note.clone() });
+                    progress.done.insert(day);
+                    progress.tries.remove(&day);
                     written.push(note);
+                }
+                Ok(None) => {
+                    info!("job_skipped name={} day={} reason=nothing was recorded", job.name, day.format(DATE_FORMAT));
+                    progress.done.insert(day);
+                    progress.tries.remove(&day);
                 }
                 Err(reason) => {
                     warn!("job_failed name={} reason={reason}", job.name);
                     (self.report)(JobOutcome::Failed { name: job.name.clone(), reason });
+                    let tries = progress.tries.entry(day).or_insert((0, 0));
+                    *tries = (tries.0 + 1, now.timestamp());
                 }
             }
         }
-        self.last_check = now;
+        progress.forget_before(today - TimeDelta::days(CATCH_UP_DAYS - 1));
+        if progress != before || !path.exists() {
+            if let Err(reason) = write_whole(&path, &progress.to_json()) {
+                self.report_invalid(job.name.clone(), reason);
+            }
+        }
         written
     }
 }
 
-/// Starts the scheduler, unless `[notes] runner` is `none`: then nothing
-/// starts and `None` comes back. Writes the default daily-note job if missing.
-/// Every job outcome goes to `report`.
+/// Starts the scheduler. With `[notes] runner` set to `none` it writes no
+/// note: it only keeps each job's first owed day past now, so notes turned on
+/// later don't make up the days they were off. Otherwise it writes the default
+/// daily-note job if missing. Every job outcome goes to `report`.
 pub fn start(
     settings: JobSettings,
     records: Arc<dyn RecordSource>,
     report: OutcomeReporter,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> tokio::task::JoinHandle<()> {
     if settings.config_runner == NotesRunner::None {
-        return None;
+        let mut scheduler = Scheduler::new(settings, Arc::new(SystemClock), records).reporting_to(report);
+        return tokio::spawn(async move {
+            loop {
+                scheduler.tick().await;
+                tokio::time::sleep(CHECK_INTERVAL).await;
+            }
+        });
     }
     if let Err(e) = ensure_default_jobs(&settings.jobs_dir()) {
         let reason = format!("could not write the default job.md: {e}");
@@ -260,12 +474,12 @@ pub fn start(
     let mut scheduler = Scheduler::new(settings, Arc::new(SystemClock), records).reporting_to(report);
     scheduler.log_start_notices();
     info!("note jobs: checking {} every {}s", scheduler.settings.jobs_dir().display(), CHECK_INTERVAL.as_secs());
-    Some(tokio::spawn(async move {
+    tokio::spawn(async move {
         loop {
             tokio::time::sleep(CHECK_INTERVAL).await;
             scheduler.tick().await;
         }
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -274,7 +488,8 @@ mod tests {
     use crate::job_file::DAILY_NOTE_JOB;
     use crate::runner::tests::{all_fake, fake_ollama, fake_runner, recorded_argv, write_script};
     use misa_time::TimeZone;
-    use std::path::Path;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     struct FakeClock(Mutex<DateTime<Local>>);
@@ -362,17 +577,51 @@ mod tests {
         std::fs::write(dir.join("job.md"), text).unwrap();
     }
 
+    fn date(text: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    /// Records with nothing in them.
+    struct EmptyRecords;
+
+    impl RecordSource for EmptyRecords {
+        fn day_records(&self, _day: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
     #[test]
-    fn a_job_is_due_only_when_its_time_is_passed() {
-        let job = crate::parse_job_file("daily-note", DAILY_NOTE_JOB).unwrap();
-        let jobs = [job];
-        assert_eq!(jobs_due(&jobs, local("2026-12-21 17:59"), local("2026-12-21 18:00")).len(), 1);
-        assert!(jobs_due(&jobs, local("2026-12-21 17:00"), local("2026-12-21 17:59")).is_empty());
-        assert!(jobs_due(&jobs, local("2026-12-21 18:00"), local("2026-12-21 18:30")).is_empty());
-        assert_eq!(jobs_due(&jobs, local("2026-12-21 23:00"), local("2026-12-22 18:05")).len(), 1);
-        let mut off = jobs[0].clone();
-        off.enabled = false;
-        assert!(jobs_due(&[off], local("2026-12-21 17:59"), local("2026-12-21 18:00")).is_empty());
+    fn the_days_owed_are_the_last_week_since_first_seen_whose_time_passed() {
+        let six_pm = misa_time::NaiveTime::from_hms_opt(18, 0, 0).unwrap();
+        let none = BTreeSet::new();
+        let owed = |first: &str, done: &BTreeSet<NaiveDate>, now: &str| {
+            let now = local(now);
+            days_owed(six_pm, date(first), done, now.date_naive(), now)
+        };
+        assert!(owed("2026-12-21", &none, "2026-12-21 17:59").is_empty());
+        assert_eq!(owed("2026-12-21", &none, "2026-12-21 18:00"), vec![date("2026-12-21")]);
+        assert_eq!(
+            owed("2026-12-20", &none, "2026-12-22 09:00"),
+            vec![date("2026-12-20"), date("2026-12-21")],
+            "oldest first, today not yet due"
+        );
+        assert!(owed("2026-12-22", &none, "2026-12-22 09:00").is_empty(), "no day before first seen");
+        let done = BTreeSet::from([date("2026-12-20")]);
+        assert_eq!(owed("2026-12-20", &done, "2026-12-22 09:00"), vec![date("2026-12-21")]);
+        let week = owed("2026-11-01", &none, "2026-12-22 18:00");
+        assert_eq!(week.first(), Some(&date("2026-12-16")), "only the last 7 days");
+        assert_eq!(week.len(), 7);
+    }
+
+    #[test]
+    fn a_time_lost_to_a_clock_change_runs_at_the_first_valid_minute_after_it() {
+        let start = misa_time::NaiveDateTime::parse_from_str("2027-03-28 02:30", "%Y-%m-%d %H:%M").unwrap();
+        let skips_two_am = |at: misa_time::NaiveDateTime| {
+            let hour = at.format("%H").to_string();
+            (hour != "02").then_some(at)
+        };
+        let found = first_valid_instant(start, skips_two_am).unwrap();
+        assert_eq!(found.format("%Y-%m-%d %H:%M").to_string(), "2027-03-28 03:00");
     }
 
     #[test]
@@ -429,34 +678,229 @@ mod tests {
         assert_eq!(note, "local summary");
     }
 
+    /// A runner that fails and counts its runs in `<dir>/count`.
+    fn counting_failure(dir: &Path) -> PathBuf {
+        let count = dir.join("count");
+        write_script(dir, "failing", &format!("#!/bin/sh\necho run >> '{}'\nexit 3\n", count.display()))
+    }
+
+    fn runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("count")).map(|text| text.lines().count()).unwrap_or(0)
+    }
+
     #[test]
-    fn a_failed_job_logs_job_failed_and_is_not_retried() {
+    fn a_failed_note_is_tried_three_times_thirty_minutes_apart_even_across_a_restart() {
         let data = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
-        let count = bin.path().join("count");
-        let hang = write_script(
-            bin.path(),
-            "hang",
-            &format!("#!/bin/sh\necho run >> '{}'\nexec sleep 30\n", count.display()),
-        );
+        let failing = counting_failure(bin.path());
         ensure_default_jobs(&data.path().join("jobs")).unwrap();
         let clock = FakeClock::at("2026-12-21 17:59");
-        let mut config = settings(data.path(), NotesRunner::Codex, all_fake(&hang));
-        config.timeout = Duration::from_secs(2);
-        let mut scheduler = Scheduler::new(config, clock.clone(), fixture_records());
+        let config = settings(data.path(), NotesRunner::Codex, all_fake(&failing));
+        let mut scheduler = Scheduler::new(config.clone(), clock.clone(), fixture_records());
 
         clock.set("2026-12-21 18:00");
         let (written, logs) = capture_logs(|| block_on(scheduler.tick()));
         assert!(written.is_empty());
-        assert!(
-            logs.contains("job_failed name=daily-note reason=codex timed out after"),
-            "{logs}"
-        );
+        assert!(logs.contains("job_failed name=daily-note reason=codex exited with"), "{logs}");
+        assert_eq!(runs(bin.path()), 1);
+
         clock.set("2026-12-21 18:10");
-        let (_, logs) = capture_logs(|| block_on(scheduler.tick()));
-        assert!(!logs.contains("job_failed"), "{logs}");
-        assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n", "the job was retried");
+        block_on(scheduler.tick());
+        assert_eq!(runs(bin.path()), 1, "retried before 30 minutes passed");
+
+        clock.set("2026-12-21 18:30");
+        block_on(scheduler.tick());
+        assert_eq!(runs(bin.path()), 2);
+
+        let mut restarted = Scheduler::new(config, clock.clone(), fixture_records());
+        clock.set("2026-12-21 18:45");
+        block_on(restarted.tick());
+        assert_eq!(runs(bin.path()), 2, "a restart reset the wait");
+        clock.set("2026-12-21 19:00");
+        block_on(restarted.tick());
+        assert_eq!(runs(bin.path()), 3);
+
+        clock.set("2026-12-22 09:00");
+        block_on(restarted.tick());
+        assert_eq!(runs(bin.path()), 3, "tried more than 3 times");
         assert!(!data.path().join("notes/daily/2026-12-21.md").exists());
+    }
+
+    #[test]
+    fn a_note_missed_while_misa_was_off_is_written_for_its_own_day() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let config = settings(data.path(), NotesRunner::Claude, all_fake(&fake));
+        let mut first = Scheduler::new(config.clone(), FakeClock::at("2026-12-20 10:00"), fixture_records());
+        block_on(first.tick());
+
+        let records = fixture_records();
+        let mut later = Scheduler::new(config, FakeClock::at("2026-12-22 09:00"), records.clone());
+        let written = block_on(later.tick());
+        let notes = data.path().join("notes/daily");
+        assert_eq!(written, vec![notes.join("2026-12-20.md"), notes.join("2026-12-21.md")]);
+        assert_eq!(*records.0.lock().unwrap(), vec![date("2026-12-20"), date("2026-12-21")]);
+        let prompt = std::fs::read_to_string(bin.path().join("stdin")).unwrap();
+        assert!(prompt.starts_with("Date: 2026-12-21\n"), "{prompt}");
+        let leftovers: Vec<_> = std::fs::read_dir(&notes)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.ends_with(".md"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn days_before_the_job_was_first_seen_are_not_written() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let mut scheduler = Scheduler::new(
+            settings(data.path(), NotesRunner::Claude, all_fake(&fake)),
+            FakeClock::at("2026-12-22 09:00"),
+            fixture_records(),
+        );
+        assert!(block_on(scheduler.tick()).is_empty());
+        assert!(!bin.path().join("argv").exists(), "a runner started");
+    }
+
+    #[test]
+    fn days_a_disabled_job_missed_are_not_made_up() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        let config = settings(data.path(), NotesRunner::Claude, all_fake(&fake));
+        let clock = FakeClock::at("2026-12-19 19:00");
+        let mut scheduler = Scheduler::new(config, clock.clone(), fixture_records());
+        write_job(data.path(), "daily-note", DAILY_NOTE_JOB);
+        assert_eq!(block_on(scheduler.tick()).len(), 1, "the day it was on");
+        write_job(data.path(), "daily-note", &DAILY_NOTE_JOB.replace("enabled: true", "enabled: false"));
+        clock.set("2026-12-20 09:00");
+        block_on(scheduler.tick());
+        clock.set("2026-12-21 19:00");
+        block_on(scheduler.tick());
+
+        write_job(data.path(), "daily-note", DAILY_NOTE_JOB);
+        clock.set("2026-12-22 19:00");
+        let note = data.path().join("notes/daily/2026-12-22.md");
+        assert_eq!(block_on(scheduler.tick()), vec![note], "only the day it was on");
+    }
+
+    #[test]
+    fn days_with_notes_off_are_not_made_up_when_notes_turn_on() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let mut on = Scheduler::new(
+            settings(data.path(), NotesRunner::Claude, all_fake(&fake)),
+            FakeClock::at("2026-12-19 19:00"),
+            fixture_records(),
+        );
+        assert_eq!(block_on(on.tick()).len(), 1, "the day notes were on");
+        let mut off = Scheduler::new(
+            settings(data.path(), NotesRunner::None, all_fake(&fake)),
+            FakeClock::at("2026-12-20 09:00"),
+            fixture_records(),
+        );
+        assert!(block_on(off.tick()).is_empty());
+        let off_clock = FakeClock::at("2026-12-21 19:00");
+        let mut off = Scheduler::new(
+            settings(data.path(), NotesRunner::None, all_fake(&fake)),
+            off_clock,
+            fixture_records(),
+        );
+        assert!(block_on(off.tick()).is_empty());
+
+        let mut on = Scheduler::new(
+            settings(data.path(), NotesRunner::Claude, all_fake(&fake)),
+            FakeClock::at("2026-12-22 19:00"),
+            fixture_records(),
+        );
+        let note = data.path().join("notes/daily/2026-12-22.md");
+        assert_eq!(block_on(on.tick()), vec![note], "only the day notes were on");
+    }
+
+    #[test]
+    fn a_job_turned_off_before_its_time_is_owed_that_day_when_turned_back_on() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        let config = settings(data.path(), NotesRunner::Claude, all_fake(&fake));
+        let clock = FakeClock::at("2026-12-21 19:00");
+        let mut scheduler = Scheduler::new(config, clock.clone(), fixture_records());
+        write_job(data.path(), "daily-note", DAILY_NOTE_JOB);
+        assert_eq!(block_on(scheduler.tick()).len(), 1);
+        write_job(data.path(), "daily-note", &DAILY_NOTE_JOB.replace("enabled: true", "enabled: false"));
+        clock.set("2026-12-22 09:00");
+        block_on(scheduler.tick());
+
+        write_job(data.path(), "daily-note", DAILY_NOTE_JOB);
+        clock.set("2026-12-22 18:00");
+        let note = data.path().join("notes/daily/2026-12-22.md");
+        assert_eq!(block_on(scheduler.tick()), vec![note]);
+    }
+
+    #[test]
+    fn a_deleted_note_is_not_written_again() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let clock = FakeClock::at("2026-12-21 17:59");
+        let config = settings(data.path(), NotesRunner::Claude, all_fake(&fake));
+        let mut scheduler = Scheduler::new(config.clone(), clock.clone(), fixture_records());
+        clock.set("2026-12-21 18:00");
+        let note = data.path().join("notes/daily/2026-12-21.md");
+        assert_eq!(block_on(scheduler.tick()), vec![note.clone()]);
+        std::fs::remove_file(&note).unwrap();
+
+        clock.set("2026-12-21 18:30");
+        assert!(block_on(scheduler.tick()).is_empty(), "the job ran twice");
+        let mut restarted = Scheduler::new(config, FakeClock::at("2026-12-22 09:00"), fixture_records());
+        assert!(block_on(restarted.tick()).is_empty(), "the deleted note came back");
+        assert!(!note.exists());
+    }
+
+    #[test]
+    fn a_note_already_there_is_kept() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "new text");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let config = settings(data.path(), NotesRunner::Claude, all_fake(&fake));
+        block_on(Scheduler::new(config.clone(), FakeClock::at("2026-12-21 10:00"), fixture_records()).tick());
+        let note = data.path().join("notes/daily/2026-12-21.md");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "my own text").unwrap();
+
+        let mut later = Scheduler::new(config, FakeClock::at("2026-12-22 09:00"), fixture_records());
+        assert!(block_on(later.tick()).is_empty());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "my own text");
+    }
+
+    #[test]
+    fn a_missed_day_with_nothing_recorded_is_skipped_but_today_is_still_written() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let config = settings(data.path(), NotesRunner::Claude, all_fake(&fake));
+        block_on(Scheduler::new(config.clone(), FakeClock::at("2026-12-20 10:00"), Arc::new(EmptyRecords)).tick());
+
+        let clock = FakeClock::at("2026-12-22 09:00");
+        let mut later = Scheduler::new(config, clock.clone(), Arc::new(EmptyRecords));
+        assert!(block_on(later.tick()).is_empty());
+        assert!(!bin.path().join("argv").exists(), "a runner started for an empty missed day");
+
+        clock.set("2026-12-22 18:00");
+        let written = block_on(later.tick());
+        assert_eq!(written, vec![data.path().join("notes/daily/2026-12-22.md")]);
+        let prompt = std::fs::read_to_string(bin.path().join("stdin")).unwrap();
+        assert!(prompt.contains("(nothing was recorded)"), "{prompt}");
     }
 
     #[test]
@@ -513,13 +957,15 @@ mod tests {
     }
 
     #[test]
-    fn notes_runner_none_starts_nothing() {
+    fn notes_runner_none_writes_no_job_and_no_note() {
         let data = tempfile::tempdir().unwrap();
-        let started = block_on(async {
-            start(settings(data.path(), NotesRunner::None, RunnerPrograms::default()), fixture_records(), Arc::new(|_| {})).is_some()
+        block_on(async {
+            let checking = start(settings(data.path(), NotesRunner::None, RunnerPrograms::default()), fixture_records(), Arc::new(|_| {}));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            checking.abort();
         });
-        assert!(!started);
         assert!(!data.path().join("jobs").exists(), "default job written with notes off");
+        assert!(!data.path().join("notes").exists(), "a note written with notes off");
     }
 
     #[test]

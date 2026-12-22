@@ -1,6 +1,8 @@
 pub mod device;
 pub mod device_detection;
 pub mod engine;
+pub mod mic_watcher;
+pub mod pre_roll;
 #[cfg(target_os = "macos")]
 pub mod process_tap;
 #[cfg(all(target_os = "linux", feature = "pulseaudio"))]
@@ -84,6 +86,7 @@ pub async fn record_and_transcribe(
         is_running,
         metrics,
         None,
+        None,
     )
     .await
 }
@@ -95,6 +98,7 @@ pub async fn record_and_transcribe_with_live_tap(
     is_running: Arc<AtomicBool>,
     metrics: Arc<crate::metrics::AudioPipelineMetrics>,
     live_audio_tap: Option<crate::meeting_streaming::MeetingAudioTap>,
+    pre_roll: Option<pre_roll::PreRollSamples>,
 ) -> Result<()> {
     run_record_and_transcribe::run_record_and_transcribe(
         audio_stream,
@@ -103,6 +107,7 @@ pub async fn record_and_transcribe_with_live_tap(
         is_running,
         metrics,
         live_audio_tap,
+        pre_roll,
     )
     .await
 }

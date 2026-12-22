@@ -138,6 +138,11 @@ pub struct AudioManager {
     /// Audio clips being written to disk and the database right now.
     /// Stopping waits for them, so a clip never ends up without its row.
     saves_in_progress: Arc<AtomicUsize>,
+    /// Microphone sound kept in memory while another app uses the microphone
+    /// and audio is stopped.
+    pre_roll: Arc<crate::core::pre_roll::PreRoll>,
+    /// Pre-roll sound taken at start, waiting for the microphone's recorder.
+    pending_pre_roll: Arc<std::sync::Mutex<Option<crate::core::pre_roll::PreRollSamples>>>,
     /// Shared by every copy: stops all audio work when the last copy is dropped.
     _stop_when_unused: Arc<StopWhenUnused>,
 }
@@ -390,6 +395,11 @@ impl AudioManager {
                 "misa-audio: macOS VoiceProcessingIO (AEC) enabled in settings (default input only)"
             );
         }
+        let pre_roll = Arc::new(crate::core::pre_roll::PreRoll::new(
+            options.experimental_coreaudio_system_audio,
+            options.windows_input_aec_enabled,
+            options.macos_input_vpio_enabled,
+        ));
         let segmentation_manager = Arc::new(SegmentationManager::new(options.is_disabled).await?);
         let status = RwLock::new(AudioManagerStatus::Stopped);
         let vad_engine: Arc<Mutex<Box<dyn VadEngine + Send>>> = if options.is_disabled {
@@ -456,6 +466,8 @@ impl AudioManager {
             drm_stopped_devices: Arc::new(RwLock::new(Vec::new())),
             user_disabled_devices: Arc::new(RwLock::new(HashSet::new())),
             saves_in_progress: Arc::new(AtomicUsize::new(0)),
+            pre_roll,
+            pending_pre_roll: Arc::new(std::sync::Mutex::new(None)),
             _stop_when_unused: Arc::new(stop_when_unused),
         };
 
@@ -514,8 +526,62 @@ impl AudioManager {
         self.start_internal().await
     }
 
+    /// Another app's microphone use, as the newest onset in Unix seconds, or
+    /// `None` when no other app uses it. While audio is stopped and enabled,
+    /// `Some` keeps the last 30 s of microphone sound in memory for a call
+    /// that may follow; `None` drops it.
+    pub async fn set_mic_takers(&self, onset: Option<i64>) {
+        let wanted = match onset {
+            Some(_)
+                if self.status().await == AudioManagerStatus::Stopped
+                    && !self.options.read().await.is_disabled =>
+            {
+                onset
+            }
+            _ => None,
+        };
+        self.pre_roll.hold_from(wanted).await;
+    }
+
+    /// The pre-roll for `device`, if it was taken from that device at
+    /// `sample_rate` and ended no more than `HANDOVER_GAP_LIMIT_SECS` before
+    /// `now` (Unix seconds). An older one is dropped, because live sound
+    /// joined to it would be dated too early. A fresh one for another device
+    /// stays for the device it belongs to.
+    fn take_pre_roll_for(
+        &self,
+        device: &AudioDevice,
+        sample_rate: u32,
+        now: f64,
+    ) -> Option<crate::core::pre_roll::PreRollSamples> {
+        let mut pending = self.pending_pre_roll.lock().ok()?;
+        match pending.as_ref() {
+            Some(p) if now - p.end_epoch() > crate::core::pre_roll::HANDOVER_GAP_LIMIT_SECS => {
+                info!(
+                    "pre-roll: dropped, {:.1} s passed before the recorder could use it",
+                    now - p.end_epoch()
+                );
+                *pending = None;
+                None
+            }
+            Some(p) if &p.device == device && p.sample_rate == sample_rate => pending.take(),
+            Some(p) => {
+                debug!(
+                    "pre-roll: not used for {device}, it was kept from {} at {} Hz",
+                    p.device, p.sample_rate
+                );
+                None
+            }
+            None => None,
+        }
+    }
+
     async fn start_internal(&self) -> Result<()> {
         *self.status.write().await = AudioManagerStatus::Running;
+        let pre_roll = self.pre_roll.finish().await;
+        if let Ok(mut pending) = self.pending_pre_roll.lock() {
+            *pending = pre_roll;
+        }
         let mut transcription_receiver_handle = self.transcription_receiver_handle.write().await;
         *transcription_receiver_handle = Some(self.start_transcription_receiver_handler().await?);
 
@@ -605,6 +671,8 @@ impl AudioManager {
         }
         self.recording_handles.clear();
         self.device_manager.stop_all_devices().await?;
+        // The recorder's microphone is closed, so the pre-roll may open it.
+        self.pre_roll.recording_stopped().await;
 
         // Drain the channel: wait until the pipeline handler has consumed and saved all queued chunks
         // (or a hard timeout expires). The early persist — file write + DB insert — happens
@@ -648,6 +716,9 @@ impl AudioManager {
             return Ok(());
         }
         *self.status.write().await = AudioManagerStatus::Stopped;
+        if let Ok(mut pending) = self.pending_pre_roll.lock() {
+            *pending = None;
+        }
         stop_device_monitor().await?;
         self.stop_internal().await
     }
@@ -833,6 +904,11 @@ impl AudioManager {
         let device_clone = device.clone();
         let metrics = self.metrics.clone();
         let meeting_audio_tap = self.meeting_audio_tap.clone();
+        let pre_roll = self.take_pre_roll_for(
+            device,
+            stream.device_config.sample_rate().0,
+            crate::core::pre_roll::now_epoch(),
+        );
 
         let recording_handle = tokio::spawn(async move {
             let record_result = tokio::spawn(record_and_transcribe_with_live_tap(
@@ -842,6 +918,7 @@ impl AudioManager {
                 is_running.clone(),
                 metrics,
                 Some(meeting_audio_tap),
+                pre_roll,
             ))
             .await;
 
@@ -1884,5 +1961,53 @@ mod tests {
 
         manager.shutdown().await.unwrap();
         assert!(sweep_id().await.is_none(), "shutdown must end the worker");
+    }
+
+    #[tokio::test]
+    async fn the_pre_roll_goes_only_to_the_device_and_rate_it_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        let mic = AudioDevice::new("Test Mic".to_string(), DeviceType::Input);
+        let speakers = AudioDevice::new("Test Speakers".to_string(), DeviceType::Output);
+        *manager.pending_pre_roll.lock().unwrap() = Some(crate::core::pre_roll::PreRollSamples {
+            device: mic.clone(),
+            sample_rate: 48_000,
+            start_epoch: 1_000.0,
+            samples: vec![0.1; 10],
+        });
+
+        let now = 1_001.0;
+        assert!(manager.take_pre_roll_for(&speakers, 48_000, now).is_none());
+        assert!(manager.take_pre_roll_for(&mic, 44_100, now).is_none());
+        assert!(
+            manager.take_pre_roll_for(&mic, 48_000, now).is_some(),
+            "a mismatch leaves the pre-roll for its own device"
+        );
+        assert!(manager.take_pre_roll_for(&mic, 48_000, now).is_none(), "it is taken once");
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pre_roll_that_waited_too_long_is_dropped_for_every_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        let mic = AudioDevice::new("Test Mic".to_string(), DeviceType::Input);
+        let kept = crate::core::pre_roll::PreRollSamples {
+            device: mic.clone(),
+            sample_rate: 10,
+            start_epoch: 1_000.0,
+            samples: vec![0.1; 10],
+        };
+        // The pre-roll ends at 1001: it is still usable 5 s later, not after.
+        *manager.pending_pre_roll.lock().unwrap() = Some(kept.clone());
+        assert!(manager.take_pre_roll_for(&mic, 10, 1_006.0).is_some());
+
+        *manager.pending_pre_roll.lock().unwrap() = Some(kept);
+        assert!(manager.take_pre_roll_for(&mic, 10, 1_006.5).is_none());
+        assert!(
+            manager.pending_pre_roll.lock().unwrap().is_none(),
+            "a stale pre-roll is not left for a later device start"
+        );
+        manager.shutdown().await.unwrap();
     }
 }

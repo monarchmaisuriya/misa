@@ -51,6 +51,7 @@ bytemuck = "1.16.1"
 
 # Async
 tokio = { workspace = true }
+misa-mic = { path = "../misa-mic" }
 
 # Detect speech/silence
 webrtc-vad = "0.4.0"

@@ -3016,7 +3016,7 @@ pub async fn run_meeting_detection_loop(
         // With no detector, `audio_recent` is true => unchanged fast idle rate.
         idle_scan_count = 0; // reset idle counter when apps are present
         let audio_recent = detector.as_ref().map_or(true, |d| {
-            d.audio_active_within(AUDIO_GATE_WINDOW.as_millis() as u64)
+            d.call_sound_within(AUDIO_GATE_WINDOW.as_millis() as u64)
         });
         current_interval = apps_present_scan_interval(
             matches!(state, MeetingState::Idle),
@@ -3028,6 +3028,14 @@ pub async fn run_meeting_detection_loop(
         if let Some(action) = action {
             match action {
                 StateAction::StartMeeting { app } => {
+                    let microphone_taken_at = detector.as_ref().and_then(|d| d.microphone_taken_at());
+                    if let Some(taken) = microphone_taken_at {
+                        info!(
+                            "meeting v2: call confirmed {} s after the microphone was taken",
+                            Utc::now().timestamp() - taken
+                        );
+                    }
+                    let started = call_started_at(microphone_taken_at, Utc::now());
                     // Calendar enrichment: find overlapping calendar event
                     let (cal_title, cal_attendees) =
                         find_overlapping_calendar_event(&calendar_events);
@@ -3087,6 +3095,7 @@ pub async fn run_meeting_detection_loop(
                                     &app,
                                     cal_title.as_deref(),
                                     attendees_str.as_deref(),
+                                    started,
                                 )
                                 .await
                             }
@@ -3097,6 +3106,7 @@ pub async fn run_meeting_detection_loop(
                                 &app,
                                 cal_title.as_deref(),
                                 attendees_str.as_deref(),
+                                started,
                             )
                             .await
                         }
@@ -3107,6 +3117,7 @@ pub async fn run_meeting_detection_loop(
                                 &app,
                                 cal_title.as_deref(),
                                 attendees_str.as_deref(),
+                                started,
                             )
                             .await
                         }
@@ -3402,6 +3413,16 @@ fn has_active_calendar_event(events: &[CalendarEventSignal], now: DateTime<Utc>)
     })
 }
 
+/// When a new call's kept sound begins: when another app took the
+/// microphone, but no further back than the pre-roll reaches. The call's row
+/// starts there, so its first stretch of sound falls inside the call.
+fn call_started_at(microphone_taken_at: Option<i64>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let earliest = now - misa_time::Duration::seconds(misa_audio::core::pre_roll::PRE_ROLL_SECONDS as i64);
+    microphone_taken_at
+        .and_then(DateTime::from_timestamp_secs)
+        .map_or(now, |taken| taken.max(earliest).min(now))
+}
+
 /// Insert a new meeting into the database with optional calendar enrichment.
 /// Returns the meeting ID, or -1 on failure.
 async fn insert_new_meeting(
@@ -3409,8 +3430,9 @@ async fn insert_new_meeting(
     app: &str,
     title: Option<&str>,
     attendees: Option<&str>,
+    started: DateTime<Utc>,
 ) -> i64 {
-    match db.insert_meeting(app, "ui_scan", title, attendees).await {
+    match db.insert_meeting_started_at(app, "ui_scan", title, attendees, started).await {
         Ok(id) => {
             info!(
                 "meeting v2: meeting started (id={}, app={}, title={:?})",
@@ -3444,6 +3466,15 @@ async fn insert_new_meeting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_call_starts_when_its_kept_sound_starts() {
+        let now = DateTime::from_timestamp_secs(1_000_000).unwrap();
+        assert_eq!(call_started_at(None, now), now);
+        assert_eq!(call_started_at(Some(999_990), now).timestamp(), 999_990);
+        assert_eq!(call_started_at(Some(900_000), now).timestamp(), 999_970, "no further back than the pre-roll");
+        assert_eq!(call_started_at(Some(1_000_005), now), now, "never after now");
+    }
 
     // ── audio-gated scan cadence tests ─────────────────────────────────
     // These pin the CPU optimisation: with apps open but no recent audio the
