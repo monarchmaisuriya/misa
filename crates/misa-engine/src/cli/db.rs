@@ -419,7 +419,7 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
         .context("WAL checkpoint failed — original db.sqlite untouched")?;
     drop(conn);
 
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let ts = misa_time::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let snapshot = data_dir.join(format!("db.sqlite.corrupt-{ts}"));
     let recovered = data_dir.join("db.sqlite.recovered");
 
@@ -701,7 +701,7 @@ async fn cleanup(data_dir: &Path, apply: bool, force: bool) -> Result<()> {
         .append(true)
         .open(&audit)
         .ok();
-    let ts = chrono::Local::now().to_rfc3339();
+    let ts = misa_time::Local::now().to_rfc3339();
     let mut failures = 0usize;
     let mut freed = 0u64;
     for (path, size, is_dir) in &targets {

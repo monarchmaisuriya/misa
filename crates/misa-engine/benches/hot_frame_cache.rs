@@ -11,7 +11,7 @@
 //! Run with:
 //!   cargo bench -p misa-engine --bench hot_frame_cache
 
-use chrono::{Duration, Utc};
+use misa_time::{Duration, Utc};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use misa_engine::hot_frame_cache::{HotAudio, HotFrame, HotFrameCache};
 
@@ -42,7 +42,7 @@ fn make_frame(id: i64) -> HotFrame {
     }
 }
 
-fn make_audio(id: i64, frame_ts: chrono::DateTime<Utc>) -> HotAudio {
+fn make_audio(id: i64, frame_ts: misa_time::DateTime<Utc>) -> HotAudio {
     HotAudio {
         audio_chunk_id: id,
         timestamp: frame_ts + Duration::seconds(2),

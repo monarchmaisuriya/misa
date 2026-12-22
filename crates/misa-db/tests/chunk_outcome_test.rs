@@ -8,7 +8,7 @@
 /// Run with: cargo test --package misa-db --test chunk_outcome_test -- --nocapture
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, Utc};
+    use misa_time::{Duration, Utc};
     use misa_db::{
         ChunkOutcome, DatabaseManager, ReplacementAudioTranscription, MAX_TRANSCRIPTION_ATTEMPTS,
     };

@@ -29,7 +29,7 @@
 //! let (non_blocking, _guard) = tracing_appender::non_blocking(writer);
 //! ```
 
-use chrono::Local;
+use misa_time::Local;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -326,7 +326,7 @@ fn today_string() -> String {
 
 /// Compute the `SystemTime` corresponding to the start of the next local day.
 fn next_midnight() -> SystemTime {
-    use chrono::{Duration as CDuration, TimeZone};
+    use misa_time::{Duration as CDuration, TimeZone};
     let tomorrow = Local::now().date_naive() + CDuration::days(1);
     let midnight = tomorrow.and_hms_opt(0, 0, 0).expect("valid HMS");
     let dt = Local

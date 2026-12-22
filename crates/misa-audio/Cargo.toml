@@ -29,7 +29,7 @@ hound = "3.5"
 clap = { version = "4.3", features = ["derive"] }
 
 # Dates
-chrono = { version = "0.4.31", features = ["serde"] }
+misa-time = { path = "../misa-time" }
 
 # Local Embeddings + STT
 # Using fork of vad-rs with Silero VAD v5/v6 support

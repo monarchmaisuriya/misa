@@ -1,6 +1,6 @@
 use crate::{send_event, subscribe_to_all_events};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json;
@@ -67,7 +67,7 @@ struct MeetingPrewarmEvent {
 }
 
 /// How long before a calendar event we should prewarm the live-note toast.
-const PREWARM_LEAD: chrono::Duration = chrono::Duration::seconds(3 * 60);
+const PREWARM_LEAD: misa_time::Duration = misa_time::Duration::seconds(3 * 60);
 /// How long a prewarm record stays in the dedup map (prevents re-firing on
 /// the same event when the calendar feed re-publishes the same list).
 const PREWARM_DEDUP_TTL: Duration = Duration::from_secs(60 * 60);
@@ -110,7 +110,7 @@ fn extract_join_url(event: &CalendarEventSignal) -> Option<String> {
 fn prewarm_window_match(
     event: &CalendarEventSignal,
     now: DateTime<Utc>,
-    lead: chrono::Duration,
+    lead: misa_time::Duration,
 ) -> Option<i64> {
     if event.is_all_day {
         return None;
@@ -122,7 +122,7 @@ fn prewarm_window_match(
         .ok()?
         .with_timezone(&Utc);
     let delta = start.signed_duration_since(now);
-    if delta <= chrono::Duration::zero() || delta > lead {
+    if delta <= misa_time::Duration::zero() || delta > lead {
         return None;
     }
     Some(delta.num_seconds())
@@ -551,8 +551,8 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             "standup",
-            now + chrono::Duration::seconds(120),
-            now + chrono::Duration::minutes(30),
+            now + misa_time::Duration::seconds(120),
+            now + misa_time::Duration::minutes(30),
             vec!["a", "b"],
             Some("https://meet.google.com/abc-defg-hij"),
             None,
@@ -565,8 +565,8 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             "later",
-            now + chrono::Duration::minutes(10),
-            now + chrono::Duration::minutes(40),
+            now + misa_time::Duration::minutes(10),
+            now + misa_time::Duration::minutes(40),
             vec!["a", "b"],
             Some("https://meet.google.com/abc-defg-hij"),
             None,
@@ -579,8 +579,8 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             "running late",
-            now - chrono::Duration::seconds(30),
-            now + chrono::Duration::minutes(20),
+            now - misa_time::Duration::seconds(30),
+            now + misa_time::Duration::minutes(20),
             vec!["a", "b"],
             Some("https://meet.google.com/abc-defg-hij"),
             None,
@@ -593,8 +593,8 @@ mod tests {
         let now = Utc::now();
         let mut evt = signal(
             "ooo",
-            now + chrono::Duration::seconds(60),
-            now + chrono::Duration::hours(8),
+            now + misa_time::Duration::seconds(60),
+            now + misa_time::Duration::hours(8),
             vec!["a", "b"],
             None,
             None,
@@ -608,8 +608,8 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             "focus time",
-            now + chrono::Duration::seconds(60),
-            now + chrono::Duration::minutes(60),
+            now + misa_time::Duration::seconds(60),
+            now + misa_time::Duration::minutes(60),
             vec!["a"],
             None,
             None,
@@ -622,8 +622,8 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             "design review",
-            now + chrono::Duration::seconds(60),
-            now + chrono::Duration::minutes(30),
+            now + misa_time::Duration::seconds(60),
+            now + misa_time::Duration::minutes(30),
             vec!["a", "b"],
             Some("meet.google.com/abc-defg-hij"),
             None,
@@ -639,8 +639,8 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             "1:1",
-            now + chrono::Duration::seconds(60),
-            now + chrono::Duration::minutes(30),
+            now + misa_time::Duration::seconds(60),
+            now + misa_time::Duration::minutes(30),
             vec!["a", "b"],
             None,
             Some("zoom call: https://zoom.us/j/123456 (passcode in invite)"),
@@ -656,8 +656,8 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             "blog post",
-            now + chrono::Duration::seconds(60),
-            now + chrono::Duration::minutes(30),
+            now + misa_time::Duration::seconds(60),
+            now + misa_time::Duration::minutes(30),
             vec!["a", "b"],
             None,
             Some("https://example.com/notes"),
@@ -670,16 +670,16 @@ mod tests {
         let now = Utc::now();
         let evt = signal(
             " Standup ",
-            now + chrono::Duration::seconds(60),
-            now + chrono::Duration::minutes(30),
+            now + misa_time::Duration::seconds(60),
+            now + misa_time::Duration::minutes(30),
             vec!["a", "b"],
             Some("https://meet.google.com/abc-defg-hij"),
             None,
         );
         let evt2 = signal(
             "standup",
-            now + chrono::Duration::seconds(60),
-            now + chrono::Duration::minutes(30),
+            now + misa_time::Duration::seconds(60),
+            now + misa_time::Duration::minutes(30),
             vec!["a", "b"],
             Some("https://meet.google.com/abc-defg-hij"),
             None,

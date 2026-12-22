@@ -10,7 +10,7 @@ use crate::incognito::window::{
 };
 use anyhow::Result;
 use arc_swap::ArcSwap;
-use chrono::Utc;
+use misa_time::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
 use misa_core::pii_removal::remove_pii;

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_core::pii_removal::remove_pii;
 use misa_db::{DatabaseManager, NewDiarizationSegment, Speaker};
 use tracing::{debug, error, warn};
@@ -417,7 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_empty_speaker_embedding_stores_no_speaker() {
-        use chrono::{Duration, Utc};
+        use misa_time::{Duration, Utc};
         use std::sync::Arc;
 
         let db = DatabaseManager::new("sqlite::memory:", Default::default())
@@ -472,7 +472,7 @@ mod tests {
 
     #[tokio::test]
     async fn transcript_secrets_never_reach_the_database() {
-        use chrono::{Duration, Utc};
+        use misa_time::{Duration, Utc};
         use std::sync::Arc;
 
         let db = DatabaseManager::new("sqlite::memory:", Default::default())

@@ -3,7 +3,7 @@
 //! refused.
 
 use crate::meaning_index::Moment;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 /// The microphone and the computer's sound are recorded as two clips. Clips
 /// that start this close together are one part of a call.
-const SAME_PART_OF_CALL: chrono::Duration = chrono::Duration::seconds(15);
+const SAME_PART_OF_CALL: misa_time::Duration = misa_time::Duration::seconds(15);
 
 /// One row of a day.
 #[derive(Debug, Clone, PartialEq)]

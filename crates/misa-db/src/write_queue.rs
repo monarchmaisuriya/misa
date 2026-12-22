@@ -14,7 +14,7 @@
 //! This reduces per-write overhead from ~5ms (semaphore + BEGIN + COMMIT + fsync)
 //! to ~5ms amortized over the entire batch.
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use sqlx::migrate::MigrateDatabase;
 use sqlx::{Pool, Sqlite};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -256,7 +256,7 @@ pub(crate) enum WriteOp {
         video_chunk_id: i64,
         file_path: String,
         device_name: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
+        timestamp: misa_time::DateTime<misa_time::Utc>,
         offset_index: i64,
         ocr_engine_str: String,
         /// Each entry: (app_name, window_name, browser_url, focused, text, text_json)

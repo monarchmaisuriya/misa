@@ -5,7 +5,7 @@
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use axum::Router;
-use chrono::{DateTime, Local, Utc};
+use misa_time::{DateTime, Local, Utc};
 use futures::future::BoxFuture;
 use misa_audio::audio_manager::AudioManagerBuilder;
 use misa_db::DatabaseManager;
@@ -275,7 +275,7 @@ async fn call_then_busy_screen() -> Router {
     for i in 1..=300 {
         db.insert_snapshot_frame_with_ocr(
             "display-1",
-            start + chrono::Duration::seconds(i),
+            start + misa_time::Duration::seconds(i),
             &format!("{i}.jpg"),
             Some("Editor"),
             Some("main"),
@@ -376,7 +376,7 @@ async fn daily_records_keep_every_spoken_word_in_a_busy_hour() {
     db.insert_video_chunk("busy.mp4", "display-1").await.unwrap();
     let start = at("2026-12-20T09:00:00Z");
     for i in 0..600 {
-        let time = start + chrono::Duration::seconds(5 * i + 300);
+        let time = start + misa_time::Duration::seconds(5 * i + 300);
         let app = if i % 2 == 0 { "Editor" } else { "Browser" };
         let frame_id = db
             .insert_frame("display-1", Some(time), None, Some(app), Some("main"), true, Some(i))

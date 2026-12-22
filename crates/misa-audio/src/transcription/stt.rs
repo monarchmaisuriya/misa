@@ -78,7 +78,7 @@ pub async fn process_audio_input(
     let file_path = if let Some(path) = pre_written_path {
         path
     } else {
-        let capture_dt = chrono::DateTime::from_timestamp(timestamp as i64, 0);
+        let capture_dt = misa_time::DateTime::from_timestamp(timestamp as i64, 0);
         let new_file_path =
             get_new_file_path_with_timestamp(&audio.device.to_string(), output_path, capture_dt);
         if let Err(e) = write_audio_to_file(

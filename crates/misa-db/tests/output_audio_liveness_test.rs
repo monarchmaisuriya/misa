@@ -17,7 +17,7 @@
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, Utc};
+    use misa_time::{Duration, Utc};
     use misa_db::{AudioDevice, DatabaseManager, DeviceType};
 
     async fn setup_test_db() -> DatabaseManager {

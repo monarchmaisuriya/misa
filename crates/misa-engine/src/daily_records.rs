@@ -4,7 +4,7 @@
 use crate::cli::search::{one_line, snippet};
 use crate::local_api_client::{LocalApiClient, MomentFilter, MomentKind, MAX_RESULT_LIMIT};
 use crate::routes::content::ContentItem;
-use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
+use misa_time::{DateTime, Duration, Local, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use misa_jobs::RecordSource;
 use std::collections::HashMap;

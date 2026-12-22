@@ -176,7 +176,7 @@ async fn test_get_video_metadata() -> Result<()> {
     assert!(metadata.fps > 0.0, "fps should be positive");
     assert!(metadata.duration > 0.0, "duration should be positive");
     assert!(
-        metadata.creation_time <= chrono::Utc::now(),
+        metadata.creation_time <= misa_time::Utc::now(),
         "creation time should not be in the future"
     );
 

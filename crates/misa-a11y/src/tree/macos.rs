@@ -6,7 +6,7 @@ use super::{
 };
 use crate::tree::macos_lines::{self, NormalizeRefs};
 use anyhow::Result;
-use chrono::Utc;
+use misa_time::Utc;
 use cidre::{arc::Retained, ax, cf, ns};
 use misa_core::window_pattern::{self, WindowPattern};
 use std::process::Command;

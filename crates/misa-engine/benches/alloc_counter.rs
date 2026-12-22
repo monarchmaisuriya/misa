@@ -9,7 +9,7 @@
 //! Run with:
 //!   cargo bench -p misa-engine --bench alloc_counter
 
-use chrono::Utc;
+use misa_time::Utc;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use misa_engine::hot_frame_cache::{HotAudio, HotFrame};
 use std::alloc::{GlobalAlloc, Layout, System};

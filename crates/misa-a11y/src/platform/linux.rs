@@ -22,7 +22,7 @@ use crate::activity_feed::{ActivityFeed, ActivityKind};
 use crate::config::UiCaptureConfig;
 use crate::events::{EventData, Modifiers, UiEvent};
 use anyhow::Result;
-use chrono::Utc;
+use misa_time::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
 use misa_core::pii_removal::remove_pii;

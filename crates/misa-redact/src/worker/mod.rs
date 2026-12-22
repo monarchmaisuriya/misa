@@ -67,7 +67,7 @@ pub struct WorkerStatus {
     pub paused: bool,
     pub redacted_total: u64,
     pub last_error: Option<String>,
-    pub last_redacted_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_redacted_at: Option<misa_time::DateTime<misa_time::Utc>>,
 }
 
 #[derive(Clone)]
@@ -286,7 +286,7 @@ impl Worker {
         let n = rows.len() as u32;
         let mut s = self.status.lock().await;
         s.redacted_total += n as u64;
-        s.last_redacted_at = Some(chrono::Utc::now());
+        s.last_redacted_at = Some(misa_time::Utc::now());
         s.last_error = None;
         Ok(n)
     }

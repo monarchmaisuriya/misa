@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
+    use misa_time::{DateTime, Utc};
     use misa_db::{DatabaseManager, InsertUiEvent, UiEventType};
 
     async fn setup_test_db() -> DatabaseManager {

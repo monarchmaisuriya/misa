@@ -4,7 +4,7 @@
 //! instead of encoding into H.265 video chunks.
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::DynamicImage;
@@ -99,7 +99,7 @@ impl SnapshotWriter {
 
     /// Delete snapshot files older than `max_age` in the base directory.
     /// Returns the number of files deleted.
-    pub fn cleanup_older_than(&self, max_age: chrono::Duration) -> Result<usize> {
+    pub fn cleanup_older_than(&self, max_age: misa_time::Duration) -> Result<usize> {
         let cutoff = Utc::now() - max_age;
         let cutoff_date = cutoff.format("%Y-%m-%d").to_string();
         let mut deleted = 0;

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::{DatabaseManager, OcrEngine, Order};
     use std::sync::Arc;
 

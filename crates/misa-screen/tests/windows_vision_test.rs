@@ -1,7 +1,7 @@
 #[cfg(target_os = "windows")]
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_screen::capture_screenshot_by_window::{CapturedWindow, WindowFilters};
     // `process_ocr_task` and `continuous_capture` are not re-exported at
     // the crate root — import them via the `core` module to match how the

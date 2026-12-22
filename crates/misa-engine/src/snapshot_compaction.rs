@@ -8,7 +8,7 @@
 //! updating frame pointers has committed. Crash at any point = no data loss.
 
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use misa_time::{Duration, Utc};
 use misa_db::DatabaseManager;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -445,8 +445,8 @@ fn calculate_fps(frames: &[(i64, String, String)]) -> f64 {
     if frames.len() <= 1 {
         return 0.5;
     }
-    let first_ts: chrono::DateTime<Utc> = frames[0].2.parse().unwrap_or_else(|_| Utc::now());
-    let last_ts: chrono::DateTime<Utc> = frames
+    let first_ts: misa_time::DateTime<Utc> = frames[0].2.parse().unwrap_or_else(|_| Utc::now());
+    let last_ts: misa_time::DateTime<Utc> = frames
         .last()
         .unwrap()
         .2

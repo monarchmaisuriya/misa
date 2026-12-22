@@ -2,7 +2,7 @@
 //! (screenshots, video and audio files) and text (frames, OCR, transcripts,
 //! UI events) have separate limits from `config.toml`.
 
-use chrono::{DateTime, Duration, Utc};
+use misa_time::{DateTime, Duration, Utc};
 use misa_config::UserConfig;
 use misa_db::DatabaseManager;
 use std::sync::Arc;

@@ -34,13 +34,12 @@ image = { workspace = true }
 imageproc = { version = "0.27.0", default-features = false, features = ["rayon"] }
 
 # Dates
-chrono = { version = "0.4.31", features = ["serde"] }
+misa-time = { path = "../misa-time" }
 
 # Database
 sqlx = { version = "0.9.1", features = [
     "sqlite",
     "runtime-tokio",
-    "chrono",
     "migrate",
 ] }
 

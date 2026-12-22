@@ -301,7 +301,7 @@ pub struct UiRecorderStatus {
     /// Lifetime count of events the recorder has flushed to the DB.
     pub events_inserted: u64,
     /// Wall-clock time of the most recent successful event-batch flush.
-    pub last_event_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_event_at: Option<misa_time::DateTime<misa_time::Utc>>,
 }
 
 // Atomic-backed status so the flush_batch hot path doesn't need a mutex.
@@ -365,7 +365,7 @@ pub fn ui_recorder_status_snapshot() -> UiRecorderStatus {
         app_events_running: UI_RECORDER_APP_EVENTS.load(Ordering::Relaxed),
         events_inserted: UI_RECORDER_EVENTS_INSERTED.load(Ordering::Relaxed),
         last_event_at: if last > 0 {
-            chrono::DateTime::<chrono::Utc>::from_timestamp(last as i64, 0)
+            misa_time::DateTime::<misa_time::Utc>::from_timestamp(last as i64, 0)
         } else {
             None
         },
@@ -1045,7 +1045,7 @@ fn next_ui_event_recv_timeout_at(
 #[cfg(test)]
 mod event_batch_tests {
     use super::*;
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::UiEventType;
 
     fn evt() -> InsertUiEvent {
@@ -1189,7 +1189,7 @@ mod event_batch_tests {
 mod capture_trigger_kind_tests {
     use super::*;
     use crate::event_driven_capture::CaptureTrigger;
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::UiEventType;
 
     fn evt(kind: UiEventType) -> InsertUiEvent {

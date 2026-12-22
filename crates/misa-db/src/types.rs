@@ -1,18 +1,18 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use misa_time::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::error::Error as StdError;
 use std::fmt::{self, Display};
 
 /// Parse a timestamp string that may be in RFC 3339 ("2026-03-26T21:07:37+00:00"),
-/// chrono Display ("2026-03-26 21:07:37.993675 UTC"), or naive ("2026-03-26 21:07:37")
+/// DateTime Display ("2026-03-26 21:07:37.993675 UTC"), or naive ("2026-03-26 21:07:37")
 /// format. Returns epoch (1970-01-01) if all parsing fails rather than panicking.
 fn parse_flexible_timestamp(s: &str) -> DateTime<Utc> {
     // RFC 3339 / ISO 8601 (correct format from to_rfc3339())
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return dt.with_timezone(&Utc);
     }
-    // chrono Display format: "2026-03-26 21:07:37.993675 UTC"
+    // DateTime Display format: "2026-03-26 21:07:37.993675 UTC"
     if let Some(trimmed) = s.strip_suffix(" UTC") {
         if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
             return naive.and_utc();
@@ -970,12 +970,12 @@ mod tests {
             "2026-03-26 21:07:37"
         );
         // None should be epoch
-        assert_ne!(rfc, chrono::DateTime::UNIX_EPOCH);
+        assert_ne!(rfc, misa_time::DateTime::UNIX_EPOCH);
     }
 
     #[test]
     fn parse_flexible_timestamp_garbage_returns_epoch() {
         let ts = super::parse_flexible_timestamp("not-a-date");
-        assert_eq!(ts, chrono::DateTime::UNIX_EPOCH);
+        assert_eq!(ts, misa_time::DateTime::UNIX_EPOCH);
     }
 }

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod timeline_performance_tests {
-    use chrono::{Duration, Utc};
+    use misa_time::{Duration, Utc};
     use misa_db::{AudioDevice, DatabaseManager, DeviceType, OcrEngine};
     use std::sync::Arc;
     use std::time::Instant;
@@ -26,7 +26,7 @@ mod timeline_performance_tests {
     async fn insert_frames_with_ocr(
         db: &DatabaseManager,
         count: usize,
-        start_time: chrono::DateTime<Utc>,
+        start_time: misa_time::DateTime<Utc>,
     ) {
         // Insert video chunk first
         let _ = db
@@ -81,7 +81,7 @@ mod timeline_performance_tests {
     async fn insert_audio_transcriptions(
         db: &DatabaseManager,
         count: usize,
-        _start_time: chrono::DateTime<Utc>,
+        _start_time: misa_time::DateTime<Utc>,
     ) {
         for i in 0..count {
             let audio_chunk_id = db
@@ -489,7 +489,7 @@ mod timeline_performance_tests {
         "#;
 
         let simple_query_start = Instant::now();
-        let _: Vec<(i64, chrono::DateTime<Utc>, Option<String>)> = sqlx::query_as(simple_query)
+        let _: Vec<(i64, misa_time::DateTime<Utc>, Option<String>)> = sqlx::query_as(simple_query)
             .bind(start_time)
             .bind(end_time)
             .fetch_all(&db.pool)

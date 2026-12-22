@@ -47,7 +47,7 @@ use crate::{
     AudioInput, TranscriptionResult,
 };
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Rate-limiter for the "Error processing audio" log.
@@ -292,7 +292,7 @@ async fn save_audio_clip(
     } else {
         audio.data.as_ref().to_vec()
     };
-    let capture_dt = chrono::DateTime::from_timestamp(audio.capture_timestamp as i64, 0);
+    let capture_dt = misa_time::DateTime::from_timestamp(audio.capture_timestamp as i64, 0);
     let path = get_new_file_path_with_timestamp(&audio.device.to_string(), &out, capture_dt);
     let path_buf = PathBuf::from(&path);
     let write_result = tokio::task::spawn_blocking(move || {
@@ -1796,8 +1796,8 @@ mod tests {
         manager
             .db
             .get_reconciliation_candidate_chunks(
-                now - chrono::Duration::hours(1),
-                now + chrono::Duration::hours(1),
+                now - misa_time::Duration::hours(1),
+                now + misa_time::Duration::hours(1),
                 10,
             )
             .await

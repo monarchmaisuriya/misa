@@ -1,6 +1,6 @@
 //! The total of a call search equals the rows its pages hold.
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use misa_time::{DateTime, Duration, TimeZone, Utc};
 use misa_db::{ContentType, DatabaseManager, SearchResult};
 
 fn at(second: i64) -> DateTime<Utc> {

@@ -187,7 +187,7 @@ fn read_note_argument(notes_dir: &Path, args: &Value) -> Result<String> {
 /// Reads a note by date (`daily/<date>.md`) or by a `.md` path inside
 /// `notes_dir`. Refuses absolute paths, `..`, and symlinks that lead out.
 pub fn read_note(notes_dir: &Path, note: &str) -> Result<String> {
-    let is_date = note.len() == 10 && chrono::NaiveDate::parse_from_str(note, "%Y-%m-%d").is_ok();
+    let is_date = note.len() == 10 && misa_time::NaiveDate::parse_from_str(note, "%Y-%m-%d").is_ok();
     let relative = if is_date {
         PathBuf::from("daily").join(format!("{note}.md"))
     } else {

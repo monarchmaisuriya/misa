@@ -1,5 +1,5 @@
 use axum::{extract::Request, http::header, middleware::Next, response::Response};
-use chrono::{Local, NaiveDateTime, TimeZone, Utc};
+use misa_time::{Local, NaiveDateTime, TimeZone, Utc};
 use http_body_util::BodyExt;
 use serde_json::Value;
 
@@ -32,7 +32,7 @@ pub fn convert_timestamps_to_local(value: &mut Value) {
 fn try_convert_timestamp(s: &str) -> Option<String> {
     // Try RFC 3339 with Z suffix: "2026-03-04T14:30:00Z" or "2026-03-04T14:30:00.123Z"
     if s.ends_with('Z') || s.ends_with("+00:00") {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        if let Ok(dt) = misa_time::DateTime::parse_from_rfc3339(s) {
             let utc = dt.with_timezone(&Utc);
             let local = utc.with_timezone(&Local);
             return Some(local.to_rfc3339());

@@ -1,6 +1,6 @@
 use axum::{extract::State, response::Json as JsonResponse};
 
-use chrono::{DateTime, TimeZone, Utc};
+use misa_time::{DateTime, TimeZone, Utc};
 
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -78,8 +78,8 @@ use misa_screen::monitor::get_cached_monitor_descriptions;
 pub struct HealthCheckResponse {
     pub status: String,
     pub status_code: u16,
-    pub last_frame_timestamp: Option<chrono::DateTime<Utc>>,
-    pub last_audio_timestamp: Option<chrono::DateTime<Utc>>,
+    pub last_frame_timestamp: Option<misa_time::DateTime<Utc>>,
+    pub last_audio_timestamp: Option<misa_time::DateTime<Utc>>,
     pub frame_status: String,
     pub audio_status: String,
     pub message: String,
@@ -186,7 +186,7 @@ pub struct AudioPipelineHealthInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_transcription_segments: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub oldest_pending_transcription_at: Option<chrono::DateTime<Utc>>,
+    pub oldest_pending_transcription_at: Option<misa_time::DateTime<Utc>>,
     // Meeting detection fields (smart mode)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meeting_detected: Option<bool>,
@@ -288,8 +288,8 @@ async fn get_audio_reconciliation_backlog(
         }
     }
 
-    let since = now - chrono::Duration::hours(AUDIO_RECONCILIATION_LOOKBACK_HOURS);
-    let older_than = now - chrono::Duration::seconds(AUDIO_RECONCILIATION_FRESHNESS_DELAY_SECS);
+    let since = now - misa_time::Duration::hours(AUDIO_RECONCILIATION_LOOKBACK_HOURS);
+    let older_than = now - misa_time::Duration::seconds(AUDIO_RECONCILIATION_FRESHNESS_DELAY_SECS);
     let result = match tokio::time::timeout(
         std::time::Duration::from_millis(750),
         state

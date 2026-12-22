@@ -265,6 +265,12 @@ Both files sit in `models/` and are embedded in the misa binary by `crates/misa-
 - Licence: MIT. The text is in `crates/compat-ttf-parser/LICENSE-ttf-parser-MIT`.
 - Changed: rewritten on top of `skrifa` 0.50.0; only `Face::parse` and `Face::glyph_index` are kept.
 
+### chrono 0.4.44 date and time types (`crates/misa-time`)
+
+- Source: the types, arithmetic, text formatting and parsing, serde forms and SQLite forms of `chrono` 0.4.44 and the time zone code of `chrono`'s Unix `Local` (zone file reader, `TZ` rule parser and offset lookups), Copyright (c) 2014--2026, Kang Seonghoon and contributors; and the `chrono` SQLite encoding and decoding of `sqlx-sqlite` 0.9.1, Copyright (C) SQLx Contributors and LaunchBadge, LLC.
+- Licence: both are MIT or Apache-2.0; Misa uses them under MIT. The texts are in `crates/misa-time/LICENSE-chrono-MIT` and `crates/misa-time/LICENSE-sqlx-MIT`.
+- Changed: only the parts Misa uses are kept.
+
 <!-- BEGIN generated dependency licences: scripts/gen-dependency-licences.sh -->
 
 ## Rust crates compiled into Misa
@@ -275,7 +281,7 @@ It covers the crates built into the macOS binary (target `aarch64-apple-darwin`)
 
 Licence counts:
 
-- MIT License (MIT): 474 crates
+- MIT License (MIT): 473 crates
 - Apache License 2.0 (Apache-2.0): 27 crates
 - Unicode License v3 (Unicode-3.0): 22 crates
 - Mozilla Public License 2.0 (MPL-2.0): 15 crates
@@ -8034,7 +8040,6 @@ Used by:
 - anes 0.1.6
 - block2 0.6.2
 - block 0.1.6
-- chrono 0.4.44
 - cidre-macros 0.4.0
 - cidre-macros 0.5.0
 - cidre 0.13.1

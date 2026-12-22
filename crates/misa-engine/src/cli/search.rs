@@ -7,7 +7,7 @@
 //! the API response unchanged.
 
 use anyhow::Result;
-use chrono::Local;
+use misa_time::Local;
 use misa_core::paths;
 use std::path::PathBuf;
 

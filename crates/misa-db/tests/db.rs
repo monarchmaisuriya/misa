@@ -2,7 +2,7 @@
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::{
         AudioDevice, ContentType, DatabaseManager, DeviceType, Frame, OcrEngine, SearchResult,
         TagContentType,

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_db::{
     ChunkOutcome, DatabaseManager, NewDiarizationSegment, ReplacementAudioTranscription,
     UntranscribedChunk,
@@ -100,9 +100,9 @@ fn replace_with_merged_audio(
 
 /// Whether any saved audio is old enough to be transcribed by the next sweep.
 pub(super) async fn has_untranscribed(db: &DatabaseManager) -> bool {
-    let now = chrono::Utc::now();
-    let since = now - chrono::Duration::hours(RECONCILIATION_LOOKBACK_HOURS);
-    let older_than = now - chrono::Duration::seconds(RECONCILIATION_FRESHNESS_DELAY_SECS);
+    let now = misa_time::Utc::now();
+    let since = now - misa_time::Duration::hours(RECONCILIATION_LOOKBACK_HOURS);
+    let older_than = now - misa_time::Duration::seconds(RECONCILIATION_FRESHNESS_DELAY_SECS);
     match db
         .get_reconciliation_candidate_chunks(since, older_than, 1)
         .await
@@ -162,9 +162,9 @@ pub async fn reconcile_untranscribed(
         retry_pending_transcriptions(db, dir, on_insert, metrics.as_ref()).await;
     }
 
-    let now = chrono::Utc::now();
-    let since = now - chrono::Duration::hours(RECONCILIATION_LOOKBACK_HOURS);
-    let older_than = now - chrono::Duration::seconds(RECONCILIATION_FRESHNESS_DELAY_SECS);
+    let now = misa_time::Utc::now();
+    let since = now - misa_time::Duration::hours(RECONCILIATION_LOOKBACK_HOURS);
+    let older_than = now - misa_time::Duration::seconds(RECONCILIATION_FRESHNESS_DELAY_SECS);
     // Limit to 50 chunks per sweep to avoid prolonged CPU spikes.
     // With 120s between sweeps this still clears ~1500 chunks/hour.
     let chunks = match db
@@ -356,8 +356,8 @@ pub async fn reconcile_untranscribed(
         //   - Old silent chunks (>2h): delete file + row entirely. ON DELETE
         //     CASCADE wipes diarization rows. Keeping them just bloats the DB.
         if full_text.trim().is_empty() {
-            let min_age = chrono::Duration::hours(2);
-            let cutoff = chrono::Utc::now() - min_age;
+            let min_age = misa_time::Duration::hours(2);
+            let cutoff = misa_time::Utc::now() - min_age;
             let old_chunks: Vec<_> = valid_chunks
                 .iter()
                 .filter(|c| c.timestamp < cutoff)
@@ -538,7 +538,7 @@ pub async fn reconcile_untranscribed(
         // timestamp so it matches first.
         match db
             .backfill_meeting_segment_speakers(
-                chrono::Utc::now() - chrono::Duration::hours(24),
+                misa_time::Utc::now() - misa_time::Duration::hours(24),
                 MEETING_SEGMENT_SPEAKER_WINDOW_SECS,
             )
             .await
@@ -1130,7 +1130,7 @@ pub async fn backfill_missing_speakers(
         return 0;
     }
 
-    let since = chrono::Utc::now() - chrono::Duration::hours(lookback_hours);
+    let since = misa_time::Utc::now() - misa_time::Duration::hours(lookback_hours);
     let chunks = match db
         .get_recent_transcriptions_without_speaker(since, limit)
         .await
@@ -1325,7 +1325,7 @@ mod tests {
             engine: "whisper-large-v3-turbo".to_string(),
             device: "Display".to_string(),
             is_input: false,
-            timestamp: chrono::Utc::now(),
+            timestamp: misa_time::Utc::now(),
             duration_secs: 3.0,
             speaker_id: Some(42),
             diarization_provider: Some("local".to_string()),
@@ -1441,7 +1441,7 @@ mod tests {
 
     #[test]
     fn group_chunks_same_device() {
-        let now = chrono::Utc::now();
+        let now = misa_time::Utc::now();
         let chunks = vec![
             UntranscribedChunk {
                 id: 1,
@@ -1451,12 +1451,12 @@ mod tests {
             UntranscribedChunk {
                 id: 2,
                 file_path: "/data/input (input)_2026-02-27_23-15-38.mp4".to_string(),
-                timestamp: now + chrono::Duration::seconds(30),
+                timestamp: now + misa_time::Duration::seconds(30),
             },
             UntranscribedChunk {
                 id: 3,
                 file_path: "/data/input (input)_2026-02-27_23-16-08.mp4".to_string(),
-                timestamp: now + chrono::Duration::seconds(60),
+                timestamp: now + misa_time::Duration::seconds(60),
             },
         ];
         let batches = group_chunks_by_device(&chunks, 600);
@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn group_chunks_alternating_devices() {
-        let now = chrono::Utc::now();
+        let now = misa_time::Utc::now();
         let chunks = vec![
             UntranscribedChunk {
                 id: 1,
@@ -1481,12 +1481,12 @@ mod tests {
             UntranscribedChunk {
                 id: 3,
                 file_path: "/data/input (input)_2026-02-27_23-15-38.mp4".to_string(),
-                timestamp: now + chrono::Duration::seconds(30),
+                timestamp: now + misa_time::Duration::seconds(30),
             },
             UntranscribedChunk {
                 id: 4,
                 file_path: "/data/Display 3 (output)_2026-02-27_23-15-38.mp4".to_string(),
-                timestamp: now + chrono::Duration::seconds(30),
+                timestamp: now + misa_time::Duration::seconds(30),
             },
         ];
         let batches = group_chunks_by_device(&chunks, 600);
@@ -1496,14 +1496,14 @@ mod tests {
 
     #[test]
     fn group_chunks_respects_max_duration() {
-        let now = chrono::Utc::now();
+        let now = misa_time::Utc::now();
         // 13 chunks x 30s = 390s, with max_duration=300s should split into 2 batches
         let mut chunks = Vec::new();
         for i in 0..13 {
             chunks.push(UntranscribedChunk {
                 id: i as i64,
                 file_path: format!("/data/input (input)_2026-02-27_23-{:02}-08.mp4", i),
-                timestamp: now + chrono::Duration::seconds(i as i64 * 30),
+                timestamp: now + misa_time::Duration::seconds(i as i64 * 30),
             });
         }
         let batches = group_chunks_by_device(&chunks, 300); // 300s = 10 chunks max
@@ -1514,7 +1514,7 @@ mod tests {
 
     #[test]
     fn group_chunks_gap_detection() {
-        let now = chrono::Utc::now();
+        let now = misa_time::Utc::now();
         let chunks = vec![
             UntranscribedChunk {
                 id: 1,
@@ -1524,18 +1524,18 @@ mod tests {
             UntranscribedChunk {
                 id: 2,
                 file_path: "/data/input (input)_2026-02-27_23-15-38.mp4".to_string(),
-                timestamp: now + chrono::Duration::seconds(30),
+                timestamp: now + misa_time::Duration::seconds(30),
             },
             // 5 minute gap — should start new batch
             UntranscribedChunk {
                 id: 3,
                 file_path: "/data/input (input)_2026-02-27_23-20-38.mp4".to_string(),
-                timestamp: now + chrono::Duration::seconds(330),
+                timestamp: now + misa_time::Duration::seconds(330),
             },
             UntranscribedChunk {
                 id: 4,
                 file_path: "/data/input (input)_2026-02-27_23-21-08.mp4".to_string(),
-                timestamp: now + chrono::Duration::seconds(360),
+                timestamp: now + misa_time::Duration::seconds(360),
             },
         ];
         let batches = group_chunks_by_device(&chunks, 3600);
@@ -1573,8 +1573,8 @@ mod tests {
         let db = misa_db::DatabaseManager::new("sqlite::memory:", Default::default())
             .await
             .unwrap();
-        let now = chrono::Utc::now();
-        db.insert_audio_chunk(path.to_str().unwrap(), Some(now - chrono::Duration::hours(3)))
+        let now = misa_time::Utc::now();
+        db.insert_audio_chunk(path.to_str().unwrap(), Some(now - misa_time::Duration::hours(3)))
             .await
             .unwrap();
 
@@ -1590,7 +1590,7 @@ mod tests {
         .await;
 
         let waiting = db
-            .get_reconciliation_candidate_chunks(now - chrono::Duration::hours(4), now, 10)
+            .get_reconciliation_candidate_chunks(now - misa_time::Duration::hours(4), now, 10)
             .await
             .unwrap();
         assert_eq!(waiting.len(), 1, "the clip must stay pending");

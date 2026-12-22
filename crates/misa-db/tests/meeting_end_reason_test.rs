@@ -42,7 +42,7 @@ mod tests {
     }
 
     async fn now_string() -> String {
-        chrono::Utc::now()
+        misa_time::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string()
     }

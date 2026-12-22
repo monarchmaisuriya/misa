@@ -89,7 +89,7 @@ impl Default for TreeCache {
 mod tests {
     use super::*;
     use crate::tree::TruncationReason;
-    use chrono::Utc;
+    use misa_time::Utc;
 
     fn make_snapshot(app: &str, window: &str, text: &str) -> TreeSnapshot {
         TreeSnapshot {

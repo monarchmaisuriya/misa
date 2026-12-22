@@ -1,5 +1,5 @@
 use crate::{AudioChunkInfo, UntranscribedChunk};
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use image::DynamicImage;
 use libsqlite3_sys::sqlite3_auto_extension;
 use misa_config::DbConfig;
@@ -1290,7 +1290,7 @@ impl DatabaseManager {
                 trigger_type: trigger_type.to_string(),
                 model: model.to_string(),
                 provider: provider.map(|s| s.to_string()),
-                started_at: chrono::Utc::now().to_rfc3339(),
+                started_at: misa_time::Utc::now().to_rfc3339(),
             })
             .await?;
         match result {
@@ -3467,7 +3467,7 @@ impl DatabaseManager {
     pub async fn insert_multi_frames_with_ocr_batch(
         &self,
         device_name: &str,
-        frames: &[(chrono::DateTime<chrono::Utc>, i64, Vec<FrameWindowData>)],
+        frames: &[(misa_time::DateTime<misa_time::Utc>, i64, Vec<FrameWindowData>)],
         ocr_engine: Arc<OcrEngine>,
     ) -> Result<Vec<Vec<(i64, usize)>>, sqlx::Error> {
         if frames.is_empty() {
@@ -5577,22 +5577,22 @@ impl DatabaseManager {
             // Calculate audio time range
             // start_time and end_time are offsets in seconds from the audio timestamp
             let audio_start = if let Some(start) = start_offset {
-                audio_timestamp + chrono::Duration::milliseconds((start * 1000.0) as i64)
+                audio_timestamp + misa_time::Duration::milliseconds((start * 1000.0) as i64)
             } else {
                 audio_timestamp
             };
 
             let audio_end = if let Some(end) = end_offset {
-                audio_timestamp + chrono::Duration::milliseconds((end * 1000.0) as i64)
+                audio_timestamp + misa_time::Duration::milliseconds((end * 1000.0) as i64)
             } else {
                 // If no end_time, use duration_secs to calculate end
                 let duration: f64 = row.try_get("duration_secs").unwrap_or(5.0);
-                audio_timestamp + chrono::Duration::milliseconds((duration * 1000.0) as i64)
+                audio_timestamp + misa_time::Duration::milliseconds((duration * 1000.0) as i64)
             };
 
             // Pad the search range so nearby frames also get the audio indicator
-            let search_start = audio_start - chrono::Duration::seconds(AUDIO_FRAME_PAD_SECS);
-            let search_end = audio_end + chrono::Duration::seconds(AUDIO_FRAME_PAD_SECS);
+            let search_start = audio_start - misa_time::Duration::seconds(AUDIO_FRAME_PAD_SECS);
+            let search_end = audio_end + misa_time::Duration::seconds(AUDIO_FRAME_PAD_SECS);
 
             // Create the audio entry once
             let audio_entry = AudioEntry {
@@ -7406,7 +7406,7 @@ impl DatabaseManager {
 
         for (i, _frame) in frames.iter().enumerate() {
             let frame_timestamp = metadata.creation_time
-                + chrono::Duration::milliseconds((i as f64 * (1000.0 / metadata.fps)) as i64);
+                + misa_time::Duration::milliseconds((i as f64 * (1000.0 / metadata.fps)) as i64);
 
             debug!("frame timestamp: {}", frame_timestamp);
 
@@ -8092,7 +8092,7 @@ LIMIT ? OFFSET ?
                     (a, b) => a == b,
                 };
                 // Parse end_time to check gap
-                let last_end = chrono::DateTime::parse_from_rfc3339(&last.end_time)
+                let last_end = misa_time::DateTime::parse_from_rfc3339(&last.end_time)
                     .map(|dt| dt.timestamp())
                     .unwrap_or(0);
                 let within_gap = (ts - last_end).abs() <= max_gap_secs;
@@ -8835,7 +8835,7 @@ LIMIT ? OFFSET ?
         attendees: Option<&str>,
     ) -> Result<i64, SqlxError> {
         let mut tx = self.begin_immediate_with_retry().await?;
-        let now = chrono::Utc::now()
+        let now = misa_time::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         let id = sqlx::query(
@@ -9071,7 +9071,7 @@ LIMIT ? OFFSET ?
 
     pub async fn close_orphaned_meetings(&self) -> Result<u64, SqlxError> {
         let mut tx = self.begin_immediate_with_retry().await?;
-        let now = chrono::Utc::now()
+        let now = misa_time::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         let rows = sqlx::query(
@@ -9444,7 +9444,7 @@ LIMIT ? OFFSET ?
         meeting_id: i64,
         coverage_window_secs: f64,
     ) -> Result<u64, SqlxError> {
-        let now = chrono::Utc::now()
+        let now = misa_time::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         let coverage_days = coverage_window_secs / 86_400.0;
@@ -9543,7 +9543,7 @@ LIMIT ? OFFSET ?
             return Ok(0);
         }
 
-        let window = chrono::Duration::milliseconds((coverage_window_secs * 1000.0) as i64);
+        let window = misa_time::Duration::milliseconds((coverage_window_secs * 1000.0) as i64);
         let min_ts = segs.iter().map(|s| s.captured_at).min().unwrap() - window;
         let max_ts = segs.iter().map(|s| s.captured_at).max().unwrap() + window;
 
@@ -10102,7 +10102,7 @@ LIMIT ? OFFSET ?
         // Insert the second half. detection_source = "split" tags it so users
         // (and the agent) can see this row is the result of a split, not a
         // detector hit.
-        let now = chrono::Utc::now()
+        let now = misa_time::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         let new_id = sqlx::query(
@@ -10140,7 +10140,7 @@ LIMIT ? OFFSET ?
         app: &str,
         within_secs: i64,
     ) -> Result<Option<MeetingRecord>, SqlxError> {
-        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(within_secs))
+        let cutoff = (misa_time::Utc::now() - misa_time::Duration::seconds(within_secs))
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         let meeting = sqlx::query_as::<_, MeetingRecord>(
@@ -10213,7 +10213,7 @@ LIMIT ? OFFSET ?
         source_context: Option<&str>,
     ) -> Result<(), SqlxError> {
         let mut tx = self.begin_immediate_with_retry().await?;
-        let now = chrono::Utc::now()
+        let now = misa_time::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
 

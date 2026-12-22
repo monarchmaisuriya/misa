@@ -1,7 +1,7 @@
 use anyhow::Result;
 use base64::{engine::general_purpose, Engine as _};
-use chrono::NaiveDateTime;
-use chrono::{DateTime, Utc};
+use misa_time::NaiveDateTime;
+use misa_time::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, Rgba};
 use imageproc::filter::gaussian_blur_f32;
@@ -922,7 +922,7 @@ pub async fn extract_high_quality_frame(
 
     let frame_filename = format!(
         "frame_{}_{}.png",
-        chrono::Utc::now().timestamp_micros(),
+        misa_time::Utc::now().timestamp_micros(),
         offset_index
     );
     let output_path = output_dir.join(frame_filename);

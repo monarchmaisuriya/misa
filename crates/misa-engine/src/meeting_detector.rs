@@ -19,7 +19,7 @@
 //! and non-meeting contexts (Slack chat, etc.). A mute button counts only when
 //! accompanied by a leave/hangup signal (see `min_signals_required`).
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use futures::{FutureExt, StreamExt};
 use misa_db::{DatabaseManager, MEETING_END_REASON_AUTO_END, MEETING_END_REASON_SHUTDOWN};
 use misa_events::subscribe_to_event;
@@ -3805,8 +3805,8 @@ mod tests {
         // Event in progress now → keep the meeting alive.
         assert!(has_active_calendar_event(
             &[ev(
-                now - chrono::Duration::minutes(5),
-                now + chrono::Duration::minutes(25),
+                now - misa_time::Duration::minutes(5),
+                now + misa_time::Duration::minutes(25),
                 false,
             )],
             now,
@@ -3815,8 +3815,8 @@ mod tests {
         // All-day event → must NOT pin a meeting open all day.
         assert!(!has_active_calendar_event(
             &[ev(
-                now - chrono::Duration::hours(2),
-                now + chrono::Duration::hours(10),
+                now - misa_time::Duration::hours(2),
+                now + misa_time::Duration::hours(10),
                 true,
             )],
             now,
@@ -3825,8 +3825,8 @@ mod tests {
         // Past event and no events → no keep-alive.
         assert!(!has_active_calendar_event(
             &[ev(
-                now - chrono::Duration::hours(2),
-                now - chrono::Duration::hours(1),
+                now - misa_time::Duration::hours(2),
+                now - misa_time::Duration::hours(1),
                 false,
             )],
             now,
@@ -4212,7 +4212,7 @@ mod tests {
 
     #[test]
     fn test_ending_preserves_started_at() {
-        let original_start = Utc::now() - chrono::Duration::minutes(30);
+        let original_start = Utc::now() - misa_time::Duration::minutes(30);
         let state = MeetingState::Active {
             meeting_id: 42,
             app: "Zoom".to_string(),

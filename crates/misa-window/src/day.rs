@@ -1,6 +1,6 @@
 //! One recorded day: which moments show, which one is open, and what plays next.
 
-use chrono::{DateTime, Days, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use misa_time::{DateTime, Days, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use misa_db::{DayMoment, DayMomentKind, Moment};
 use std::collections::HashMap;
 

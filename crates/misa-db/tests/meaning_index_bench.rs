@@ -1,7 +1,7 @@
 //! Timings at the size of a long recording. Run alone, in release mode:
 //! `cargo test --release -p misa-db --test meaning_index_bench -- --ignored --nocapture`
 
-use chrono::{Duration, TimeZone, Utc};
+use misa_time::{Duration, TimeZone, Utc};
 use misa_db::{DatabaseManager, MeaningFilter};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::time::Instant;

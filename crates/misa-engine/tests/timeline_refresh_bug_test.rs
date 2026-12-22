@@ -2,7 +2,7 @@
 ///
 /// The bug: Timeline shows 7:41 PM but current time is 7:55 PM - a 14 minute gap.
 /// New frames exist in the database but are not being pushed to the WebSocket client.
-use chrono::{Duration, TimeZone, Utc};
+use misa_time::{Duration, TimeZone, Utc};
 use misa_db::DatabaseManager;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -11,13 +11,13 @@ use tokio::sync::{mpsc, Mutex};
 /// Simulates the `fetch_new_frames_since` function logic for testing
 async fn simulate_fetch_new_frames(
     db: Arc<DatabaseManager>,
-    since: chrono::DateTime<Utc>,
-    until: chrono::DateTime<Utc>,
+    since: misa_time::DateTime<Utc>,
+    until: misa_time::DateTime<Utc>,
     sent_frame_ids: Arc<Mutex<HashSet<i64>>>,
-) -> Result<(Vec<i64>, Option<chrono::DateTime<Utc>>), anyhow::Error> {
+) -> Result<(Vec<i64>, Option<misa_time::DateTime<Utc>>), anyhow::Error> {
     let chunks = db.find_video_chunks(since, until).await?;
     let mut new_frame_ids = Vec::new();
-    let mut latest_timestamp: Option<chrono::DateTime<Utc>> = None;
+    let mut latest_timestamp: Option<misa_time::DateTime<Utc>> = None;
 
     let sent = sent_frame_ids.lock().await;
 

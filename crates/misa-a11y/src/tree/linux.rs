@@ -17,7 +17,7 @@ use super::{
 };
 use crate::tree::linux_lines::{self, AtspiRef, NormalizeRefs};
 use anyhow::{Context, Result};
-use chrono::Utc;
+use misa_time::Utc;
 use misa_core::window_pattern::{self, WindowPattern};
 use std::cell::UnsafeCell;
 use std::time::Instant;

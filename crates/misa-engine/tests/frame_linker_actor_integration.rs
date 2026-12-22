@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use misa_time::Utc;
 use misa_db::{DatabaseManager, InsertUiEvent, UiEventType};
 use misa_engine::frame_linker::{DropReason, EventPersisted, FrameCaptured};
 use misa_engine::frame_linker_actor::{

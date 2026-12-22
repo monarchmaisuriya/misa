@@ -6,7 +6,7 @@ use crate::activity_feed::{ActivityFeed, ActivityKind};
 use crate::config::{ExtractionThreadPriority, UiCaptureConfig};
 use crate::events::{ElementContext, EventData, UiEvent, WindowTreeSnapshot};
 use anyhow::Result;
-use chrono::Utc;
+use misa_time::Utc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
 use misa_core::pii_removal::remove_pii;
@@ -317,7 +317,7 @@ impl UiRecorder {
 /// in the message loop where blocking is safe.
 struct PendingClipboard {
     operation: char,
-    timestamp: chrono::DateTime<Utc>,
+    timestamp: misa_time::DateTime<Utc>,
     relative_ms: u64,
     app_name: Option<String>,
     window_title: Option<String>,
@@ -338,7 +338,7 @@ struct ScrollAggregator {
     coords: (i32, i32),
     app_name: Option<String>,
     window_title: Option<String>,
-    start_timestamp: chrono::DateTime<Utc>,
+    start_timestamp: misa_time::DateTime<Utc>,
     start_relative_ms: u64,
 }
 

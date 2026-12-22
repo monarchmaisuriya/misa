@@ -176,7 +176,7 @@ mod tests {
             .unwrap();
 
         // End it the normal way.
-        let now = chrono::Utc::now()
+        let now = misa_time::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
         db.end_meeting(first, &now, Some("explicit_stop"))

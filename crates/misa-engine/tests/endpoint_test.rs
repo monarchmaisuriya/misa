@@ -4,8 +4,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Router;
-    use chrono::DateTime;
-    use chrono::{Duration, Utc};
+    use misa_time::DateTime;
+    use misa_time::{Duration, Utc};
     use misa_audio::audio_manager::AudioManagerBuilder;
     use misa_db::{ContentType, DatabaseManager, SearchResult};
     use misa_engine::routes::search::SearchResponse;

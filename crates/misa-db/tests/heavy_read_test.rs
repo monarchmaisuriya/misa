@@ -4,7 +4,7 @@
 //! Run against the real DB:
 //!   cargo test -p misa-db --test heavy_read_test -- --nocapture
 
-use chrono::{Duration as ChronoDuration, Utc};
+use misa_time::{Duration as ChronoDuration, Utc};
 use misa_db::{ContentType, DatabaseManager};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

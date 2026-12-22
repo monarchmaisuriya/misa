@@ -7,7 +7,7 @@
 
 #[cfg(test)]
 mod query_plan_tests {
-    use chrono::{Duration, Utc};
+    use misa_time::{Duration, Utc};
     use misa_db::{DatabaseManager, FrameWindowData, OcrEngine};
     use std::sync::Arc;
 

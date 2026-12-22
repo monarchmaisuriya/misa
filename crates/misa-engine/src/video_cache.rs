@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use misa_time::{DateTime, Duration, Utc};
 use dirs::cache_dir;
 use misa_core::find_ffmpeg_path;
 use misa_db::{DatabaseManager, FrameData, OCREntry};
@@ -97,7 +97,7 @@ enum CacheMessage {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedFrame {
-    #[serde(with = "chrono::serde::ts_microseconds")]
+    #[serde(with = "misa_time::serde::ts_microseconds")]
     timestamp: DateTime<Utc>,
     device_id: String,
     checksum: String,
@@ -105,7 +105,7 @@ struct CachedFrame {
     frame_size: u64,
     compression: CompressionType,
     source_video: String,
-    #[serde(with = "chrono::serde::ts_microseconds")]
+    #[serde(with = "misa_time::serde::ts_microseconds")]
     cached_at: DateTime<Utc>,
     audio_entries: Vec<AudioEntry>,
 }

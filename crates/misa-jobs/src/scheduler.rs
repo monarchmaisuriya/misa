@@ -9,7 +9,7 @@
 
 use crate::job_file::{ensure_default_jobs, read_jobs, JobFile};
 use crate::runner::{run_runner, RunnerPrograms};
-use chrono::{DateTime, Local, NaiveDate};
+use misa_time::{DateTime, Local, NaiveDate};
 use futures::future::BoxFuture;
 use misa_config::NotesRunner;
 use std::collections::HashSet;
@@ -273,7 +273,7 @@ mod tests {
     use super::*;
     use crate::job_file::DAILY_NOTE_JOB;
     use crate::runner::tests::{all_fake, fake_ollama, fake_runner, recorded_argv, write_script};
-    use chrono::TimeZone;
+    use misa_time::TimeZone;
     use std::path::Path;
     use std::sync::Mutex;
 
@@ -295,7 +295,7 @@ mod tests {
     }
 
     fn local(text: &str) -> DateTime<Local> {
-        let naive = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap();
+        let naive = misa_time::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap();
         Local.from_local_datetime(&naive).earliest().unwrap()
     }
 

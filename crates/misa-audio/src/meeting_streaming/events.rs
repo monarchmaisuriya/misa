@@ -3,7 +3,7 @@ use std::sync::{
     Arc,
 };
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 

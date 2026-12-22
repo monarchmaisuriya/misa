@@ -225,8 +225,7 @@ fn setup_logging(local_data_dir: &PathBuf, debug: bool) -> anyhow::Result<Worker
         }
     };
 
-    let timer =
-        tracing_subscriber::fmt::time::ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.6fZ".to_string());
+    let timer = LocalLogTime;
 
     let tracing_registry = tracing_subscriber::registry()
         .with(
@@ -492,7 +491,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
 
             // force_capture ignores RUST_BACKTRACE — we always want the trace.
             let backtrace = std::backtrace::Backtrace::force_capture();
-            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+            let timestamp = misa_time::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
             let record = format!(
                 "[{}] PANIC on thread '{}' at {}: {}\n\nBacktrace:\n{}",
                 timestamp, thread_name, location, payload, backtrace
@@ -773,8 +772,8 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                 // Utc::now() would place audio far from the frames it belongs to.
                 manager.set_on_transcription_insert(std::sync::Arc::new(move |info| {
                     let cache = cache.clone();
-                    let ts = chrono::DateTime::from_timestamp(info.capture_timestamp as i64, 0)
-                        .unwrap_or_else(chrono::Utc::now);
+                    let ts = misa_time::DateTime::from_timestamp(info.capture_timestamp as i64, 0)
+                        .unwrap_or_else(misa_time::Utc::now);
                     rt.spawn(async move {
                         use misa_engine::hot_frame_cache::HotAudio;
                         cache
@@ -1303,4 +1302,14 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     info!("shutdown complete");
 
     Ok(())
+}
+
+/// The time on each log line: local time in the pattern the logs have always used.
+#[derive(Clone)]
+struct LocalLogTime;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalLogTime {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", misa_time::Local::now().format("%Y-%m-%dT%H:%M:%S%.6fZ"))
+    }
 }

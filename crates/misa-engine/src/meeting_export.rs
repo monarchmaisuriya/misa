@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_core::{ffmpeg_cmd_async, find_ffmpeg_path};
 use misa_db::DatabaseManager;
 use serde::Serialize;

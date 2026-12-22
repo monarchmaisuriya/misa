@@ -3,7 +3,7 @@
 /// Run with: cargo test --package misa-db --test untranscribed_chunks_test -- --nocapture
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, Utc};
+    use misa_time::{Duration, Utc};
     use misa_db::{AudioDevice, ContentType, DatabaseManager, DeviceType, SearchResult};
 
     async fn setup_test_db() -> DatabaseManager {
@@ -572,10 +572,10 @@ mod tests {
     async fn test_live_transcripts_order_by_actual_time_not_timestamp_text() {
         let db = setup_test_db().await;
 
-        let meeting_start = chrono::DateTime::parse_from_rfc3339("2026-05-14T17:59:00Z")
+        let meeting_start = misa_time::DateTime::parse_from_rfc3339("2026-05-14T17:59:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let meeting_end = chrono::DateTime::parse_from_rfc3339("2026-05-14T18:05:00Z")
+        let meeting_end = misa_time::DateTime::parse_from_rfc3339("2026-05-14T18:05:00Z")
             .unwrap()
             .with_timezone(&Utc);
         let meeting_id = sqlx::query(

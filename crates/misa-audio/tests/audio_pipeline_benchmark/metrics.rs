@@ -155,7 +155,7 @@ impl BenchmarkReport {
             .to_string();
 
         Self {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: misa_time::Utc::now().to_rfc3339(),
             git_commit,
             vad_sweep: vec![],
             meeting_detection: vec![],

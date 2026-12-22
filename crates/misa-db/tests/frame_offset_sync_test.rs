@@ -11,7 +11,7 @@
 /// Run with: cargo test --package misa-db --test frame_offset_sync_test -- --nocapture
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::DatabaseManager;
 
     async fn setup_test_db() -> DatabaseManager {

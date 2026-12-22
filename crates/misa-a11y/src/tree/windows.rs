@@ -11,7 +11,7 @@ use crate::events::AccessibilityNode;
 use crate::platform::windows_uia::UiaContext;
 
 use anyhow::Result;
-use chrono::Utc;
+use misa_time::Utc;
 use misa_core::window_pattern::{self, WindowPattern};
 use std::cell::UnsafeCell;
 use std::time::Instant;

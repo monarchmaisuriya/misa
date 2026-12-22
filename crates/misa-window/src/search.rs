@@ -2,7 +2,7 @@
 //! it finds what the command line and the agents find.
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_db::Moment;
 use serde::Deserialize;
 use std::path::Path;

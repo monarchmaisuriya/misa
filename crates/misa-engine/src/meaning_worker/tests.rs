@@ -54,7 +54,7 @@ async fn memory_db() -> Arc<DatabaseManager> {
 
 async fn add_screen(db: &DatabaseManager, app: &str, text: &str) -> i64 {
     sqlx::query("INSERT INTO frames (timestamp, app_name, full_text) VALUES (?1, ?2, ?3)")
-        .bind(chrono::Utc::now())
+        .bind(misa_time::Utc::now())
         .bind(app)
         .bind(text)
         .execute(&db.pool)

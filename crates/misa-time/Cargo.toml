@@ -1,0 +1,19 @@
+[package]
+name = "misa-time"
+version = { workspace = true }
+authors = { workspace = true }
+description = "Misa's date and time types: chrono's behavior and text forms"
+repository = { workspace = true }
+license-file.workspace = true
+edition = { workspace = true }
+publish = false
+
+[dependencies]
+# chrono's fallback when TZ names no usable zone: the zone the system names.
+iana-time-zone = "0.1.65"
+serde = "1.0"
+serde_json = "1.0"
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite"] }
+# "offline" gives SqliteTypeInfo its serde names, the only public way to build
+# the DATETIME, DATE and TIME type infos sqlx uses for chrono.
+sqlx-sqlite = { version = "0.9.1", features = ["offline"] }

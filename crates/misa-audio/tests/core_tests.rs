@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use anyhow::anyhow;
-    use chrono::Utc;
+    use misa_time::Utc;
     use log::{debug, LevelFilter};
     use misa_audio::core::device::{
         default_input_device, default_output_device, list_audio_devices, parse_audio_device,

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_core::find_ffmpeg_path;
 use std::io::Write;
 use std::path::Path;

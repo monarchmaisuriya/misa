@@ -17,7 +17,7 @@
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::{DatabaseManager, ElementSource};
 
     /// In-memory DB with all migrations applied. The on_screen migration

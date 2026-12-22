@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::{ContentType, DatabaseManager, OcrEngine};
     use std::sync::Arc;
 

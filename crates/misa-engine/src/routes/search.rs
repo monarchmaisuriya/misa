@@ -4,7 +4,7 @@ use axum::{
     response::Json as JsonResponse,
 };
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_db::{ContentType, DatabaseManager, SearchResult};
 
 use futures::future::{try_join, try_join_all};
@@ -775,7 +775,7 @@ mod tests {
 
     fn timeline_query(limit: u32, content_type: Option<TimelineContentType>) -> TimelineQuery {
         TimelineQuery {
-            start_time: Utc::now() - chrono::Duration::hours(1),
+            start_time: Utc::now() - misa_time::Duration::hours(1),
             end_time: Utc::now(),
             app_name: Some("Zoom".to_string()),
             content_type,

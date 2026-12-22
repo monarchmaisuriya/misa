@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::theme::{tests::DARK, Icons};
-use chrono::TimeZone;
+use misa_time::TimeZone;
 use gpui::{px, size, HeadlessAppContext, Keystroke, WindowHandle};
 use image::{Rgb, RgbImage};
 use misa_db::DatabaseManager;
@@ -16,7 +16,7 @@ fn date() -> NaiveDate {
 /// `minute` minutes after nine in the morning.
 fn at(minute: f64) -> DateTime<Utc> {
     let nine = Local.from_local_datetime(&date().and_hms_opt(9, 0, 0).unwrap()).unwrap();
-    nine.to_utc() + chrono::Duration::milliseconds((minute * 60_000.) as i64)
+    nine.to_utc() + misa_time::Duration::milliseconds((minute * 60_000.) as i64)
 }
 
 /// A made-up screen: a window with lines in it, tinted so each one differs.

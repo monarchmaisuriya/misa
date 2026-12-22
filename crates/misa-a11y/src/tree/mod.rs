@@ -24,7 +24,7 @@ pub mod cache;
 pub mod enhanced_mode_cache;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};

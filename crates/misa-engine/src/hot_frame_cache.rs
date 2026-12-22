@@ -4,7 +4,7 @@
 //! reads from this cache (for today) or falls back to DB (for past days).
 //! This eliminates the heavy `find_video_chunks` polling that starved the DB pool.
 
-use chrono::{DateTime, Datelike, Utc};
+use misa_time::{DateTime, Datelike, Utc};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch, RwLock};
@@ -209,7 +209,7 @@ impl HotFrameCache {
     /// Warm the cache from DB on cold start (load last N hours).
     pub async fn warm_from_db(&self, db: &misa_db::DatabaseManager, hours: i64) {
         let end = Utc::now();
-        let start = end - chrono::Duration::hours(hours);
+        let start = end - misa_time::Duration::hours(hours);
 
         info!("hot_frame_cache: warming from DB ({} to {})", start, end);
 
@@ -360,7 +360,7 @@ fn find_audio_for_frame(
     audio_map: &BTreeMap<DateTime<Utc>, Vec<HotAudio>>,
     frame_ts: DateTime<Utc>,
 ) -> Vec<AudioEntry> {
-    let pad = chrono::Duration::seconds(60);
+    let pad = misa_time::Duration::seconds(60);
     let search_start = frame_ts - pad;
     let search_end = frame_ts + pad;
 
@@ -437,8 +437,8 @@ mod tests {
 
         cache.push_frame(frame).await;
 
-        let start = now - chrono::Duration::seconds(1);
-        let end = now + chrono::Duration::seconds(1);
+        let start = now - misa_time::Duration::seconds(1);
+        let end = now + misa_time::Duration::seconds(1);
         let result = cache.get_frames_in_range(start, end).await;
 
         assert_eq!(result.len(), 1);
@@ -473,7 +473,7 @@ mod tests {
         cache
             .push_audio(HotAudio {
                 audio_chunk_id: 10,
-                timestamp: now + chrono::Duration::seconds(5),
+                timestamp: now + misa_time::Duration::seconds(5),
                 transcription: "hello".into(),
                 device_name: "mic_0".into(),
                 is_input: true,
@@ -486,8 +486,8 @@ mod tests {
             })
             .await;
 
-        let start = now - chrono::Duration::seconds(1);
-        let end = now + chrono::Duration::seconds(10);
+        let start = now - misa_time::Duration::seconds(1);
+        let end = now + misa_time::Duration::seconds(10);
         let result = cache.get_frames_in_range(start, end).await;
 
         assert_eq!(result.len(), 1);
@@ -529,7 +529,7 @@ mod tests {
         let cache = HotFrameCache::new();
         assert!(cache.is_today(Utc::now()).await);
 
-        let yesterday = Utc::now() - chrono::Duration::days(1);
+        let yesterday = Utc::now() - misa_time::Duration::days(1);
         assert!(!cache.is_today(yesterday).await);
     }
 }

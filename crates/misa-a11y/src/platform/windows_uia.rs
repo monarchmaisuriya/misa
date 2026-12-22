@@ -6,7 +6,7 @@
 
 use crate::config::UiCaptureConfig;
 use crate::events::{AccessibilityNode, ElementBounds, ElementContext, WindowTreeSnapshot};
-use chrono::Utc;
+use misa_time::Utc;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
@@ -84,7 +84,7 @@ fn pause_uia_while_screen_locked(
 pub struct ClickElementRequest {
     pub x: i32,
     pub y: i32,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: misa_time::DateTime<misa_time::Utc>,
 }
 
 /// UIA context holding COM objects (single-thread only, not Send)

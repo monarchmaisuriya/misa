@@ -23,7 +23,7 @@
 //! task subscribes to meeting events and periodically queries the DB to apply
 //! naming decisions.
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_db::ActiveSpeaker;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

@@ -17,7 +17,7 @@ misa-config = { path = "../misa-config" }
 # Core
 anyhow = "1.0"
 tracing = "0.1"
-chrono = { version = "0.4", features = ["serde"] }
+misa-time = { path = "../misa-time" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

@@ -1,6 +1,6 @@
 //! What the timeline window reads, and that reading is all it can do.
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use misa_time::{DateTime, Duration, TimeZone, Utc};
 use misa_db::{
     CallLine, CallSide, DatabaseManager, DayMomentKind, DayReader, Moment, PicturePlace,
 };

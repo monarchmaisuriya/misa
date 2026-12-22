@@ -6,7 +6,7 @@
 
 use crate::text_normalizer::value_to_fts5_column_query;
 use crate::DatabaseManager;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use sqlx::SqliteConnection;
 use std::collections::{HashMap, HashSet};
 

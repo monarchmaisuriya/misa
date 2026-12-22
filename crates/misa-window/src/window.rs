@@ -10,7 +10,7 @@ use crate::picture::{read_pictures, Picture};
 use crate::search::{search, Answer};
 use crate::sound::Sound;
 use crate::text_field::{self, Changed, TextField};
-use chrono::{DateTime, Days, Local, NaiveDate, Utc};
+use misa_time::{DateTime, Days, Local, NaiveDate, Utc};
 use gpui::{
     actions, prelude::*, Bounds, Context, Entity, FocusHandle, KeyBinding, Pixels, ScrollStrategy,
     Subscription, Task, UniformListScrollHandle, Window,
@@ -358,7 +358,7 @@ impl Timeline {
     }
 
     fn open_picture(&self) -> Option<i64> {
-        self.day.picture(chrono::Duration::from_std(self.into_call).unwrap_or_default())
+        self.day.picture(misa_time::Duration::from_std(self.into_call).unwrap_or_default())
     }
 
     /// Reads the open picture first, then the ones the reader is moving towards.
@@ -461,7 +461,7 @@ impl Timeline {
                         return;
                     }
                 }
-                let heard = chrono::Duration::from_std(self.into_call).unwrap_or_default();
+                let heard = misa_time::Duration::from_std(self.into_call).unwrap_or_default();
                 self.day.step_past_call(open.at + heard)
             }
         };
@@ -565,7 +565,7 @@ impl Timeline {
         let Some((first, last)) = self.day.span().filter(|_| bounds.size.width > Pixels::ZERO) else { return };
         let part = ((x - bounds.left()) / bounds.size.width).clamp(0.0, 1.0);
         let into = (last - first).num_milliseconds() as f64 * f64::from(part);
-        let time = first + chrono::Duration::milliseconds(into as i64);
+        let time = first + misa_time::Duration::milliseconds(into as i64);
         self.open(self.day.nearest(time), window, cx);
     }
 

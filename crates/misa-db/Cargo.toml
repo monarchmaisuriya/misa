@@ -9,12 +9,11 @@ publish = false
 edition.workspace = true
 
 [dependencies]
-chrono = { version = "0.4.31", features = ["serde"] }
+misa-time = { path = "../misa-time" }
 image = { workspace = true }
 sqlx = { version = "0.9.1", features = [
   "sqlite",
   "runtime-tokio",
-  "chrono",
   "migrate",
 ] }
 sqlite-vec = "0.1.3"

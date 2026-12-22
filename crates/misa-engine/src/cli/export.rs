@@ -8,7 +8,7 @@
 //!   defaults to now). Times accept ISO 8601 or relative (`2h ago`, `now`).
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use misa_core::paths;
 use misa_db::DatabaseManager;
 use std::path::PathBuf;
@@ -60,7 +60,7 @@ pub async fn handle_export_command(args: &ExportArgs) -> anyhow::Result<()> {
     let default_output = |stem: String| -> PathBuf {
         base_dir.join("exports").join(format!(
             "{stem}_{}.mp4",
-            chrono::Utc::now().format("%Y%m%d_%H%M%S")
+            misa_time::Utc::now().format("%Y%m%d_%H%M%S")
         ))
     };
 

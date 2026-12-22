@@ -3,7 +3,7 @@
 //! Similar to `drm_detector.rs`: exposes a global `AtomicBool` that capture loops
 //! check to decide whether recording should be active.
 
-use chrono::Datelike;
+use misa_time::Datelike;
 use misa_config::ScheduleRule;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::broadcast;
@@ -27,8 +27,8 @@ pub fn reset_schedule_paused() {
 }
 
 /// Check if the given time falls within any schedule rule for today.
-fn is_within_schedule(rules: &[ScheduleRule], now: &chrono::DateTime<chrono::Local>) -> bool {
-    use chrono::Weekday::*;
+fn is_within_schedule(rules: &[ScheduleRule], now: &misa_time::DateTime<misa_time::Local>) -> bool {
+    use misa_time::Weekday::*;
 
     let day_of_week: u8 = match now.weekday() {
         Mon => 0,
@@ -55,9 +55,9 @@ fn is_within_schedule(rules: &[ScheduleRule], now: &chrono::DateTime<chrono::Loc
 
 /// Returns the `record_mode` of the currently active schedule rule, if any.
 pub fn current_record_mode(rules: &[ScheduleRule]) -> Option<String> {
-    use chrono::Weekday::*;
+    use misa_time::Weekday::*;
 
-    let now = chrono::Local::now();
+    let now = misa_time::Local::now();
     let day_of_week: u8 = match now.weekday() {
         Mon => 0,
         Tue => 1,
@@ -88,7 +88,7 @@ pub fn start_schedule_monitor(rules: Vec<ScheduleRule>, mut shutdown: broadcast:
         info!("schedule monitor started with {} rules", rules.len());
 
         loop {
-            let now = chrono::Local::now();
+            let now = misa_time::Local::now();
             let within = is_within_schedule(&rules, &now);
             let should_pause = !within;
 
@@ -119,7 +119,7 @@ pub fn start_schedule_monitor(rules: Vec<ScheduleRule>, mut shutdown: broadcast:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use misa_time::TimeZone;
 
     fn make_rule(day: u8, start: &str, end: &str, mode: &str) -> ScheduleRule {
         ScheduleRule {
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn within_schedule_matching_rule() {
         // Monday 10:00
-        let now = chrono::Local
+        let now = misa_time::Local
             .with_ymd_and_hms(2026, 3, 30, 10, 0, 0) // Monday
             .unwrap();
         let rules = vec![make_rule(0, "09:00", "17:00", "all")];
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn outside_schedule_before_start() {
         // Monday 08:00
-        let now = chrono::Local
+        let now = misa_time::Local
             .with_ymd_and_hms(2026, 3, 30, 8, 0, 0)
             .unwrap();
         let rules = vec![make_rule(0, "09:00", "17:00", "all")];
@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn outside_schedule_no_rules_for_day() {
         // Sunday — no rules defined
-        let now = chrono::Local
+        let now = misa_time::Local
             .with_ymd_and_hms(2026, 3, 29, 12, 0, 0) // Sunday
             .unwrap();
         let rules = vec![make_rule(0, "09:00", "17:00", "all")]; // Monday only
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn end_time_exclusive() {
         // Monday 17:00 — end time is exclusive
-        let now = chrono::Local
+        let now = misa_time::Local
             .with_ymd_and_hms(2026, 3, 30, 17, 0, 0)
             .unwrap();
         let rules = vec![make_rule(0, "09:00", "17:00", "all")];
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn multiple_rules_same_day() {
         // Monday 13:00 — between two rules
-        let now = chrono::Local
+        let now = misa_time::Local
             .with_ymd_and_hms(2026, 3, 30, 13, 0, 0)
             .unwrap();
         let rules = vec![
@@ -183,7 +183,7 @@ mod tests {
         assert!(!is_within_schedule(&rules, &now));
 
         // Monday 15:00 — within second rule
-        let now2 = chrono::Local
+        let now2 = misa_time::Local
             .with_ymd_and_hms(2026, 3, 30, 15, 0, 0)
             .unwrap();
         assert!(is_within_schedule(&rules, &now2));

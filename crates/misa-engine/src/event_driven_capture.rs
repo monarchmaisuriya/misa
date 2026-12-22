@@ -7,7 +7,7 @@
 use crate::hot_frame_cache::{HotFrame, HotFrameCache};
 use crate::power::PowerProfile;
 use anyhow::Result;
-use chrono::Utc;
+use misa_time::Utc;
 use misa_a11y::tree::TreeWalkerConfig;
 use misa_a11y::ActivityFeed;
 use misa_capture::paired_capture::{paired_capture, CaptureContext, PairedCaptureResult};

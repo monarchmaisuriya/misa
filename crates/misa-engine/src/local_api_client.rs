@@ -10,7 +10,7 @@ use crate::api_token::{read_token, token_path};
 use crate::routes::search::SearchResponse;
 use crate::routes::time::parse_flexible_datetime;
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

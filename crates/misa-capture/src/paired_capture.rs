@@ -8,7 +8,7 @@
 //! 4. Inserts a frame with accessibility text + snapshot path into the DB
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use image::DynamicImage;
 use once_cell::sync::Lazy;
 use regex::Regex;

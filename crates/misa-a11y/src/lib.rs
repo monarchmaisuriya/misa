@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn test_event_creation() {
-        use chrono::Utc;
+        use misa_time::Utc;
 
         let event = UiEvent::click(Utc::now(), 100, 500, 300, 0, 1, 0);
         assert_eq!(event.event_type(), "click");

@@ -4,7 +4,7 @@
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use misa_time::Utc;
     use misa_db::{DatabaseManager, FrameWindowData, OcrEngine, OcrTextBlock};
     use std::sync::Arc;
 

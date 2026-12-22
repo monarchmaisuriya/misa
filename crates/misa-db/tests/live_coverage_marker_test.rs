@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, Utc};
+    use misa_time::{Duration, Utc};
     use misa_db::DatabaseManager;
 
     async fn setup_test_db() -> DatabaseManager {

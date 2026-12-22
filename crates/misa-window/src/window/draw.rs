@@ -308,7 +308,7 @@ impl Timeline {
                 DayMomentKind::Screen { app, title, .. } => (app.clone(), title.clone()),
                 DayMomentKind::Call { .. } => ("Call".into(), String::new()),
             };
-            let into = chrono::Duration::from_std(self.into_call).unwrap_or_default();
+            let into = misa_time::Duration::from_std(self.into_call).unwrap_or_default();
             ((moment.at + into).with_timezone(&Local).format("%H:%M:%S").to_string(), place, title)
         });
         div()
@@ -371,7 +371,7 @@ impl Timeline {
             .map(|moment| (self.part_of_day(moment.at), matches!(moment.kind, DayMomentKind::Call { .. })))
             .collect();
         let open = self.day.open_moment().map(|moment| {
-            let into = chrono::Duration::from_std(self.into_call).unwrap_or_default();
+            let into = misa_time::Duration::from_std(self.into_call).unwrap_or_default();
             self.part_of_day(moment.at + into).min(1.0)
         });
         let (bounds, count, position) = (self.strip.clone(), self.day.len(), self.day.open_position());

@@ -58,7 +58,7 @@ pub async fn migrate_legacy_secrets(
                                     .await
                                     .ok()
                                     .flatten()
-                                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+                                    .and_then(|t| misa_time::DateTime::parse_from_rfc3339(&t).ok())
                                     .map(std::time::SystemTime::from);
 
                                 match (file_mtime, store_time) {
@@ -139,7 +139,7 @@ pub async fn migrate_legacy_secrets(
                                             .ok()
                                             .flatten()
                                             .and_then(|t| {
-                                                chrono::DateTime::parse_from_rfc3339(&t).ok()
+                                                misa_time::DateTime::parse_from_rfc3339(&t).ok()
                                             })
                                             .map(std::time::SystemTime::from);
 

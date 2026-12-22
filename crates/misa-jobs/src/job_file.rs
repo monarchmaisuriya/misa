@@ -7,7 +7,7 @@
 //! `model` (needed by `ollama`), `output` (folder under `notes/`; default the
 //! job name). Any other key is an error, so a typo does not pass silently.
 
-use chrono::NaiveTime;
+use misa_time::NaiveTime;
 use misa_config::NotesRunner;
 use std::path::{Path, PathBuf};
 

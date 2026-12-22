@@ -3,7 +3,7 @@
 //! Events are stored as simple structs that serialize to compact JSON.
 //! Based on bigbrother's event format with extensions for misa integration.
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A UI event with full context

@@ -4,7 +4,7 @@
 //! window titles, URLs) and emits semantic workflow events. Pipes can subscribe
 //! to these events via `trigger.events` in their frontmatter.
 
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A classified workflow event emitted by the cloud activity classifier.

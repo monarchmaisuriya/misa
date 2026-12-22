@@ -773,10 +773,10 @@ mod tests {
     }
 
     /// Records that fail to load on the first day and load on every later day.
-    struct FirstDayFails(chrono::NaiveDate);
+    struct FirstDayFails(misa_time::NaiveDate);
 
     impl misa_jobs::RecordSource for FirstDayFails {
-        fn day_records(&self, day: chrono::NaiveDate) -> futures::future::BoxFuture<'_, anyhow::Result<String>> {
+        fn day_records(&self, day: misa_time::NaiveDate) -> futures::future::BoxFuture<'_, anyhow::Result<String>> {
             let fail = day == self.0;
             Box::pin(async move {
                 if fail {
@@ -787,17 +787,17 @@ mod tests {
         }
     }
 
-    struct SetClock(std::sync::Mutex<chrono::DateTime<chrono::Local>>);
+    struct SetClock(std::sync::Mutex<misa_time::DateTime<misa_time::Local>>);
 
     impl misa_jobs::Clock for SetClock {
-        fn now(&self) -> chrono::DateTime<chrono::Local> {
+        fn now(&self) -> misa_time::DateTime<misa_time::Local> {
             *self.0.lock().unwrap()
         }
     }
 
-    fn at(day: u32, hour: u32, minute: u32) -> chrono::DateTime<chrono::Local> {
-        use chrono::TimeZone;
-        chrono::Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0).earliest().unwrap()
+    fn at(day: u32, hour: u32, minute: u32) -> misa_time::DateTime<misa_time::Local> {
+        use misa_time::TimeZone;
+        misa_time::Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0).earliest().unwrap()
     }
 
     #[test]

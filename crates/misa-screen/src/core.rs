@@ -13,7 +13,7 @@ use crate::tesseract::perform_ocr_tesseract;
 use crate::utils::{capture_monitor_image, capture_windows, OcrEngine};
 use anyhow::Result;
 use base64::{engine::general_purpose, Engine as _};
-use chrono::{DateTime, Utc};
+use misa_time::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
 use image::DynamicImage;
 use image::GenericImageView;
