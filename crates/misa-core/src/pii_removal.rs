@@ -33,10 +33,12 @@ lazy_static! {
 
         // Database connection strings with embedded credentials
         // postgres://user:password@host, mysql://user:pass@host, mongodb+srv://user:pass@host
-        (Regex::new(r"(?i)(?:postgres|postgresql|mysql|mariadb|mongodb|mongodb\+srv|redis|rediss|amqp|amqps)://[^:]+:[^@]+@[^\s]+").unwrap(), "CONNECTION_STRING"),
+        (Regex::new(r"(?i)(?:postgres|postgresql|mysql|mariadb|mongodb|mongodb\+srv|redis|rediss|amqp|amqps)://[^\s/?#@:]*:[^\s/?#@]+@[^\s]+").unwrap(), "CONNECTION_STRING"),
 
-        // Generic URL with credentials (user:pass@host pattern)
-        (Regex::new(r"[a-z][a-z0-9+.-]*://[^:]+:[^@]+@[^\s]+").unwrap(), "URL_WITH_CREDENTIALS"),
+        // Generic URL with credentials (user:pass@host pattern). The user and
+        // password stop at a space, /, ?, # or @, so a plain address is never
+        // joined to a later colon and @ in the same text.
+        (Regex::new(r"[a-z][a-z0-9+.-]*://[^\s/?#@:]*:[^\s/?#@]+@[^\s]+").unwrap(), "URL_WITH_CREDENTIALS"),
 
         // Stripe keys and secrets (sk_live_, sk_test_, pk_live_, pk_test_, whsec_, rk_live_, rk_test_)
         (Regex::new(r"\b(?:sk_live|sk_test|pk_live|pk_test|whsec|rk_live|rk_test)_[A-Za-z0-9]{10,}").unwrap(), "STRIPE_KEY"),
@@ -1079,6 +1081,30 @@ mod tests {
 
         let result = remove_pii("API: https://apikey:secret@service.com/v1");
         assert!(!result.contains("secret"));
+    }
+
+    #[test]
+    fn address_rules_end_at_the_address() {
+        // A plain address, a time and a mention later in the text are not a
+        // password: the rules must not join them across spaces and lines.
+        for text in [
+            "Read https://example.com/guide first.\nMeeting at 10:30, budget is approved.\nAsk @sam for the slides",
+            "Docs at postgres://db.example.com/manual and the call is at 10:30 with @ops",
+            "Open https://host:8080/path@v2 later",
+        ] {
+            assert!(!contains_secret(text), "secret found in {text:?}");
+            assert_eq!(remove_pii(text), text);
+        }
+
+        assert_eq!(
+            remove_pii("go to https://u:s3cret@localhost/x now"),
+            "go to [URL_WITH_CREDENTIALS] now"
+        );
+        assert_eq!(
+            remove_pii("use postgres://app:s3cret@db/prod\nthen restart"),
+            "use [CONNECTION_STRING]\nthen restart"
+        );
+        assert!(contains_secret("redis://:s3cret@cache.example.com:6379"));
     }
 
     // ==================== ADDITIONAL API TOKENS ====================
