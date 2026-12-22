@@ -36,5 +36,5 @@ unicode-segmentation = "1"
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform_apple = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
-sqlx = { version = "0.7", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3.3.0"

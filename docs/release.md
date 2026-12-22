@@ -49,18 +49,20 @@ The script asks the OSV database (https://osv.dev) about every crates.io package
 
 Exit code 0 means no advisory, 1 means at least one advisory, 2 means a lookup failed.
 
-### Known advisories at v1 (OSV scan of Cargo.lock)
+### Known advisories (OSV scan of Cargo.lock)
 
-These two are in the macOS build. Both need the major upgrade to a newer `sqlx`, together with `rusqlite`.
+Each flagged crate below has no fixed version that Misa can move to. Misa's own dependencies are already on their newest releases; the flagged crate sits further down, in a library Misa needs.
 
-| Crate in Cargo.lock | First fixed version | Effect on Misa |
-| --- | --- | --- |
-| sqlx 0.7.2 (RUSTSEC-2024-0363) | 0.8.1 | The fault is in the protocol used to talk to a database server. Misa only opens a local SQLite file. |
-| libsqlite3-sys 0.26.0 (RUSTSEC-2026-0459) | 0.39.0 | Needs a crafted database file and `-wal` file. Misa writes only to the files in its own data folder. It also reads the `state.vscdb` file of a code editor in use, read-only and without its `-wal` file. |
+| Flagged crate | Pulled in by | In the macOS app? | Why it stays |
+| --- | --- | --- | --- |
+| chrono (RUSTSEC-2026-0543, unmaintained) | Misa's own crates, sqlx, tracing-subscriber | yes | Replacing it changes how every timestamp is stored and read, so it needs its own planned migration. |
+| paste (RUSTSEC-2024-0436, unmaintained) | rav1e, the AVIF encoder that image turns on by default | yes | gpui, arboard and xcap turn on image's default formats, so Misa cannot turn AVIF off. No known fault. |
+| humantime (RUSTSEC-2026-0542, unmaintained because chrono is) | console-subscriber 0.5.0, the newest | no, only in a developer build with `--features debug-console` | The tokio console needs console-subscriber, and its newest release still needs humantime. Goes with the chrono migration. |
+| ttf-parser (RUSTSEC-2026-0192, unmaintained) | fontdb 0.23 through cosmic-text 0.19 and gpui 0.3.0 | yes, timeline window | gpui 0.3.0 is the newest release. No known fault. |
+| quick-xml 0.39.4 (RUSTSEC-2026-0194, -0195) | zbus_xml through atspi | no, Linux only | atspi 0.30.0, the newest, keeps the same chain. The faults need crafted XML; atspi parses fixed D-Bus interface files. |
+| zbus_names, zvariant, zvariant_derive (RUSTSEC-2026-0370 to -0372, unmaintained) | zbus 5 through atspi | no, Linux only | atspi 0.30.0, the newest, still needs zbus 5. |
 
-The other ids the script prints are for crates that the macOS build does not use (check with `cargo tree --target aarch64-apple-darwin -e normal,build -i <crate>`), or for the unmaintained crates below.
-
-Also flagged as unmaintained, with no fixed version: bincode, chrono, fxhash, humantime, number_prefix, paste, ttf-parser, unsafe-libyaml, zbus_names, zvariant, zvariant_derive.
+The other lines the script prints are `not checked` lines for crates that live in this repository or come from git.
 
 ## 5. Release build
 

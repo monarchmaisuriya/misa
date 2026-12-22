@@ -584,7 +584,7 @@ async fn best_effort_counts(db_path: &Path) -> Vec<(&'static str, u64)> {
     let mut out = Vec::new();
     for t in tables {
         let n = match conn.as_mut() {
-            Some(conn) => sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {t}"))
+            Some(conn) => sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {t}")))
                 .fetch_one(conn)
                 .await
                 .map(|n| n as u64)

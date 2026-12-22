@@ -3,7 +3,6 @@ use axum::{
     http::StatusCode,
     response::Json as JsonResponse,
 };
-use oasgen::{oasgen, OaSchema};
 
 use chrono::{DateTime, Utc};
 use misa_db::{ContentType, DatabaseManager, SearchResult};
@@ -32,7 +31,7 @@ use super::content::{
 mod combined;
 
 // Update the SearchQuery struct
-#[derive(OaSchema, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct SearchQuery {
     q: Option<String>,
     #[serde(flatten)]
@@ -101,7 +100,7 @@ pub(crate) struct SearchQuery {
     tags: Option<Vec<String>>,
 }
 
-#[derive(OaSchema, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct PaginationQuery {
     #[serde(default = "default_limit")]
     #[serde(deserialize_with = "deserialize_number_from_string")]
@@ -157,7 +156,7 @@ fn parse_flexible_bool(s: &str) -> Result<bool, String> {
     }
 }
 
-#[derive(OaSchema, Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SearchResponse {
     pub data: Vec<ContentItem>,
     pub pagination: PaginationInfo,
@@ -172,7 +171,7 @@ pub struct SearchResponse {
 
 /// Matches that are not in an answer, so a reader never takes a page for the
 /// whole record.
-#[derive(OaSchema, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LeftOut {
     pub screen: usize,
     pub audio: usize,
@@ -363,7 +362,6 @@ pub(crate) fn compute_search_cache_key(query: &SearchQuery) -> u64 {
 }
 
 // Update the search function
-#[oasgen]
 pub(crate) async fn search(
     Query(query): Query<SearchQuery>,
     State(state): State<Arc<AppState>>,
@@ -373,14 +371,14 @@ pub(crate) async fn search(
 
 const TIMELINE_MAX_LIMIT: u32 = 200;
 
-#[derive(OaSchema, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TimelineContentType {
     Screen,
     Audio,
 }
 
-#[derive(OaSchema, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct TimelineQuery {
     #[serde(deserialize_with = "super::time::deserialize_flexible_datetime")]
     start_time: DateTime<Utc>,
@@ -429,8 +427,6 @@ impl TimelineQuery {
         }
     }
 }
-
-#[oasgen]
 pub(crate) async fn timeline(
     Query(query): Query<TimelineQuery>,
     State(state): State<Arc<AppState>>,

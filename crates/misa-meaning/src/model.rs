@@ -9,9 +9,9 @@ use ort::session::{
     Session,
 };
 use ort::value::Tensor;
-use tokenizers::{EncodeOptions, Override, Tokenizer, TruncationParams};
 
 use crate::model_files::ModelFiles;
+use crate::tokenizer::Tokenizer;
 
 /// How many numbers a vector has.
 pub const VECTOR_LEN: usize = 384;
@@ -40,7 +40,6 @@ impl MeaningVector {
 pub struct MeaningModel {
     session: Session,
     tokenizer: Tokenizer,
-    options: EncodeOptions,
 }
 
 impl MeaningModel {
@@ -49,35 +48,24 @@ impl MeaningModel {
     pub const ID: &'static str = "granite-embedding-97m-multilingual-r2@d0638e6c/f32/384i8";
 
     pub fn load(files: &ModelFiles) -> Result<Self> {
-        let tokenizer = tokenizers::from_file(files.tokenizer())
-            .map_err(|error| anyhow::anyhow!("{error}"))
+        let tokenizer = Tokenizer::load(&files.tokenizer())
             .context("could not read the search model's tokenizer")?;
         let session = session_builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .commit_from_file(files.model())
             .context("could not load the search model")?;
-
-        let mut truncation = TruncationParams::default();
-        truncation.max_length = MAX_TOKENS;
-        let mut options = EncodeOptions::default();
-        options.truncation = Override::With(truncation);
-        Ok(Self {
-            session,
-            tokenizer,
-            options,
-        })
+        Ok(Self { session, tokenizer })
     }
 
     /// The vector of one text. Several texts at once would be padded to the
     /// longest one, which measured slower and needs more memory.
     pub fn embed(&mut self, text: &str) -> Result<MeaningVector> {
-        let encodings = self
+        let ids: Vec<i64> = self
             .tokenizer
-            .encode(vec![text.to_string()], &self.options)
-            .wait()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let encoding = encodings.first().context("the tokenizer returned nothing")?;
-        let ids: Vec<i64> = encoding.ids().iter().map(|&id| i64::from(id)).collect();
+            .encode(text, MAX_TOKENS)
+            .into_iter()
+            .map(i64::from)
+            .collect();
 
         let shape = [1, ids.len()];
         let mask = vec![1i64; ids.len()];

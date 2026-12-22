@@ -1,4 +1,3 @@
-use oasgen::OaSchema;
 
 use chrono::{DateTime, Utc};
 use misa_audio::core::device::DeviceType;
@@ -6,7 +5,7 @@ use misa_db::Speaker;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", content = "content")]
 pub enum ContentItem {
     OCR(OCRContent),
@@ -19,7 +18,7 @@ pub enum ContentItem {
     Memory(MemoryContent),
 }
 
-#[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MemoryContent {
     pub id: i64,
     pub content: String,
@@ -32,7 +31,7 @@ pub struct MemoryContent {
 }
 
 /// Why a moment is in the answer.
-#[derive(OaSchema, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MatchedBy {
     Words,
@@ -40,7 +39,7 @@ pub enum MatchedBy {
     Both,
 }
 
-#[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct OCRContent {
     pub frame_id: i64,
     pub text: String,
@@ -69,7 +68,7 @@ pub struct OCRContent {
     pub matched_text: Option<String>,
 }
 
-#[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AudioContent {
     pub chunk_id: i64,
     pub transcription: String,
@@ -105,7 +104,7 @@ pub struct AudioContent {
     pub matched_text: Option<String>,
 }
 
-#[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UiContent {
     pub id: i64,
     pub text: String,
@@ -120,7 +119,7 @@ pub struct UiContent {
 }
 
 /// User input event content (clicks, keystrokes, clipboard, etc.)
-#[derive(OaSchema, Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct InputContent {
     pub id: i64,
     pub timestamp: DateTime<Utc>,
@@ -152,7 +151,7 @@ pub struct PaginatedResponse<T> {
     pub pagination: PaginationInfo,
 }
 
-#[derive(Serialize, OaSchema, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct PaginationInfo {
     pub limit: u32,
     pub offset: u32,

@@ -203,12 +203,12 @@ async fn search_by_meaning(data_dir: &Path, db_path: &Path) -> Result<SearchByMe
     Ok(SearchByMeaning::Ready { waiting })
 }
 
-async fn latest_timestamp(db_path: &Path, table: &str) -> Result<Option<String>, String> {
-    read_value(db_path, &format!("SELECT MAX(timestamp) FROM {table}")).await
+async fn latest_timestamp(db_path: &Path, table: &'static str) -> Result<Option<String>, String> {
+    read_value(db_path, sqlx::AssertSqlSafe(format!("SELECT MAX(timestamp) FROM {table}"))).await
 }
 
 /// Opened read-only so the doctor never changes the database it reports on.
-async fn read_value<T>(db_path: &Path, sql: &str) -> Result<T, String>
+async fn read_value<T>(db_path: &Path, sql: impl sqlx::SqlSafeStr) -> Result<T, String>
 where
     T: Send + Unpin + sqlx::Type<sqlx::Sqlite> + for<'r> sqlx::Decode<'r, sqlx::Sqlite>,
     (T,): for<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow>,

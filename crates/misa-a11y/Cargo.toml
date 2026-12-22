@@ -41,11 +41,11 @@ arboard = "3"
 dirs = "5.0"
 
 # VS Code fork document_path resolution reads `state.vscdb` (SQLite).
-# Pinned to 0.29 because that's the last release on libsqlite3-sys 0.26 —
-# same version misa-db pins, so adding this does not pull a second
-# copy of the C library into the workspace. `bundled` ensures we ship our
+# 0.43 is the newest release on libsqlite3-sys 0.40, the version sqlx 0.9.1
+# and misa-db use, so this does not pull a second copy of the C library into
+# the workspace. `bundled` ensures we ship our
 # own SQLite on every OS rather than depending on the system's.
-rusqlite = { version = "0.29", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 url = "2.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]

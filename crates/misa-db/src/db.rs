@@ -249,7 +249,7 @@ async fn flush_level0_bulk(
         }
         sql.push_str("(?,'ocr','block',?,NULL,0,?,?,?,?,?,?)");
     }
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for row in chunk {
         q = q
             .bind(frame_id)
@@ -342,7 +342,7 @@ struct CallLineFilter<'a> {
 
 impl<'a> CallLineFilter<'a> {
     /// The conditions, and their values in the same order.
-    fn conditions(&self) -> (String, SqliteArguments<'a>) {
+    fn conditions(&self) -> Result<(String, SqliteArguments), sqlx::Error> {
         let mut conditions = vec![
             "(speakers.id IS NULL OR speakers.hallucination = 0)",
             "audio_chunks.file_path NOT LIKE 'cloud://%'",
@@ -353,32 +353,32 @@ impl<'a> CallLineFilter<'a> {
         // A match returns every line of its clip, so a hit is read in context.
         if !self.query.is_empty() {
             conditions.push("audio_transcriptions.audio_chunk_id IN (SELECT at_inner.audio_chunk_id FROM audio_transcriptions_fts JOIN audio_transcriptions at_inner ON at_inner.id = audio_transcriptions_fts.rowid WHERE audio_transcriptions_fts MATCH ? ORDER BY audio_transcriptions_fts.rank LIMIT 5000)");
-            values.add(crate::text_normalizer::sanitize_fts5_query(self.query));
+            values.add(crate::text_normalizer::sanitize_fts5_query(self.query)).map_err(sqlx::Error::Encode)?;
         }
         if let Some(ids) = self.clip_ids {
             conditions
                 .push("audio_transcriptions.audio_chunk_id IN (SELECT value FROM json_each(?))");
-            values.add(json(ids));
+            values.add(json(ids)).map_err(sqlx::Error::Encode)?;
         }
         if let Some(start) = self.start_time {
             conditions.push("audio_transcriptions.timestamp >= ?");
-            values.add(start);
+            values.add(start).map_err(sqlx::Error::Encode)?;
         }
         if let Some(end) = self.end_time {
             conditions.push("audio_transcriptions.timestamp <= ?");
-            values.add(end);
+            values.add(end).map_err(sqlx::Error::Encode)?;
         }
         if let Some(min) = self.min_length {
             conditions.push("COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) >= ?");
-            values.add(min as i64);
+            values.add(min as i64).map_err(sqlx::Error::Encode)?;
         }
         if let Some(max) = self.max_length {
             conditions.push("COALESCE(audio_transcriptions.text_length, LENGTH(audio_transcriptions.transcription)) <= ?");
-            values.add(max as i64);
+            values.add(max as i64).map_err(sqlx::Error::Encode)?;
         }
         if let Some(ids) = self.speaker_ids.as_deref().filter(|ids| !ids.is_empty()) {
             conditions.push("audio_transcriptions.speaker_id IN (SELECT value FROM json_each(?))");
-            values.add(json(ids));
+            values.add(json(ids)).map_err(sqlx::Error::Encode)?;
         }
         if let Some(name) = self.speaker_name {
             conditions.push(
@@ -394,16 +394,16 @@ impl<'a> CallLineFilter<'a> {
                       AND ds_name.provider_speaker_label LIKE '%' || ? || '%' COLLATE NOCASE
                   ))",
             );
-            values.add(name);
-            values.add(name);
+            values.add(name).map_err(sqlx::Error::Encode)?;
+            values.add(name).map_err(sqlx::Error::Encode)?;
         }
         if let Some(device) = self.device_name {
             conditions.push("audio_transcriptions.device LIKE '%' || ? || '%'");
-            values.add(device);
+            values.add(device).map_err(sqlx::Error::Encode)?;
         }
         if let Some(machine) = self.machine_id {
             conditions.push("audio_chunks.machine_id = ?");
-            values.add(machine);
+            values.add(machine).map_err(sqlx::Error::Encode)?;
         }
         if !self.tags.is_empty() {
             conditions.push(
@@ -417,10 +417,10 @@ impl<'a> CallLineFilter<'a> {
                 )",
             );
             let tags = serde_json::to_string(self.tags).unwrap_or_else(|_| "[]".to_string());
-            values.add(tags.clone());
-            values.add(tags);
+            values.add(tags.clone()).map_err(sqlx::Error::Encode)?;
+            values.add(tags).map_err(sqlx::Error::Encode)?;
         }
-        (conditions.join(" AND "), values)
+        Ok((conditions.join(" AND "), values))
     }
 }
 
@@ -430,9 +430,14 @@ impl<'a> CallLineFilter<'a> {
 fn register_vector_functions() {
     unsafe {
         sqlite3_auto_extension(Some(
-            std::mem::transmute::<*const (), unsafe extern "C" fn()>(
-                sqlite3_vec_init as *const (),
-            ),
+            std::mem::transmute::<
+                *const (),
+                unsafe extern "C" fn(
+                    *mut libsqlite3_sys::sqlite3,
+                    *mut *mut std::ffi::c_char,
+                    *const libsqlite3_sys::sqlite3_api_routines,
+                ) -> std::ffi::c_int,
+            >(sqlite3_vec_init as *const ()),
         ));
     }
 }
@@ -507,7 +512,7 @@ pub async fn run_sql_script(
         if !complete {
             continue;
         }
-        if let Err(e) = sqlx::query(&statement).persistent(false).execute(&mut conn).await {
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(&*statement)).persistent(false).execute(&mut conn).await {
             failed.push(format!("{e}: {}", statement.chars().take(120).collect::<String>()));
         }
         statement.clear();
@@ -553,8 +558,8 @@ pub async fn copy_missing_tables(
             continue;
         }
         let quoted = name.replace('"', "\"\"");
-        sqlx::query(&sql).persistent(false).execute(&mut *tx).await?;
-        sqlx::query(&format!("INSERT INTO main.\"{quoted}\" SELECT * FROM source.\"{quoted}\""))
+        sqlx::query(sqlx::AssertSqlSafe(&*sql)).persistent(false).execute(&mut *tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO main.\"{quoted}\" SELECT * FROM source.\"{quoted}\"")))
             .persistent(false)
             .execute(&mut *tx)
             .await?;
@@ -566,7 +571,7 @@ pub async fn copy_missing_tables(
         .fetch_all(&mut *tx)
         .await?;
         for sql in attached {
-            sqlx::query(&sql).persistent(false).execute(&mut *tx).await?;
+            sqlx::query(sqlx::AssertSqlSafe(&*sql)).persistent(false).execute(&mut *tx).await?;
         }
         copied.push(name);
     }
@@ -848,7 +853,7 @@ impl DatabaseManager {
             if row.0 == 0 {
                 tracing::info!("Adding missing column frames.{}", col_name);
                 let sql = format!("ALTER TABLE frames ADD COLUMN {} {}", col_name, col_type);
-                sqlx::query(&sql).execute(pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(&*sql)).execute(pool).await?;
             }
         }
 
@@ -886,7 +891,7 @@ impl DatabaseManager {
             if row.0 == 0 {
                 tracing::info!("Adding missing column memories.{}", col_name);
                 let sql = format!("ALTER TABLE memories ADD COLUMN {} {}", col_name, col_type);
-                sqlx::query(&sql).execute(pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(&*sql)).execute(pool).await?;
             }
         }
         sqlx::query(
@@ -1292,23 +1297,6 @@ impl DatabaseManager {
             WriteResult::Id(id) => Ok(id),
             _ => unreachable!(),
         }
-    }
-
-    /// Execute a pipe UPDATE/INSERT/DELETE via the write queue.
-    pub async fn pipe_execute_write_queued(
-        &self,
-        _id: i64,
-        sql: &str,
-        binds: Vec<crate::write_queue::PipeBindValue>,
-    ) -> Result<(), sqlx::Error> {
-        use crate::write_queue::WriteOp;
-        self.write_queue
-            .submit(WriteOp::PipeUpdateExecution {
-                sql: sql.to_string(),
-                binds,
-            })
-            .await?;
-        Ok(())
     }
 
     /// Delete old pipe executions via the write queue.
@@ -2237,7 +2225,7 @@ impl DatabaseManager {
                ORDER BY ac.timestamp ASC"#,
             placeholders.join(", ")
         );
-        let mut query = sqlx::query_as::<_, AudioChunkInfo>(&sql);
+        let mut query = sqlx::query_as::<_, AudioChunkInfo>(sqlx::AssertSqlSafe(&*sql));
         for id in ids {
             query = query.bind(id);
         }
@@ -4040,7 +4028,7 @@ impl DatabaseManager {
         // filter via the `json_array_length(?12) = 0` guard above.
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_string());
 
-        let query_builder = sqlx::query_as(&sql);
+        let query_builder = sqlx::query_as(sqlx::AssertSqlSafe(&*sql));
 
         let raw_results: Vec<OCRResultRaw> = query_builder
             .bind(if has_fts { Some(&fts_query) } else { None })
@@ -4207,9 +4195,9 @@ impl DatabaseManager {
              LEFT JOIN audio_tags ON audio_chunks.id = audio_tags.audio_chunk_id
              LEFT JOIN tags ON audio_tags.tag_id = tags.id",
         );
-        let (conditions, mut values) = filter.conditions();
-        values.add(limit as i64);
-        values.add(offset as i64);
+        let (conditions, mut values) = filter.conditions()?;
+        values.add(limit as i64).map_err(sqlx::Error::Encode)?;
+        values.add(offset as i64).map_err(sqlx::Error::Encode)?;
         let sql = format!(
             "{base_sql} WHERE {conditions}
              GROUP BY audio_transcriptions.audio_chunk_id, audio_transcriptions.offset_index
@@ -4219,7 +4207,7 @@ impl DatabaseManager {
         );
 
         let results_raw: Vec<AudioResultRaw> =
-            sqlx::query_as_with(&sql, values).fetch_all(&self.pool).await?;
+            sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&self.pool).await?;
 
         // map raw results into audio result type
         let futures: Vec<_> = results_raw
@@ -4289,7 +4277,7 @@ impl DatabaseManager {
         &self,
         filter: &CallLineFilter<'_>,
     ) -> Result<i64, sqlx::Error> {
-        let (conditions, values) = filter.conditions();
+        let (conditions, values) = filter.conditions()?;
         let sql = format!(
             "SELECT COUNT(*) FROM (
                  SELECT 1 FROM audio_transcriptions
@@ -4299,7 +4287,7 @@ impl DatabaseManager {
                  GROUP BY audio_transcriptions.audio_chunk_id, audio_transcriptions.offset_index
              )"
         );
-        sqlx::query_scalar_with(&sql, values).fetch_one(&self.pool).await
+        sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&self.pool).await
     }
 
     /// The screens with these ids, in no particular order.
@@ -4307,7 +4295,7 @@ impl DatabaseManager {
         let sql = format!(
             "{SCREEN_SELECT} WHERE frames.id IN (SELECT value FROM json_each(?1)) GROUP BY frames.id"
         );
-        let rows: Vec<OCRResultRaw> = sqlx::query_as(&sql)
+        let rows: Vec<OCRResultRaw> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(serde_json::to_string(ids).map_err(|e| SqlxError::Protocol(e.to_string()))?)
             .fetch_all(&self.pool)
             .await?;
@@ -5076,7 +5064,7 @@ impl DatabaseManager {
                     "SELECT COUNT(*) FROM ui_events WHERE {} AND (? IS NULL OR timestamp >= ?) AND (? IS NULL OR timestamp <= ?)",
                     where_part
                 );
-                let mut qb = sqlx::query_scalar::<_, i64>(&input_sql);
+                let mut qb = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*input_sql));
                 for val in &bind_values {
                     qb = qb.bind(val);
                 }
@@ -5096,7 +5084,7 @@ impl DatabaseManager {
 
         let count: i64 = match content_type {
             ContentType::OCR | ContentType::Accessibility => {
-                sqlx::query_scalar(&sql)
+                sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
                     .bind(if has_fts { fts_query } else { "*".to_owned() })
                     .bind(start_time)
                     .bind(end_time)
@@ -5268,7 +5256,7 @@ impl DatabaseManager {
             placeholders.join(",")
         );
 
-        let mut query = sqlx::query_as::<_, (i64, String)>(&query_str);
+        let mut query = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(&*query_str));
         for id in vision_ids {
             query = query.bind(*id);
         }
@@ -5340,7 +5328,7 @@ impl DatabaseManager {
         Ok(())
     }
     pub async fn execute_raw_sql(&self, query: &str) -> Result<serde_json::Value, sqlx::Error> {
-        let rows = sqlx::query(query).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(&*query)).fetch_all(&self.pool).await?;
 
         let result: Vec<serde_json::Map<String, serde_json::Value>> = rows
             .iter()
@@ -5728,7 +5716,7 @@ impl DatabaseManager {
             },
         );
 
-        sqlx::query_as(&sql)
+        sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(if has_fts {
                 combined_query
             } else {
@@ -5817,7 +5805,7 @@ impl DatabaseManager {
         );
 
         let on_screen_int: i64 = if on_screen { 1 } else { 0 };
-        let mut q = sqlx::query_as(&sql)
+        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(on_screen_int)
             .bind(start_time)
             .bind(end_time)
@@ -5870,7 +5858,7 @@ impl DatabaseManager {
         );
 
         let on_screen_int: i64 = if on_screen { 1 } else { 0 };
-        let mut q = sqlx::query_scalar::<_, i64>(&sql)
+        let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql))
             .bind(on_screen_int)
             .bind(start_time)
             .bind(end_time)
@@ -5951,7 +5939,7 @@ impl DatabaseManager {
             where_clause
         );
 
-        let mut query_builder = sqlx::query_as::<_, UiEventRow>(&sql);
+        let mut query_builder = sqlx::query_as::<_, UiEventRow>(sqlx::AssertSqlSafe(&*sql));
         for val in &bind_values {
             query_builder = query_builder.bind(val);
         }
@@ -6100,7 +6088,7 @@ impl DatabaseManager {
             base_query, speaker_filter
         );
 
-        let mut db_query = sqlx::query_as::<sqlx::Sqlite, Speaker>(&query);
+        let mut db_query = sqlx::query_as::<sqlx::Sqlite, Speaker>(sqlx::AssertSqlSafe(&*query));
 
         // Add speaker_id bindings if present
         if let Some(ids) = speaker_ids {
@@ -7689,7 +7677,7 @@ LIMIT ? OFFSET ?
             )
         };
 
-        let mut query_builder = sqlx::query_as::<_, FrameRow>(&sql);
+        let mut query_builder = sqlx::query_as::<_, FrameRow>(sqlx::AssertSqlSafe(&*sql));
 
         // Bind timestamp parameters first
         if let Some(start) = start_time {
@@ -7842,8 +7830,8 @@ LIMIT ? OFFSET ?
         );
 
         // Build the data query
-        let mut data_query = sqlx::query_as::<_, ElementRow>(&sql);
-        let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
+        let mut data_query = sqlx::query_as::<_, ElementRow>(sqlx::AssertSqlSafe(&*sql));
+        let mut count_query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*count_sql));
 
         // Bind parameters in the same order as conditions
         if use_fts {
@@ -8034,7 +8022,7 @@ LIMIT ? OFFSET ?
             )
         };
 
-        let mut query_builder = sqlx::query_as::<_, FrameRowLight>(&sql);
+        let mut query_builder = sqlx::query_as::<_, FrameRowLight>(sqlx::AssertSqlSafe(&*sql));
 
         if let Some(start) = start_time {
             query_builder = query_builder.bind(start);
@@ -8721,7 +8709,7 @@ LIMIT ? OFFSET ?
             where_clause
         );
 
-        let rows: Vec<UiEventRow> = sqlx::query_as(&sql)
+        let rows: Vec<UiEventRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
             .bind(query)
             .bind(limit)
             .fetch_all(&self.pool)
@@ -8825,7 +8813,7 @@ LIMIT ? OFFSET ?
     /// Create an atomic backup of the database using `VACUUM INTO`.
     /// The destination path must not already exist.
     pub async fn backup_to(&self, dest: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(&format!("VACUUM INTO '{}'", dest.replace('\'', "''")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{}'", dest.replace('\'', "''"))))
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -9265,7 +9253,7 @@ LIMIT ? OFFSET ?
         let max_retries = 3;
         let mut last_error = None;
         for attempt in 1..=max_retries {
-            let mut q = sqlx::query_as::<_, MeetingRecord>(&sql);
+            let mut q = sqlx::query_as::<_, MeetingRecord>(sqlx::AssertSqlSafe(&*sql));
             if let Some(st) = start_time {
                 q = q.bind(st);
             }
@@ -9897,7 +9885,7 @@ LIMIT ? OFFSET ?
             sets.len() + 1
         );
         let mut tx = self.begin_immediate_with_retry().await?;
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(&*sql));
         if let Some(v) = meeting_start {
             query = query.bind(normalize_timestamp_for_range_query(v));
         }
@@ -9951,7 +9939,7 @@ LIMIT ? OFFSET ?
              ORDER BY meeting_start ASC",
             in_clause
         );
-        let mut fetch_query = sqlx::query_as::<_, MeetingRecord>(&fetch_sql);
+        let mut fetch_query = sqlx::query_as::<_, MeetingRecord>(sqlx::AssertSqlSafe(&*fetch_sql));
         for id in ids.iter() {
             fetch_query = fetch_query.bind(*id);
         }
@@ -10052,7 +10040,7 @@ LIMIT ? OFFSET ?
                 "DELETE FROM meetings WHERE id IN ({})",
                 loser_placeholders.join(", ")
             );
-            let mut del_query = sqlx::query(&delete_sql);
+            let mut del_query = sqlx::query(sqlx::AssertSqlSafe(&*delete_sql));
             for &id in &losers {
                 del_query = del_query.bind(id);
             }
@@ -10245,7 +10233,7 @@ LIMIT ? OFFSET ?
 
         let sql = format!("UPDATE memories SET {} WHERE id = ?6", sets.join(", "));
 
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(&*sql))
             .bind(&now)
             .bind(content)
             .bind(tags)
@@ -10488,7 +10476,7 @@ LIMIT ? OFFSET ?
 
         let fts_query = query.map(crate::text_normalizer::sanitize_fts5_query);
 
-        sqlx::query_as::<_, MemoryRecord>(&sql)
+        sqlx::query_as::<_, MemoryRecord>(sqlx::AssertSqlSafe(&*sql))
             .bind(fts_query.as_deref())
             .bind(source)
             .bind(tags_filter)
@@ -10555,7 +10543,7 @@ LIMIT ? OFFSET ?
 
         let fts_query = query.map(crate::text_normalizer::sanitize_fts5_query);
 
-        sqlx::query_scalar::<_, i64>(&sql)
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql))
             .bind(fts_query.as_deref())
             .bind(source)
             .bind(tags_filter)

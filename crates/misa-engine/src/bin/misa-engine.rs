@@ -178,10 +178,8 @@ fn setup_logging(local_data_dir: &PathBuf, debug: bool) -> anyhow::Result<Worker
             .add_directive("tokio=debug".parse().unwrap())
             .add_directive("runtime=debug".parse().unwrap())
             .add_directive("info".parse().unwrap())
-            .add_directive("tokenizers=error".parse().unwrap())
             .add_directive("rusty_tesseract=error".parse().unwrap())
             .add_directive("symphonia=error".parse().unwrap())
-            .add_directive("hf_hub=error".parse().unwrap())
             .add_directive("whisper_rs=error".parse().unwrap())
             .add_directive("audiopipe=warn".parse().unwrap())
             // ORT (ONNX Runtime) is extremely chatty at INFO — emits hundreds

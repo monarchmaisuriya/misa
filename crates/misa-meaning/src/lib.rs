@@ -4,6 +4,7 @@
 mod model;
 mod model_files;
 mod pieces;
+mod tokenizer;
 
 pub use model::{MeaningModel, MeaningVector, VECTOR_LEN};
 pub use model_files::{default_model_dir, ModelFiles};

@@ -1,5 +1,4 @@
 use axum::{extract::State, response::Json as JsonResponse};
-use oasgen::{oasgen, OaSchema};
 
 use chrono::{DateTime, TimeZone, Utc};
 
@@ -75,7 +74,7 @@ fn suspected_stall_cause(read_idle: u32, write_idle: u32) -> &'static str {
 
 use misa_screen::monitor::get_cached_monitor_descriptions;
 
-#[derive(Serialize, OaSchema, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct HealthCheckResponse {
     pub status: String,
     pub status_code: u16,
@@ -120,7 +119,7 @@ pub struct HealthCheckResponse {
     pub version: Option<String>,
 }
 
-#[derive(Serialize, OaSchema, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct PoolHealthInfo {
     pub read_pool_size: u32,
     pub read_pool_idle: u32,
@@ -128,7 +127,7 @@ pub struct PoolHealthInfo {
     pub write_pool_idle: u32,
 }
 
-#[derive(Serialize, OaSchema, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct PipelineHealthInfo {
     pub uptime_secs: f64,
     pub frames_captured: u64,
@@ -145,7 +144,7 @@ pub struct PipelineHealthInfo {
     pub ocr_cache_hit_rate: f64,
 }
 
-#[derive(Serialize, OaSchema, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct AudioPipelineHealthInfo {
     pub uptime_secs: f64,
     pub chunks_sent: u64,
@@ -202,8 +201,6 @@ pub struct AudioPipelineHealthInfo {
 /// stale cached snapshot than hang the caller (or, worse, get the whole CLI
 /// killed by a watchdog).
 const HEALTH_RESPONSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-
-#[oasgen]
 pub async fn health_check(State(state): State<Arc<AppState>>) -> JsonResponse<HealthCheckResponse> {
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -167,10 +167,6 @@ pub(crate) enum WriteOp {
         provider: Option<String>,
         started_at: String,
     },
-    PipeUpdateExecution {
-        sql: String,
-        binds: Vec<PipeBindValue>,
-    },
     PipeDeleteOldExecutions {
         keep_per_pipe: i32,
     },
@@ -266,17 +262,6 @@ pub(crate) enum WriteOp {
         /// Each entry: (app_name, window_name, browser_url, focused, text, text_json)
         windows: Vec<FrameBatchWindow>,
     },
-}
-
-/// Bind value for pipe execution SQL queries.
-#[derive(Debug, Clone)]
-pub enum PipeBindValue {
-    Text(String),
-    OptText(Option<String>),
-    Int(i64),
-    OptInt(Option<i64>),
-    Int32(i32),
-    OptInt32(Option<i32>),
 }
 
 /// Data for a single window in a batch frame insert.
@@ -1357,7 +1342,7 @@ async fn execute_single_write(
                 "UPDATE frames SET video_chunk_id = ?1, offset_index = CASE id {} ELSE offset_index END, snapshot_path = NULL WHERE id IN ({}) AND snapshot_path IS NOT NULL",
                 case_clauses.join(" "), placeholders.join(",")
             );
-            let mut query = sqlx::query(&sql).bind(chunk_id);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(chunk_id);
             for (id, _) in batch {
                 query = query.bind(id);
             }
@@ -1374,7 +1359,7 @@ async fn execute_single_write(
                 "UPDATE frames SET snapshot_path = NULL WHERE id IN ({})",
                 placeholders.join(",")
             );
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(&*sql));
             for id in frame_ids {
                 query = query.bind(id);
             }
@@ -1402,34 +1387,6 @@ async fn execute_single_write(
             .fetch_one(&mut **conn)
             .await?;
             Ok(WriteResult::Id(row))
-        }
-
-        WriteOp::PipeUpdateExecution { sql, binds } => {
-            let mut query = sqlx::query(sql);
-            for bind in binds {
-                match bind {
-                    PipeBindValue::Text(v) => {
-                        query = query.bind(v);
-                    }
-                    PipeBindValue::OptText(v) => {
-                        query = query.bind(v);
-                    }
-                    PipeBindValue::Int(v) => {
-                        query = query.bind(v);
-                    }
-                    PipeBindValue::OptInt(v) => {
-                        query = query.bind(v);
-                    }
-                    PipeBindValue::Int32(v) => {
-                        query = query.bind(v);
-                    }
-                    PipeBindValue::OptInt32(v) => {
-                        query = query.bind(v);
-                    }
-                }
-            }
-            query.execute(&mut **conn).await?;
-            Ok(WriteResult::Unit)
         }
 
         WriteOp::PipeDeleteOldExecutions { keep_per_pipe } => {

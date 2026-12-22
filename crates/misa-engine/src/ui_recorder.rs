@@ -210,7 +210,7 @@ impl UiRecorderConfig {
 }
 
 /// Point-in-time snapshot of tree walker health metrics (no private data).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, oasgen::OaSchema)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TreeWalkerSnapshot {
     pub walks_total: u64,
     pub walks_stored: u64,
@@ -254,7 +254,6 @@ pub fn tree_walker_snapshot() -> TreeWalkerSnapshot {
     Default,
     serde::Serialize,
     serde::Deserialize,
-    oasgen::OaSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum UiRecorderMode {
@@ -280,7 +279,7 @@ pub enum UiRecorderMode {
 ///
 /// `mode` is the at-a-glance summary; `input_tap_running` /
 /// `app_events_running` give the per-modality detail underneath it.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, oasgen::OaSchema)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UiRecorderStatus {
     /// Did the runtime config request UI recording?
     pub configured: bool,

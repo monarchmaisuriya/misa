@@ -176,7 +176,7 @@ impl DatabaseManager {
             }
             let (kind, id) = moment.kind_and_id();
             let (table, column) = moment.links();
-            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ?1"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE {column} = ?1")))
                 .bind(id)
                 .execute(&mut *conn)
                 .await?;
@@ -415,18 +415,18 @@ async fn store_moment(
     let (table, column) = prepared.moment.links();
     // New links first: removing the old ones may delete pieces nothing holds.
     for piece_id in &piece_ids {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT OR IGNORE INTO {table} ({column}, piece_id) VALUES (?1, ?2)"
-        ))
+        )))
         .bind(id)
         .bind(piece_id)
         .execute(&mut *conn)
         .await?;
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE {column} = ?1
          AND piece_id NOT IN (SELECT value FROM json_each(?2))"
-    ))
+    )))
     .bind(id)
     .bind(serde_json::to_string(&piece_ids).map_err(|e| sqlx::Error::Decode(e.into()))?)
     .execute(&mut *conn)

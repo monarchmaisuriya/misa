@@ -7,7 +7,6 @@ use std::{
 use anyhow::{anyhow, Result};
 #[cfg(not(all(target_os = "linux", feature = "pulseaudio")))]
 use cpal::traits::{DeviceTrait, HostTrait};
-use oasgen::OaSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -19,13 +18,13 @@ use tokio::sync::Mutex as AsyncMutex;
 #[cfg(target_os = "macos")]
 pub const MACOS_OUTPUT_AUDIO_DEVICE_NAME: &str = "System Audio";
 
-#[derive(OaSchema, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct DeviceControl {
     pub is_running: bool,
     pub is_paused: bool,
 }
 
-#[derive(OaSchema, Clone, Eq, PartialEq, Hash, Serialize, Debug, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Hash, Serialize, Debug, Deserialize)]
 pub enum DeviceType {
     Input,
     Output,

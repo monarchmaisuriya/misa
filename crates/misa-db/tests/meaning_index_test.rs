@@ -88,7 +88,7 @@ async fn waiting(db: &DatabaseManager) -> Vec<Moment> {
 }
 
 async fn count(db: &DatabaseManager, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
         .fetch_one(&db.pool)
         .await
         .unwrap()

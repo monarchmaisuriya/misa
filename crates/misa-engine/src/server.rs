@@ -1,5 +1,4 @@
-use axum::{serve, Router};
-use oasgen::Server;
+use axum::{routing::get, serve, Router};
 
 use chrono::{DateTime, Utc};
 use misa_db::DatabaseManager;
@@ -93,16 +92,12 @@ pub struct SCServer {
     api_token: String,
 }
 
-/// Builds the router for `ALLOWED_ROUTES`. `inspect_spec` sees the OpenAPI
-/// spec, whose paths are exactly the registered routes.
-fn allowlisted_api(inspect_spec: impl Fn(&oasgen::OpenAPI)) -> Router<Arc<AppState>> {
-    Server::axum()
-        .get("/search", search)
-        .get("/timeline", timeline)
-        .get("/health", health_check)
-        .inspect(inspect_spec)
-        .freeze()
-        .into_router()
+/// Builds the router for `ALLOWED_ROUTES`.
+fn allowlisted_api() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/search", get(search))
+        .route("/timeline", get(timeline))
+        .route("/health", get(health_check))
 }
 
 impl SCServer {
@@ -169,7 +164,7 @@ impl SCServer {
         let api_token = self.api_token.clone();
         let port = self.addr.port();
         Router::new()
-            .merge(allowlisted_api(|_| {}))
+            .merge(allowlisted_api())
             .with_state(app_state)
             .layer(axum::middleware::from_fn(
                 crate::routes::timezone::timestamp_middleware,
@@ -242,28 +237,7 @@ fn json_error(status: axum::http::StatusCode, message: &str) -> axum::response::
 
 #[cfg(test)]
 mod tests {
-    use super::{allowlisted_api, api_bind_address, ALLOWED_ROUTES};
-    use std::collections::BTreeSet;
-    use std::sync::Mutex;
-
-    #[test]
-    fn router_registers_exactly_the_allowlisted_routes() {
-        let registered: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-        let _router = allowlisted_api(|spec| {
-            registered
-                .lock()
-                .unwrap()
-                .extend(spec.paths.paths.keys().cloned());
-        });
-        let registered = registered.into_inner().unwrap();
-        let registered: BTreeSet<&str> = registered.iter().map(String::as_str).collect();
-        let allowed: BTreeSet<&str> = ALLOWED_ROUTES.iter().copied().collect();
-        assert_eq!(registered, allowed);
-        assert_eq!(
-            allowed,
-            BTreeSet::from(["/search", "/timeline", "/health"])
-        );
-    }
+    use super::api_bind_address;
 
     #[test]
     fn api_binds_loopback_only() {

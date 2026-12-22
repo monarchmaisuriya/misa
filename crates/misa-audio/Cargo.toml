@@ -17,7 +17,6 @@ which = "7.0.0"
 sha2 = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-oasgen = { workspace = true }
 
 # Cross-platform audio capture. Tracks misa/cpal main, which carries
 # the Windows WASAPI AEC and macOS VoiceProcessingIO patches.
@@ -37,7 +36,6 @@ chrono = { version = "0.4.31", features = ["serde"] }
 # v5/v6: 3x faster, 6000+ languages, better accuracy
 vad-rs = { git = "https://github.com/divanshu-go/vad-rs-1.git", rev = "b14b26ec7093f5398ef6658020259cd7c130ea6c", default-features = false }
 anyhow = "1.0.86"
-hf-hub = { workspace = true }
 # https://github.com/pdeljanov/Symphonia/tree/master?tab=readme-ov-file#optimizations
 symphonia = { version = "0.5.4", features = ["aac", "isomp4", "opt-simd"] }
 rubato = "0.15.0"
@@ -46,7 +44,7 @@ whisper-rs = { path = "../../vendor/whisper-rs", features = ["tracing_backend"] 
 # Log
 log = { workspace = true }
 tracing = { workspace = true }
-env_logger = "0.10"
+env_logger = "0.11"
 
 # Bytes
 bytemuck = "1.16.1"
@@ -71,6 +69,7 @@ dashmap = { workspace = true }
 
 # Directories
 dirs = "5.0.1"
+indicatif = "0.18.6"
 
 sysinfo = "0.29.0"
 lazy_static = { version = "1.4.0" }

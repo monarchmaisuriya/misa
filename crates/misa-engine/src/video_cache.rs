@@ -1,5 +1,4 @@
 use anyhow::Result;
-use bincode;
 use chrono::{DateTime, Duration, Utc};
 use dirs::cache_dir;
 use misa_core::find_ffmpeg_path;
@@ -153,7 +152,7 @@ struct FrameDiskCache {
 impl FrameDiskCache {
     async fn new(config: CacheConfig) -> Result<Self> {
         let cache_dir = &config.cache_dir;
-        let index_path = cache_dir.join("cache_index.bin");
+        let index_path = cache_dir.join("cache_index.postcard");
 
         fs::create_dir_all(cache_dir).await?;
 
@@ -179,7 +178,7 @@ impl FrameDiskCache {
 
     async fn load_index(&mut self) -> Result<()> {
         match fs::read(&self.index_path).await {
-            Ok(data) if !data.is_empty() => match bincode::deserialize::<Vec<CachedFrame>>(&data) {
+            Ok(data) if !data.is_empty() => match postcard::from_bytes::<Vec<CachedFrame>>(&data) {
                 Ok(frames) => {
                     for frame in frames {
                         let path = self.get_frame_path(&frame.timestamp, &frame.device_id);
@@ -209,9 +208,9 @@ impl FrameDiskCache {
         let frames: Vec<_> = self.entries.values().map(|entry| &entry.frame).collect();
         let temp_path = self.index_path.with_extension("tmp");
         let encoded = if frames.is_empty() {
-            bincode::serialize(&Vec::<CachedFrame>::new())?
+            postcard::to_allocvec(&Vec::<CachedFrame>::new())?
         } else {
-            bincode::serialize(&frames)?
+            postcard::to_allocvec(&frames)?
         };
 
         fs::write(&temp_path, encoded).await?;
@@ -1069,4 +1068,40 @@ async fn get_video_fps(ffmpeg_path: &PathBuf, video_path: &str) -> Result<f64> {
 
 fn is_older_than_24h(timestamp: &DateTime<Utc>) -> bool {
     Utc::now() - *timestamp > Duration::hours(24)
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_saved_index_is_read_back_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("frame-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = || CacheConfig {
+            cache_dir: dir.clone(),
+            ..CacheConfig::default()
+        };
+        let mut cache = FrameDiskCache::new(config()).await.unwrap();
+        let entry = OCREntry {
+            text: "text".into(),
+            app_name: "app".into(),
+            window_name: "window".into(),
+            device_name: "screen".into(),
+            video_file_path: "video.mp4".into(),
+            browser_url: None,
+        };
+        cache
+            .store_frame("2026-12-22T09:00:00.123456Z||screen", b"jpeg", entry, &[])
+            .await
+            .unwrap();
+
+        let reopened = FrameDiskCache::new(config()).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(reopened.entries.len(), 1);
+        let frame = &reopened.entries.values().next().unwrap().frame;
+        assert_eq!(frame.timestamp.timestamp_micros(), 1_797_930_000_123_456);
+        assert_eq!(frame.metadata.app_name, "app");
+    }
 }

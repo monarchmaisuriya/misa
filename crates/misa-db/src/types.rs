@@ -1,5 +1,4 @@
 use chrono::{DateTime, NaiveDateTime, Utc};
-use oasgen::OaSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::error::Error as StdError;
@@ -64,7 +63,7 @@ pub struct FrameWindowData {
     pub text_json: String,
 }
 
-#[derive(OaSchema, Debug)]
+#[derive(Debug)]
 pub struct DatabaseError(pub String);
 
 impl fmt::Display for DatabaseError {
@@ -79,7 +78,7 @@ impl StdError for DatabaseError {}
 ///
 /// Note: `UI` is for accessibility text traversal (accessibility table).
 /// `Input` is for user actions like clicks/keystrokes (ui_events table).
-#[derive(OaSchema, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum SearchResult {
     OCR(OCRResult),
     Audio(AudioResult),
@@ -121,7 +120,7 @@ pub struct OCRResultRaw {
     pub text_source: Option<String>,
 }
 
-#[derive(OaSchema, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OCRResult {
     pub frame_id: i64,
     pub frame_name: String,
@@ -151,7 +150,7 @@ pub struct OCRResult {
 /// - `input` - User actions (clicks, keystrokes, clipboard)
 /// - `accessibility` - Accessibility tree text
 /// - `memory` - Persistent facts, preferences, decisions
-#[derive(OaSchema, Debug, Deserialize, PartialEq, Default, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Default, Clone)]
 #[serde(rename_all = "lowercase")]
 pub enum ContentType {
     #[default]
@@ -190,7 +189,7 @@ pub struct AudioResultRaw {
     pub diarization_confidence: Option<f64>,
 }
 
-#[derive(OaSchema, Debug, Serialize, Deserialize, FromRow, Clone)]
+#[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 pub struct Speaker {
     pub id: i64,
     pub name: String,
@@ -287,7 +286,7 @@ pub struct AudioChunkProcessingSnapshot {
 }
 
 /// A persistent memory: fact, preference, decision, or insight.
-#[derive(OaSchema, Debug, Serialize, Deserialize, FromRow, Clone)]
+#[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 pub struct MemoryRecord {
     pub id: i64,
     pub content: String,
@@ -318,7 +317,7 @@ pub struct MemorySyncRow {
     pub sync_modified_by: Option<String>,
 }
 
-#[derive(OaSchema, Debug, Serialize, Deserialize, FromRow, Clone)]
+#[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 pub struct MeetingRecord {
     pub id: i64,
     pub meeting_start: String,
@@ -331,7 +330,7 @@ pub struct MeetingRecord {
     pub created_at: String,
 }
 
-#[derive(OaSchema, Debug, Serialize, Deserialize, FromRow, Clone)]
+#[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingTranscriptSegment {
     pub id: i64,
@@ -360,13 +359,13 @@ pub struct ActiveSpeaker {
     pub transcription_count: i32,
 }
 
-#[derive(OaSchema, Clone, Eq, PartialEq, Hash, Serialize, Debug, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Hash, Serialize, Debug, Deserialize)]
 pub enum DeviceType {
     Input,
     Output,
 }
 
-#[derive(OaSchema, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct AudioResult {
     pub audio_chunk_id: i64,
     pub transcription: String,
@@ -390,14 +389,14 @@ pub struct AudioResult {
     pub model: Option<String>,
 }
 
-#[derive(OaSchema, Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum TagContentType {
     Vision,
     Audio,
 }
 
-#[derive(OaSchema, Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct UiContent {
     pub id: i64,
     #[sqlx(rename = "text_output")]
@@ -414,7 +413,7 @@ pub struct UiContent {
     pub browser_url: Option<String>,
 }
 
-#[derive(OaSchema, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct FrameData {
     pub frame_id: i64,
     pub timestamp: DateTime<Utc>,
@@ -425,7 +424,7 @@ pub struct FrameData {
     pub audio_entries: Vec<AudioEntry>,
 }
 
-#[derive(OaSchema, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct OCREntry {
     pub text: String,
     pub app_name: String,
@@ -435,7 +434,7 @@ pub struct OCREntry {
     pub browser_url: Option<String>,
 }
 
-#[derive(OaSchema, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct AudioEntry {
     pub transcription: String,
     pub device_name: String,
@@ -451,14 +450,14 @@ pub struct AudioEntry {
     pub end_time: Option<f64>,
 }
 
-#[derive(OaSchema, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct TimeSeriesChunk {
     pub frames: Vec<FrameData>,
     pub start_time: DateTime<Utc>,
     pub end_time: DateTime<Utc>,
 }
 
-#[derive(OaSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentSource {
     Screen,
     Audio,
@@ -473,14 +472,14 @@ impl Display for ContentSource {
     }
 }
 
-#[derive(OaSchema, Debug, FromRow)]
+#[derive(Debug, FromRow)]
 pub struct AudioChunk {
     pub id: i64,
     pub file_path: String,
     pub timestamp: DateTime<Utc>,
 }
 
-#[derive(OaSchema, Debug, FromRow)]
+#[derive(Debug, FromRow)]
 pub struct AudioChunksResponse {
     pub audio_chunk_id: i64,
     pub start_time: Option<f64>,
@@ -506,14 +505,14 @@ pub struct OcrTextBlock {
     pub line_num: String,
 }
 
-#[derive(OaSchema, Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct TextPosition {
     pub text: String,
     pub confidence: f32,
     pub bounds: TextBounds,
 }
 
-#[derive(OaSchema, Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct TextBounds {
     pub left: f32,
     pub top: f32,
@@ -521,7 +520,7 @@ pub struct TextBounds {
     pub height: f32,
 }
 
-#[derive(OaSchema, Serialize, Clone)]
+#[derive(Serialize, Clone)]
 pub struct SearchMatch {
     pub frame_id: i64,
     pub timestamp: DateTime<Utc>,
@@ -536,7 +535,7 @@ pub struct SearchMatch {
     pub text_source: Option<String>,
 }
 
-#[derive(OaSchema, Serialize)]
+#[derive(Serialize)]
 pub struct SearchMatchGroup {
     pub representative: SearchMatch,
     pub group_size: usize,
@@ -570,7 +569,7 @@ pub struct FrameRowLight {
     pub window_name: String,
 }
 
-#[derive(Deserialize, OaSchema, PartialEq, Default)]
+#[derive(Deserialize, PartialEq, Default)]
 pub enum Order {
     #[serde(rename = "ascending")]
     Ascending,
@@ -579,7 +578,7 @@ pub enum Order {
     Descending,
 }
 
-#[derive(OaSchema, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoMetadata {
     pub creation_time: DateTime<Utc>,
     pub fps: f64,
@@ -588,13 +587,13 @@ pub struct VideoMetadata {
     pub name: Option<String>,
 }
 
-#[derive(OaSchema, Clone, Eq, PartialEq, Hash, Serialize, Debug, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Hash, Serialize, Debug, Deserialize)]
 pub struct AudioDevice {
     pub name: String,
     pub device_type: DeviceType,
 }
 
-#[derive(OaSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub enum OcrEngine {
     #[default]
     Tesseract,
@@ -607,7 +606,7 @@ pub enum OcrEngine {
 // ============================================================================
 
 /// Types of UI input events
-#[derive(OaSchema, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum UiEventType {
     Click,
@@ -654,7 +653,7 @@ impl std::str::FromStr for UiEventType {
 }
 
 /// Element context from accessibility APIs
-#[derive(OaSchema, Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct UiElementContext {
     pub role: Option<String>,
     pub name: Option<String>,
@@ -665,7 +664,7 @@ pub struct UiElementContext {
 }
 
 /// A UI input event stored in the database
-#[derive(OaSchema, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiEventRecord {
     pub id: i64,
     pub timestamp: DateTime<Utc>,
@@ -807,7 +806,7 @@ pub struct InsertUiEvent {
 // ============================================================================
 
 /// Source of an element: OCR text detection or accessibility tree
-#[derive(OaSchema, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ElementSource {
     Ocr,
@@ -835,7 +834,7 @@ impl std::str::FromStr for ElementSource {
 }
 
 /// Normalized bounding box (0-1 relative to window/page)
-#[derive(OaSchema, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElementBounds {
     pub left: f64,
     pub top: f64,
@@ -844,7 +843,7 @@ pub struct ElementBounds {
 }
 
 /// A single screen content element (OCR word/block or accessibility node)
-#[derive(OaSchema, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Element {
     pub id: i64,
     pub frame_id: i64,

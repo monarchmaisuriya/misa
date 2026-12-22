@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, Rgba};
 use imageproc::filter::gaussian_blur_f32;
-use oasgen::OaSchema;
 use misa_core::pii_removal::PiiRegion;
 use misa_core::{ffmpeg_cmd_async, find_ffmpeg_path};
 use misa_db::VideoMetadata as DBVideoMetadata;
@@ -165,17 +164,17 @@ pub async fn extract_frame(file_path: &str, offset_index: i64) -> Result<String>
     Ok(general_purpose::STANDARD.encode(frame_data))
 }
 
-#[derive(OaSchema, Deserialize)]
+#[derive(Deserialize)]
 pub struct MergeVideosRequest {
     pub video_paths: Vec<String>,
 }
 
-#[derive(OaSchema, Serialize)]
+#[derive(Serialize)]
 pub struct MergeVideosResponse {
     video_path: String,
 }
 
-#[derive(OaSchema, Deserialize)]
+#[derive(Deserialize)]
 pub struct ValidateMediaParams {
     pub file_path: String,
 }
