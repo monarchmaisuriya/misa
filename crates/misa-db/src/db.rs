@@ -424,6 +424,157 @@ impl<'a> CallLineFilter<'a> {
     }
 }
 
+/// Makes the vector functions (`vec_length` and the others) available to
+/// every connection opened after this call. Misa's tables use them in CHECK
+/// constraints, so a connection without them cannot even check the database.
+fn register_vector_functions() {
+    unsafe {
+        sqlite3_auto_extension(Some(
+            std::mem::transmute::<*const (), unsafe extern "C" fn()>(
+                sqlite3_vec_init as *const (),
+            ),
+        ));
+    }
+}
+
+/// Opens one connection to a database file with Misa's SQL functions
+/// available. Tools outside Misa (such as the `sqlite3` program) lack them,
+/// so they fail on Misa's tables; every maintenance command opens the
+/// database through here instead.
+pub async fn open_with_misa_functions(
+    database_path: &std::path::Path,
+    read_only: bool,
+) -> Result<sqlx::SqliteConnection, sqlx::Error> {
+    register_vector_functions();
+    SqliteConnectOptions::new()
+        .filename(database_path)
+        .read_only(read_only)
+        .create_if_missing(!read_only)
+        .connect()
+        .await
+}
+
+/// Runs SQLite's quick check on a database file, read-only, with Misa's SQL
+/// functions available. Returns the problems found; empty means healthy.
+pub async fn quick_check(database_path: &std::path::Path) -> Result<Vec<String>, sqlx::Error> {
+    let mut conn = open_with_misa_functions(database_path, true).await?;
+    let lines: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
+        .fetch_all(&mut conn)
+        .await?;
+    Ok(lines.into_iter().filter(|line| line != "ok").collect())
+}
+
+/// Runs a SQL script, such as the `.recover` output of the `sqlite3`
+/// program, on a database: one complete statement at a time, with Misa's
+/// SQL functions available. Returns each statement that failed, with its
+/// error; an empty list means every statement ran.
+pub async fn run_sql_script(
+    database_path: &std::path::Path,
+    script: impl std::io::BufRead,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut conn = open_with_misa_functions(database_path, false).await?;
+    // A dump holds each table's rows in turn, so a row can come before the row
+    // it points to. The `sqlite3` program loads dumps with this off as well.
+    sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut conn).await?;
+    let mut failed = Vec::new();
+    let mut statement = String::new();
+    for line in script.lines() {
+        let line = line?;
+        // A line that starts with `.` between statements is a command for the
+        // `sqlite3` program, not SQL. `.recover` writes one.
+        if statement.is_empty() && line.starts_with('.') {
+            if line.trim() == ".dbconfig defensive off" {
+                let mut handle = conn.lock_handle().await?;
+                unsafe {
+                    libsqlite3_sys::sqlite3_db_config(
+                        handle.as_raw_handle().as_ptr(),
+                        libsqlite3_sys::SQLITE_DBCONFIG_DEFENSIVE,
+                        0,
+                        std::ptr::null_mut::<std::os::raw::c_int>(),
+                    );
+                }
+            } else {
+                failed.push(format!("a command for the sqlite3 program that Misa cannot run: {line}"));
+            }
+            continue;
+        }
+        statement.push_str(&line);
+        statement.push('\n');
+        let complete = match std::ffi::CString::new(statement.as_str()) {
+            Ok(text) => unsafe { libsqlite3_sys::sqlite3_complete(text.as_ptr()) != 0 },
+            Err(_) => true,
+        };
+        if !complete {
+            continue;
+        }
+        if let Err(e) = sqlx::query(&statement).persistent(false).execute(&mut conn).await {
+            failed.push(format!("{e}: {}", statement.chars().take(120).collect::<String>()));
+        }
+        statement.clear();
+    }
+    if !statement.trim().is_empty() {
+        failed.push(format!("incomplete statement at the end: {}", statement.chars().take(120).collect::<String>()));
+    }
+    Ok(failed)
+}
+
+/// Copies into `dest` each table of `source` that `dest` lacks, with its rows,
+/// indexes and triggers, and returns their names. The `sqlite3` program's
+/// `.recover` leaves out a table whose definition uses one of Misa's vector
+/// functions, and says nothing about it.
+pub async fn copy_missing_tables(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut conn = open_with_misa_functions(dest, false).await?;
+    sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut conn).await?;
+    sqlx::query("ATTACH DATABASE ? AS source")
+        .bind(source.to_string_lossy().into_owned())
+        .execute(&mut conn)
+        .await?;
+    let tables: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM source.sqlite_schema
+         WHERE type = 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+         ORDER BY rootpage",
+    )
+    .fetch_all(&mut conn)
+    .await?;
+    let mut copied = Vec::new();
+    let mut tx = sqlx::Connection::begin(&mut conn).await?;
+    for (name, sql) in tables {
+        // Checked one at a time: a virtual table makes its own tables.
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?)",
+        )
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if present {
+            continue;
+        }
+        let quoted = name.replace('"', "\"\"");
+        sqlx::query(&sql).persistent(false).execute(&mut *tx).await?;
+        sqlx::query(&format!("INSERT INTO main.\"{quoted}\" SELECT * FROM source.\"{quoted}\""))
+            .persistent(false)
+            .execute(&mut *tx)
+            .await?;
+        let attached: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM source.sqlite_schema
+             WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+        )
+        .bind(&name)
+        .fetch_all(&mut *tx)
+        .await?;
+        for sql in attached {
+            sqlx::query(&sql).persistent(false).execute(&mut *tx).await?;
+        }
+        copied.push(name);
+    }
+    tx.commit().await?;
+    sqlx::query("DETACH DATABASE source").execute(&mut conn).await?;
+    Ok(copied)
+}
+
 impl DatabaseManager {
     pub async fn new(database_path: &str, config: DbConfig) -> Result<Self, sqlx::Error> {
         debug!(
@@ -435,13 +586,7 @@ impl DatabaseManager {
         );
         let connection_string = format!("sqlite:{}", database_path);
 
-        unsafe {
-            sqlite3_auto_extension(Some(
-                std::mem::transmute::<*const (), unsafe extern "C" fn()>(
-                    sqlite3_vec_init as *const (),
-                ),
-            ));
-        }
+        register_vector_functions();
 
         // Ensure the data dir exists before opening the file — a missing parent
         // dir makes SQLite fail with "unable to open database file"

@@ -100,6 +100,11 @@ mod exclusions {
     pub const ENV_OVERRIDE: &str = "MISA_AUDIO_EXCLUSIONS_PATH";
     pub const DEFAULT_RELATIVE_PATH: &str = ".misa/audio-exclusions.json";
 
+    /// Misa's own apps, whose sound is never recorded whatever the file
+    /// says. The timeline window replays recorded calls; without this its
+    /// sound would become part of a call recorded at the same time.
+    pub const MISA_APPS: &[&str] = &["dev.misa.app.timeline"];
+
     /// Snapshot of the exclusion state used by the rebuild loop to detect drift.
     ///
     /// AudioObjectIDs are stored as `u32` (their underlying `ca::Obj`
@@ -111,7 +116,23 @@ mod exclusions {
     pub struct Snapshot {
         pub bundle_ids: Vec<String>,
         pub audio_object_ids: Vec<u32>,
+        /// The part of `audio_object_ids` that belongs to [`MISA_APPS`].
+        pub misa_audio_object_ids: Vec<u32>,
         pub mtime: Option<SystemTime>,
+    }
+
+    /// Whether the tap must be rebuilt for a new exclusion snapshot. A
+    /// Misa app that just started is excluded at once, even inside the
+    /// rebuild cooldown, because replay can begin within seconds; other
+    /// changes wait for the cooldown to end.
+    pub fn needs_rebuild(current: &Snapshot, new: &Snapshot, cooldown_over: bool) -> bool {
+        let set_changed = new.audio_object_ids != current.audio_object_ids;
+        let mtime_changed = new.mtime.is_some() && new.mtime != current.mtime;
+        let misa_app_started = new
+            .misa_audio_object_ids
+            .iter()
+            .any(|id| !current.audio_object_ids.contains(id));
+        misa_app_started || ((set_changed || mtime_changed) && cooldown_over)
     }
 
     /// Returns the active config-file path: env override wins, else
@@ -202,11 +223,15 @@ mod exclusions {
 
     /// Build a complete snapshot by reading the file and resolving once.
     pub fn snapshot() -> Snapshot {
-        let (bundle_ids, mtime) = read_bundle_ids(&config_path());
+        let (mut bundle_ids, mtime) = read_bundle_ids(&config_path());
+        let misa_apps: Vec<String> = MISA_APPS.iter().map(|id| id.to_string()).collect();
+        let misa_audio_object_ids = resolve_to_audio_object_ids(&misa_apps);
+        bundle_ids.extend(misa_apps);
         let audio_object_ids = resolve_to_audio_object_ids(&bundle_ids);
         Snapshot {
             bundle_ids,
             audio_object_ids,
+            misa_audio_object_ids,
             mtime,
         }
     }
@@ -274,6 +299,35 @@ mod exclusions {
                 ]
             );
             assert!(mt.is_some());
+        }
+
+        fn snapshot_of(ids: &[u32], misa: &[u32]) -> Snapshot {
+            Snapshot {
+                audio_object_ids: ids.to_vec(),
+                misa_audio_object_ids: misa.to_vec(),
+                ..Snapshot::default()
+            }
+        }
+
+        #[test]
+        fn the_timeline_window_is_always_excluded() {
+            assert!(MISA_APPS.contains(&"dev.misa.app.timeline"));
+        }
+
+        #[test]
+        fn a_started_misa_app_is_excluded_inside_the_cooldown() {
+            let before = snapshot_of(&[7], &[]);
+            let after = snapshot_of(&[7, 9], &[9]);
+            assert!(needs_rebuild(&before, &after, false));
+        }
+
+        #[test]
+        fn other_changes_wait_for_the_cooldown() {
+            let before = snapshot_of(&[7, 9], &[9]);
+            let after = snapshot_of(&[7, 8, 9], &[9]);
+            assert!(!needs_rebuild(&before, &after, false));
+            assert!(needs_rebuild(&before, &after, true));
+            assert!(!needs_rebuild(&after, &after, true));
         }
 
         #[test]
@@ -667,10 +721,13 @@ pub fn spawn_process_tap_capture(
                 new_snapshot.audio_object_ids != current_snapshot.audio_object_ids;
             let exclusion_mtime_changed =
                 new_snapshot.mtime.is_some() && new_snapshot.mtime != current_snapshot.mtime;
-            let should_rebuild_for_exclusions = (exclusion_set_changed || exclusion_mtime_changed)
-                && last_rebuild
+            let should_rebuild_for_exclusions = exclusions::needs_rebuild(
+                &current_snapshot,
+                &new_snapshot,
+                last_rebuild
                     .map(|t| t.elapsed() >= REBUILD_COOLDOWN)
-                    .unwrap_or(true);
+                    .unwrap_or(true),
+            );
 
             if !should_rebuild_for_switch
                 && !should_rebuild_for_silence

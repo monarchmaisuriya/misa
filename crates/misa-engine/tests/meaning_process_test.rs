@@ -11,10 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn misa(model_dir: &Path) -> ModelProgram {
-    ModelProgram {
-        program: env!("CARGO_BIN_EXE_misa").into(),
-        model_dir: model_dir.into(),
-    }
+    ModelProgram::new(env!("CARGO_BIN_EXE_misa").into(), model_dir.into())
 }
 
 /// A stand-in program that does what `script` says.
@@ -24,8 +21,8 @@ fn script(dir: &Path, script: &str) -> ModelProgram {
     std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     ModelProgram {
-        program,
-        model_dir: dir.into(),
+        answer_within: Duration::from_secs(2),
+        ..ModelProgram::new(program, dir.into())
     }
 }
 
@@ -137,4 +134,17 @@ async fn the_model_leaves_no_memory_and_no_process_behind() {
     assert!(child.try_wait().unwrap().is_none());
     drop(child.stdin.take());
     assert_ends(child);
+}
+
+/// A model that hangs must not hold searches and the worker for ever.
+#[test]
+fn a_model_that_stops_answering_is_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    // Loads, then reads the text and never answers.
+    let program = script(dir.path(), r"printf '\001\000\000\000\000'; exec sleep 600");
+    let mut model = program.start().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(model.vector("abc").map_err(|e| e.to_string())));
+    let answer = finished.recv_timeout(Duration::from_secs(20)).expect("still waiting");
+    assert!(answer.unwrap_err().contains("did not answer"));
 }

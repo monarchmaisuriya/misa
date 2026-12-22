@@ -223,7 +223,7 @@ Everything is in `~/.misa`, which Misa keeps at mode 0700 (only your user can op
 - **Redaction works by patterns.** It catches secrets with a known shape (keys, tokens, passwords in common formats, card numbers). It does not redact names or postal addresses, and it can miss a secret with an unusual shape.
 - **The image redactor is off.** Misa does not blur secrets inside screenshots. It drops the whole screenshot when the screen text holds a secret, but a secret that appears only as pixels, with no readable text, stays in the screenshot.
 - **Audio is recorded only during detected calls.** Detection works from app names and window text, so it can miss a call, or the first seconds of one.
-- **The local API listens on 127.0.0.1 only** and needs the token for every request.
+- **The local API listens on 127.0.0.1 only** and needs the token for every request. A program that holds the token can ask for screenshots (`include_frames=true` on `/search`). The agent tools (`misa mcp` and the skill) return text only.
 - **macOS on Apple Silicon only.** The source still holds Windows and Linux code paths, but they are not built or tested.
 
 ## Uninstall

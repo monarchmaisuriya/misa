@@ -11,7 +11,7 @@ pub mod write_queue;
 
 pub use day_reader::{CallLine, CallSide, DayMoment, DayMomentKind, DayReader, PicturePlace};
 pub use db::{
-    find_matching_a11y_positions, mixed_search_includes_audio, parse_all_text_positions,
+    copy_missing_tables, open_with_misa_functions, quick_check, run_sql_script, find_matching_a11y_positions, mixed_search_includes_audio, parse_all_text_positions,
     DatabaseManager, DeleteTimeRangeResult, ImmediateTx, NewMeetingTranscriptSegment,
     MEETING_END_REASON_AUTO_END, MEETING_END_REASON_EXPLICIT_STOP, MEETING_END_REASON_SHUTDOWN,
 };

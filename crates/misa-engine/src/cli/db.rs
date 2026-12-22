@@ -361,7 +361,7 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
 pub async fn handle_db_command(command: &DbCommand) -> Result<()> {
     let data_dir = misa_core::paths::default_misa_data_dir();
     match command {
-        DbCommand::Check => integrity_check(&data_dir.join("db.sqlite")),
+        DbCommand::Check => integrity_check(&data_dir.join("db.sqlite")).await,
         DbCommand::Recover { force } => recover(&data_dir, *force).await,
         DbCommand::Cleanup { apply, force } => cleanup(&data_dir, *apply, *force).await,
         DbCommand::Unlock { force } => unlock(&data_dir, *force),
@@ -370,22 +370,21 @@ pub async fn handle_db_command(command: &DbCommand) -> Result<()> {
 
 // ── check ──────────────────────────────────────────────────────────────
 
-fn integrity_check(db_path: &Path) -> Result<()> {
+// The check runs inside Misa, not in the `sqlite3` tool: the tool lacks the
+// vector functions Misa's tables use, and stops before checking anything.
+async fn integrity_check(db_path: &Path) -> Result<()> {
     if !db_path.exists() {
         bail!("no database at {}", db_path.display());
     }
     println!("running PRAGMA quick_check on {} …", db_path.display());
-    let out = Command::new("sqlite3")
-        .arg(db_path)
-        .arg("PRAGMA quick_check;")
-        .output()
-        .context("failed to invoke sqlite3 (is the cli installed?)")?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let result = stdout.trim();
-    if result == "ok" {
+    let problems = misa_db::quick_check(db_path)
+        .await
+        .context("could not open the database to check it")?;
+    if problems.is_empty() {
         println!("  ✓ database is healthy");
         Ok(())
     } else {
+        let result = problems.join("\n");
         eprintln!("  ✗ corruption detected:\n{result}");
         eprintln!("\n  next step: quit the Misa app, then run `misa db recover`");
         std::process::exit(1)
@@ -408,11 +407,17 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
     let _lock = DbLock::acquire(data_dir, "recover")?;
 
     // Flush WAL into the main file so .recover sees the latest committed state.
+    // The snapshot below copies only the main file, so a failed checkpoint
+    // stops here instead of leaving recent writes out of it.
     println!("🧹  checkpointing WAL into main db …");
-    let _ = Command::new("sqlite3")
-        .arg(&live)
-        .arg("PRAGMA wal_checkpoint(TRUNCATE);")
-        .output();
+    let mut conn = misa_db::open_with_misa_functions(&live, false)
+        .await
+        .context("could not open db.sqlite to checkpoint it")?;
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut conn)
+        .await
+        .context("WAL checkpoint failed — original db.sqlite untouched")?;
+    drop(conn);
 
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let snapshot = data_dir.join(format!("db.sqlite.corrupt-{ts}"));
@@ -430,8 +435,8 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
         )
     })?;
 
-    let source_counts = best_effort_counts(&live);
-    let source_table_count = table_count(&live).unwrap_or(0);
+    let source_counts = best_effort_counts(&live).await;
+    let source_table_count = table_count(&live).await.unwrap_or(0);
     println!(
         "  source: {} tables, rows {{{}}}",
         source_table_count,
@@ -442,41 +447,38 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
     if recovered.exists() {
         let _ = fs::remove_file(&recovered);
     }
-    sqlite_pipe_recover(&live, &recovered)
-        .context("`.recover` pipeline failed — original db.sqlite untouched")?;
+    if let Err(e) = sqlite_pipe_recover(&live, &recovered).await {
+        let _ = fs::remove_file(&recovered);
+        return Err(e.context("`.recover` pipeline failed — original db.sqlite untouched"));
+    }
 
     println!("🔍  integrity-checking recovered db …");
-    let check = Command::new("sqlite3")
-        .arg(&recovered)
-        .arg("PRAGMA quick_check;")
-        .output()
-        .context("failed to invoke sqlite3 for integrity check")?;
-    let check_result = String::from_utf8_lossy(&check.stdout).trim().to_string();
-    if check_result != "ok" {
+    let problems = misa_db::quick_check(&recovered)
+        .await
+        .context("failed to open the recovered db for its integrity check")?;
+    if !problems.is_empty() {
+        let check_result = problems.join("\n");
         let _ = fs::remove_file(&recovered);
         bail!(
             "recovered db still failed integrity check: {check_result}\noriginal db.sqlite is untouched."
         );
     }
 
-    let recovered_table_count = table_count(&recovered).unwrap_or(0);
-    let recovered_counts = best_effort_counts(&recovered);
+    let recovered_table_count = table_count(&recovered).await.unwrap_or(0);
+    let recovered_counts = best_effort_counts(&recovered).await;
     println!(
         "  recovered: {} tables, rows {{{}}}",
         recovered_table_count,
         format_counts(&recovered_counts)
     );
 
-    // Schema parity. FTS5 shadow tables can be rebuilt, but a >5% drop in
-    // total table count indicates the recovered DB is materially worse.
-    if (source_table_count as i64) - (recovered_table_count as i64)
-        > (source_table_count as i64 / 20).max(2)
-    {
+    // Every table of the old file must exist in the recovered one.
+    let missing = missing_tables(&live, &recovered).await?;
+    if !missing.is_empty() {
         let _ = fs::remove_file(&recovered);
         bail!(
-            "recovered db is missing too many tables ({} → {}); refusing to swap. snapshot kept at {}.",
-            source_table_count,
-            recovered_table_count,
+            "recovered db is missing tables ({}); refusing to swap. snapshot kept at {}.",
+            missing.join(", "),
             snapshot.display(),
         );
     }
@@ -515,7 +517,10 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn sqlite_pipe_recover(source: &Path, dest: &Path) -> Result<()> {
+// The `sqlite3` program only reads the damaged pages (`.recover`); Misa
+// applies the SQL it prints, because a table that uses a vector function
+// cannot be created without Misa's functions and would be left out.
+async fn sqlite_pipe_recover(source: &Path, dest: &Path) -> Result<()> {
     let mut dump = Command::new("sqlite3")
         .arg(source)
         .arg(".recover")
@@ -524,38 +529,67 @@ fn sqlite_pipe_recover(source: &Path, dest: &Path) -> Result<()> {
         .spawn()
         .context("failed to spawn `sqlite3 .recover`")?;
     let dump_stdout = dump.stdout.take().expect("piped stdout");
-    let mut apply = Command::new("sqlite3")
-        .arg(dest)
-        .stdin(Stdio::from(dump_stdout))
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("failed to spawn second sqlite3 to apply recover dump")?;
+    let failed = misa_db::run_sql_script(dest, std::io::BufReader::new(dump_stdout))
+        .await
+        .context("failed to apply the recover dump")?;
     let dump_status = dump.wait().context("waiting on `sqlite3 .recover`")?;
-    let apply_status = apply.wait().context("waiting on apply sqlite3")?;
-    if !dump_status.success() || !apply_status.success() {
+    if !dump_status.success() {
+        bail!("sqlite3 .recover returned non-zero ({dump_status})");
+    }
+    if !failed.is_empty() {
         bail!(
-            "sqlite3 returned non-zero (dump={}, apply={})",
-            dump_status,
-            apply_status
+            "{} statement(s) of the recover dump failed, so the recovered db would be missing data. first: {}",
+            failed.len(),
+            failed.iter().take(3).cloned().collect::<Vec<_>>().join(" | ")
         );
+    }
+    // `.recover` says nothing when it leaves out a table it cannot create.
+    let copied = misa_db::copy_missing_tables(source, dest)
+        .await
+        .context("failed to copy the tables the recover dump left out")?;
+    if !copied.is_empty() {
+        println!("  copied from the old file: {}", copied.join(", "));
     }
     Ok(())
 }
 
-fn best_effort_counts(db_path: &Path) -> Vec<(&'static str, u64)> {
+async fn missing_tables(source: &Path, recovered: &Path) -> Result<Vec<String>> {
+    let names = |path: &Path| {
+        let path = path.to_path_buf();
+        async move {
+            let mut conn = misa_db::open_with_misa_functions(&path, true).await?;
+            sqlx::query_scalar::<_, String>(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .fetch_all(&mut conn)
+            .await
+        }
+    };
+    let have: std::collections::HashSet<String> = names(recovered)
+        .await
+        .context("failed to list the recovered db's tables")?
+        .into_iter()
+        .collect();
+    Ok(names(source)
+        .await
+        .context("failed to list the old db's tables")?
+        .into_iter()
+        .filter(|t| !have.contains(t))
+        .collect())
+}
+
+async fn best_effort_counts(db_path: &Path) -> Vec<(&'static str, u64)> {
     let tables = ["frames", "audio_transcriptions", "ui_events"];
+    let mut conn = misa_db::open_with_misa_functions(db_path, true).await.ok();
     let mut out = Vec::new();
     for t in tables {
-        let result = Command::new("sqlite3")
-            .arg(db_path)
-            .arg(format!("SELECT COUNT(*) FROM {t};"))
-            .output();
-        let n = match result {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse()
+        let n = match conn.as_mut() {
+            Some(conn) => sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {t}"))
+                .fetch_one(conn)
+                .await
+                .map(|n| n as u64)
                 .unwrap_or(0),
-            _ => 0,
+            None => 0,
         };
         out.push((t, n));
     }
@@ -570,16 +604,13 @@ fn format_counts(counts: &[(&'static str, u64)]) -> String {
         .join(", ")
 }
 
-fn table_count(db_path: &Path) -> Option<u64> {
-    let out = Command::new("sqlite3")
-        .arg(db_path)
-        .arg("SELECT COUNT(*) FROM sqlite_master WHERE type='table';")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+async fn table_count(db_path: &Path) -> Option<u64> {
+    let mut conn = misa_db::open_with_misa_functions(db_path, true).await.ok()?;
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")
+        .fetch_one(&mut conn)
+        .await
+        .ok()
+        .map(|n| n as u64)
 }
 
 // ── cleanup ────────────────────────────────────────────────────────────

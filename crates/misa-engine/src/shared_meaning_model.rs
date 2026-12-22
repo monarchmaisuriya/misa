@@ -49,7 +49,7 @@ impl SharedMeaningModel {
     /// Runs the model in `model_dir` in a process of its own, started from
     /// `program`: a path to Misa itself.
     pub fn in_own_process(program: PathBuf, model_dir: PathBuf) -> Self {
-        let program = ModelProgram { program, model_dir };
+        let program = ModelProgram::new(program, model_dir);
         let to_load = program.clone();
         Self {
             program: Some(program),
@@ -129,7 +129,13 @@ impl SharedMeaningModel {
 
     /// Frees the model's memory when nothing used it for `idle`.
     pub fn unload_after(&self, idle: Duration) {
-        let mut slot = self.lock();
+        // A model in use is not idle. Waiting here would also block the
+        // caller's thread for as long as the model takes.
+        let mut slot = match self.loaded.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(_)) => self.lock(),
+        };
         if slot.as_ref().is_some_and(|loaded| loaded.last_used.elapsed() >= idle) {
             *slot = None;
         }

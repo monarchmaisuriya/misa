@@ -18,6 +18,8 @@ use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// The arguments that make this program do one of the two jobs. The model's
 /// folder follows.
@@ -27,14 +29,29 @@ pub const RUN_ARG: &str = "run-search-model";
 /// Longer messages mean that the two sides lost step.
 const MAX_MESSAGE: u32 = 16 * 1024 * 1024;
 
+/// How long loading the model may take. It reads 415 MB from disk.
+pub const LOAD_WITHIN: Duration = Duration::from_secs(120);
+/// How long one text may take. A text takes well under a second.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+
 /// How to start this program again.
 #[derive(Clone)]
 pub struct ModelProgram {
     pub program: PathBuf,
     pub model_dir: PathBuf,
+    /// A process that takes longer to answer one text is ended.
+    pub answer_within: Duration,
 }
 
 impl ModelProgram {
+    pub fn new(program: PathBuf, model_dir: PathBuf) -> Self {
+        Self {
+            program,
+            model_dir,
+            answer_within: ANSWER_WITHIN,
+        }
+    }
+
     fn command(&self, job: &str) -> Command {
         let mut command = Command::new(&self.program);
         command.arg(job).arg(&self.model_dir).stdin(Stdio::piped());
@@ -55,8 +72,9 @@ impl ModelProgram {
             child,
             texts: BufWriter::new(texts),
             answers: BufReader::new(answers),
+            answer_within: self.answer_within,
         };
-        process.answer()?;
+        process.answer_within(LOAD_WITHIN)?;
         Ok(process)
     }
 
@@ -79,9 +97,32 @@ pub struct ModelProcess {
     child: Child,
     texts: BufWriter<ChildStdin>,
     answers: BufReader<ChildStdout>,
+    answer_within: Duration,
 }
 
 impl ModelProcess {
+    /// The next answer. A process that hangs holds the model, and with it
+    /// every search and the worker, so it is ended when `limit` passes.
+    fn answer_within(&mut self, limit: Duration) -> Result<Vec<u8>> {
+        let pid = self.child.id() as libc::pid_t;
+        let (answered, waiting) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let late = waiting.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
+            if late {
+                // Only `drop` waits for the process, so `pid` is still this
+                // process and not a new one with the same number.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            late
+        });
+        let answer = self.answer();
+        drop(answered);
+        if watchdog.join().unwrap_or(false) {
+            bail!("the search model did not answer within {} s", limit.as_secs());
+        }
+        answer
+    }
+
     fn answer(&mut self) -> Result<Vec<u8>> {
         let mut ok = [0];
         self.answers.read_exact(&mut ok).context("the search model stopped")?;
@@ -94,7 +135,7 @@ impl ModelProcess {
 impl TextToVector for ModelProcess {
     fn vector(&mut self, text: &str) -> Result<Vec<u8>> {
         write_message(&mut self.texts, text.as_bytes()).context("the search model stopped")?;
-        self.answer()
+        self.answer_within(self.answer_within)
     }
 }
 
