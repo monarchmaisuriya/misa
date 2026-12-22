@@ -1,6 +1,7 @@
 //! Stores and finds the vectors behind search by meaning.
 //!
-//! Triggers (migration `meaning_search`) queue new and changed moments and
+//! Triggers (migrations `meaning_search` and
+//! `meaning_search_hides_flagged_speakers`) queue new and changed moments and
 //! remove the vectors of deleted ones, so no other write path knows about them.
 
 use crate::text_normalizer::value_to_fts5_column_query;
@@ -24,6 +25,14 @@ impl Moment {
         match self {
             Moment::Screen(id) => ("screen", id),
             Moment::Clip(id) => ("audio", id),
+        }
+    }
+
+    /// The table that links this kind of moment to its pieces, and its column.
+    fn links(self) -> (&'static str, &'static str) {
+        match self {
+            Moment::Screen(_) => ("frame_meaning_pieces", "frame_id"),
+            Moment::Clip(_) => ("audio_meaning_pieces", "audio_chunk_id"),
         }
     }
 }
@@ -102,9 +111,13 @@ async fn moment_text(
             .await
         }
         Moment::Clip(id) => {
+            // The lines word search shows (`CallLineFilter::conditions`):
+            // a line whose speaker is flagged as a hallucination is left out.
             let lines: Vec<String> = sqlx::query_scalar(
-                "SELECT transcription FROM audio_transcriptions
-                 WHERE audio_chunk_id = ?1 ORDER BY offset_index, id",
+                "SELECT t.transcription FROM audio_transcriptions t
+                 LEFT JOIN speakers s ON s.id = t.speaker_id
+                 WHERE t.audio_chunk_id = ?1 AND (s.id IS NULL OR s.hallucination = 0)
+                 ORDER BY t.offset_index, t.id",
             )
             .bind(id)
             .fetch_all(conn)
@@ -130,6 +143,7 @@ impl DatabaseManager {
         .await?;
 
         let mut pending = Vec::new();
+        let mut gone = Vec::new();
         for (kind, id) in waiting {
             let moment = match kind.as_str() {
                 "screen" => Moment::Screen(id),
@@ -138,11 +152,41 @@ impl DatabaseManager {
             if skip.contains(&moment) || pending.len() == limit {
                 continue;
             }
-            if let Some((app_name, text)) = moment_text(&mut conn, moment).await? {
-                pending.push(PendingMoment { moment, app_name, text });
+            match moment_text(&mut conn, moment).await? {
+                Some((app_name, text)) => pending.push(PendingMoment { moment, app_name, text }),
+                None => gone.push(moment),
             }
         }
+        drop(conn);
+        if !gone.is_empty() {
+            self.forget_meaning(&gone).await?;
+        }
         Ok(pending)
+    }
+
+    /// Takes moments with no text left to search (every line of a clip is
+    /// hidden) off the waiting list, with their pieces. A moment that has
+    /// text again by the time of the write is left waiting.
+    async fn forget_meaning(&self, moments: &[Moment]) -> Result<(), sqlx::Error> {
+        let mut tx = self.begin_immediate_with_retry().await?;
+        let conn: &mut SqliteConnection = tx.conn();
+        for moment in moments {
+            if moment_text(&mut *conn, *moment).await?.is_some() {
+                continue;
+            }
+            let (kind, id) = moment.kind_and_id();
+            let (table, column) = moment.links();
+            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ?1"))
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM meaning_pending WHERE kind = ?1 AND moment_id = ?2")
+                .bind(kind)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        tx.commit().await
     }
 
     /// How many moments wait to be prepared.
@@ -368,10 +412,7 @@ async fn store_moment(
         piece_ids.extend(piece_id(&mut *conn, key).await?);
     }
 
-    let (table, column) = match prepared.moment {
-        Moment::Screen(_) => ("frame_meaning_pieces", "frame_id"),
-        Moment::Clip(_) => ("audio_meaning_pieces", "audio_chunk_id"),
-    };
+    let (table, column) = prepared.moment.links();
     // New links first: removing the old ones may delete pieces nothing holds.
     for piece_id in &piece_ids {
         sqlx::query(&format!(

@@ -40,16 +40,19 @@ impl Drop for Folder {
 }
 
 async fn add_screen(db: &DatabaseManager, second: i64, app: &str, picture: Option<&str>) -> i64 {
-    sqlx::query_scalar(
+    // Not `RETURNING` with one row taken: that hands the row over before the
+    // insert is committed, so a read right after can miss it.
+    sqlx::query(
         "INSERT INTO frames (timestamp, app_name, window_name, snapshot_path, full_text)
-         VALUES (?1, ?2, 'a window', ?3, 'text on the screen') RETURNING id",
+         VALUES (?1, ?2, 'a window', ?3, 'text on the screen')",
     )
     .bind(at(second))
     .bind(app)
     .bind(picture)
-    .fetch_one(&db.pool)
+    .execute(&db.pool)
     .await
     .unwrap()
+    .last_insert_rowid()
 }
 
 async fn add_clip(db: &DatabaseManager, second: i64, file: &str, microphone: bool, lines: &[(f64, &str)]) -> i64 {

@@ -119,6 +119,9 @@ fn split_bitmaps(mut bytes: &[u8]) -> Result<Vec<RgbaImage>> {
         let (size, start) = (number(2)? as usize, number(10)? as usize);
         let (width, height) = (number(18)?, number(22)?);
         ensure!(bytes[..2] == *b"BM" && bytes.get(28) == Some(&32), "not a 32-bit bitmap");
+        // Pixels start after the 54-byte header and end before the next
+        // bitmap, so each bitmap moves the reader forward.
+        ensure!(start >= 54 && size > start, "a bitmap holds no pixels");
         let row = width as usize * 4;
         let pixels = bytes.get(start..size).context("a bitmap is cut off")?;
         ensure!(row > 0 && pixels.len() == row * height as usize, "a bitmap has the wrong size");
@@ -209,6 +212,19 @@ mod tests {
         assert_eq!(read[0].as_raw()[..], [red, blue].concat());
         assert_eq!(read[1].as_raw()[..], [blue, red].concat());
         assert!(split_bitmaps(&both[..both.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn a_bitmap_with_no_pixels_is_an_error_not_a_loop() {
+        // Size 0 would leave the reader on the same bytes forever.
+        let mut bytes = vec![0u8; 54];
+        bytes[..2].copy_from_slice(b"BM");
+        bytes[18..22].copy_from_slice(&1u32.to_le_bytes());
+        bytes[28] = 32;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(split_bitmaps(&bytes).is_err()));
+        let finished = receiver.recv_timeout(std::time::Duration::from_millis(50));
+        assert_eq!(finished, Ok(true));
     }
 
     #[test]

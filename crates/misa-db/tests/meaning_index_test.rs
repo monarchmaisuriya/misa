@@ -250,6 +250,72 @@ async fn a_clip_that_loses_one_line_waits_and_one_that_loses_all_is_forgotten() 
     assert_nothing_left(&db).await;
 }
 
+async fn set_speaker(db: &DatabaseManager, line: &str, speaker: i64) {
+    sqlx::query("UPDATE audio_transcriptions SET speaker_id = ?1 WHERE transcription = ?2")
+        .bind(speaker)
+        .bind(line)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+async fn clip_links(db: &DatabaseManager, clip: Moment) -> i64 {
+    let Moment::Clip(id) = clip else { unreachable!() };
+    sqlx::query_scalar("SELECT COUNT(*) FROM audio_meaning_pieces WHERE audio_chunk_id = ?1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn lines_word_search_hides_are_left_out_of_clips() {
+    let db = empty_db().await;
+    let speaker: i64 = sqlx::query_scalar("INSERT INTO speakers DEFAULT VALUES RETURNING id")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let call = add_clip(&db, &["hello", "noise"], 0).await;
+    let hum = add_clip(&db, &["hum"], 1).await;
+    set_speaker(&db, "noise", speaker).await;
+    set_speaker(&db, "hum", speaker).await;
+    db.store_meaning(&[
+        prepared(call, "hello\nnoise", &[1]),
+        prepared(hum, "hum", &[2]),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(waiting(&db).await, []);
+
+    // Word search stops showing this speaker's lines, so both clips wait:
+    // one with its other line only, and one with nothing left to search.
+    sqlx::query("UPDATE speakers SET hallucination = TRUE WHERE id = ?1")
+        .bind(speaker)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(waiting(&db).await, [call]);
+    assert_eq!(db.meaning_text(call).await.unwrap().as_deref(), Some("hello"));
+    assert_eq!(db.meaning_text(hum).await.unwrap(), None);
+    assert_eq!(clip_links(&db, hum).await, 0);
+    assert_eq!(count(&db, "meaning_pending").await, 1);
+
+    db.store_meaning(&[prepared(call, "hello", &[3])])
+        .await
+        .unwrap();
+    assert_eq!(count(&db, "meaning_pieces").await, 1);
+
+    // A line moved to that speaker later leaves the clip too.
+    let later = add_clip(&db, &["more"], 2).await;
+    db.store_meaning(&[prepared(later, "more", &[4])])
+        .await
+        .unwrap();
+    set_speaker(&db, "more", speaker).await;
+    assert_eq!(waiting(&db).await, []);
+    assert_eq!(clip_links(&db, later).await, 0);
+    assert_eq!(count(&db, "meaning_pending").await, 0);
+}
+
 #[tokio::test]
 async fn nearest_pieces_come_first_each_with_its_newest_moment() {
     let db = empty_db().await;

@@ -45,17 +45,20 @@ impl Folder {
 
     async fn screen(&self, db: &DatabaseManager, minute: f64, app: &str, title: &str, picture: Option<&str>) -> i64 {
         let picture = picture.map(|name| self.path().join("data").join(name).to_string_lossy().into_owned());
-        sqlx::query_scalar(
+        // Not `RETURNING` with one row taken: that hands the row over before
+        // the insert is committed, so a read right after can miss it.
+        sqlx::query(
             "INSERT INTO frames (timestamp, app_name, window_name, snapshot_path, full_text)
-             VALUES (?1, ?2, ?3, ?4, 'text') RETURNING id",
+             VALUES (?1, ?2, ?3, ?4, 'text')",
         )
         .bind(at(minute))
         .bind(app)
         .bind(title)
         .bind(picture)
-        .fetch_one(&db.pool)
+        .execute(&db.pool)
         .await
         .unwrap()
+        .last_insert_rowid()
     }
 
     async fn clip(&self, db: &DatabaseManager, minute: f64, microphone: bool, lines: &[(f64, &str)]) {
