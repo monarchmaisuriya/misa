@@ -5,7 +5,7 @@
 
 use crate::permission_watch::{self, PermissionWatch};
 use crate::recorder_permissions::{missing_permissions, SystemPermissions};
-use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, MenuChoice, MenuEntry, RecorderControls, TrayStatus};
+use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, LoginItemState, MenuChoice, MenuEntry, RecorderControls, TrayStatus};
 use misa_config::MenuBarIcon;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -121,7 +121,7 @@ impl MenuTarget {
             config.as_ref(),
             last_note_failure.as_deref(),
             self.ivars().unreadable_icon.borrow().as_deref(),
-            crate::login_item::needs_approval(),
+            config.as_ref().map_or(LoginItemState::Off, |_| crate::login_item::state()),
         );
 
         let mut choices = Vec::new();
@@ -300,11 +300,15 @@ pub fn run(data_dir: PathBuf) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-    // A config.toml that cannot be read is reported by the recorder; the
-    // login item then follows the default.
-    let start_at_login = misa_config::load_user_config(&data_dir).unwrap_or_default().start_at_login;
-    if let Err(e) = crate::login_item::match_setting(start_at_login) {
-        tracing::warn!("menu bar: {}", e);
+    // Only a setting read from config.toml may change the login item: with
+    // an unreadable file the user's choice is unknown, so macOS is left as is.
+    match misa_config::load_user_config(&data_dir) {
+        Ok(config) => {
+            if let Err(e) = crate::login_item::apply_if_changed(&data_dir, config.start_at_login) {
+                tracing::warn!("menu bar: {}", e);
+            }
+        }
+        Err(e) => tracing::warn!("menu bar: login item left as it is, config.toml cannot be read: {}", e),
     }
 
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -343,7 +347,7 @@ mod tests {
     fn every_main_menu_item_has_a_symbol_that_macos_can_draw() {
         let config = misa_config::UserConfig::default();
         for paused in [false, true] {
-            for entry in menu_entries(&TrayStatus::Recording, paused, Some(&config), None, None, false) {
+            for entry in menu_entries(&TrayStatus::Recording, paused, Some(&config), None, None, LoginItemState::Off) {
                 if let MenuEntry::Item { title, symbol, .. } | MenuEntry::Submenu { title, symbol, .. } = entry {
                     assert!(symbol.and_then(load_symbol).is_some(), "{title}: {symbol:?}");
                 }
