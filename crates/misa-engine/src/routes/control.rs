@@ -605,6 +605,10 @@ pub async fn switch_plugin(
     let outcome = if enabled { registry.enable(&id).await } else { registry.disable(&id, "user").await };
     match outcome {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        // The switch is saved; it applies when Misa next starts.
+        Err(e) if e.downcast_ref::<misa_plugin::SwitchNeedsRestart>().is_some() => {
+            Json(serde_json::json!({ "ok": true, "after_restart": true })).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
     }
 }

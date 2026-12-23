@@ -83,6 +83,37 @@ async fn a_tool_runs_and_reaches_the_misa_tools_it_lists() {
     assert_eq!(*calls.lock().unwrap(), vec![("search".to_string(), r#"{"query":"x"}"#.to_string())]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_few_plugin_calls_run_at_once_so_misa_keeps_free_workers() {
+    let plugin = Arc::new(test_plugin("at-once"));
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let host: HostCall = {
+        let (running, most) = (running.clone(), most.clone());
+        Arc::new(move |_tool: String, _input: String| {
+            let (running, most) = (running.clone(), most.clone());
+            Box::pin(async move {
+                let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("[]".to_string())
+            })
+        })
+    };
+    let calls: Vec<_> = (0..6)
+        .map(|_| {
+            let (plugin, host) = (plugin.clone(), host.clone());
+            tokio::spawn(async move { plugin.call_tool("echo", "{}", host).await })
+        })
+        .collect();
+    for call in calls {
+        assert_eq!(call.await.unwrap().unwrap(), "misa said: []");
+    }
+    let most = most.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(most <= misa_wasm::GUEST_CALLS_AT_ONCE, "{most} plugin calls ran at once");
+}
+
 #[tokio::test]
 async fn a_misa_tool_the_manifest_does_not_list_is_refused() {
     let plugin = test_plugin("not-listed");

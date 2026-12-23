@@ -95,3 +95,12 @@ async fn a_panicking_task_is_a_failure() {
     let exit = tokio::time::timeout(Duration::from_secs(5), exits.recv()).await.unwrap().unwrap();
     assert_eq!(exit, ExitRequest { plugin: "auto-destruct".into(), reason: "the service panicked".into() });
 }
+
+#[test]
+fn the_job_worker_hands_jobs_back_before_the_registry_gives_up_on_it() {
+    // The registry aborts a plugin that has not stopped after its stop grace.
+    // The worker needs its own grace plus time to write each hand-back first.
+    let worker = Duration::from_secs(misa_jobs::worker::SHUTDOWN_GRACE_SECS);
+    let hand_back_writes = Duration::from_secs(2);
+    assert!(worker + hand_back_writes <= SupervisorTiming::default().stop_grace);
+}

@@ -44,6 +44,8 @@ const HOUR: Duration = Duration::from_secs(3600);
 pub enum PluginState {
     /// On, waiting for `start_all`.
     NotStarted,
+    /// Being turned on now.
+    Starting,
     /// On, with no service; its contributions are in place.
     Active,
     /// On, and its service is running.
@@ -68,6 +70,19 @@ pub struct PluginStatus {
     pub state: PluginState,
     pub restarts_last_hour: usize,
 }
+
+/// The plugin's switch was not applied now, because its service cannot start
+/// again in this run; the switch applies at the next start of Misa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchNeedsRestart(pub String);
+
+impl std::fmt::Display for SwitchNeedsRestart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "plugin {:?} turns on or off at the next start of Misa", self.0)
+    }
+}
+
+impl std::error::Error for SwitchNeedsRestart {}
 
 /// A plugin Misa cannot work without has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +122,11 @@ pub struct Registry<S> {
     switches: BTreeMap<String, bool>,
     timing: SupervisorTiming,
     exit: mpsc::UnboundedSender<ExitRequest>,
+    /// Held for the whole of each turn on, turn off, stop and shutdown, so
+    /// two of them never interleave on one plugin.
+    switching: tokio::sync::Mutex<()>,
+    /// Set by `shutdown`; nothing starts after it.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -143,7 +163,17 @@ impl<S: Clone + Send + Sync + 'static> Registry<S> {
     ) -> (Self, mpsc::UnboundedReceiver<ExitRequest>) {
         let (exit, exits) = mpsc::unbounded_channel();
         let inner = Arc::new(Mutex::new(Inner { order: Vec::new(), entries: HashMap::new() }));
-        (Registry { inner, hooks: Mutex::new(Vec::new()), shared, switches, timing, exit }, exits)
+        let registry = Registry {
+            inner,
+            hooks: Mutex::new(Vec::new()),
+            shared,
+            switches,
+            timing,
+            exit,
+            switching: tokio::sync::Mutex::new(()),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+        (registry, exits)
     }
 
     /// Runs `hook` each time the set of contributions changes: a plugin was
@@ -173,6 +203,13 @@ impl<S: Clone + Send + Sync + 'static> Registry<S> {
         };
         let mut inner = lock(&self.inner);
         ensure!(!inner.entries.contains_key(&id), "plugin {id:?} was added twice");
+        // Outside plugins come last, so none can take a built-in plugin's id
+        // before the built-in is added.
+        ensure!(
+            manifest.kind == PluginKind::Outside
+                || !inner.entries.values().any(|e| e.manifest.kind == PluginKind::Outside),
+            "built-in plugin {id:?} was added after an outside plugin; built-in plugins must be added first"
+        );
         inner.order.push(id.clone());
         inner.entries.insert(
             id,
@@ -207,9 +244,15 @@ impl<S: Clone + Send + Sync + 'static> Registry<S> {
     }
 
     fn activate(&self, id: &str) {
+        // Claim the start under the lock, so two callers never start one
+        // plugin twice and nothing starts after shutdown.
         let (plugin, on_end) = {
-            let inner = lock(&self.inner);
-            let entry = &inner.entries[id];
+            let mut inner = lock(&self.inner);
+            let entry = inner.entries.get_mut(id).expect("activated plugin exists");
+            if entry.state != PluginState::NotStarted || self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            entry.state = PluginState::Starting;
             (entry.plugin.clone(), entry.manifest.on_end)
         };
         let mut cx = PluginContext::new(id);
@@ -254,11 +297,15 @@ impl<S: Clone + Send + Sync + 'static> Registry<S> {
 
     /// Turns a plugin off now: removes what it added, then stops its service.
     pub async fn disable(&self, id: &str, by: &str) -> Result<()> {
+        let _switching = self.switching.lock().await;
         let run = {
             let mut inner = lock(&self.inner);
             let Some(entry) = inner.entries.get_mut(id) else { bail!("no plugin {id:?}") };
             if matches!(entry.state, PluginState::Disabled { .. }) {
                 return Ok(());
+            }
+            if entry.manifest.switch_needs_restart && entry.state != PluginState::NotStarted {
+                return Err(SwitchNeedsRestart(id.to_string()).into());
             }
             entry.added = None;
             entry.run.take()
@@ -274,21 +321,30 @@ impl<S: Clone + Send + Sync + 'static> Registry<S> {
 
     /// Turns a plugin on now. A failed plugin gets a fresh restart budget.
     pub async fn enable(&self, id: &str) -> Result<()> {
+        let _switching = self.switching.lock().await;
+        ensure!(!self.closed.load(std::sync::atomic::Ordering::SeqCst), "Misa is shutting down");
         let run = {
             let mut inner = lock(&self.inner);
             let Some(entry) = inner.entries.get_mut(id) else { bail!("no plugin {id:?}") };
             if matches!(entry.state, PluginState::Running | PluginState::Active) {
                 return Ok(());
             }
+            // Off from the start of this run, or stopped: either way it can
+            // only start with the next run.
+            if entry.manifest.switch_needs_restart && entry.state != PluginState::NotStarted {
+                return Err(SwitchNeedsRestart(id.to_string()).into());
+            }
             entry.added = None;
             entry.restarts.clear();
-            entry.state = PluginState::NotStarted;
+            // Stopped, not NotStarted, until the old run is gone, so
+            // `start_all` cannot start it alongside the old run.
+            entry.state = PluginState::Stopped;
             entry.run.take()
         };
         if let Some(run) = run {
             self.stop_run(id, run).await;
-            set_state(&self.inner, id, PluginState::NotStarted);
         }
+        set_state(&self.inner, id, PluginState::NotStarted);
         tracing::info!(plugin = id, "plugin turned on");
         self.activate(id);
         Ok(())
@@ -297,17 +353,24 @@ impl<S: Clone + Send + Sync + 'static> Registry<S> {
     /// Stops one plugin's service and keeps its state. For an explicit stop
     /// order at shutdown.
     pub async fn stop(&self, id: &str) {
+        let _switching = self.switching.lock().await;
+        self.stop_held(id).await;
+    }
+
+    async fn stop_held(&self, id: &str) {
         let run = lock(&self.inner).entries.get_mut(id).and_then(|entry| entry.run.take());
         if let Some(run) = run {
             self.stop_run(id, run).await;
         }
     }
 
-    /// Stops every service, in reverse start order.
+    /// Stops every service, in reverse start order. Nothing starts after it.
     pub async fn shutdown(&self) {
+        let _switching = self.switching.lock().await;
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let order: Vec<String> = lock(&self.inner).order.iter().rev().cloned().collect();
         for id in order {
-            self.stop(&id).await;
+            self.stop_held(&id).await;
         }
     }
 
@@ -605,6 +668,90 @@ mod tests {
             assert!(Instant::now() < end, "timed out waiting for {what}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_outside_plugin_cannot_take_a_built_in_id_or_come_before_built_ins() {
+        let log = Arc::default();
+        let (r, _exits) = registry(&[]);
+        r.add(fake("retention", Does::NoService, &log)).unwrap();
+        let outside = |id| with_manifest(fake(id, Does::NoService, &log), |m| m.kind = PluginKind::Outside);
+        assert!(r.add(outside("retention")).is_err());
+        r.add(outside("weather")).unwrap();
+        let late = r.add(fake("jobs", Does::NoService, &log)).unwrap_err().to_string();
+        assert!(late.contains("built-in plugins must be added first"), "{late}");
+        let ids: Vec<(String, PluginKind)> = r.list().into_iter().map(|p| (p.id, p.kind)).collect();
+        assert_eq!(
+            ids,
+            [("retention".into(), PluginKind::BuiltIn), ("weather".into(), PluginKind::Outside)]
+        );
+        r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn turning_on_while_a_turn_off_is_stopping_waits_and_the_last_request_wins() {
+        let log = Arc::default();
+        let (r, _exits) = registry(&[]);
+        let plugin = fake("slow", Does::IgnoreStop, &log);
+        r.add(plugin.clone()).unwrap();
+        r.start_all();
+        let r = Arc::new(r);
+        // The service ignores stop, so the turn off takes the full stop grace.
+        let off = tokio::spawn({
+            let r = r.clone();
+            async move { r.disable("slow", "user").await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        r.enable("slow").await.unwrap();
+        off.await.unwrap().unwrap();
+        // The turn on came second, so it wins, with a fresh service.
+        assert_eq!(state(&r, "slow"), PluginState::Running);
+        wait_for("the second start", || plugin.starts.load(std::sync::atomic::Ordering::SeqCst) == 2).await;
+        r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_after_shutdown() {
+        let log = Arc::default();
+        let (r, _exits) = registry(&[]);
+        let plugin = fake("a", Does::RunUntilStop, &log);
+        r.add(plugin.clone()).unwrap();
+        r.start_all();
+        let late = fake("late", Does::RunUntilStop, &log);
+        r.add(late.clone()).unwrap();
+        r.shutdown().await;
+        assert!(r.enable("a").await.is_err());
+        r.start_all();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(plugin.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(late.starts.load(std::sync::atomic::Ordering::SeqCst), 0, "a plugin started after shutdown");
+        assert_eq!(state(&r, "late"), PluginState::NotStarted);
+        assert_ne!(state(&r, "a"), PluginState::Running);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_cannot_start_twice_keeps_running_and_says_its_switch_waits_for_restart() {
+        let log = Arc::default();
+        let (r, _exits) = registry(&[]);
+        let plugin = with_manifest(fake("a", Does::RunUntilStop, &log), |m| m.switch_needs_restart = true);
+        r.add(plugin.clone()).unwrap();
+        r.start_all();
+        let off = r.disable("a", "user").await.unwrap_err();
+        assert!(off.downcast_ref::<SwitchNeedsRestart>().is_some(), "{off}");
+        assert_eq!(state(&r, "a"), PluginState::Running);
+        assert!(r.enable("a").await.is_ok(), "turning on a running plugin is a no-op");
+        wait_for("the first start", || plugin.starts.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(plugin.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (r, _exits) = registry(&[("b", false)]);
+        let off = with_manifest(fake("b", Does::RunUntilStop, &log), |m| m.switch_needs_restart = true);
+        r.add(off.clone()).unwrap();
+        r.start_all();
+        let on = r.enable("b").await.unwrap_err();
+        assert!(on.downcast_ref::<SwitchNeedsRestart>().is_some(), "{on}");
+        assert_eq!(off.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        r.shutdown().await;
     }
 
     #[tokio::test]

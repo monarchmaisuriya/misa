@@ -561,12 +561,18 @@ pub const NOTES_JOB_KIND: &str = "notes.daily";
 /// writer at a time.
 pub fn notes_job(scheduler: Arc<tokio::sync::Mutex<Scheduler>>) -> (KindSpec, impl Handler) {
     let spec = KindSpec { retry: RetryPolicy::ONCE, ..KindSpec::new(NOTES_JOB_KIND) };
-    let handler = move |_ctx: JobContext, payload: serde_json::Value| {
+    let handler = move |mut ctx: JobContext, payload: serde_json::Value| {
         let scheduler = scheduler.clone();
         async move {
-            match scheduler.lock().await.run_queued(&payload).await {
-                Ok(note) => Ok(note.map(|n| serde_json::json!({ "note": n.display().to_string() }))),
-                Err(reason) => Err(JobError::permanent(reason)),
+            // Stopping drops the run: the runner process is killed on drop and
+            // the note is written by rename, so no half note is left, and the
+            // worker hands the job back for the next start.
+            tokio::select! {
+                done = async { scheduler.lock().await.run_queued(&payload).await } => match done {
+                    Ok(note) => Ok(note.map(|n| serde_json::json!({ "note": n.display().to_string() }))),
+                    Err(reason) => Err(JobError::permanent(reason)),
+                },
+                _ = ctx.stop.wait_for(|stop| *stop) => Err(JobError::retry("stopped before the note was written")),
             }
         }
     };
@@ -888,6 +894,32 @@ mod tests {
     }
 
     #[test]
+    fn the_notes_handler_stops_when_asked_and_asks_for_a_retry() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let program = counting_success(bin.path());
+        let scheduler = Arc::new(tokio::sync::Mutex::new(Scheduler::new(
+            settings(data.path(), NotesRunner::Claude, all_fake(&program)),
+            FakeClock::at("2026-12-21 18:00"),
+            fixture_records(),
+        )));
+        block_on(async {
+            // The scheduler is busy, so the handler is still waiting when the stop comes.
+            let busy = scheduler.clone().lock_owned().await;
+            let (_spec, handler) = notes_job(scheduler.clone());
+            let (stop, stop_rx) = tokio::sync::watch::channel(false);
+            let ctx = JobContext { id: 1, attempt: 1, stop: stop_rx };
+            let run = handler.run(ctx, serde_json::json!({ "day": "2026-12-21" }));
+            stop.send(true).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(2), run).await;
+            drop(busy);
+            let err = ended.expect("the handler ignored the stop").unwrap_err();
+            assert!(!err.permanent, "a stopped note must be retried, not failed for good");
+        });
+        assert_eq!(runs(bin.path()), 0);
+    }
+
+    #[test]
     fn a_failed_queued_day_is_not_queued_again_before_thirty_minutes() {
         let data = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
@@ -932,7 +964,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
 
             let restarted = Arc::new(tokio::sync::Mutex::new(Scheduler::new(config.clone(), clock.clone(), fixture_records())));
-            queue.recover_expired(crate::worker::now_ms()).await.unwrap();
+            queue.recover_expired(crate::worker::now_ms(), &[]).await.unwrap();
             assert_eq!(restarted.lock().await.enqueue_owed(&queue).await, 1, "the day was not queued again after the crash");
             work_off(&queue, restarted.clone()).await;
             assert_eq!(restarted.lock().await.enqueue_owed(&queue).await, 0);

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
+use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({
@@ -33,8 +33,13 @@ const FUEL_PER_CALL: u64 = 1_000_000_000;
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 /// Wall clock limit for one tool call, waits included.
 const CALL_LIMIT: Duration = Duration::from_secs(5);
-/// Memory one plugin instance may use.
+/// Memory one tool call may use, summed over every linear memory the
+/// component creates.
 const MEMORY_LIMIT: usize = 64 << 20;
+/// Plugin calls that may run at the same time, over all plugins. Guest code
+/// runs on Misa's async worker threads, so this keeps plugins from holding
+/// every worker while Misa's own tasks wait.
+pub const GUEST_CALLS_AT_ONCE: usize = 2;
 /// Largest input or answer, in bytes, that crosses the plugin boundary in
 /// either direction.
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
@@ -78,6 +83,7 @@ pub struct Runtime {
     linker: Linker<State>,
     ticker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    calls: tokio::sync::Semaphore,
 }
 
 impl Runtime {
@@ -102,7 +108,8 @@ impl Runtime {
                 })
                 .context("starting the plugin clock thread")?
         };
-        Ok(Arc::new(Runtime { engine, linker, ticker: Some(ticker), stop }))
+        let calls = tokio::sync::Semaphore::new(GUEST_CALLS_AT_ONCE);
+        Ok(Arc::new(Runtime { engine, linker, ticker: Some(ticker), stop, calls }))
     }
 }
 
@@ -135,6 +142,8 @@ impl LoadedPlugin {
         ensure!(input.len() <= MAX_MESSAGE_BYTES, "the tool input is larger than {MAX_MESSAGE_BYTES} bytes");
         let mut store = self.new_store(host);
         let call = async {
+            // The wait for a free slot counts against the call's deadline.
+            let _slot = self.runtime.calls.acquire().await.map_err(|e| wasmtime::Error::msg(e.to_string()))?;
             let plugin = Plugin::instantiate_async(&mut store, &self.component, &self.runtime.linker).await?;
             plugin.call_call_tool(&mut store, name, input).await
         };
@@ -164,11 +173,7 @@ impl LoadedPlugin {
             // arguments, and every network address denied.
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
-            limits: StoreLimitsBuilder::new()
-                .memory_size(MEMORY_LIMIT)
-                .instances(16)
-                .trap_on_grow_failure(true)
-                .build(),
+            limits: TotalMemoryLimit::new(MEMORY_LIMIT),
             plugin_id: self.manifest.id.clone(),
             uses: self.manifest.uses.clone(),
             host,
@@ -202,10 +207,64 @@ fn describe_failure(id: &str, error: wasmtime::Error) -> anyhow::Error {
     anyhow::anyhow!("plugin {id} {reason}")
 }
 
+/// Caps the bytes of all linear memories together. wasmtime's own limit
+/// applies to each memory alone, so a component with several memories could
+/// otherwise use a multiple of the limit.
+struct TotalMemoryLimit {
+    each: StoreLimits,
+    limit: usize,
+    used: usize,
+}
+
+impl TotalMemoryLimit {
+    fn new(limit: usize) -> Self {
+        let each = StoreLimitsBuilder::new().memory_size(limit).instances(16).trap_on_grow_failure(true).build();
+        Self { each, limit, used: 0 }
+    }
+}
+
+impl ResourceLimiter for TotalMemoryLimit {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let total = self.used - current.min(self.used) + desired;
+        if total > self.limit {
+            wasmtime::bail!("forcing trap when growing memory: {total} bytes over all memories");
+        }
+        let allowed = self.each.memory_growing(current, desired, maximum)?;
+        if allowed {
+            self.used = total;
+        }
+        Ok(allowed)
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.each.memory_grow_failed(error)
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        self.each.table_growing(current, desired, maximum)
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.each.table_grow_failed(error)
+    }
+
+    fn instances(&self) -> usize {
+        self.each.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.each.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.each.memories()
+    }
+}
+
 struct State {
     wasi: WasiCtx,
     table: ResourceTable,
-    limits: StoreLimits,
+    limits: TotalMemoryLimit,
     plugin_id: String,
     uses: Vec<String>,
     host: HostCall,
@@ -311,4 +370,21 @@ pub fn load_all(
         }
     }
     (loaded, failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn the_memory_limit_counts_all_memories_together() {
+        let mut limit = TotalMemoryLimit::new(64 * MIB);
+        assert!(limit.memory_growing(0, 40 * MIB, None).unwrap());
+        assert!(limit.memory_growing(0, 40 * MIB, None).is_err(), "a second memory went past the total");
+        // The first memory may still grow within what is left.
+        assert!(limit.memory_growing(40 * MIB, 60 * MIB, None).unwrap());
+        assert!(limit.memory_growing(60 * MIB, 65 * MIB, None).is_err());
+    }
 }

@@ -183,6 +183,13 @@ impl ServicePlugin {
         self.manifest.on_end = OnEnd::StopMisa;
         self
     }
+
+    /// The service cannot start again once stopped, so turning it on or off
+    /// applies at the next start of Misa.
+    pub fn switch_needs_restart(mut self) -> Self {
+        self.manifest.switch_needs_restart = true;
+        self
+    }
 }
 
 impl Plugin<EngineShared> for ServicePlugin {

@@ -99,6 +99,8 @@ pub struct Claimed {
     pub payload: Value,
     pub attempts: u32,
     pub max_attempts: u32,
+    /// Names this claim; only the worker holding it may change the job.
+    pub claim_token: i64,
 }
 
 /// State of a job row.
@@ -228,14 +230,15 @@ impl Queue {
         let mut tx = self.db.begin_immediate_with_retry().await?;
         let row = sqlx::query(
             "UPDATE jobs
-                SET state = 'running', attempts = attempts + 1, lease_until = ?1, updated_at = ?2
+                SET state = 'running', attempts = attempts + 1, claim_token = claim_token + 1,
+                    lease_until = ?1, updated_at = ?2
               WHERE id = (
                     SELECT id FROM jobs
                      WHERE kind = ?3 AND state = 'queued' AND run_after <= ?2
                        AND (SELECT COUNT(*) FROM jobs WHERE kind = ?3 AND state = 'running') < ?4
                      ORDER BY run_after, id
                      LIMIT 1)
-             RETURNING id, kind, payload, attempts, max_attempts",
+             RETURNING id, kind, payload, attempts, max_attempts, claim_token",
         )
         .bind(now_ms + lease.as_millis() as i64)
         .bind(now_ms)
@@ -253,6 +256,7 @@ impl Queue {
                 .with_context(|| "job payload is not JSON")?,
             attempts: row.try_get::<i64, _>("attempts")? as u32,
             max_attempts: row.try_get::<i64, _>("max_attempts")? as u32,
+            claim_token: row.try_get("claim_token")?,
         }))
     }
 
@@ -262,7 +266,7 @@ impl Queue {
             .update_owned(
                 job,
                 "UPDATE jobs SET lease_until = ?, updated_at = ?
-                  WHERE id = ? AND state = 'running' AND attempts = ?",
+                  WHERE id = ? AND state = 'running' AND claim_token = ?",
                 |q| q.bind(now_ms + lease.as_millis() as i64).bind(now_ms),
             )
             .await?;
@@ -276,7 +280,7 @@ impl Queue {
             job,
             "UPDATE jobs SET state = 'succeeded', result = ?, lease_until = NULL,
                     updated_at = ?, finished_at = ?
-              WHERE id = ? AND state = 'running' AND attempts = ?",
+              WHERE id = ? AND state = 'running' AND claim_token = ?",
             |q| q.bind(result).bind(now_ms).bind(now_ms),
         )
         .await
@@ -300,7 +304,7 @@ impl Queue {
                     job,
                     "UPDATE jobs SET state = 'queued', last_error = ?, run_after = ?,
                             lease_until = NULL, updated_at = ?
-                      WHERE id = ? AND state = 'running' AND attempts = ?",
+                      WHERE id = ? AND state = 'running' AND claim_token = ?",
                     |q| q.bind(error.to_owned()).bind(run_after_ms).bind(now_ms),
                 )
                 .await?;
@@ -315,7 +319,7 @@ impl Queue {
                     job,
                     "UPDATE jobs SET state = 'failed', last_error = ?, lease_until = NULL,
                             updated_at = ?, finished_at = ?
-                      WHERE id = ? AND state = 'running' AND attempts = ?",
+                      WHERE id = ? AND state = 'running' AND claim_token = ?",
                     |q| q.bind(error.to_owned()).bind(now_ms).bind(now_ms),
                 )
                 .await?;
@@ -331,7 +335,7 @@ impl Queue {
                 job,
                 "UPDATE jobs SET state = 'queued', attempts = attempts - 1, lease_until = NULL,
                         run_after = ?, updated_at = ?
-                  WHERE id = ? AND state = 'running' AND attempts = ?",
+                  WHERE id = ? AND state = 'running' AND claim_token = ?",
                 |q| q.bind(now_ms).bind(now_ms),
             )
             .await?;
@@ -384,7 +388,10 @@ impl Queue {
 
     /// Puts running jobs whose lease ran out back in the queue. Returns how many.
     /// Their `attempts` stays, so a job that keeps crashing Misa runs out of tries.
-    pub async fn recover_expired(&self, now_ms: i64) -> Result<u64> {
+    /// `held` lists jobs the calling worker still runs: their handlers are
+    /// alive, so an old lease means the clock jumped (the Mac slept), not
+    /// that the worker died.
+    pub async fn recover_expired(&self, now_ms: i64, held: &[i64]) -> Result<u64> {
         let mut tx = self.db.begin_immediate_with_retry().await?;
         let n = sqlx::query(
             "UPDATE jobs
@@ -392,9 +399,11 @@ impl Queue {
                     last_error = COALESCE(last_error, 'lease expired: the worker stopped without finishing'),
                     finished_at = CASE WHEN attempts >= max_attempts THEN ?1 ELSE NULL END,
                     lease_until = NULL, run_after = ?1, updated_at = ?1
-              WHERE state = 'running' AND lease_until < ?1",
+              WHERE state = 'running' AND lease_until < ?1
+                AND id NOT IN (SELECT value FROM json_each(?2))",
         )
         .bind(now_ms)
+        .bind(serde_json::to_string(held)?)
         .execute(&mut **tx.conn())
         .await?
         .rows_affected();
@@ -463,7 +472,7 @@ impl Queue {
         Ok(n)
     }
 
-    /// Runs `sql` (ending in `WHERE id = ? AND state = 'running' AND attempts = ?`)
+    /// Runs `sql` (ending in `WHERE id = ? AND state = 'running' AND claim_token = ?`)
     /// with the leading binds from `bind`; true when the row changed.
     async fn update_owned(
         &self,
@@ -476,7 +485,7 @@ impl Queue {
         let mut tx = self.db.begin_immediate_with_retry().await?;
         let n = bind(sqlx::query(sql))
             .bind(job.id)
-            .bind(job.attempts as i64)
+            .bind(job.claim_token)
             .execute(&mut **tx.conn())
             .await?
             .rows_affected();
@@ -604,8 +613,8 @@ mod tests {
         let q = queue().await;
         q.enqueue(&job("k", None, 3), 0).await.unwrap();
         let old = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
-        assert_eq!(q.recover_expired(60_999).await.unwrap(), 0, "lease still valid");
-        assert_eq!(q.recover_expired(61_001).await.unwrap(), 1);
+        assert_eq!(q.recover_expired(60_999, &[]).await.unwrap(), 0, "lease still valid");
+        assert_eq!(q.recover_expired(61_001, &[]).await.unwrap(), 1);
         let new = q.claim("k", 1, LEASE, 61_001).await.unwrap().unwrap();
         assert_eq!(new.attempts, 2);
         // The first worker wakes up late: every write it tries is refused.
@@ -624,11 +633,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_sweep_leaves_alone_a_job_its_own_worker_still_runs() {
+        let q = queue().await;
+        q.enqueue(&job("k", None, 3), 0).await.unwrap();
+        let held = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        // The Mac slept past the lease: the wall clock jumped, the handler lives.
+        assert_eq!(q.recover_expired(10_000_000, &[held.id]).await.unwrap(), 0);
+        assert!(q.renew(&held, LEASE, 10_000_001).await.unwrap(), "the worker still owns its job");
+        assert!(q.claim("k", 1, LEASE, 10_000_002).await.unwrap().is_none(), "the job ran twice");
+    }
+
+    #[tokio::test]
+    async fn an_old_claim_cannot_match_a_new_one_after_a_cancel_and_retry() {
+        let q = queue().await;
+        let id = q.enqueue(&job("k", None, 3), 0).await.unwrap().id();
+        let old = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        assert!(q.cancel(id, 1_001).await.unwrap());
+        assert!(q.retry(id, 1_002).await.unwrap());
+        let new = q.claim("k", 1, LEASE, 1_003).await.unwrap().unwrap();
+        assert_eq!(new.attempts, old.attempts, "the retry reset the run count");
+        // The first claim's late writes are refused; the new owner keeps it.
+        assert!(!q.succeed(&old, None, 1_004).await.unwrap());
+        assert!(q.renew(&new, LEASE, 1_005).await.unwrap());
+
+        // A hand-back lowers the run count; the next claim still differs.
+        assert!(q.release(&new, 1_006).await.unwrap());
+        let again = q.claim("k", 1, LEASE, 1_007).await.unwrap().unwrap();
+        assert_eq!(again.attempts, new.attempts);
+        assert!(!q.renew(&new, LEASE, 1_008).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn a_job_whose_worker_keeps_dying_runs_out_of_tries() {
         let q = queue().await;
         q.enqueue(&job("k", None, 1), 0).await.unwrap();
         q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
-        assert_eq!(q.recover_expired(100_000).await.unwrap(), 1);
+        assert_eq!(q.recover_expired(100_000, &[]).await.unwrap(), 1);
         let row = &q.list(None, 10).await.unwrap()[0];
         assert_eq!(row.state, JobState::Failed);
         assert!(row.last_error.as_deref().unwrap().contains("lease expired"));
@@ -640,7 +680,7 @@ mod tests {
         q.enqueue(&job("k", None, 1), 0).await.unwrap();
         let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
         assert!(q.renew(&c, LEASE, 50_000).await.unwrap());
-        assert_eq!(q.recover_expired(100_000).await.unwrap(), 0);
+        assert_eq!(q.recover_expired(100_000, &[]).await.unwrap(), 0);
         assert!(q.succeed(&c, None, 100_001).await.unwrap());
     }
 

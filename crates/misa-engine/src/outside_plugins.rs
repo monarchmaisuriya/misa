@@ -60,6 +60,7 @@ impl Plugin<EngineShared> for OutsidePlugin {
             requires: manifest.uses.clone(),
             default_enabled: false,
             on_end: OnEnd::Restart,
+            switch_needs_restart: false,
         }
     }
 

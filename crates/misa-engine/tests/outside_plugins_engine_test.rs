@@ -76,10 +76,14 @@ async fn router_with(name: &str, switches: &[(&str, bool)]) -> (Router, Arc<Engi
     let (registry, _exits) = EngineRegistry::new(EngineShared { db: db.clone() }, switches, SupervisorTiming::default());
     let registry = Arc::new(registry);
     let data_dir = data_dir_with_plugin(name);
-    assert_eq!(add_outside_plugins(&registry, &data_dir, PORT).unwrap(), 1);
     let mut server = SCServer::new(db, PORT, false, false, audio_manager, TOKEN.to_string());
     server.registry = Some(registry.clone());
-    (server.create_router().await, registry)
+    // The router adds outside plugins after the built-ins, as Misa does.
+    server.data_dir = Some(data_dir);
+    server.load_outside_plugins = true;
+    let router = server.create_router().await;
+    assert!(registry.list().iter().any(|p| p.id == "tester"), "the outside plugin was not loaded");
+    (router, registry)
 }
 
 async fn send(router: &Router, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {

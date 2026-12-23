@@ -131,6 +131,9 @@ pub struct SCServer {
     /// Misa's data folder, which the agent tools read their token and notes
     /// from. `None` makes those tools answer with an error.
     pub data_dir: Option<PathBuf>,
+    /// Load outside plugins from `<data dir>/plugins` after every built-in
+    /// plugin is added. Off in tests that build a router.
+    pub load_outside_plugins: bool,
 }
 
 /// The search routes in `ALLOWED_ROUTES`, added by the search plugin.
@@ -182,6 +185,7 @@ impl SCServer {
             note_jobs: None,
             job_queue: None,
             data_dir: None,
+            load_outside_plugins: false,
         }
     }
 
@@ -235,6 +239,14 @@ impl SCServer {
         let control_token = self.control_token.clone().unwrap_or_default();
         let port = self.addr.port();
         add_api_plugins(&registry, app_state.clone(), self.data_dir.clone(), self.note_jobs.clone());
+        // Outside plugins are added last, so none can take a built-in plugin's
+        // id; the registry refuses a built-in added after them.
+        if let (true, Some(dir)) = (self.load_outside_plugins, &self.data_dir) {
+            match crate::outside_plugins::add_outside_plugins(&registry, dir, port) {
+                Ok(count) => info!("outside plugins found: {count}"),
+                Err(e) => tracing::error!("outside plugins were not loaded: {e:#}"),
+            }
+        }
         let plugin_routes = live_routes(&registry);
         registry.start_all();
         // Plugin routes change while Misa runs, so each request reads the

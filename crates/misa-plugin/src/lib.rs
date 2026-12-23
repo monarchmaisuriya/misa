@@ -9,7 +9,7 @@
 
 mod registry;
 
-pub use registry::{ExitRequest, PluginState, PluginStatus, Registry, SupervisorTiming};
+pub use registry::{ExitRequest, PluginState, PluginStatus, Registry, SupervisorTiming, SwitchNeedsRestart};
 
 use misa_jobs::worker::{Handler, KindSpec};
 use serde::Serialize;
@@ -53,6 +53,9 @@ pub struct Manifest {
     /// Used when `[plugins]` does not name this plugin.
     pub default_enabled: bool,
     pub on_end: OnEnd,
+    /// Its service cannot start again in the same run, so turning it on or
+    /// off takes effect at the next start of Misa.
+    pub switch_needs_restart: bool,
 }
 
 impl Manifest {
@@ -66,6 +69,7 @@ impl Manifest {
             requires: Vec::new(),
             default_enabled: true,
             on_end: OnEnd::Restart,
+            switch_needs_restart: false,
         }
     }
 }

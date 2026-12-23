@@ -105,11 +105,16 @@ pub struct WorkerTiming {
     pub db_backoff: Duration,
 }
 
+/// Seconds running handlers get to stop when Misa shuts down.
+pub const SHUTDOWN_GRACE_SECS: u64 = 7;
+
 impl Default for WorkerTiming {
     fn default() -> Self {
         WorkerTiming {
             sweep_every: Duration::from_secs(30),
-            shutdown_grace: Duration::from_secs(10),
+            // Shorter than the plugin registry's stop grace, so the worker
+            // can hand unfinished jobs back before the registry aborts it.
+            shutdown_grace: Duration::from_secs(SHUTDOWN_GRACE_SECS),
             db_backoff: Duration::from_secs(5),
         }
     }
@@ -197,8 +202,12 @@ impl Worker {
         let mut running: JoinSet<()> = JoinSet::new();
         let mut running_per_kind: HashMap<String, u32> = HashMap::new();
         let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // Jobs this worker's handlers are running now.
+        let held: Arc<std::sync::Mutex<std::collections::HashSet<i64>>> = Arc::default();
 
-        match self.queue.recover_expired(now_ms()).await {
+        // At start this worker holds nothing, so every expired lease belongs
+        // to a run that ended with the old process.
+        match self.queue.recover_expired(now_ms(), &[]).await {
             Ok(0) => {}
             Ok(recovered) => tracing::info!(recovered, "jobs: put jobs with expired leases back in the queue"),
             Err(e) => tracing::error!("jobs: could not recover expired leases at start: {e:#}"),
@@ -228,6 +237,8 @@ impl Worker {
                             .claim(&kind.spec.kind, limit, kind.spec.lease, now_ms())
                             .await?;
                         let Some(job) = claimed else { break };
+                        let job_id = job.id;
+                        held.lock().unwrap_or_else(|p| p.into_inner()).insert(job_id);
                         *running_per_kind.entry(kind.spec.kind.clone()).or_default() += 1;
                         let fut = run_one(
                             self.queue.clone(),
@@ -238,8 +249,10 @@ impl Worker {
                         );
                         let done_tx = done_tx.clone();
                         let name = kind.spec.kind.clone();
+                        let held = held.clone();
                         running.spawn(async move {
                             fut.await;
+                            held.lock().unwrap_or_else(|p| p.into_inner()).remove(&job_id);
                             let _ = done_tx.send(name);
                         });
                     }
@@ -287,7 +300,8 @@ impl Worker {
                 }
             }
             if tokio::time::Instant::now() >= next_sweep {
-                match self.queue.recover_expired(now_ms()).await {
+                let held: Vec<i64> = held.lock().unwrap_or_else(|p| p.into_inner()).iter().copied().collect();
+                match self.queue.recover_expired(now_ms(), &held).await {
                     Ok(0) => {}
                     Ok(recovered) => tracing::warn!(recovered, "jobs: put jobs with expired leases back in the queue"),
                     Err(e) => tracing::error!("jobs: could not recover expired leases: {e:#}"),
@@ -313,6 +327,9 @@ async fn run_one(
     let (stop_tx, stop_rx) = watch::channel(false);
     let ctx = JobContext { id: job.id, attempt: job.attempts, stop: stop_rx };
     let mut handler = tokio::spawn(kind.handler.run(ctx, job.payload.clone()));
+    // If this future is dropped (the jobs plugin was aborted), the handler
+    // must not keep running detached from the queue.
+    let _abort_handler = AbortOnDrop(handler.abort_handle());
     let renew_every = kind.spec.lease / 3;
     let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
 
@@ -370,6 +387,14 @@ async fn run_one(
                 }
             }
         }
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -438,6 +463,33 @@ mod tests {
     fn start(worker: Worker) -> (watch::Sender<bool>, tokio::task::JoinHandle<Result<()>>) {
         let (tx, rx) = watch::channel(false);
         (tx, tokio::spawn(worker.run(rx)))
+    }
+
+    #[tokio::test]
+    async fn aborting_the_worker_also_stops_its_running_handlers() {
+        let q = queue().await;
+        let mut w = Worker::new(q.clone(), fast());
+        let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = ticks.clone();
+        w.register(KindSpec::new("tick"), move |_ctx: JobContext, _p: Value| {
+            let counter = counter.clone();
+            async move {
+                loop {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .unwrap();
+        let (_stop, task) = start(w);
+        let id = q.enqueue(&new_job("tick", 1), now_ms()).await.unwrap().id();
+        wait_for_state(&q, id, JobState::Running).await;
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let after_abort = ticks.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(ticks.load(std::sync::atomic::Ordering::SeqCst), after_abort, "the handler kept running detached");
     }
 
     #[tokio::test]

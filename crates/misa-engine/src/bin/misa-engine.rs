@@ -906,8 +906,8 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         } else {
             None
         };
-        // Misa stops when screen capture ends: the manager cannot start
-        // again after its shutdown.
+        // Misa stops when screen capture ends, and turning it on or off waits
+        // for the next start: the manager cannot start again after shutdown.
         start_service(
             &plugin_registry,
             ServicePlugin::new("vision", "Screen capture", move |cx| {
@@ -933,7 +933,8 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                     result
                 }
             })
-            .stops_misa(),
+            .stops_misa()
+            .switch_needs_restart(),
             None,
         );
         (Some(trigger_tx), Some(input_activity), Some(linker_tx))
@@ -964,12 +965,9 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     server.control_token = Some(control_token);
     server.data_dir = Some(local_data_dir.clone());
     server.registry = Some(plugin_registry.clone());
-    // Outside plugins load before the server starts, so `start_all` covers
-    // them; each stays off until its `[plugins]` switch turns it on.
-    match misa_engine::outside_plugins::add_outside_plugins(&plugin_registry, &local_data_dir, config.port) {
-        Ok(count) => info!("outside plugins found: {count}"),
-        Err(e) => error!("outside plugins were not loaded: {e:#}"),
-    }
+    // The server loads outside plugins after every built-in plugin; each stays
+    // off until its `[plugins]` switch turns it on.
+    server.load_outside_plugins = true;
     server.recorder_control = Some(misa_engine::server::RecorderControl {
         data_dir: local_data_dir.clone(),
         controls: Arc::new(misa_engine::tray_menu::LiveRecorder),
