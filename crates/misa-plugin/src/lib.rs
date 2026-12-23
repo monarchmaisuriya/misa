@@ -41,6 +41,20 @@ pub enum OnEnd {
     StopMisa,
 }
 
+/// An error a service returns when trying again cannot help, such as a
+/// missing macOS permission. The supervisor marks the plugin failed and does
+/// not restart it; turning the plugin on again, or restarting Misa, tries again.
+#[derive(Debug)]
+pub struct RetryWontHelp(pub String);
+
+impl std::fmt::Display for RetryWontHelp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RetryWontHelp {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Manifest {
     /// Also the `[plugins]` config key. See `misa_config::is_valid_plugin_id`.

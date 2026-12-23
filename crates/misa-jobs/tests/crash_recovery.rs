@@ -37,6 +37,7 @@ fn timing() -> WorkerTiming {
         sweep_every: Duration::from_millis(100),
         shutdown_grace: Duration::from_millis(200),
         db_backoff: Duration::from_millis(50),
+        ..WorkerTiming::default()
     }
 }
 

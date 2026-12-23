@@ -1,7 +1,7 @@
 //! Loads the test plugin in `tests/guest` and checks that each way a plugin
 //! can misbehave fails only that call, with a reason that names the limit.
 
-use misa_wasm::{load_all, load_plugin, HostCall, Runtime};
+use misa_wasm::{check_all, load_plugin, HostCall, Runtime};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -174,7 +174,7 @@ async fn an_input_over_the_size_limit_is_refused_before_the_plugin_runs() {
 }
 
 #[test]
-fn bad_folders_are_reported_and_good_ones_still_load() {
+fn bad_folders_are_reported_and_good_ones_still_pass_the_check() {
     let root = scratch("load-all");
     install(&root, "good", &manifest_text("good", &["search"]));
     install(&root, "wrong-name", &manifest_text("other", &[]));
@@ -183,12 +183,19 @@ fn bad_folders_are_reported_and_good_ones_still_load() {
     install(&root, "extra-key", &format!("{}\nsurprise = true\n", manifest_text("extra-key", &[])));
     let not_wasm = install(&root, "not-wasm", &manifest_text("not-wasm", &[]));
     std::fs::write(not_wasm.join("plugin.wasm"), b"not a component").unwrap();
+    let no_wasm = install(&root, "no-wasm", &manifest_text("no-wasm", &[]));
+    std::fs::remove_file(no_wasm.join("plugin.wasm")).unwrap();
     std::fs::write(root.join("stray-file.txt"), b"ignored").unwrap();
 
     let runtime = Runtime::new().unwrap();
-    let (loaded, failed) = load_all(&runtime, &root, MISA_TOOLS);
-    let ids: Vec<&str> = loaded.iter().map(|plugin| plugin.manifest.id.as_str()).collect();
-    assert_eq!(ids, vec!["good"]);
+    let (checked, failed) = check_all(&runtime, &root, MISA_TOOLS);
+    let ids: Vec<&str> = checked.iter().map(|plugin| plugin.manifest.id.as_str()).collect();
+    // The check does not compile, so a broken plugin.wasm passes it and
+    // fails only when compiled.
+    assert_eq!(ids, vec!["good", "not-wasm"]);
+    assert!(checked[0].compile().is_ok());
+    let error = checked[1].compile().err().expect("a broken plugin.wasm must not compile");
+    assert!(format!("{error:#}").contains("not a usable component"), "{error:#}");
     let mut reasons: Vec<(String, String)> = failed
         .iter()
         .map(|(dir, error)| (dir.file_name().unwrap().to_string_lossy().into_owned(), format!("{error:#}")))
@@ -197,7 +204,7 @@ fn bad_folders_are_reported_and_good_ones_still_load() {
     let expect = [
         ("dotted.id", "not a valid plugin id"),
         ("extra-key", "manifest.toml is not valid"),
-        ("not-wasm", "not a usable component"),
+        ("no-wasm", "no plugin.wasm file"),
         ("unknown-use", "not a Misa tool"),
         ("wrong-name", "does not match the folder name"),
     ];
@@ -211,6 +218,6 @@ fn bad_folders_are_reported_and_good_ones_still_load() {
 #[test]
 fn a_missing_plugins_folder_means_no_plugins() {
     let runtime = Runtime::new().unwrap();
-    let (loaded, failed) = load_all(&runtime, &scratch("missing").join("nothing-here"), MISA_TOOLS);
-    assert!(loaded.is_empty() && failed.is_empty());
+    let (checked, failed) = check_all(&runtime, &scratch("missing").join("nothing-here"), MISA_TOOLS);
+    assert!(checked.is_empty() && failed.is_empty());
 }

@@ -126,6 +126,21 @@ async fn misa_mcp_lists_the_tools_misa_offers() {
 }
 
 #[tokio::test]
+async fn misa_mcp_refuses_a_tool_whose_plugin_is_off_even_when_called_by_name() {
+    let (router, _registry) = router_with(&[("notes", false)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("token"), TOKEN).unwrap();
+    std::fs::create_dir_all(dir.path().join("notes/daily")).unwrap();
+    std::fs::write(dir.path().join("notes/daily/2026-12-20.md"), "a note").unwrap();
+    let api = LocalApiClient::with_transport(dir.path().to_path_buf(), PORT, Box::new(RouterTransport(router)));
+    let server = McpServer::new(api, dir.path().join("notes"));
+
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "get_note", "arguments": { "note": "2026-12-20" } } });
+    let reply = server.handle_line(&call.to_string()).await.unwrap();
+    assert_eq!(reply["error"]["code"], -32602, "get_note must be refused while notes is off: {reply}");
+}
+
+#[tokio::test]
 async fn misa_mcp_offers_the_built_in_tools_when_misa_cannot_list_them() {
     // A router with no routes answers 404, as an older Misa would.
     assert_eq!(mcp_tool_names(Router::new()).await, ["search", "timeline", "get_note"]);

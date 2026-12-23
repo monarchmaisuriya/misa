@@ -103,6 +103,10 @@ pub struct WorkerTiming {
     pub shutdown_grace: Duration,
     /// Wait after a database error before the next try.
     pub db_backoff: Duration,
+    /// How long a finished job's row is kept before it is deleted.
+    pub keep_finished: Duration,
+    /// How often finished rows older than `keep_finished` are deleted.
+    pub cleanup_every: Duration,
 }
 
 /// Seconds running handlers get to stop when Misa shuts down.
@@ -116,6 +120,8 @@ impl Default for WorkerTiming {
             // can hand unfinished jobs back before the registry aborts it.
             shutdown_grace: Duration::from_secs(SHUTDOWN_GRACE_SECS),
             db_backoff: Duration::from_secs(5),
+            keep_finished: Duration::from_secs(30 * 24 * 60 * 60),
+            cleanup_every: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -193,6 +199,17 @@ impl Worker {
         kinds
     }
 
+    /// Deletes finished jobs older than `keep_finished`. A failure is logged
+    /// and tried again at the next cleanup; it never stops the worker.
+    async fn delete_old_finished(&self) {
+        let cutoff = now_ms() - i64::try_from(self.timing.keep_finished.as_millis()).unwrap_or(i64::MAX);
+        match self.queue.delete_finished_before(cutoff).await {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "jobs: deleted finished jobs older than the keep time"),
+            Err(e) => tracing::error!("jobs: could not delete old finished jobs: {e:#}"),
+        }
+    }
+
     /// Runs until `shutdown` turns true. Returns after running handlers
     /// stopped or the grace period ended; jobs still unfinished go back to
     /// the queue.
@@ -204,6 +221,9 @@ impl Worker {
         let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         // Jobs this worker's handlers are running now.
         let held: Arc<std::sync::Mutex<std::collections::HashSet<i64>>> = Arc::default();
+        // Each running job's kind, and the switch that hands it back when its
+        // kind is no longer run (its plugin was turned off).
+        let hand_backs: Arc<std::sync::Mutex<HashMap<i64, (String, watch::Sender<bool>)>>> = Arc::default();
 
         // At start this worker holds nothing, so every expired lease belongs
         // to a run that ended with the old process.
@@ -213,6 +233,8 @@ impl Worker {
             Err(e) => tracing::error!("jobs: could not recover expired leases at start: {e:#}"),
         }
         let mut next_sweep = tokio::time::Instant::now() + self.timing.sweep_every;
+        self.delete_old_finished().await;
+        let mut next_cleanup = tokio::time::Instant::now() + self.timing.cleanup_every;
 
         loop {
             if *shutdown.borrow() {
@@ -228,6 +250,12 @@ impl Worker {
             // A database error (busy past its timeout, disk full) must not end
             // the worker: log it, wait `db_backoff`, and try again.
             let kinds = self.current_kinds();
+            for (job_id, (kind, hand_back)) in hand_backs.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+                if !kinds.iter().any(|k| &k.spec.kind == kind) && !*hand_back.borrow() {
+                    tracing::info!(job = job_id, kind = %kind, "jobs: kind is no longer run; handing its job back");
+                    let _ = hand_back.send(true);
+                }
+            }
             let planned: Result<tokio::time::Instant> = async {
                 for kind in &kinds {
                     let limit = kind.spec.concurrency;
@@ -240,19 +268,27 @@ impl Worker {
                         let job_id = job.id;
                         held.lock().unwrap_or_else(|p| p.into_inner()).insert(job_id);
                         *running_per_kind.entry(kind.spec.kind.clone()).or_default() += 1;
+                        let (hand_back_tx, hand_back_rx) = watch::channel(false);
+                        hand_backs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(job_id, (kind.spec.kind.clone(), hand_back_tx));
                         let fut = run_one(
                             self.queue.clone(),
                             kind.clone(),
                             job,
                             stop_all_rx.clone(),
+                            hand_back_rx,
                             self.timing.shutdown_grace,
                         );
                         let done_tx = done_tx.clone();
                         let name = kind.spec.kind.clone();
                         let held = held.clone();
+                        let hand_backs = hand_backs.clone();
                         running.spawn(async move {
                             fut.await;
                             held.lock().unwrap_or_else(|p| p.into_inner()).remove(&job_id);
+                            hand_backs.lock().unwrap_or_else(|p| p.into_inner()).remove(&job_id);
                             let _ = done_tx.send(name);
                         });
                     }
@@ -308,6 +344,10 @@ impl Worker {
                 }
                 next_sweep = tokio::time::Instant::now() + self.timing.sweep_every;
             }
+            if tokio::time::Instant::now() >= next_cleanup {
+                self.delete_old_finished().await;
+                next_cleanup = tokio::time::Instant::now() + self.timing.cleanup_every;
+            }
         }
 
         let _ = stop_all_tx.send(true);
@@ -322,6 +362,7 @@ async fn run_one(
     kind: Arc<Kind>,
     job: Claimed,
     mut stop_all: watch::Receiver<bool>,
+    mut hand_back: watch::Receiver<bool>,
     grace: Duration,
 ) {
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -350,6 +391,9 @@ async fn run_one(
                 Err(e) => tracing::warn!(job = job.id, "jobs: lease renew failed: {e:#}"),
             },
             _ = stop_all.changed() => break End::Shutdown,
+            // Its kind stopped being run: hand it back like at shutdown, so it
+            // runs again, unspent, when the kind is run again.
+            _ = hand_back.changed() => break End::Shutdown,
         }
     };
 
@@ -442,6 +486,8 @@ mod tests {
             sweep_every: Duration::from_millis(100),
             shutdown_grace: Duration::from_millis(300),
             db_backoff: Duration::from_millis(50),
+            keep_finished: Duration::from_secs(30 * 24 * 60 * 60),
+            cleanup_every: Duration::from_millis(100),
         }
     }
 
@@ -671,6 +717,72 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), task).await.expect("worker stopped").unwrap().unwrap();
         let row = wait_for_state(&q, id, JobState::Queued).await;
         assert_eq!(row.attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn the_worker_deletes_finished_jobs_older_than_the_keep_time() {
+        let q = queue().await;
+        let lease = Duration::from_secs(60);
+        let old = q.enqueue(&new_job("old", 1), 0).await.unwrap().id();
+        let c = q.claim("old", 1, lease, 1_000).await.unwrap().unwrap();
+        q.succeed(&c, None, 2_000).await.unwrap();
+        let now = now_ms();
+        let recent = q.enqueue(&new_job("recent", 1), now).await.unwrap().id();
+        let c = q.claim("recent", 1, lease, now).await.unwrap().unwrap();
+        q.succeed(&c, None, now).await.unwrap();
+
+        let (stop, task) = start(Worker::new(q.clone(), fast()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while q.state_of(old).await.unwrap().is_some() {
+            assert!(tokio::time::Instant::now() < deadline, "the old finished job was never deleted");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(q.state_of(recent).await.unwrap(), Some(JobState::Succeeded), "a job finished just now is kept");
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_running_job_is_handed_back_unspent_when_its_plugin_is_turned_off() {
+        let q = queue().await;
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut w = Worker::new(q.clone(), fast());
+        let (source_on, source_runs) = (on.clone(), runs.clone());
+        w.follow(Arc::new(move || {
+            if !source_on.load(std::sync::atomic::Ordering::SeqCst) {
+                return Vec::new();
+            }
+            let runs = source_runs.clone();
+            let handler: Arc<dyn Handler> = Arc::new(move |_ctx: JobContext, _p: Value| {
+                let runs = runs.clone();
+                async move {
+                    // The second run finishes; the first ignores the stop
+                    // signal, so the worker must hand it back after the grace.
+                    if runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    Ok(None)
+                }
+            });
+            vec![(KindSpec::new("plugin-kind"), handler)]
+        }));
+        let (stop, task) = start(w);
+        let id = q.enqueue(&new_job("plugin-kind", 1), now_ms()).await.unwrap().id();
+        wait_for_state(&q, id, JobState::Running).await;
+
+        on.store(false, std::sync::atomic::Ordering::SeqCst);
+        q.wake_signal().notify_one();
+        let row = wait_for_state(&q, id, JobState::Queued).await;
+        assert_eq!(row.attempts, 0, "handing back does not use up the job's one run");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(q.state_of(id).await.unwrap(), Some(JobState::Queued), "an off kind is not claimed again");
+
+        on.store(true, std::sync::atomic::Ordering::SeqCst);
+        q.wake_signal().notify_one();
+        wait_for_state(&q, id, JobState::Succeeded).await;
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

@@ -307,9 +307,38 @@ pub fn is_valid_tool_name(name: &str) -> bool {
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-'))
 }
 
-/// Reads and checks one plugin folder. `misa_tools` are the tool names a
-/// plugin may list under `uses`.
+/// A plugin folder whose manifest was read and checked, and whose
+/// `plugin.wasm` exists, but which is not compiled yet. Compiling takes time
+/// and memory, so Misa compiles a plugin only when it is turned on.
+pub struct CheckedPlugin {
+    pub manifest: PluginManifest,
+    pub dir: PathBuf,
+    runtime: Arc<Runtime>,
+}
+
+impl CheckedPlugin {
+    /// Compiles `plugin.wasm`. Each call compiles again, so a fixed file is
+    /// picked up on the next try.
+    pub fn compile(&self) -> Result<LoadedPlugin> {
+        let component = Component::from_file(&self.runtime.engine, self.dir.join("plugin.wasm"))
+            .map_err(|e| anyhow::anyhow!("plugin.wasm is not a usable component: {}", e.to_string().lines().next().unwrap_or("")))?;
+        Ok(LoadedPlugin {
+            manifest: self.manifest.clone(),
+            dir: self.dir.clone(),
+            component,
+            runtime: self.runtime.clone(),
+        })
+    }
+}
+
+/// Reads, checks and compiles one plugin folder.
 pub fn load_plugin(runtime: &Arc<Runtime>, dir: &Path, misa_tools: &[&str]) -> Result<LoadedPlugin> {
+    check_plugin(runtime, dir, misa_tools)?.compile()
+}
+
+/// Reads and checks one plugin folder without compiling it. `misa_tools`
+/// are the tool names a plugin may list under `uses`.
+pub fn check_plugin(runtime: &Arc<Runtime>, dir: &Path, misa_tools: &[&str]) -> Result<CheckedPlugin> {
     let folder = dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -334,20 +363,18 @@ pub fn load_plugin(runtime: &Arc<Runtime>, dir: &Path, misa_tools: &[&str]) -> R
     for used in &manifest.uses {
         ensure!(misa_tools.contains(&used.as_str()), "uses lists {used:?}, which is not a Misa tool");
     }
-    let wasm = dir.join("plugin.wasm");
-    let component = Component::from_file(&runtime.engine, &wasm)
-        .map_err(|e| anyhow::anyhow!("plugin.wasm is not a usable component: {}", e.to_string().lines().next().unwrap_or("")))?;
-    Ok(LoadedPlugin { manifest, dir: dir.to_path_buf(), component, runtime: runtime.clone() })
+    ensure!(dir.join("plugin.wasm").is_file(), "the folder has no plugin.wasm file");
+    Ok(CheckedPlugin { manifest, dir: dir.to_path_buf(), runtime: runtime.clone() })
 }
 
-/// Loads every plugin folder under `plugins_dir`, in name order. A folder
-/// that fails to load is returned with its reason and does not stop the
-/// others. A missing `plugins_dir` means no plugins.
-pub fn load_all(
+/// Checks every plugin folder under `plugins_dir`, in name order, without
+/// compiling any. A folder that fails its check is returned with its reason
+/// and does not stop the others. A missing `plugins_dir` means no plugins.
+pub fn check_all(
     runtime: &Arc<Runtime>,
     plugins_dir: &Path,
     misa_tools: &[&str],
-) -> (Vec<LoadedPlugin>, Vec<(PathBuf, anyhow::Error)>) {
+) -> (Vec<CheckedPlugin>, Vec<(PathBuf, anyhow::Error)>) {
     let mut loaded = Vec::new();
     let mut failed = Vec::new();
     let entries = match std::fs::read_dir(plugins_dir) {
@@ -364,7 +391,7 @@ pub fn load_all(
         .collect();
     dirs.sort();
     for dir in dirs {
-        match load_plugin(runtime, &dir, misa_tools) {
+        match check_plugin(runtime, &dir, misa_tools) {
             Ok(plugin) => loaded.push(plugin),
             Err(e) => failed.push((dir, e)),
         }

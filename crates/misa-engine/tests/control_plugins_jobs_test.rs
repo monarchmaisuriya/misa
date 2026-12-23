@@ -9,6 +9,7 @@ use axum::Router;
 use misa_audio::audio_manager::AudioManagerBuilder;
 use misa_config::UserConfig;
 use misa_db::DatabaseManager;
+use misa_engine::plugins::{EngineRegistry, EngineShared, ServicePlugin};
 use misa_engine::server::RecorderControl;
 use misa_engine::tray_menu::RecorderControls;
 use misa_engine::SCServer;
@@ -44,6 +45,10 @@ impl RecorderControls for NoControls {
 }
 
 async fn router(data_dir: &Path) -> (Router, Queue) {
+    router_with_registry(data_dir, None).await
+}
+
+async fn router_with_registry(data_dir: &Path, registry: Option<Arc<EngineRegistry>>) -> (Router, Queue) {
     let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
     let audio_manager = Arc::new(
         AudioManagerBuilder::new()
@@ -62,6 +67,7 @@ async fn router(data_dir: &Path) -> (Router, Queue) {
         runner_programs: RunnerPrograms::default(),
     });
     server.job_queue = Some(queue.clone());
+    server.registry = registry;
     (server.create_router().await, queue)
 }
 
@@ -193,4 +199,33 @@ async fn the_agent_token_cannot_see_or_change_plugins_or_jobs() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
     assert!(saved_plugins(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn only_a_plugin_that_cannot_switch_while_misa_runs_answers_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    let (registry, _exits) = EngineRegistry::new(EngineShared { db }, Default::default(), misa_plugin::SupervisorTiming::default());
+    let registry = Arc::new(registry);
+    // Screen capture is the plugin Misa marks this way: its service cannot
+    // start again once stopped.
+    let wait = |_cx| async { std::future::pending::<anyhow::Result<()>>().await };
+    registry.add(Arc::new(ServicePlugin::new("capture-like", "Needs a restart", wait).switch_needs_restart())).unwrap();
+    registry.add(Arc::new(ServicePlugin::new("worker-like", "Switches at once", wait))).unwrap();
+    let (router, _) = router_with_registry(dir.path(), Some(registry)).await;
+
+    for (id, after_restart) in [("capture-like", true), ("worker-like", false)] {
+        let off = send(&router, "POST", &format!("/control/plugins/{id}/disable"), CONTROL_TOKEN).await;
+        assert_eq!(off.status(), StatusCode::OK, "{id}");
+        let body = json(off).await;
+        assert_eq!(body["after_restart"].as_bool().unwrap_or(false), after_restart, "{id}: {body}");
+        // The choice is saved either way, so the next start applies it.
+        assert_eq!(saved_plugins(dir.path()).get(id), Some(&false), "{id}");
+        let state = plugin(&router, id).await["state"].clone();
+        if after_restart {
+            assert_ne!(state, "disabled", "{id} must keep running until Misa restarts");
+        } else {
+            assert_eq!(state, "disabled", "{id}");
+        }
+    }
 }

@@ -96,7 +96,7 @@ impl McpServer {
     async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        if !self.offers(name) {
+        if !self.current_tools().await.iter().any(|tool| tool.get("name").and_then(Value::as_str) == Some(name)) {
             return Err((INVALID_PARAMS, format!("unknown tool: {name}")));
         }
         let outcome = match run_builtin_tool(&self.api, &self.notes_dir, name, &args).await {
@@ -123,6 +123,12 @@ impl McpServer {
     /// its answer cannot be read, the three built-in tools, so `get_note`
     /// still works.
     async fn list_tools(&self) -> Value {
+        json!({ "tools": self.current_tools().await })
+    }
+
+    /// What `tools/list` shows and `tools/call` may run, read from Misa each
+    /// time, so a tool whose plugin is turned off stops working at once.
+    async fn current_tools(&self) -> Vec<Value> {
         let tools = match self.api.tools().await {
             Ok(tools) => tools,
             Err(e) => {
@@ -131,14 +137,13 @@ impl McpServer {
                 tool_definitions()
             }
         };
-        let tools: Vec<Value> = tools
+        tools
             .as_array()
             .into_iter()
             .flatten()
             .filter(|tool| tool.get("name").and_then(Value::as_str).is_some_and(|name| self.offers(name)))
             .cloned()
-            .collect();
-        json!({ "tools": tools })
+            .collect()
     }
 }
 

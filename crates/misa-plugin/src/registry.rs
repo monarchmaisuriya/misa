@@ -498,6 +498,7 @@ async fn supervise<S: Clone + Send + Sync + 'static>(s: Supervised<S>) {
             set_state(&inner, &id, PluginState::Stopped);
             return;
         }
+        let mut retry_wont_help = false;
         let error = match outcome {
             Ok(Ok(())) => {
                 tracing::info!(plugin = %id, "plugin service finished");
@@ -507,7 +508,10 @@ async fn supervise<S: Clone + Send + Sync + 'static>(s: Supervised<S>) {
                 }
                 return;
             }
-            Ok(Err(e)) => format!("{e:#}"),
+            Ok(Err(e)) => {
+                retry_wont_help = e.downcast_ref::<crate::RetryWontHelp>().is_some();
+                format!("{e:#}")
+            }
             Err(e) if e.is_panic() => format!("panicked: {}", panic_text(e.into_panic())),
             Err(e) => e.to_string(),
         };
@@ -515,6 +519,10 @@ async fn supervise<S: Clone + Send + Sync + 'static>(s: Supervised<S>) {
         set_state(&inner, &id, PluginState::Failed { error: error.clone(), since_ms: now_ms() });
         if on_end == OnEnd::StopMisa {
             let _ = exit.send(ExitRequest { plugin: id.clone(), reason: error });
+            return;
+        }
+        if retry_wont_help {
+            tracing::error!(plugin = %id, "plugin stays off: trying again cannot help; turn it on again once the cause is fixed");
             return;
         }
 
@@ -554,6 +562,7 @@ mod tests {
         RunUntilStop,
         Panic,
         Fail,
+        FailRetryWontHelp,
         Finish,
         IgnoreStop,
         RegisterFails,
@@ -629,6 +638,7 @@ mod tests {
                     }
                     Does::Panic => panic!("boom"),
                     Does::Fail => Err(anyhow::anyhow!("broken pipe")),
+                    Does::FailRetryWontHelp => Err(crate::RetryWontHelp("permission missing".into()).into()),
                     Does::Finish => Ok(()),
                     Does::IgnoreStop => {
                         tokio::time::sleep(HOUR).await;
@@ -876,6 +886,24 @@ mod tests {
         wait_for("failed state", || matches!(state(&r, "a"), PluginState::Failed { .. })).await;
         match state(&r, "a") {
             PluginState::Failed { error, .. } => assert_eq!(error, "broken pipe"),
+            other => panic!("expected failed, got {other:?}"),
+        }
+        r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_service_that_says_retrying_wont_help_is_failed_and_not_restarted() {
+        let log = Arc::default();
+        let (r, _exits) = registry(&[]);
+        let a = fake("a", Does::FailRetryWontHelp, &log);
+        r.add(a.clone()).unwrap();
+        r.start_all();
+        wait_for("failed state", || matches!(state(&r, "a"), PluginState::Failed { .. })).await;
+        // Longer than every backoff in `fast()`, so a restart would have happened.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(a.starts.load(Ordering::SeqCst), 1, "no restart");
+        match state(&r, "a") {
+            PluginState::Failed { error, .. } => assert_eq!(error, "permission missing"),
             other => panic!("expected failed, got {other:?}"),
         }
         r.shutdown().await;

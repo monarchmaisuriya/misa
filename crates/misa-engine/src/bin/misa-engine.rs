@@ -1236,7 +1236,10 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                     true, // CLI: show native TCC dialogs for accessibility + input monitoring
                 )
                 .await
-                .map_err(|e| anyhow::anyhow!("failed to start UI event recording: {e}"))?;
+                // As before plugins: a failed start (most often a missing
+                // permission) is logged once, not retried, because each try
+                // can show macOS permission prompts again.
+                .map_err(|e| misa_plugin::RetryWontHelp(format!("failed to start UI event recording: {e}")))?;
                 cx.stopped().await;
                 info!("stopping UI event capture");
                 handle.stop();

@@ -8,17 +8,19 @@ use crate::mcp_server::run_builtin_tool;
 use crate::plugins::{EngineRegistry, EngineShared};
 use anyhow::{Context, Result};
 use misa_plugin::{Manifest, OnEnd, Plugin, PluginContext, PluginKind, ToolSpec};
-use misa_wasm::{HostCall, LoadedPlugin, Runtime};
+use misa_wasm::{CheckedPlugin, HostCall, LoadedPlugin, Runtime};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The Misa tools an outside plugin may list under `uses`.
 pub const MISA_TOOLS: [&str; 3] = ["search", "timeline", "get_note"];
 
-/// One loaded outside plugin.
+/// One outside plugin. It is checked at startup and compiled only the
+/// first time it is turned on.
 pub struct OutsidePlugin {
-    plugin: Arc<LoadedPlugin>,
+    checked: CheckedPlugin,
+    compiled: Mutex<Option<Arc<LoadedPlugin>>>,
     data_dir: PathBuf,
     port: u16,
 }
@@ -28,6 +30,22 @@ impl OutsidePlugin {
     /// so two plugins can offer tools of the same name.
     pub fn tool_name(plugin_id: &str, tool: &str) -> String {
         format!("{plugin_id}__{tool}")
+    }
+
+    fn new(checked: CheckedPlugin, data_dir: &Path, port: u16) -> Self {
+        Self { checked, compiled: Mutex::new(None), data_dir: data_dir.to_path_buf(), port }
+    }
+
+    /// The compiled plugin, compiling it on first use. A failed compile is
+    /// not kept, so turning the plugin on again tries again.
+    fn compiled(&self) -> Result<Arc<LoadedPlugin>> {
+        let mut slot = self.compiled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plugin) = slot.as_ref() {
+            return Ok(plugin.clone());
+        }
+        let plugin = Arc::new(self.checked.compile()?);
+        *slot = Some(plugin.clone());
+        Ok(plugin)
     }
 
     fn host(&self) -> HostCall {
@@ -51,7 +69,7 @@ impl OutsidePlugin {
 
 impl Plugin<EngineShared> for OutsidePlugin {
     fn manifest(&self) -> Manifest {
-        let manifest = &self.plugin.manifest;
+        let manifest = &self.checked.manifest;
         Manifest {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
@@ -65,8 +83,9 @@ impl Plugin<EngineShared> for OutsidePlugin {
     }
 
     fn register(&self, cx: &mut PluginContext) -> Result<()> {
-        let id = self.plugin.manifest.id.clone();
-        for tool in &self.plugin.manifest.tools {
+        let plugin = self.compiled()?;
+        let id = plugin.manifest.id.clone();
+        for tool in &plugin.manifest.tools {
             let name = Self::tool_name(&id, &tool.name);
             // Agents take tool names of at most 64 characters.
             anyhow::ensure!(name.len() <= 64, "the tool name {name} is longer than 64 characters");
@@ -76,7 +95,7 @@ impl Plugin<EngineShared> for OutsidePlugin {
                 input_schema: tool.input_schema.clone(),
                 annotations: Value::Null,
             };
-            let plugin = self.plugin.clone();
+            let plugin = plugin.clone();
             let host = self.host();
             let tool_name = tool.name.clone();
             cx.agent_tool(spec, move |input: Value| {
@@ -94,19 +113,20 @@ impl Plugin<EngineShared> for OutsidePlugin {
     }
 }
 
-/// Loads every outside plugin under `<data dir>/plugins` and adds it to the
-/// registry. A folder that cannot be loaded is logged with its reason and
-/// skipped; the others still load.
+/// Checks every outside plugin under `<data dir>/plugins` and adds it to the
+/// registry. A folder that fails its check is logged with its reason and
+/// skipped; the others are still added. Nothing is compiled here: a plugin
+/// compiles when it is turned on, and a compile error marks it failed.
 pub fn add_outside_plugins(registry: &EngineRegistry, data_dir: &Path, port: u16) -> Result<usize> {
     let runtime = Runtime::new().context("starting the plugin sandbox")?;
-    let (plugins, failures) = misa_wasm::load_all(&runtime, &data_dir.join("plugins"), &MISA_TOOLS);
+    let (plugins, failures) = misa_wasm::check_all(&runtime, &data_dir.join("plugins"), &MISA_TOOLS);
     for (dir, error) in failures {
         tracing::warn!("outside plugin in {} was not loaded: {error:#}", dir.display());
     }
     let mut added = 0;
     for plugin in plugins {
         let id = plugin.manifest.id.clone();
-        let outside = OutsidePlugin { plugin: Arc::new(plugin), data_dir: data_dir.to_path_buf(), port };
+        let outside = OutsidePlugin::new(plugin, data_dir, port);
         match registry.add(Arc::new(outside)) {
             Ok(()) => added += 1,
             Err(e) => tracing::warn!("outside plugin {id} was not added: {e:#}"),

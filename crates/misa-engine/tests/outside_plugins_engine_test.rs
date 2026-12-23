@@ -203,3 +203,28 @@ async fn a_plugin_whose_tool_names_are_too_long_for_agents_adds_no_tools() {
     assert!(registry.tools().iter().all(|tool| tool.spec.name.len() <= 64));
     assert!(!registry.tools().iter().any(|tool| tool.plugin == id));
 }
+
+#[tokio::test]
+async fn an_outside_plugin_compiles_only_when_turned_on() {
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    let (registry, _exits) = EngineRegistry::new(EngineShared { db }, BTreeMap::new(), SupervisorTiming::default());
+    let data_dir = data_dir_with_plugin("lazy-compile");
+    // A file that is not a component: compiling it fails.
+    std::fs::write(data_dir.join("plugins").join("tester").join("plugin.wasm"), b"not a component").unwrap();
+
+    // Off by default, so it is added without being compiled.
+    assert_eq!(add_outside_plugins(&registry, &data_dir, PORT).unwrap(), 1);
+    registry.start_all();
+    let state = |registry: &EngineRegistry| {
+        let status = registry.list().into_iter().find(|p| p.id == "tester").unwrap();
+        serde_json::to_value(&status).unwrap()
+    };
+    assert_eq!(state(&registry)["state"], "disabled", "{}", state(&registry));
+
+    // Turning it on compiles it, and the compile error marks it failed.
+    let _ = registry.enable("tester").await;
+    let status = state(&registry);
+    assert_eq!(status["state"], "failed", "{status}");
+    assert!(status["error"].as_str().unwrap_or("").contains("not a usable component"), "{status}");
+    assert!(!registry.tools().iter().any(|tool| tool.plugin == "tester"));
+}
