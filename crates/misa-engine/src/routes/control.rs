@@ -1,0 +1,552 @@
+//! Routes only the Misa window may call, with the control token.
+
+use crate::live_settings;
+use crate::server::{json_error, AppState};
+use crate::tray_menu::{
+    apply_menu_choice, use_icon_image, IconState, LoginItemState, MenuChoice, RecorderControls,
+};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use misa_config::{
+    CaptureMode, ConfigChange, KeepDays, MenuBarIcon, NotesRunner, TranscriptLanguage, UserConfig,
+    DEFAULT_EXCLUDED_APPS,
+};
+use misa_core::Language;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Every path the control token opens. The agent token opens none of them.
+pub const CONTROL_ROUTES: &[&str] = &[
+    "/control/state",
+    "/control/recording",
+    "/control/settings",
+    "/control/menu-icon-image",
+    "/control/quit",
+    "/control/ask",
+];
+
+/// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
+pub const SETTING_KINDS: [&str; 13] = [
+    "capture_mode",
+    "keep_media_days",
+    "keep_text_days",
+    "transcript_language",
+    "menu_bar_icon_active",
+    "menu_bar_icon_inactive",
+    "start_at_login",
+    "notes_runner",
+    "spoken_languages",
+    "excluded_apps_added",
+    "excluded_apps_removed",
+    "continuous_interval_seconds",
+    "search_by_meaning",
+];
+
+#[derive(Debug, Serialize)]
+pub struct ControlState {
+    /// True after Stop in the menu or the window.
+    pub paused: bool,
+    /// The menu's first line, such as "Recording". `None` until the menu
+    /// bar has refreshed, and when Misa runs without one.
+    pub status: Option<String>,
+    /// "on", "needs_approval" or "off"; `None` when there is no menu bar.
+    pub login_item: Option<&'static str>,
+    /// The note job whose last run failed.
+    pub last_note_failure: Option<String>,
+    /// `None` until the recorder has published its config.
+    pub settings: Option<Settings>,
+    /// `None` when this server has no recorder to control.
+    pub ask: Option<AskReadiness>,
+}
+
+/// Whether Ask can answer now, and the runner it would send the text to.
+/// The state route and Ask share it, so the window greys out Ask for exactly
+/// the reasons Ask would refuse.
+#[derive(Debug, Serialize)]
+pub struct AskReadiness {
+    pub runner: &'static str,
+    pub blocked: Option<&'static str>,
+}
+
+/// The live runner, the daily note job's model, and why Ask can't run.
+fn ask_readiness(data_dir: &Path) -> (NotesRunner, Option<String>, Option<&'static str>) {
+    let runner = live_settings::current_notes_runner();
+    let model = daily_note_model(data_dir);
+    let blocked = match runner {
+        NotesRunner::None => Some("Choose a notes runner in Settings"),
+        NotesRunner::Ollama if model.is_none() => Some("Set a model in the daily note job"),
+        _ => None,
+    };
+    (runner, model, blocked)
+}
+
+/// The running config, with the same names and values `/control/settings`
+/// takes. Kept apart from `UserConfig` so the file format and the wire
+/// format can change on their own.
+#[derive(Debug, Serialize)]
+pub struct Settings {
+    pub capture_mode: &'static str,
+    /// Days, or "forever".
+    pub keep_media_days: Value,
+    pub keep_text_days: Value,
+    pub transcript_language: String,
+    /// A built-in icon name, or the full path of an image.
+    pub menu_bar_icon_active: String,
+    pub menu_bar_icon_inactive: String,
+    pub start_at_login: bool,
+    pub notes_runner: &'static str,
+    pub spoken_languages: Vec<String>,
+    /// The built-in password managers plus the user's own list.
+    pub excluded_apps: Vec<String>,
+    /// The part of `excluded_apps` that cannot be removed.
+    pub built_in_excluded_apps: &'static [&'static str],
+    pub continuous_interval_seconds: u32,
+    pub search_by_meaning: bool,
+    /// The port this server listens on. Read-only: a change in config.toml
+    /// takes effect after a restart.
+    pub api_port: u16,
+}
+
+impl Settings {
+    fn from_config(config: &UserConfig, api_port: u16) -> Self {
+        let keep = |days: KeepDays| days.days().map_or(Value::from("forever"), Value::from);
+        Settings {
+            capture_mode: match config.capture_mode {
+                CaptureMode::Changes => "changes",
+                CaptureMode::Continuous => "continuous",
+            },
+            keep_media_days: keep(config.keep_media_days),
+            keep_text_days: keep(config.keep_text_days),
+            transcript_language: config.transcript_language.name(),
+            menu_bar_icon_active: config.menu_bar_icon_active.name(),
+            menu_bar_icon_inactive: config.menu_bar_icon_inactive.name(),
+            start_at_login: config.start_at_login,
+            notes_runner: config.notes_runner.name(),
+            spoken_languages: config.spoken_languages.iter().map(|l| l.to_string()).collect(),
+            excluded_apps: config.excluded_apps.clone(),
+            built_in_excluded_apps: DEFAULT_EXCLUDED_APPS,
+            continuous_interval_seconds: config.continuous_interval_s,
+            search_by_meaning: config.search_by_meaning,
+            api_port,
+        }
+    }
+}
+
+pub async fn control_state(State(state): State<Arc<AppState>>) -> Json<ControlState> {
+    let snapshot = live_settings::menu_snapshot();
+    Json(ControlState {
+        paused: live_settings::user_paused(),
+        status: snapshot.as_ref().map(|s| s.status_line.clone()),
+        login_item: snapshot.map(|s| match s.login_item {
+            LoginItemState::On => "on",
+            LoginItemState::NeedsApproval => "needs_approval",
+            LoginItemState::Off => "off",
+        }),
+        last_note_failure: live_settings::last_note_failure(),
+        settings: live_settings::current_config()
+            .map(|config| Settings::from_config(&config, state.api_port)),
+        ask: state.recorder_control.as_ref().map(|control| {
+            let (runner, _, blocked) = ask_readiness(&control.data_dir);
+            AskReadiness { runner: runner.name(), blocked }
+        }),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct RecordingRequest {
+    pub on: bool,
+}
+
+/// Start or Stop, as in the menu.
+pub async fn set_recording(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RecordingRequest>,
+) -> Response {
+    let choice = if request.on { MenuChoice::Resume } else { MenuChoice::Pause };
+    act(&state, "recording", move |data_dir, controls| {
+        apply_menu_choice(data_dir, choice, controls)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct SettingRequest {
+    pub kind: String,
+    pub value: Value,
+}
+
+/// One settings change, saved and handed to the recorder as the menu does.
+pub async fn change_setting(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SettingRequest>,
+) -> Response {
+    let Some(kind) = SETTING_KINDS.into_iter().find(|kind| *kind == request.kind) else {
+        let message = format!(
+            "unknown setting kind; known kinds: {}",
+            SETTING_KINDS.join(", ")
+        );
+        return json_error(StatusCode::BAD_REQUEST, &message);
+    };
+    let change = match config_change(kind, &request.value) {
+        Ok(change) => change,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, &message),
+    };
+    act(&state, kind, move |data_dir, controls| {
+        apply_menu_choice(data_dir, MenuChoice::Change(change), controls)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IconStateRequest {
+    Active,
+    Inactive,
+}
+
+#[derive(Deserialize)]
+pub struct IconImageRequest {
+    pub state: IconStateRequest,
+    pub source_path: PathBuf,
+}
+
+/// The menu's "Choose image...", with the file already picked by the window.
+pub async fn use_menu_icon_image(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<IconImageRequest>,
+) -> Response {
+    let (kind, icon_state) = match request.state {
+        IconStateRequest::Active => ("menu_bar_icon_active", IconState::Active),
+        IconStateRequest::Inactive => ("menu_bar_icon_inactive", IconState::Inactive),
+    };
+    act(&state, kind, move |data_dir, controls| {
+        use_icon_image(data_dir, icon_state, &request.source_path, controls)
+    })
+    .await
+}
+
+/// Quit Misa, as in the menu.
+pub async fn quit(State(state): State<Arc<AppState>>) -> Response {
+    act(&state, "quit", |data_dir, controls| {
+        apply_menu_choice(data_dir, MenuChoice::Quit, controls)
+    })
+    .await
+}
+
+/// Runs one change with the menu's controls, off the async threads because
+/// it writes config.toml. Logs the kind, never the value: excluded app names
+/// and file paths are private.
+async fn act(
+    state: &AppState,
+    kind: &'static str,
+    change: impl FnOnce(&Path, &(dyn RecorderControls + Send + Sync)) -> Result<(), String>
+        + Send
+        + 'static,
+) -> Response {
+    let Some(control) = state.recorder_control.clone() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server has no recorder to control",
+        );
+    };
+    let outcome =
+        tokio::task::spawn_blocking(move || change(&control.data_dir, &*control.controls)).await;
+    match outcome {
+        Ok(Ok(())) => {
+            tracing::info!("control: changed {kind}, source window");
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, &message),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("the change stopped before it finished: {e}"),
+        ),
+    }
+}
+
+/// Turns one `/control/settings` value into its `ConfigChange`. Only the
+/// type is checked here; `save_config_change` checks ranges and rules with
+/// the same parser that reads config.toml.
+fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
+    let text = || {
+        value
+            .as_str()
+            .ok_or_else(|| format!("{kind} must be a string"))
+    };
+    let flag = || value.as_bool().ok_or_else(|| format!("{kind} must be true or false"));
+    let keep_days = || match value {
+        Value::String(s) if s == "forever" => Ok(KeepDays::Forever),
+        _ => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(KeepDays::Days)
+            .ok_or_else(|| format!("{kind} must be a number of days, or \"forever\"")),
+    };
+    let language = |name: &str| {
+        name.parse::<Language>()
+            .map_err(|e| format!("{kind}: {e}"))
+    };
+    let built_in_icon = || {
+        let name = text()?;
+        MenuBarIcon::BUILT_IN
+            .into_iter()
+            .find(|icon| icon.name() == name)
+            .ok_or_else(|| {
+                format!("{kind} must be a built-in icon name; images go to /control/menu-icon-image")
+            })
+    };
+    Ok(match kind {
+        "capture_mode" => ConfigChange::CaptureMode(match text()? {
+            "changes" => CaptureMode::Changes,
+            "continuous" => CaptureMode::Continuous,
+            _ => return Err(format!("{kind} must be changes or continuous")),
+        }),
+        "keep_media_days" => ConfigChange::KeepMediaDays(keep_days()?),
+        "keep_text_days" => ConfigChange::KeepTextDays(keep_days()?),
+        "transcript_language" => ConfigChange::TranscriptLanguage(match text()? {
+            "spoken" => TranscriptLanguage::Spoken,
+            name => TranscriptLanguage::Always(language(name)?),
+        }),
+        "menu_bar_icon_active" => ConfigChange::MenuBarIconActive(built_in_icon()?),
+        "menu_bar_icon_inactive" => ConfigChange::MenuBarIconInactive(built_in_icon()?),
+        "start_at_login" => ConfigChange::StartAtLogin(flag()?),
+        "notes_runner" => {
+            let name = text()?;
+            let runner = NotesRunner::ALL.into_iter().find(|runner| runner.name() == name);
+            ConfigChange::NotesRunner(runner.ok_or_else(|| {
+                format!("{kind} must be none, ollama, claude, codex or opencode")
+            })?)
+        }
+        "spoken_languages" => {
+            let message = || format!("{kind} must be a list of languages");
+            let names = value.as_array().ok_or_else(message)?;
+            let languages = names
+                .iter()
+                .map(|name| language(name.as_str().ok_or_else(message)?))
+                .collect::<Result<_, _>>()?;
+            ConfigChange::SpokenLanguages(languages)
+        }
+        "excluded_apps_added" => ConfigChange::ExcludedAppsAdded(text()?.to_string()),
+        "excluded_apps_removed" => ConfigChange::ExcludedAppsRemoved(text()?.to_string()),
+        "continuous_interval_seconds" => ConfigChange::ContinuousIntervalSeconds(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("{kind} must be 1 to 60"))?,
+        ),
+        "search_by_meaning" => ConfigChange::SearchByMeaning(flag()?),
+        _ => return Err(format!("unknown setting kind {kind}")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_setting_kind_maps_to_its_config_change() {
+        let cases = [
+            ("capture_mode", json!("continuous"), ConfigChange::CaptureMode(CaptureMode::Continuous)),
+            ("keep_media_days", json!(30), ConfigChange::KeepMediaDays(KeepDays::Days(30))),
+            ("keep_text_days", json!("forever"), ConfigChange::KeepTextDays(KeepDays::Forever)),
+            (
+                "transcript_language",
+                json!("hindi"),
+                ConfigChange::TranscriptLanguage(TranscriptLanguage::Always(Language::Hindi)),
+            ),
+            ("menu_bar_icon_active", json!("eye"), ConfigChange::MenuBarIconActive(MenuBarIcon::Eye)),
+            (
+                "menu_bar_icon_inactive",
+                json!("circle-empty"),
+                ConfigChange::MenuBarIconInactive(MenuBarIcon::CircleEmpty),
+            ),
+            ("start_at_login", json!(false), ConfigChange::StartAtLogin(false)),
+            ("notes_runner", json!("codex"), ConfigChange::NotesRunner(NotesRunner::Codex)),
+            (
+                "spoken_languages",
+                json!(["english", "hindi"]),
+                ConfigChange::SpokenLanguages(vec![Language::English, Language::Hindi]),
+            ),
+            ("excluded_apps_added", json!("Signal"), ConfigChange::ExcludedAppsAdded("Signal".into())),
+            ("excluded_apps_removed", json!("Signal"), ConfigChange::ExcludedAppsRemoved("Signal".into())),
+            ("continuous_interval_seconds", json!(5), ConfigChange::ContinuousIntervalSeconds(5)),
+            ("search_by_meaning", json!(false), ConfigChange::SearchByMeaning(false)),
+        ];
+        let kinds: Vec<&str> = cases.iter().map(|(kind, _, _)| *kind).collect();
+        assert_eq!(kinds, SETTING_KINDS);
+        for (kind, value, expected) in cases {
+            assert_eq!(config_change(kind, &value), Ok(expected), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_is_refused() {
+        for (kind, value) in [
+            ("capture_mode", json!("sometimes")),
+            ("keep_media_days", json!(-1)),
+            ("transcript_language", json!("klingon")),
+            ("menu_bar_icon_active", json!("/tmp/icon.png")),
+            ("notes_runner", json!("gpt")),
+            ("spoken_languages", json!("english")),
+            ("excluded_apps_added", json!(3)),
+            ("continuous_interval_seconds", json!("fast")),
+            ("search_by_meaning", json!("yes")),
+        ] {
+            assert!(config_change(kind, &value).is_err(), "{kind} {value}");
+        }
+    }
+}
+
+/// How many moments Ask hands to the runner, the most `/search` returns on one
+/// page that still fits a local model's prompt.
+pub const ASK_MOMENTS: u32 = 20;
+/// The most characters of one moment's text in the prompt, so one long page
+/// cannot push the others out of a local model's context.
+pub const ASK_MOMENT_CHARS: usize = 1500;
+/// How long the runner may take to answer.
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+/// The first line of every Ask prompt.
+pub const ASK_FIRST_LINE: &str = "Answer from the recorded moments below.";
+
+/// True while one Ask runs. A second Ask gets 409 instead of starting a
+/// second agent program.
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+struct AskTurn;
+
+impl AskTurn {
+    fn take() -> Option<Self> {
+        ASKING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| AskTurn)
+    }
+}
+
+impl Drop for AskTurn {
+    fn drop(&mut self) {
+        ASKING.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AskRequest {
+    pub question: String,
+    /// The notes runner the window showed, and confirmed for a cloud one.
+    /// A different live runner means the text would go somewhere the user
+    /// did not agree to, so the question is refused.
+    pub runner: String,
+}
+
+/// Answers a question from the recorded moments with the notes runner. The
+/// runner gets the question and the text of the top moments, never pictures.
+/// The reply carries the moments too, so the window can show its sources.
+pub async fn ask(State(state): State<Arc<AppState>>, Json(request): Json<AskRequest>) -> Response {
+    let Some(control) = state.recorder_control.clone() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server has no recorder to control",
+        );
+    };
+    let question = request.question.trim();
+    if question.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "type a question first");
+    }
+    let (runner, model, blocked) = ask_readiness(&control.data_dir);
+    if let Some(reason) = blocked {
+        return json_error(StatusCode::BAD_REQUEST, reason);
+    }
+    if request.runner != runner.name() {
+        return json_error(
+            StatusCode::CONFLICT,
+            &format!("The notes runner changed to {}. Check it and ask again.", runner.name()),
+        );
+    }
+    let Some(_turn) = AskTurn::take() else {
+        return json_error(StatusCode::CONFLICT, "another question is still being answered");
+    };
+    let found = match crate::routes::search::search_for_question(&state, question, ASK_MOMENTS).await {
+        Ok(found) => found,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let moments = ask_moments(found.data);
+    let prompt = ask_prompt(question, &moments);
+    let work_dir = match tempfile::Builder::new().prefix("misa-ask-").tempdir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("could not make a folder for the runner: {e}"),
+            )
+        }
+    };
+    let reply = misa_jobs::runner::run_runner(
+        runner,
+        model.as_deref(),
+        &prompt,
+        &control.runner_programs,
+        work_dir.path(),
+        ASK_TIMEOUT,
+    )
+    .await;
+    match reply {
+        Ok(answer) => {
+            tracing::info!(
+                "control: answered a question with {} from {} moments",
+                runner.name(),
+                moments.len()
+            );
+            Json(serde_json::json!({ "answer": answer.trim(), "data": moments }))
+                .into_response()
+        }
+        Err(message) => {
+            tracing::warn!("control: {} could not answer a question", runner.name());
+            json_error(StatusCode::BAD_GATEWAY, &message)
+        }
+    }
+}
+
+/// The model the daily note job names, which Ask uses too.
+fn daily_note_model(data_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(data_dir.join("jobs/daily-note/job.md")).ok()?;
+    misa_jobs::parse_job_file("daily-note", &text).ok()?.model
+}
+
+/// The moments Ask sends to the runner: screen and call text only. The reply
+/// lists the same moments, so its sources are exactly what the runner read.
+pub fn ask_moments(
+    found: Vec<crate::routes::content::ContentItem>,
+) -> Vec<crate::routes::content::ContentItem> {
+    use crate::routes::content::ContentItem;
+    found
+        .into_iter()
+        .filter(|moment| matches!(moment, ContentItem::OCR(_) | ContentItem::Audio(_)))
+        .collect()
+}
+
+/// The prompt Ask sends: a fixed first line, the question, then one line per
+/// moment with its time, where it came from, and its text.
+pub fn ask_prompt(question: &str, moments: &[crate::routes::content::ContentItem]) -> String {
+    use crate::routes::content::ContentItem;
+    let mut prompt = format!(
+        "{ASK_FIRST_LINE} If they do not hold the answer, say so.\n\nQuestion: {question}\n\nMoments:\n"
+    );
+    for moment in moments {
+        let (at, place, text) = match moment {
+            ContentItem::OCR(screen) => (screen.timestamp.to_rfc3339(), screen.app_name.as_str(), screen.text.as_str()),
+            ContentItem::Audio(call) => (call.timestamp.to_rfc3339(), "Call", call.transcription.as_str()),
+            _ => continue,
+        };
+        let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text: String = text.chars().take(ASK_MOMENT_CHARS).collect();
+        prompt.push_str(&format!("- {at} | {place} | {text}\n"));
+    }
+    prompt
+}

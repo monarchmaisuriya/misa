@@ -61,6 +61,7 @@ pub mod budget;
 pub mod config;
 pub mod events;
 pub mod incognito;
+pub mod live_ignore;
 pub mod platform;
 pub mod tree;
 pub mod url_filter;
@@ -68,6 +69,7 @@ pub mod url_filter;
 // Re-exports
 pub use activity_feed::{ActivityFeed, ActivityKind, CaptureParams};
 pub use config::{ExtractionThreadPriority, UiCaptureConfig};
+pub use live_ignore::LiveIgnoreList;
 pub use events::{
     AccessibilityNode, ElementBounds, ElementContext, EventData, EventType, Modifiers, UiEvent,
     WindowTreeSnapshot,

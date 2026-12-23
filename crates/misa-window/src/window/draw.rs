@@ -1,7 +1,8 @@
 //! What the window looks like.
 
 use super::*;
-use crate::theme::{icon, Theme};
+use crate::controls::{filled, pressable};
+use crate::theme::{icon, Theme, ROW, TOP};
 use gpui::{
     canvas, div, fill, img, point, px, size, uniform_list, AccessibleAction, AnyElement, AnyView, App, ClickEvent,
     CursorStyle, Div, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseMoveEvent, ObjectFit, Render, Role,
@@ -9,11 +10,8 @@ use gpui::{
 };
 use misa_db::CallSide;
 
-const TOP: Pixels = px(52.);
 /// Room for the close, minimise and zoom buttons.
-const WINDOW_BUTTONS: Pixels = px(84.);
 const SIDE: Pixels = px(308.);
-const ROW: Pixels = px(32.);
 const RESULT: Pixels = px(56.);
 const STRIP: Pixels = px(32.);
 /// Digits differ in width, so a time has a column of its own.
@@ -44,37 +42,6 @@ impl Render for Hint {
         let theme = Theme::of(window);
         div().px_2().py_1().rounded_md().bg(theme.text).text_color(theme.background).text_xs().child(self.0.clone())
     }
-}
-
-/// Everything that can be pressed: named, reachable by keyboard, with a ring
-/// when the keyboard is on it. An element takes one hover colour, so the two
-/// kinds of button below each add their own.
-fn button(id: impl Into<gpui::ElementId>, name: impl Into<SharedString>, theme: Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .key_context("Button")
-        .role(Role::Button)
-        .aria_label(name)
-        .tab_index(0)
-        .flex()
-        .items_center()
-        .rounded_md()
-        .border_2()
-        .border_color(theme.background.opacity(0.))
-        .focus_visible(|style| style.border_color(theme.focus))
-}
-
-fn pressable(id: impl Into<gpui::ElementId>, name: impl Into<SharedString>, theme: Theme) -> Stateful<Div> {
-    button(id, name, theme).hover(|style| style.bg(theme.hover)).active(|style| style.bg(theme.open))
-}
-
-/// The one thing to press next.
-fn filled(id: impl Into<gpui::ElementId>, name: impl Into<SharedString>, theme: Theme) -> Stateful<Div> {
-    button(id, name, theme)
-        .bg(theme.text)
-        .text_color(theme.background)
-        .hover(|style| style.bg(theme.text.opacity(0.85)))
-        .active(|style| style.bg(theme.text.opacity(0.75)))
 }
 
 fn icon_button(name: &'static str, picture: &'static str, keys: &'static str, theme: Theme) -> Stateful<Div> {
@@ -114,7 +81,7 @@ impl Timeline {
             .flex_none()
             .items_center()
             .h(TOP)
-            .pl(WINDOW_BUTTONS)
+            .pl_3()
             .pr_3()
             .gap_1()
             .on_mouse_down(MouseButton::Left, |event, window, _| match event.click_count {
@@ -167,6 +134,26 @@ impl Timeline {
                     .child(self.question.clone())
                     .when(self.question.read(cx).text().is_empty(), |field| {
                         field.child(div().flex_none().text_xs().text_color(theme.muted).child("⌘F"))
+                    })
+                    .when(!self.question.read(cx).text().trim().is_empty(), |field| {
+                        let offer = ask_offer(self.ask_ready.as_ref());
+                        let button = pressable("ask", format!("Ask, ⌘↵. {}", offer.line), theme)
+                            .flex_none()
+                            .h_6()
+                            .px_1p5()
+                            .gap_1()
+                            .text_xs()
+                            .child("Ask")
+                            .child(div().text_color(theme.muted).child("⌘↵"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                        field.child(if offer.usable {
+                            button.on_click(press(cx, |this, window, cx| this.ask_question(window, cx)))
+                        } else {
+                            // Pressing still says why, through ask_question.
+                            button
+                                .text_color(theme.muted)
+                                .on_click(press(cx, |this, window, cx| this.ask_question(window, cx)))
+                        })
                     }),
             )
             .child(
@@ -462,10 +449,26 @@ impl Timeline {
             .border_1()
             .border_color(theme.line)
             .bg(theme.panel);
+        // Under any search, the line that says where Ask sends the text.
+        let column = column.when(
+            self.side == Side::Results
+                && self.asked == Asked::Idle
+                && !self.question.read(cx).text().trim().is_empty(),
+            |column| column.child(quiet(ask_offer(self.ask_ready.as_ref()).line.into()).text_xs()),
+        );
         Some(match self.side {
             Side::Closed => return None,
             Side::Moments => column.child(self.filter_button(theme, cx)).child(self.moments(theme, cx)),
             Side::Filters => column.child(self.filter_button(theme, cx)).child(self.filters(theme, cx)),
+            Side::Results if self.asked != Asked::Idle => column.child(self.reply(theme, cx)).when(
+                matches!(self.asked, Asked::Answered { .. }),
+                |column| match &self.search {
+                    Search::Answered(answer) if !answer.found.is_empty() => column
+                        .child(quiet("Sources".into()).text_xs())
+                        .child(self.results(answer.found.len(), theme, cx)),
+                    _ => column,
+                },
+            ),
             Side::Results => match &self.search {
                 Search::Asking => column.child(quiet("Searching".into())),
                 Search::MisaStopped => column.child(quiet("Start Misa to search.".into())),
@@ -478,6 +481,45 @@ impl Timeline {
                     .when_some(answer.note.clone(), |column, note| column.child(quiet(note.into()).text_xs())),
             },
         })
+    }
+
+    /// The answer to the asked question, or what holds it up.
+    fn reply(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (heading, says): (Option<String>, String) = match &self.asked {
+            Asked::Idle => (None, String::new()),
+            Asked::Waiting => (None, "Asking".into()),
+            Asked::Confirm(service) => (
+                None,
+                format!(
+                    "Ask sends your question and the raw, unredacted text of up to 20 moments to {service}. Press Ask again to send, or Cancel."
+                ),
+            ),
+            Asked::Answered { question, text } => (Some(question.clone()), text.clone()),
+            Asked::Failed(why) => (None, why.clone()),
+        };
+        div()
+            .id("reply")
+            .role(Role::Status)
+            .aria_label(says.clone())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .px_2()
+            .py_2()
+            .when_some(heading, |reply, question| reply.child(div().text_xs().text_color(theme.muted).child(question)))
+            .child(div().text_color(if self.asked == Asked::Waiting { theme.muted } else { theme.text }).child(says))
+            .when(matches!(self.asked, Asked::Confirm(_)), |reply| {
+                reply.child(
+                    pressable("cancel-ask", "Cancel", theme)
+                        .self_start()
+                        .h_6()
+                        .px_2()
+                        .text_xs()
+                        .child("Cancel")
+                        .on_click(press(cx, |this, _, cx| this.cancel_ask(cx))),
+                )
+            })
     }
 
     fn filter_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -628,6 +670,7 @@ impl Render for Timeline {
             .on_action(cx.listener(|this, _: &Down, window, cx| this.up_or_down(true, window, cx)))
             .on_action(cx.listener(|this, _: &PlayOrPause, window, cx| this.play_or_pause(window, cx)))
             .on_action(cx.listener(|this, _: &Find, window, cx| this.question.focus_handle(cx).focus(window, cx)))
+            .on_action(cx.listener(|this, _: &AskQuestion, window, cx| this.ask_question(window, cx)))
             .on_action(cx.listener(|this, _: &Leave, window, cx| this.leave(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleList, _, cx| this.toggle_list(cx)))
             .on_action(cx.listener(|this, _: &DayBefore, window, cx| this.move_day(false, window, cx)))
@@ -647,6 +690,7 @@ impl Render for Timeline {
             .size_full()
             .bg(theme.background)
             .text_color(theme.text)
+            .font_family(crate::fonts::BODY)
             .text_size(px(13.))
             .child(self.top(theme, window, cx))
             .child(

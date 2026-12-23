@@ -37,7 +37,8 @@ pub struct CaptureParams<'a> {
     pub monitor_id: u32,
     pub device_name: &'a str,
     pub snapshot_writer: &'a SnapshotWriter,
-    pub tree_walker_config: &'a TreeWalkerConfig,
+    /// Its `ignored_windows` follow excluded apps changed while running.
+    pub tree_walker_config: TreeWalkerConfig,
     pub pause_on_drm_content: bool,
     pub languages: &'a [misa_core::Language],
 }
@@ -287,6 +288,9 @@ pub struct EventDrivenCaptureConfig {
     pub visual_check_interval_ms: u64,
     /// Frame difference threshold (0.0–1.0) above which a VisualChange trigger fires.
     pub visual_change_threshold: f64,
+    /// Windows never captured whatever config.toml says; its `excluded_apps`
+    /// join them each time the config changes.
+    pub base_ignored_windows: Vec<String>,
 }
 
 impl Default for EventDrivenCaptureConfig {
@@ -300,6 +304,7 @@ impl Default for EventDrivenCaptureConfig {
             capture_on_clipboard: true,
             visual_check_interval_ms: 3_000, // check every 3 seconds
             visual_change_threshold: 0.05,   // ~5% difference triggers capture
+            base_ignored_windows: Vec::new(),
         }
     }
 }
@@ -401,6 +406,11 @@ impl EventDrivenCapture {
     /// Switches between `changes` and `continuous` mode while running.
     pub fn apply_capture_mode(&mut self, config: &misa_config::UserConfig) {
         self.config.continuous_interval_ms = config.continuous_interval_ms();
+    }
+
+    /// The windows to skip under `config`'s excluded apps.
+    pub fn ignored_windows_for(&self, config: &misa_config::UserConfig) -> Vec<String> {
+        crate::recording_config::ignored_windows_with(&self.config.base_ignored_windows, &config.excluded_apps)
     }
 
     /// The screenshot-diff check only runs in `changes` mode while the user
@@ -565,13 +575,13 @@ pub async fn event_driven_capture_loop(
     // the log with 100k+ identical events.
     let mut consecutive_capture_errors: u32 = 0;
 
-    let capture_params = CaptureParams {
+    let mut capture_params = CaptureParams {
         db: &db,
         monitor: &monitor,
         monitor_id,
         device_name: &device_name,
         snapshot_writer: &snapshot_writer,
-        tree_walker_config: &tree_walker_config,
+        tree_walker_config,
         pause_on_drm_content,
         languages: &languages,
     };
@@ -871,10 +881,12 @@ pub async fn event_driven_capture_loop(
         // handled by the unified pause-state gate above, which also releases
         // the OS-level capture handle.)
 
-        // Apply a capture mode chosen from the menu bar (non-blocking check)
+        // Apply a capture mode or excluded apps changed while running (non-blocking check)
         if let Some(ref mut rx) = live_config_rx {
             if rx.has_changed().unwrap_or(false) {
-                state.apply_capture_mode(&rx.borrow_and_update());
+                let user_config = rx.borrow_and_update();
+                state.apply_capture_mode(&user_config);
+                capture_params.tree_walker_config.ignored_windows = state.ignored_windows_for(&user_config);
             }
         }
 
@@ -1621,7 +1633,7 @@ async fn do_capture(
 
     // Resolve ignored windows to SCK window IDs so ScreenCaptureKit
     // excludes them from the capture buffer (zero overhead, pixel-perfect).
-    let excluded_ids = excluded_window_ids(params.tree_walker_config).await?;
+    let excluded_ids = excluded_window_ids(&params.tree_walker_config).await?;
 
     // Take screenshot (with ignored windows excluded at the OS level)
     let (image, capture_dur) = capture_monitor_image(params.monitor, &excluded_ids).await?;
@@ -2559,6 +2571,29 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_excluded_app_changed_while_running_reaches_the_capture_gate() {
+        use misa_core::window_pattern::{matches_any, WindowPattern};
+        let state = EventDrivenCapture::new(EventDrivenCaptureConfig {
+            base_ignored_windows: vec!["Misa Timeline::".to_string()],
+            ..EventDrivenCaptureConfig::default()
+        });
+        let ignored = |config_text: &str| {
+            let user = misa_config::parse_user_config(config_text).unwrap();
+            WindowPattern::parse_list(&state.ignored_windows_for(&user))
+        };
+        let started = ignored("excluded_apps = [\"Signal\"]");
+        assert!(matches_any(&started, "signal", "chat"));
+        assert!(!matches_any(&started, "whatsapp", "chat"));
+
+        let changed = ignored("excluded_apps = [\"WhatsApp\"]");
+        assert!(matches_any(&changed, "whatsapp", "chat"), "added app still captured");
+        assert!(!matches_any(&changed, "signal", "chat"), "removed app still skipped");
+        for always in ["1password", "keychain access", "misa timeline"] {
+            assert!(matches_any(&changed, always, "any window"), "{always} captured");
+        }
     }
 
     #[test]

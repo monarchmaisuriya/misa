@@ -1,7 +1,12 @@
-//! Colours and icons.
+//! Colours, sizes and icons.
 
-use gpui::{rgb, svg, AssetSource, Hsla, Result, SharedString, Styled, Svg, Window, WindowAppearance};
+use gpui::{px, rgb, svg, AssetSource, Hsla, Pixels, Result, SharedString, Styled, Svg, Window, WindowAppearance};
 use std::borrow::Cow;
+
+/// The height of the bar at the top of the window, level with the window buttons.
+pub const TOP: Pixels = px(52.);
+/// The height of one row in a list.
+pub const ROW: Pixels = px(32.);
 
 #[derive(Clone, Copy)]
 pub struct Theme {

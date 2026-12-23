@@ -1,7 +1,7 @@
 //! Asks the running Misa for moments. The window has no search of its own, so
 //! it finds what the command line and the agents find.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use misa_time::{DateTime, Utc};
 use misa_db::Moment;
 use serde::Deserialize;
@@ -67,25 +67,13 @@ struct Call {
 
 /// `Ok(None)` when Misa is not running.
 pub async fn search(data_dir: &Path, question: &str) -> Result<Option<Answer>> {
-    let port = misa_config::load_user_config(data_dir)
-        .map_err(anyhow::Error::msg)?
-        .api_port
-        .unwrap_or(misa_config::DEFAULT_API_PORT);
-    let token = match std::fs::read_to_string(data_dir.join("token")) {
-        Ok(token) => token,
-        // Misa writes it when it first starts.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("could not read Misa's token"),
-    };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(40))
-        .build()?;
+    let port = crate::local_api::port(data_dir)?;
+    let Some(token) = crate::local_api::token(data_dir, "token")? else { return Ok(None) };
+    let client = crate::local_api::client(Duration::from_secs(40))?;
     let sent = client
         .get(format!("http://127.0.0.1:{port}/search"))
         .query(&[("q", question), ("content_type", "all"), ("limit", MOST_RESULTS)])
-        .bearer_auth(token.trim())
+        .bearer_auth(token)
         .send()
         .await;
     let response = match sent {
@@ -93,6 +81,64 @@ pub async fn search(data_dir: &Path, question: &str) -> Result<Option<Answer>> {
         sent => sent?.error_for_status()?,
     };
     answer(response.json().await?, question).map(Some)
+}
+
+/// Misa's answer to a question, with the moments it was written from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub sources: Answer,
+}
+
+/// The company that a notes runner sends text to, or `None` when the runner
+/// stays on this Mac.
+pub fn cloud_service(runner: &str) -> Option<&'static str> {
+    match runner {
+        "claude" => Some("Anthropic"),
+        "codex" => Some("OpenAI"),
+        "opencode" => Some("the service OpenCode is set to use"),
+        _ => None,
+    }
+}
+
+/// Asks the notes runner a question about the recordings, through the
+/// control token. `Ok(None)` when Misa is not running; Misa's own words come
+/// back as the error when it refuses.
+/// `runner` is the notes runner the window checked; Misa refuses when the
+/// live one differs.
+pub async fn ask(data_dir: &Path, question: &str, runner: &str) -> Result<Option<Reply>> {
+    #[derive(Deserialize)]
+    struct Asked {
+        answer: String,
+        data: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Refused {
+        error: String,
+    }
+    let port = crate::local_api::port(data_dir)?;
+    let Some(token) = crate::local_api::token(data_dir, "control-token")? else { return Ok(None) };
+    // The route waits up to 120 s for the runner.
+    let sent = crate::local_api::client(Duration::from_secs(180))?
+        .post(format!("http://127.0.0.1:{port}/control/ask"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "question": question, "runner": runner }))
+        .send()
+        .await;
+    let response = match sent {
+        Err(error) if error.is_connect() => return Ok(None),
+        sent => sent?,
+    };
+    let status = response.status();
+    if !status.is_success() {
+        match response.json::<Refused>().await {
+            Ok(refused) => anyhow::bail!(refused.error),
+            Err(_) => anyhow::bail!("Misa answered {status}"),
+        }
+    }
+    let asked: Asked = response.json().await?;
+    let sources = answer(Response { data: asked.data, left_out: None, meaning_note: None }, question)?;
+    Ok(Some(Reply { text: asked.answer, sources }))
 }
 
 fn answer(response: Response, question: &str) -> Result<Answer> {
@@ -197,6 +243,60 @@ mod tests {
         assert!(asked.contains("authorization: Bearer secret\r\n"), "{asked}");
     }
 
+    #[test]
+    fn only_cloud_runners_name_a_service() {
+        assert_eq!(cloud_service("claude"), Some("Anthropic"));
+        assert_eq!(cloud_service("codex"), Some("OpenAI"));
+        assert!(cloud_service("opencode").is_some());
+        assert_eq!(cloud_service("ollama"), None);
+        assert_eq!(cloud_service("none"), None);
+    }
+
+    #[tokio::test]
+    async fn a_question_goes_to_ask_with_the_control_token_and_refusals_keep_misas_words() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let misa = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(dir.path().join("token"), "agent\n").unwrap();
+        std::fs::write(dir.path().join("control-token"), "control\n").unwrap();
+        let port = misa.local_addr().unwrap().port();
+        std::fs::write(dir.path().join("config.toml"), format!("api_port = {port}\n")).unwrap();
+        let replies = [
+            ("200 OK", r#"{"answer": "On Tuesday.", "data": [{"type": "OCR", "content": {"frame_id": 3, "app_name": "Notes", "text": "dentist Tuesday", "timestamp": "2026-01-05T08:00:00Z"}}]}"#),
+            ("400 Bad Request", r#"{"error": "Choose a notes runner in Settings"}"#),
+        ];
+        let served = std::thread::spawn(move || {
+            replies.map(|(status, body)| {
+                let (mut stream, _) = misa.accept().unwrap();
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    asked.push(byte[0]);
+                }
+                let head = String::from_utf8(asked).unwrap();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |n| n.trim().parse().unwrap());
+                let mut sent = vec![0; length];
+                stream.read_exact(&mut sent).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .unwrap();
+                (head, String::from_utf8(sent).unwrap())
+            })
+        });
+        let reply = ask(dir.path(), "dentist", "claude").await.unwrap().unwrap();
+        assert_eq!(reply.text, "On Tuesday.");
+        assert_eq!(reply.sources.found.iter().map(|f| f.moment).collect::<Vec<_>>(), [Moment::Screen(3)]);
+        let refused = ask(dir.path(), "dentist", "claude").await.unwrap_err();
+        assert_eq!(refused.to_string(), "Choose a notes runner in Settings");
+        let [(head, body), _] = served.join().unwrap();
+        assert!(head.starts_with("POST /control/ask "), "{head}");
+        assert!(head.contains("authorization: Bearer control\r\n"), "{head}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({"question": "dentist", "runner": "claude"}));
+    }
+
     #[tokio::test]
     async fn a_stopped_misa_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -206,5 +306,8 @@ mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         std::fs::write(dir.path().join("config.toml"), format!("api_port = {port}\n")).unwrap();
         assert_eq!(search(dir.path(), "x").await.unwrap(), None);
+        assert_eq!(ask(dir.path(), "x", "ollama").await.unwrap(), None, "no control token");
+        std::fs::write(dir.path().join("control-token"), "c").unwrap();
+        assert_eq!(ask(dir.path(), "x", "ollama").await.unwrap(), None, "nobody listening");
     }
 }

@@ -65,6 +65,12 @@ pub struct RecordingConfig {
 
     // Filters
     pub ignored_windows: Vec<String>,
+    /// `ignored_windows` before config.toml's `excluded_apps` join it, so a
+    /// changed app list can be applied again while misa runs.
+    pub base_ignored_windows: Vec<String>,
+    /// config.toml's `excluded_apps`, shared with the UI recorder so a
+    /// change made while misa runs applies to the next input event.
+    pub live_ignored: misa_a11y::LiveIgnoreList,
     pub included_windows: Vec<String>,
     pub ignored_urls: Vec<String>,
     /// Pause all screen capture when a DRM streaming app (Netflix, etc.) is focused.
@@ -205,6 +211,8 @@ impl RecordingConfig {
             monitor_ids: settings.monitor_ids.clone(),
             use_all_monitors: settings.use_all_monitors,
             ignored_windows: settings.ignored_windows.clone(),
+            base_ignored_windows: Vec::new(),
+            live_ignored: misa_a11y::LiveIgnoreList::default(),
             included_windows: settings.included_windows.clone(),
             ignored_urls: settings.ignored_urls.clone(),
             pause_on_drm_content: settings.pause_on_drm_content,
@@ -260,6 +268,7 @@ impl RecordingConfig {
         // Misa never records its own timeline window. This is not part of the
         // user's list, so config.toml cannot remove it.
         config.ignored_windows.push(format!("{}::", misa_core::TIMELINE_APP_NAME));
+        config.base_ignored_windows = config.ignored_windows.clone();
         // Password managers are excluded even before config.toml is read.
         config.apply_user_config(misa_config::UserConfig::default(), true);
         config
@@ -269,15 +278,8 @@ impl RecordingConfig {
     /// every capture path (screenshots, accessibility text, UI events) skips
     /// those apps. `api_port` applies unless `--port` was given.
     pub fn apply_user_config(&mut self, user: misa_config::UserConfig, port_from_cli: bool) {
-        for app in &user.excluded_apps {
-            if !self
-                .ignored_windows
-                .iter()
-                .any(|w| w.eq_ignore_ascii_case(app))
-            {
-                self.ignored_windows.push(app.clone());
-            }
-        }
+        self.ignored_windows = ignored_windows_with(&self.base_ignored_windows, &user.excluded_apps);
+        self.live_ignored.set(&user.excluded_apps);
         if let (Some(port), false) = (user.api_port, port_from_cli) {
             self.port = port;
         }
@@ -294,8 +296,11 @@ impl RecordingConfig {
             enabled: true,
             enable_tree_walker: true,
             record_input_events: true,
-            excluded_windows: self.ignored_windows.clone(),
-            ignored_windows: self.ignored_windows.clone(),
+            // The excluded apps travel in `live_ignored`, so removing one
+            // while misa runs lets its events through again.
+            excluded_windows: self.base_ignored_windows.clone(),
+            ignored_windows: self.base_ignored_windows.clone(),
+            live_ignored: self.live_ignored.clone(),
             included_windows: self.included_windows.clone(),
             capture_clipboard: !self.disable_clipboard_capture || capture_on_clipboard,
             capture_clipboard_content: !self.disable_clipboard_capture,
@@ -367,6 +372,7 @@ impl RecordingConfig {
         VisionManagerConfig {
             output_path,
             ignored_windows: self.ignored_windows.clone(),
+            base_ignored_windows: self.base_ignored_windows.clone(),
             included_windows: self.included_windows.clone(),
             ignored_urls: self.ignored_urls.clone(),
             vision_metrics,
@@ -383,6 +389,17 @@ impl RecordingConfig {
             capture_on_clipboard: self.capture_on_clipboard,
         }
     }
+}
+
+/// `base` followed by each excluded app it does not already hold.
+pub fn ignored_windows_with(base: &[String], excluded_apps: &[String]) -> Vec<String> {
+    let mut ignored = base.to_vec();
+    for app in excluded_apps {
+        if !ignored.iter().any(|w| w.eq_ignore_ascii_case(app)) {
+            ignored.push(app.clone());
+        }
+    }
+    ignored
 }
 
 #[cfg(test)]
@@ -418,7 +435,10 @@ mod tests {
         let ui_events = WindowPattern::parse_list(&ui.excluded_windows);
         for app in ["1password", "bitwarden", "keychain access", "keepassxc", "signal", "misa timeline"] {
             assert!(matches_any(&screen, app, "any window"), "{app} not excluded");
-            assert!(matches_any(&ui_events, app, ""), "{app} not excluded from UI events");
+            assert!(
+                matches_any(&ui_events, app, "") || ui.live_ignored.matches(app, ""),
+                "{app} not excluded from UI events"
+            );
         }
         assert!(!matches_any(&screen, "safari", "news"));
         // A page about the timeline is not the timeline.
@@ -481,8 +501,17 @@ mod tests {
         assert!(!ui.record_keyboard_events);
         assert!(!ui.record_clipboard_events);
         assert!(ui.capture_window_focus);
-        assert_eq!(ui.ignored_windows, with_always_ignored(&settings.ignored_windows));
-        assert_eq!(ui.excluded_windows, with_always_ignored(&settings.ignored_windows));
+        // The fixed lists hold everything but the excluded apps, which the
+        // live list carries.
+        let fixed: Vec<String> = with_always_ignored(&settings.ignored_windows)
+            .into_iter()
+            .filter(|w| !misa_config::DEFAULT_EXCLUDED_APPS.contains(&w.as_str()))
+            .collect();
+        assert_eq!(ui.ignored_windows, fixed);
+        assert_eq!(ui.excluded_windows, fixed);
+        for app in misa_config::DEFAULT_EXCLUDED_APPS {
+            assert!(ui.live_ignored.matches(&app.to_lowercase(), ""), "{app} not excluded from UI events");
+        }
         assert_eq!(ui.included_windows, settings.included_windows);
         assert!(ui.capture_on_keystroke);
         assert!(!ui.capture_on_clipboard);

@@ -1,4 +1,7 @@
-use axum::{routing::get, serve, Router};
+use axum::{
+    routing::{get, post},
+    serve, Router,
+};
 
 use misa_time::{DateTime, Utc};
 use misa_db::DatabaseManager;
@@ -77,6 +80,19 @@ pub struct AppState {
     pub audio_metrics: Arc<misa_audio::metrics::AudioPipelineMetrics>,
     /// `None` when this program does not search by meaning.
     pub meaning_search: Option<MeaningSearch>,
+    /// What the control routes act on; `None` refuses the routes that change something.
+    pub recorder_control: Option<RecorderControl>,
+    pub api_port: u16,
+}
+
+/// The menu bar's own controls and data folder, so a control route does
+/// exactly what the matching menu item does.
+#[derive(Clone)]
+pub struct RecorderControl {
+    pub data_dir: std::path::PathBuf,
+    pub controls: Arc<dyn crate::tray_menu::RecorderControls + Send + Sync>,
+    /// The agent programs and Ollama port Ask runs, as the notes jobs do.
+    pub runner_programs: misa_jobs::RunnerPrograms,
 }
 
 pub struct SCServer {
@@ -90,6 +106,10 @@ pub struct SCServer {
     pub meaning_search: Option<MeaningSearch>,
     /// Every request must carry `Authorization: Bearer <api_token>`.
     api_token: String,
+    /// The token `/control/*` routes accept instead of `api_token`.
+    /// `None` refuses every control request.
+    pub control_token: Option<String>,
+    pub recorder_control: Option<RecorderControl>,
 }
 
 /// Builds the router for `ALLOWED_ROUTES`.
@@ -98,6 +118,18 @@ fn allowlisted_api() -> Router<Arc<AppState>> {
         .route("/search", get(search))
         .route("/timeline", get(timeline))
         .route("/health", get(health_check))
+}
+
+/// Builds the router for `CONTROL_ROUTES`.
+fn control_api() -> Router<Arc<AppState>> {
+    use crate::routes::control;
+    Router::new()
+        .route("/control/state", get(control::control_state))
+        .route("/control/recording", post(control::set_recording))
+        .route("/control/settings", post(control::change_setting))
+        .route("/control/menu-icon-image", post(control::use_menu_icon_image))
+        .route("/control/quit", post(control::quit))
+        .route("/control/ask", post(control::ask))
 }
 
 impl SCServer {
@@ -120,6 +152,8 @@ impl SCServer {
             audio_metrics,
             meaning_search: None,
             api_token,
+            control_token: None,
+            recorder_control: None,
         }
     }
 
@@ -157,23 +191,31 @@ impl SCServer {
             vision_metrics: self.vision_metrics.clone(),
             audio_metrics: self.audio_metrics.clone(),
             meaning_search: self.meaning_search.clone(),
+            recorder_control: self.recorder_control.clone(),
+            api_port: self.addr.port(),
         });
 
         // No CORS layer: the API sends no Access-Control-Allow-Origin header,
         // so browsers block every cross-origin read.
         let api_token = self.api_token.clone();
+        let control_token = self.control_token.clone().unwrap_or_default();
         let port = self.addr.port();
         Router::new()
             .merge(allowlisted_api())
+            .merge(control_api())
             .with_state(app_state)
             .layer(axum::middleware::from_fn(
                 crate::routes::timezone::timestamp_middleware,
             ))
             .layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
-                    let api_token = api_token.clone();
+                    let expected = if is_control_path(req.uri().path()) {
+                        control_token.clone()
+                    } else {
+                        api_token.clone()
+                    };
                     async move {
-                        if request_has_token(&req, &api_token) {
+                        if request_has_token(&req, &expected) {
                             next.run(req).await
                         } else {
                             json_error(
@@ -198,6 +240,12 @@ impl SCServer {
             ))
             .layer(TraceLayer::new_for_http().make_span_with(DefaultMakeSpan::default()))
     }
+}
+
+/// Paths under `/control/` take the control token; every other path takes
+/// the agent token. Each token opens only its own paths.
+fn is_control_path(path: &str) -> bool {
+    path == "/control" || path.starts_with("/control/")
 }
 
 /// True when the request carries `Authorization: Bearer <token>` with the
@@ -225,7 +273,7 @@ fn host_is_local(req: &axum::extract::Request, port: u16) -> bool {
     host == format!("127.0.0.1:{port}") || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
 }
 
-fn json_error(status: axum::http::StatusCode, message: &str) -> axum::response::Response {
+pub(crate) fn json_error(status: axum::http::StatusCode, message: &str) -> axum::response::Response {
     axum::response::Response::builder()
         .status(status)
         .header("Content-Type", "application/json")

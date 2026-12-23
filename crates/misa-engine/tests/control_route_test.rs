@@ -1,0 +1,515 @@
+//! Who may call the `/control/*` routes: only the Misa window, which holds
+//! the control token. The agent token must never reach them, and the
+//! control token must never reach the agent routes.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use misa_audio::audio_manager::AudioManagerBuilder;
+use misa_db::DatabaseManager;
+use misa_config::{MenuBarIcon, NotesRunner, UserConfig};
+use misa_engine::server::RecorderControl;
+use misa_engine::tray_menu::RecorderControls;
+use misa_engine::SCServer;
+use misa_jobs::RunnerPrograms;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+/// The running config is one value per process. Tests that publish it take
+/// this lock so they do not see each other's config.
+static RUNNING_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const PORT: u16 = 23951;
+const AGENT_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const CONTROL_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+async fn router_with(control_token: Option<&str>) -> Router {
+    let audio_dir = std::env::temp_dir().join(format!(
+        "misa-control-route-test-{}",
+        std::process::id()
+    ));
+    let db = Arc::new(
+        DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap(),
+    );
+    let audio_manager = Arc::new(
+        AudioManagerBuilder::new()
+            .is_disabled(true)
+            .output_path(audio_dir)
+            .build(db.clone())
+            .await
+            .unwrap(),
+    );
+    let mut server = SCServer::new(db, PORT, false, false, audio_manager, AGENT_TOKEN.to_string());
+    server.control_token = control_token.map(str::to_string);
+    server.create_router().await
+}
+
+async fn get(router: &Router, uri: &str, host: &str, token: &str) -> Response {
+    let request = Request::builder()
+        .uri(uri)
+        .header("Host", host)
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap()
+}
+
+fn local_host() -> String {
+    format!("127.0.0.1:{PORT}")
+}
+
+async fn json(response: Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn the_control_token_reads_the_recording_state() {
+    let router = router_with(Some(CONTROL_TOKEN)).await;
+    let response = get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json(response).await;
+    assert!(body["paused"].is_boolean(), "{body}");
+    for key in ["status", "login_item", "last_note_failure"] {
+        assert!(body.get(key).is_some(), "missing {key}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn the_agent_token_cannot_reach_control_routes() {
+    let router = router_with(Some(CONTROL_TOKEN)).await;
+    let response = get(&router, "/control/state", &local_host(), AGENT_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_control_token_cannot_reach_agent_routes() {
+    let router = router_with(Some(CONTROL_TOKEN)).await;
+    let response = get(&router, "/health", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn without_a_control_token_every_control_route_is_refused() {
+    let router = router_with(None).await;
+    for token in [AGENT_TOKEN, CONTROL_TOKEN, ""] {
+        let response = get(&router, "/control/state", &local_host(), token).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "token {token:?}");
+    }
+}
+
+#[tokio::test]
+async fn control_routes_refuse_a_non_local_host() {
+    let router = router_with(Some(CONTROL_TOKEN)).await;
+    let response = get(&router, "/control/state", "evil.example:80", CONTROL_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[derive(Default)]
+struct FakeControls {
+    paused: Mutex<Option<bool>>,
+    applied: Mutex<Vec<UserConfig>>,
+    quit: Mutex<bool>,
+}
+
+impl RecorderControls for FakeControls {
+    fn set_paused(&self, paused: bool) {
+        *self.paused.lock().unwrap() = Some(paused);
+    }
+    fn apply_config(&self, config: UserConfig) {
+        self.applied.lock().unwrap().push(config);
+    }
+    fn open_timeline(&self, _data_dir: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn open_folder(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn pick_image(&self) -> Option<PathBuf> {
+        None
+    }
+    fn quit(&self) {
+        *self.quit.lock().unwrap() = true;
+    }
+    fn set_start_at_login(&self, _data_dir: &Path, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+async fn router_with_controls(data_dir: &Path, controls: Arc<FakeControls>) -> Router {
+    let db = Arc::new(
+        DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap(),
+    );
+    router_with_parts(data_dir, controls, db, RunnerPrograms::default()).await
+}
+
+async fn router_with_parts(
+    data_dir: &Path,
+    controls: Arc<FakeControls>,
+    db: Arc<DatabaseManager>,
+    runner_programs: RunnerPrograms,
+) -> Router {
+    let audio_manager = Arc::new(
+        AudioManagerBuilder::new()
+            .is_disabled(true)
+            .output_path(data_dir.join("audio"))
+            .build(db.clone())
+            .await
+            .unwrap(),
+    );
+    let mut server = SCServer::new(db, PORT, false, false, audio_manager, AGENT_TOKEN.to_string());
+    server.control_token = Some(CONTROL_TOKEN.to_string());
+    server.recorder_control = Some(RecorderControl {
+        data_dir: data_dir.to_path_buf(),
+        controls,
+        runner_programs,
+    });
+    server.create_router().await
+}
+
+async fn post(router: &Router, uri: &str, token: &str, body: serde_json::Value) -> Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Host", local_host())
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn recording_off_stops_and_on_starts_like_the_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let controls = Arc::new(FakeControls::default());
+    let router = router_with_controls(dir.path(), controls.clone()).await;
+
+    let refused = post(&router, "/control/recording", AGENT_TOKEN, json!({"on": false})).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(*controls.paused.lock().unwrap(), None);
+
+    let stopped = post(&router, "/control/recording", CONTROL_TOKEN, json!({"on": false})).await;
+    assert_eq!(stopped.status(), StatusCode::OK);
+    assert_eq!(*controls.paused.lock().unwrap(), Some(true));
+
+    let started = post(&router, "/control/recording", CONTROL_TOKEN, json!({"on": true})).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    assert_eq!(*controls.paused.lock().unwrap(), Some(false));
+}
+
+#[tokio::test]
+async fn a_setting_is_saved_then_handed_to_the_recorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let controls = Arc::new(FakeControls::default());
+    let router = router_with_controls(dir.path(), controls.clone()).await;
+    let change = json!({"kind": "notes_runner", "value": "claude"});
+
+    let refused = post(&router, "/control/settings", AGENT_TOKEN, change.clone()).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert!(!dir.path().join("config.toml").exists());
+
+    let response = post(&router, "/control/settings", CONTROL_TOKEN, change).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = misa_config::load_user_config(dir.path()).unwrap();
+    assert_eq!(saved.notes_runner, NotesRunner::Claude);
+    assert_eq!(controls.applied.lock().unwrap().last(), Some(&saved));
+}
+
+#[tokio::test]
+async fn an_unknown_kind_or_a_bad_value_is_refused_and_nothing_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let controls = Arc::new(FakeControls::default());
+    let router = router_with_controls(dir.path(), controls.clone()).await;
+
+    for body in [
+        json!({"kind": "api_port", "value": 4000}),
+        json!({"kind": "continuous_interval_seconds", "value": "fast"}),
+        json!({"kind": "continuous_interval_seconds", "value": 0}),
+        json!({"kind": "excluded_apps_removed", "value": "1Password"}),
+    ] {
+        let response = post(&router, "/control/settings", CONTROL_TOKEN, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let error = json(response).await;
+        assert!(error["error"].as_str().is_some_and(|e| !e.is_empty()), "{error}");
+    }
+    assert!(controls.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_chosen_image_is_copied_and_becomes_the_icon() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("pictures").join("dot.png");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"png bytes").unwrap();
+    let controls = Arc::new(FakeControls::default());
+    let router = router_with_controls(dir.path(), controls.clone()).await;
+    let body = json!({"state": "active", "source_path": source});
+
+    let refused = post(&router, "/control/menu-icon-image", AGENT_TOKEN, body.clone()).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    let response = post(&router, "/control/menu-icon-image", CONTROL_TOKEN, body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let copy = std::path::absolute(dir.path()).unwrap().join("icons").join("active-dot.png");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"png bytes");
+    let saved = misa_config::load_user_config(dir.path()).unwrap();
+    assert_eq!(saved.menu_bar_icon_active, MenuBarIcon::Image(copy));
+    assert_eq!(controls.applied.lock().unwrap().last(), Some(&saved));
+
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&text, b"not an image").unwrap();
+    let not_image = json!({"state": "inactive", "source_path": text});
+    let response = post(&router, "/control/menu-icon-image", CONTROL_TOKEN, not_image).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn quit_asks_the_recorder_to_stop_like_the_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let controls = Arc::new(FakeControls::default());
+    let router = router_with_controls(dir.path(), controls.clone()).await;
+
+    let refused = post(&router, "/control/quit", AGENT_TOKEN, json!({})).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert!(!*controls.quit.lock().unwrap());
+
+    let response = post(&router, "/control/quit", CONTROL_TOKEN, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(*controls.quit.lock().unwrap());
+}
+
+#[tokio::test]
+async fn the_state_carries_the_running_settings_and_the_api_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let _config = RUNNING_CONFIG.lock().await;
+    misa_engine::live_settings::publish_config(UserConfig {
+        notes_runner: NotesRunner::Ollama,
+        continuous_interval_s: 7,
+        ..UserConfig::default()
+    });
+
+    let response = get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = json(response).await["settings"].clone();
+    assert_eq!(settings["notes_runner"], "ollama", "{settings}");
+    assert_eq!(settings["continuous_interval_seconds"], 7, "{settings}");
+    assert_eq!(settings["api_port"], PORT, "{settings}");
+    assert!(settings["excluded_apps"].as_array().unwrap().iter().any(|app| app == "1Password"));
+}
+
+#[test]
+fn agent_facing_code_never_mentions_the_control_token() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in ["mcp_server.rs", "cli/auth.rs"] {
+        let text = std::fs::read_to_string(src.join(file)).unwrap();
+        for word in ["control-token", "control_token"] {
+            assert!(!text.contains(word), "{file} mentions {word}");
+        }
+    }
+}
+
+/// A stand-in for the claude program: saves the prompt it reads, waits until
+/// `release` exists when asked to, then prints a fixed answer.
+fn fake_claude(dir: &Path) -> RunnerPrograms {
+    let program = dir.join("claude");
+    let script = format!(
+        "#!/bin/sh\ncat > '{prompt}'\nwhile [ -e '{hold}' ] && [ ! -e '{release}' ]; do sleep 0.05; done\necho 'It was on Tuesday.'\n",
+        prompt = dir.join("prompt.txt").display(),
+        hold = dir.join("hold").display(),
+        release = dir.join("release").display(),
+    );
+    std::fs::write(&program, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    RunnerPrograms {
+        claude: program,
+        search_path: "/usr/bin:/bin".into(),
+        ..RunnerPrograms::default()
+    }
+}
+
+fn use_runner(runner: NotesRunner) {
+    misa_engine::live_settings::publish_config(UserConfig {
+        notes_runner: runner,
+        ..UserConfig::default()
+    });
+}
+
+async fn memory_db_with_screens(count: usize, text: &str) -> Arc<DatabaseManager> {
+    let db = Arc::new(
+        DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap(),
+    );
+    db.insert_video_chunk("ask-route-test.mp4", "display-1").await.unwrap();
+    let start = "2026-12-20T09:00:00Z".parse::<misa_time::DateTime<misa_time::Utc>>().unwrap();
+    for minute in 0..count {
+        let at = start + misa_time::Duration::minutes(minute as i64);
+        let id = db
+            .insert_frame("display-1", Some(at), None, Some("Notes"), Some("Plans"), true, Some(0))
+            .await
+            .unwrap();
+        db.insert_ocr_text(id, &format!("{text} {minute}"), "[]", Arc::new(misa_screen::OcrEngine::Tesseract.into()))
+            .await
+            .unwrap();
+    }
+    db
+}
+
+#[tokio::test]
+async fn ask_sends_the_question_and_at_most_twenty_moments_as_text() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let programs = fake_claude(dir.path());
+    let db = memory_db_with_screens(25, "dentist appointment").await;
+    let router = router_with_parts(dir.path(), Arc::new(FakeControls::default()), db, programs).await;
+    use_runner(NotesRunner::Claude);
+
+    let response = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "dentist", "runner": "claude" })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json(response).await;
+    assert_eq!(body["answer"], "It was on Tuesday.", "{body}");
+    let moments = body["data"].as_array().unwrap();
+    assert_eq!(moments.len(), 20, "{body}");
+
+    let prompt = std::fs::read_to_string(dir.path().join("prompt.txt")).unwrap();
+    assert!(prompt.starts_with(misa_engine::routes::control::ASK_FIRST_LINE), "{prompt}");
+    assert!(prompt.contains("Question: dentist"), "{prompt}");
+    assert_eq!(prompt.matches("| Notes | dentist appointment").count(), 20, "{prompt}");
+    assert!(!prompt.contains(".mp4") && !prompt.contains(".jpg"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_second_question_waits_its_turn() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let programs = fake_claude(dir.path());
+    std::fs::write(dir.path().join("hold"), "").unwrap();
+    let router = router_with_controls_and_programs(dir.path(), programs).await;
+    use_runner(NotesRunner::Claude);
+
+    let first = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "first", "runner": "claude" })).await
+        })
+    };
+    let prompt = dir.path().join("prompt.txt");
+    for _ in 0..200 {
+        if prompt.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(prompt.exists(), "the first question never reached the runner");
+
+    let second = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "second", "runner": "claude" })).await;
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+}
+
+async fn router_with_controls_and_programs(data_dir: &Path, programs: RunnerPrograms) -> Router {
+    let db = Arc::new(
+        DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap(),
+    );
+    router_with_parts(data_dir, Arc::new(FakeControls::default()), db, programs).await
+}
+
+#[tokio::test]
+async fn ask_without_a_runner_says_where_to_choose_one() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls_and_programs(dir.path(), fake_claude(dir.path())).await;
+    use_runner(NotesRunner::None);
+
+    let response = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "anything", "runner": "none" })).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json(response).await["error"], "Choose a notes runner in Settings");
+    assert!(!dir.path().join("prompt.txt").exists());
+}
+
+#[tokio::test]
+async fn ask_with_ollama_needs_the_daily_note_model() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls_and_programs(dir.path(), fake_claude(dir.path())).await;
+    use_runner(NotesRunner::Ollama);
+
+    let response = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "anything", "runner": "ollama" })).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json(response).await["error"], "Set a model in the daily note job");
+}
+
+#[tokio::test]
+async fn the_agent_token_cannot_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls_and_programs(dir.path(), fake_claude(dir.path())).await;
+    let response = post(&router, "/control/ask", AGENT_TOKEN, json!({ "question": "anything", "runner": "claude" })).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!dir.path().join("prompt.txt").exists());
+}
+
+#[tokio::test]
+async fn ask_refuses_when_the_runner_changed_after_the_window_checked() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = memory_db_with_screens(3, "dentist appointment").await;
+    let router = router_with_parts(dir.path(), Arc::new(FakeControls::default()), db, fake_claude(dir.path())).await;
+    use_runner(NotesRunner::Claude);
+
+    let response = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "dentist", "runner": "ollama" })).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = json(response).await;
+    assert!(body["error"].as_str().unwrap().contains("changed"), "{body}");
+    assert!(!dir.path().join("prompt.txt").exists(), "text reached a runner the window never confirmed");
+}
+
+#[test]
+fn ask_keeps_only_the_screen_and_call_text_it_sends() {
+    use misa_engine::routes::content::{ContentItem, MemoryContent};
+    let memory = ContentItem::Memory(MemoryContent {
+        id: 1,
+        content: "a saved fact".into(),
+        source: "agent".into(),
+        source_context: None,
+        tags: vec![],
+        importance: 0.5,
+        created_at: "2026-12-20T09:00:00Z".into(),
+        updated_at: "2026-12-20T09:00:00Z".into(),
+    });
+    assert!(misa_engine::routes::control::ask_moments(vec![memory]).is_empty());
+}
+
+#[tokio::test]
+async fn the_state_says_whether_ask_can_answer_and_why_not() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls_and_programs(dir.path(), fake_claude(dir.path())).await;
+
+    use_runner(NotesRunner::None);
+    let state = json(get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(state["ask"], json!({ "runner": "none", "blocked": "Choose a notes runner in Settings" }));
+
+    use_runner(NotesRunner::Ollama);
+    let state = json(get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(state["ask"], json!({ "runner": "ollama", "blocked": "Set a model in the daily note job" }));
+
+    use_runner(NotesRunner::Claude);
+    let state = json(get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(state["ask"], json!({ "runner": "claude", "blocked": null }));
+}

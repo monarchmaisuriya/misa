@@ -23,6 +23,8 @@ use crate::power::PowerProfile;
 pub struct VisionManagerConfig {
     pub output_path: String,
     pub ignored_windows: Vec<String>,
+    /// `ignored_windows` without config.toml's `excluded_apps`.
+    pub base_ignored_windows: Vec<String>,
     pub included_windows: Vec<String>,
     pub ignored_urls: Vec<String>,
     pub vision_metrics: Arc<PipelineMetrics>,
@@ -453,6 +455,7 @@ impl VisionManager {
         // apply per-parameter CLI / settings overrides if any.
         // These force the value regardless of the active PowerProfile.
         capture_config.continuous_interval_ms = self.config.continuous_interval_ms;
+        capture_config.base_ignored_windows = self.config.base_ignored_windows.clone();
         if let Some(v) = self.config.visual_check_interval_ms {
             capture_config.visual_check_interval_ms = v;
         }
@@ -619,6 +622,7 @@ mod tests {
         let config = VisionManagerConfig {
             output_path: std::env::temp_dir().to_string_lossy().into_owned(),
             ignored_windows: vec![],
+            base_ignored_windows: vec![],
             included_windows: vec![],
             ignored_urls: vec![],
             vision_metrics: Arc::new(PipelineMetrics::default()),

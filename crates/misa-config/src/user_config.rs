@@ -85,6 +85,14 @@ pub enum NotesRunner {
 }
 
 impl NotesRunner {
+    pub const ALL: [NotesRunner; 5] = [
+        NotesRunner::None,
+        NotesRunner::Ollama,
+        NotesRunner::Claude,
+        NotesRunner::Codex,
+        NotesRunner::Opencode,
+    ];
+
     /// The value as written in config.toml.
     pub fn name(self) -> &'static str {
         match self {
@@ -353,7 +361,7 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
     Ok(config)
 }
 
-/// One setting changed from the menu bar.
+/// One setting changed from the menu bar or the Misa window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigChange {
     CaptureMode(CaptureMode),
@@ -363,6 +371,15 @@ pub enum ConfigChange {
     MenuBarIconActive(MenuBarIcon),
     MenuBarIconInactive(MenuBarIcon),
     StartAtLogin(bool),
+    NotesRunner(NotesRunner),
+    SpokenLanguages(Vec<Language>),
+    /// Adds an app to the user's own `excluded_apps` list.
+    ExcludedAppsAdded(String),
+    /// Removes an app from the user's own `excluded_apps` list. A name in
+    /// `DEFAULT_EXCLUDED_APPS` is refused: the password managers stay excluded.
+    ExcludedAppsRemoved(String),
+    ContinuousIntervalSeconds(u32),
+    SearchByMeaning(bool),
 }
 
 /// Writes one change into `<data_dir>/config.toml` and returns the new config.
@@ -388,6 +405,36 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
         ConfigChange::MenuBarIconActive(icon) => ("menu_bar_icon_active", toml_edit::value(icon.name())),
         ConfigChange::MenuBarIconInactive(icon) => ("menu_bar_icon_inactive", toml_edit::value(icon.name())),
         ConfigChange::StartAtLogin(on) => ("start_at_login", toml_edit::value(on)),
+        ConfigChange::NotesRunner(runner) => {
+            let mut notes = doc.get("notes").and_then(|item| item.as_table()).cloned().unwrap_or_default();
+            notes["runner"] = toml_edit::value(runner.name());
+            ("notes", toml_edit::Item::Table(notes))
+        }
+        ConfigChange::SpokenLanguages(languages) => {
+            let names: toml_edit::Array = languages.iter().map(|language| language.to_string()).collect();
+            ("spoken_languages", toml_edit::value(names))
+        }
+        ConfigChange::ExcludedAppsAdded(app) => {
+            let app = app.trim();
+            let mut apps = user_excluded_apps(&doc)?;
+            if !apps.iter().any(|known| known.as_str().is_some_and(|k| k.eq_ignore_ascii_case(app))) {
+                apps.push(app);
+            }
+            ("excluded_apps", toml_edit::value(apps))
+        }
+        ConfigChange::ExcludedAppsRemoved(app) => {
+            let app = app.trim();
+            if let Some(built_in) = DEFAULT_EXCLUDED_APPS.iter().find(|known| known.eq_ignore_ascii_case(app)) {
+                return Err(format!("{built_in} is a password manager and cannot be removed from excluded_apps"));
+            }
+            let mut apps = user_excluded_apps(&doc)?;
+            apps.retain(|known| !known.as_str().is_some_and(|k| k.trim().eq_ignore_ascii_case(app)));
+            ("excluded_apps", toml_edit::value(apps))
+        }
+        ConfigChange::ContinuousIntervalSeconds(seconds) => {
+            ("continuous_interval_s", toml_edit::value(i64::from(seconds)))
+        }
+        ConfigChange::SearchByMeaning(on) => ("search_by_meaning", toml_edit::value(on)),
     };
     doc[key] = value;
     let new_text = doc.to_string();
@@ -403,6 +450,15 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
     }
     std::fs::rename(&temp, &path).map_err(|e| format!("failed to replace {}: {}", path.display(), e))?;
     Ok(config)
+}
+
+/// The user's own `excluded_apps` list from config.toml, without the
+/// built-in password managers.
+fn user_excluded_apps(doc: &toml_edit::DocumentMut) -> Result<toml_edit::Array, String> {
+    match doc.get("excluded_apps") {
+        None => Ok(toml_edit::Array::new()),
+        Some(item) => item.as_array().cloned().ok_or_else(|| "excluded_apps must be a list of app names".to_string()),
+    }
 }
 
 fn keep_days_item(days: KeepDays) -> toml_edit::Item {
@@ -717,6 +773,91 @@ mod tests {
         save_config_change(dir.path(), ConfigChange::KeepMediaDays(KeepDays::Days(7))).unwrap();
         let mode = std::fs::metadata(dir.path().join(CONFIG_FILE_NAME)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_saved_notes_runner_goes_under_notes_and_keeps_other_keys_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "# my settings\napi_port = 4040\n\n[notes]\n# who writes notes\nrunner = \"none\"\n").unwrap();
+        let saved = save_config_change(dir.path(), ConfigChange::NotesRunner(NotesRunner::Ollama)).unwrap();
+        assert_eq!(saved.notes_runner, NotesRunner::Ollama);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for kept in ["# my settings", "api_port = 4040", "# who writes notes", "[notes]"] {
+            assert!(text.contains(kept), "{kept} lost: {text}");
+        }
+        assert!(text.contains("runner = \"ollama\""), "{text}");
+        assert_eq!(load_user_config(dir.path()).unwrap(), saved);
+
+        let fresh = tempfile::tempdir().unwrap();
+        let saved = save_config_change(fresh.path(), ConfigChange::NotesRunner(NotesRunner::Claude)).unwrap();
+        assert_eq!(load_user_config(fresh.path()).unwrap().notes_runner, NotesRunner::Claude);
+        assert_eq!(saved.notes_runner, NotesRunner::Claude);
+    }
+
+    #[test]
+    fn saved_spoken_languages_read_back_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let languages = vec![Language::Hindi, Language::English];
+        let saved = save_config_change(dir.path(), ConfigChange::SpokenLanguages(languages.clone())).unwrap();
+        assert_eq!(saved.spoken_languages, languages);
+        assert_eq!(load_user_config(dir.path()).unwrap(), saved);
+        let cleared = save_config_change(dir.path(), ConfigChange::SpokenLanguages(Vec::new())).unwrap();
+        assert!(cleared.spoken_languages.is_empty());
+    }
+
+    #[test]
+    fn an_added_excluded_app_joins_the_user_list_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "excluded_apps = [\"Signal\"] # private chats\n").unwrap();
+        save_config_change(dir.path(), ConfigChange::ExcludedAppsAdded("WhatsApp".into())).unwrap();
+        let saved = save_config_change(dir.path(), ConfigChange::ExcludedAppsAdded("whatsapp".into())).unwrap();
+        let user_list = |config: &UserConfig| config.excluded_apps[DEFAULT_EXCLUDED_APPS.len()..].to_vec();
+        assert_eq!(user_list(&saved), ["Signal", "WhatsApp"]);
+        assert_eq!(load_user_config(dir.path()).unwrap(), saved);
+        let message = save_config_change(dir.path(), ConfigChange::ExcludedAppsAdded("  ".into())).unwrap_err();
+        assert_eq!(message, "excluded_apps must be a list of app names");
+    }
+
+    #[test]
+    fn a_removed_excluded_app_leaves_the_user_list_but_a_password_manager_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "excluded_apps = [\"Signal\", \"WhatsApp\"]\n").unwrap();
+        let saved = save_config_change(dir.path(), ConfigChange::ExcludedAppsRemoved("signal".into())).unwrap();
+        assert!(!saved.excluded_apps.iter().any(|a| a == "Signal"), "{:?}", saved.excluded_apps);
+        assert!(saved.excluded_apps.iter().any(|a| a == "WhatsApp"));
+
+        let before = std::fs::read_to_string(&path).unwrap();
+        let message =
+            save_config_change(dir.path(), ConfigChange::ExcludedAppsRemoved("1password".into())).unwrap_err();
+        assert!(message.contains("cannot be removed"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(load_user_config(dir.path()).unwrap().excluded_apps.iter().any(|a| a == "1Password"));
+    }
+
+    #[test]
+    fn a_saved_continuous_interval_is_checked_like_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = save_config_change(dir.path(), ConfigChange::ContinuousIntervalSeconds(60)).unwrap();
+        assert_eq!(saved.continuous_interval_s, 60);
+        assert_eq!(load_user_config(dir.path()).unwrap(), saved);
+        for bad in [0, 61] {
+            let message = save_config_change(dir.path(), ConfigChange::ContinuousIntervalSeconds(bad)).unwrap_err();
+            assert_eq!(message, "continuous_interval_s must be 1 to 60");
+        }
+        assert_eq!(load_user_config(dir.path()).unwrap().continuous_interval_s, 60);
+    }
+
+    #[test]
+    fn a_saved_search_by_meaning_choice_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        for on in [false, true] {
+            let saved = save_config_change(dir.path(), ConfigChange::SearchByMeaning(on)).unwrap();
+            assert_eq!(saved.search_by_meaning, on);
+            assert_eq!(load_user_config(dir.path()).unwrap(), saved);
+        }
     }
 
     #[test]

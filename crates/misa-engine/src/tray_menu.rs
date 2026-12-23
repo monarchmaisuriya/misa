@@ -352,7 +352,7 @@ pub trait RecorderControls {
 pub fn apply_menu_choice(
     data_dir: &Path,
     choice: MenuChoice,
-    controls: &impl RecorderControls,
+    controls: &(impl RecorderControls + ?Sized),
 ) -> Result<(), String> {
     match choice {
         MenuChoice::Pause => controls.set_paused(true),
@@ -370,9 +370,7 @@ pub fn apply_menu_choice(
         }
         MenuChoice::PickIconImage(state) => {
             if let Some(source) = controls.pick_image() {
-                let image = copy_icon_image(data_dir, state, &source)?;
-                let config = save_config_change(data_dir, state.change(MenuBarIcon::Image(image)))?;
-                controls.apply_config(config);
+                use_icon_image(data_dir, state, &source, controls)?;
             }
         }
         MenuChoice::OpenTimeline => {
@@ -388,6 +386,34 @@ pub fn apply_menu_choice(
         }
         MenuChoice::Quit => controls.quit(),
     }
+    Ok(())
+}
+
+/// The image files the icon may use, as the file picker offers them.
+pub const IMAGE_EXTENSIONS: [&str; 7] = ["png", "pdf", "svg", "icns", "tiff", "jpg", "jpeg"];
+
+/// Makes the image at `source` the icon for `state`: copies it into the data
+/// folder, saves the copy's path, then hands the config to the recorder.
+pub fn use_icon_image(
+    data_dir: &Path,
+    state: IconState,
+    source: &Path,
+    controls: &(impl RecorderControls + ?Sized),
+) -> Result<(), String> {
+    let is_image = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+    if !is_image || !source.is_file() {
+        return Err(format!(
+            "{} is not an image file ({})",
+            source.display(),
+            IMAGE_EXTENSIONS.join(", ")
+        ));
+    }
+    let image = copy_icon_image(data_dir, state, source)?;
+    let config = save_config_change(data_dir, state.change(MenuBarIcon::Image(image)))?;
+    controls.apply_config(config);
     Ok(())
 }
 
@@ -905,7 +931,7 @@ mod tests {
         let clock = Arc::new(SetClock(std::sync::Mutex::new(at(21, 17, 59))));
         let settings = misa_jobs::JobSettings {
             data_dir: data.path().to_path_buf(),
-            config_runner: misa_config::NotesRunner::Claude,
+            current_runner: Arc::new(|| misa_config::NotesRunner::Claude),
             programs: misa_jobs::RunnerPrograms {
                 claude: runner.clone(),
                 codex: runner.clone(),

@@ -97,6 +97,21 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 "Open Timeline" in the menu opens a window that shows one day: every screen and call in a list, the picture or the call's words beside it, and a strip of the whole day below. Play shows the screens one after another and plays the sound of a call.
 
+The window has six sections in a sidebar, so everything the menu and the `misa` commands do can also be done from it:
+
+| Section | What it holds |
+| --- | --- |
+| Timeline | The day, search, and Ask |
+| Notes | Daily notes, newest first |
+| Calls | Past calls, their words, and export to MP4 |
+| Settings | Every setting in `config.toml`, changed while Misa runs |
+| Health | Status, doctor, database check, backup, unlock, cleanup and repair |
+| Agents | Install or remove agent skills, and the API token |
+
+The sidebar footer shows whether Misa is recording, with a Start or Stop button.
+
+**Ask** (Cmd Enter, or the Ask button in the search box) sends your question and the text of up to 20 matching moments to the notes runner set in Settings, and shows its answer above those moments. With Ollama it uses the model of the daily note job. With Claude, Codex or OpenCode the text leaves this Mac, so the window says which company gets it, and pressing Ask again sends it. That yes lasts until the window closes. Ask sends recorded text as it was recorded, which can include anything typed on screen.
+
 | Key | What it does |
 | --- | --- |
 | Left, Right, Up, Down | Go to the moment before or after |
@@ -105,10 +120,14 @@ After you allow a permission, Misa closes and opens itself again within a few se
 | Escape | Leave the search |
 | Cmd [, Cmd ], Cmd T | Day before, day after, today |
 | Cmd L | Show or hide the list |
+| Cmd 1 to Cmd 6 | Open a section |
+| Cmd K | Go to the search box |
+| Cmd Enter | Ask |
 | Cmd W, Cmd Q | Close the window |
 
-- The window is a separate program. It reads the recordings and changes nothing. Closing it, or a crash in it, does not stop a recording.
-- It works while Misa is not running, except for search.
+- The window is a separate program. It reads the recordings itself, and makes every change through Misa or the `misa` command, so the menu and the window never disagree. Closing it, or a crash in it, does not stop a recording.
+- Its controls use their own token, `~/.misa/control-token`, which agents never get. A program holding the agent token cannot change settings or ask.
+- It works while Misa is not running, except for search, Ask and changing settings.
 - Misa never takes a screenshot of it, so old screens are not recorded again.
 - **Replay has no sound while a call is being recorded**, or while another app uses the microphone, so a replay never ends up in another call's recording. The player shows "Sound off during a call", and the day keeps playing without sound.
 

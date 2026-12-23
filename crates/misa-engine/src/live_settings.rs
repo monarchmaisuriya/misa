@@ -4,8 +4,9 @@
 //!
 //! Pause is held here only, never in config.toml: a restart always records.
 
+use crate::tray_menu::LoginItemState;
 use misa_audio::audio_manager::AudioManager;
-use misa_config::UserConfig;
+use misa_config::{NotesRunner, UserConfig};
 use misa_jobs::JobOutcome;
 use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,27 @@ static LIVE_CONFIG: OnceLock<watch::Sender<UserConfig>> = OnceLock::new();
 static QUIT: Lazy<Notify> = Lazy::new(Notify::new);
 /// Name of the note job whose last run failed; cleared by the next success.
 static LAST_NOTE_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+static MENU_SNAPSHOT: Mutex<Option<MenuSnapshot>> = Mutex::new(None);
+
+/// What the menu bar showed at its last refresh. The window reads it through
+/// `/control/state`, so both show the same status without a second
+/// permission check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuSnapshot {
+    pub status_line: String,
+    pub login_item: LoginItemState,
+}
+
+/// Called by the menu bar after each refresh.
+pub fn publish_menu_snapshot(snapshot: MenuSnapshot) {
+    *MENU_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+}
+
+/// `None` until the menu bar has refreshed once, and always when Misa runs
+/// without a menu bar.
+pub fn menu_snapshot() -> Option<MenuSnapshot> {
+    MENU_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// True while the user has paused recording from the menu bar.
 pub fn user_paused() -> bool {
@@ -53,13 +75,25 @@ pub fn publish_config(config: UserConfig) -> watch::Receiver<UserConfig> {
     sender.subscribe()
 }
 
-/// None until the recorder has published its config at start.
+/// None until the recorder has published its config at start. The running
+/// config counts as unseen, so a loop that starts (or restarts) after a change
+/// applies it at once instead of keeping the values it was started with.
 pub fn subscribe_config() -> Option<watch::Receiver<UserConfig>> {
-    LIVE_CONFIG.get().map(|sender| sender.subscribe())
+    LIVE_CONFIG.get().map(|sender| {
+        let mut rx = sender.subscribe();
+        rx.mark_changed();
+        rx
+    })
 }
 
 pub fn current_config() -> Option<UserConfig> {
     LIVE_CONFIG.get().map(|sender| sender.borrow().clone())
+}
+
+/// `[notes] runner` in the running config; `None` until the recorder has
+/// published its config.
+pub fn current_notes_runner() -> NotesRunner {
+    current_config().map_or(NotesRunner::None, |config| config.notes_runner)
 }
 
 /// Hands each change of the transcript language to the audio manager.
@@ -70,6 +104,18 @@ pub fn follow_speech_languages(audio: Arc<AudioManager>, mut config: watch::Rece
             if audio.languages().await != languages {
                 audio.set_languages(languages).await;
             }
+        }
+    });
+}
+
+/// Keeps the UI recorder's excluded apps in step with config.toml, so an app
+/// added or removed while misa runs applies to the next keystroke, click,
+/// clipboard copy or focus change.
+pub fn follow_excluded_apps(list: misa_a11y::LiveIgnoreList, mut config: watch::Receiver<UserConfig>) {
+    list.set(&config.borrow_and_update().excluded_apps);
+    tokio::spawn(async move {
+        while config.changed().await.is_ok() {
+            list.set(&config.borrow_and_update().excluded_apps);
         }
     });
 }
@@ -116,6 +162,35 @@ mod tests {
     use super::*;
     use misa_config::CaptureMode;
 
+    #[tokio::test]
+    async fn an_excluded_app_saved_while_running_reaches_the_ui_recorder_list() {
+        let list = misa_a11y::LiveIgnoreList::default();
+        let (tx, rx) = watch::channel(UserConfig::default());
+        follow_excluded_apps(list.clone(), rx);
+        assert!(list.matches("1password", ""), "the starting config applies at once");
+        assert!(!list.matches("signal", ""));
+
+        let mut changed = UserConfig::default();
+        changed.excluded_apps.push("Signal".to_string());
+        tx.send(changed).unwrap();
+        for _ in 0..100 {
+            if list.matches("signal", "") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(list.matches("signal", ""));
+
+        tx.send(UserConfig::default()).unwrap();
+        for _ in 0..100 {
+            if !list.matches("signal", "") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!list.matches("signal", ""), "a removed app is let through again");
+    }
+
     #[test]
     fn user_pause_pauses_recording() {
         while_paused(|| {
@@ -123,6 +198,16 @@ mod tests {
             set_user_paused(false);
             assert_eq!(recording_paused(), crate::schedule_monitor::schedule_paused());
         });
+    }
+
+    #[test]
+    fn a_new_subscriber_starts_with_the_running_config() {
+        let mut changed = UserConfig::default();
+        changed.excluded_apps = vec!["Signal".to_string()];
+        publish_config(changed.clone());
+        let mut rx = subscribe_config().unwrap();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), changed);
     }
 
     #[test]

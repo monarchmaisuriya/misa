@@ -1,6 +1,7 @@
 use gpui::{point, prelude::*, px, size, App, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions};
 use misa_core::TIMELINE_APP_NAME;
-use misa_window::{keys, microphone_in_use, Icons, Quit, Speakers, Timeline};
+use misa_window::shell::Shell;
+use misa_window::{fonts, keys, microphone_in_use, Icons, Quit, Speakers, Timeline};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +20,10 @@ fn main() -> anyhow::Result<()> {
     let background = runtime.handle().clone();
     gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
         cx.bind_keys(keys());
+        // Without Geist, GPUI draws the same text in its fallback font, so the window stays usable.
+        if let Err(error) = fonts::register(cx) {
+            eprintln!("could not load the window's fonts, using the system font: {error:#}");
+        }
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(vec![Menu {
             name: TIMELINE_APP_NAME.into(),
@@ -41,8 +46,12 @@ fn main() -> anyhow::Result<()> {
             }),
             ..Default::default()
         };
+        let (state_dir, state_handle) = (data_dir.clone(), background.clone());
         let opening = cx.open_window(options, |window, cx| {
-            cx.new(|cx| Timeline::new(data_dir, background, Box::<Speakers>::default(), Arc::new(microphone_in_use), window, cx))
+            let timeline = cx.new(|cx| {
+                Timeline::new(data_dir, background, Box::<Speakers>::default(), Arc::new(microphone_in_use), window, cx)
+            });
+            cx.new(|cx| Shell::new(timeline, state_dir, state_handle, cx))
         });
         cx.spawn(async move |cx| match opening.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),

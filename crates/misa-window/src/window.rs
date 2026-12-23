@@ -7,12 +7,12 @@ mod tests;
 
 use crate::day::{bounds_of, date_of, Day, Filter};
 use crate::picture::{read_pictures, Picture};
-use crate::search::{search, Answer};
+use crate::search::{ask, cloud_service, search, Answer};
 use crate::sound::Sound;
 use crate::text_field::{self, Changed, TextField};
 use misa_time::{DateTime, Days, Local, NaiveDate, Utc};
 use gpui::{
-    actions, prelude::*, Bounds, Context, Entity, FocusHandle, KeyBinding, Pixels, ScrollStrategy,
+    actions, prelude::*, App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, Pixels, ScrollStrategy,
     Subscription, Task, UniformListScrollHandle, Window,
 };
 use misa_db::{CallLine, DayMoment, DayMomentKind, DayReader, Moment};
@@ -29,7 +29,7 @@ actions!(
     timeline,
     [
         Quit, Close, Back, Forward, Up, Down, PlayOrPause, Find, Leave, ToggleList, DayBefore, DayAfter,
-        Today, NextControl, PreviousControl
+        Today, NextControl, PreviousControl, AskQuestion
     ]
 );
 
@@ -42,6 +42,8 @@ const SILENT_CALL_STAYS: Duration = Duration::from_secs(2);
 /// How often the window checks whether a call is being recorded.
 const CALL_CHECK: Duration = Duration::from_secs(2);
 const TYPING_ENDS: Duration = Duration::from_millis(300);
+const STOPPED: &str = "Start Misa to ask.";
+const ASK_FAILED: &str = "Ask did not work. Try again.";
 const SPEEDS: [u32; 3] = [1, 2, 4];
 
 pub fn keys() -> Vec<KeyBinding> {
@@ -57,6 +59,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("down", Down, window),
         KeyBinding::new("space", PlayOrPause, free),
         KeyBinding::new("cmd-f", Find, window),
+        KeyBinding::new("cmd-enter", AskQuestion, window),
         KeyBinding::new("escape", Leave, window),
         KeyBinding::new("cmd-l", ToggleList, window),
         KeyBinding::new("cmd-[", DayBefore, window),
@@ -66,6 +69,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("shift-tab", PreviousControl, window),
     ];
     keys.extend(text_field::keys());
+    keys.extend(crate::shell::keys());
     keys
 }
 
@@ -90,6 +94,47 @@ enum Search {
     Answered(Answer),
     MisaStopped,
     Failed,
+}
+
+/// A question answered by the notes runner from the recorded moments. Its
+/// sources show as the results.
+#[derive(Debug, Clone, PartialEq)]
+enum Asked {
+    Idle,
+    Waiting,
+    /// The runner sends text to this company, and the reader has not agreed
+    /// to that in this window yet.
+    Confirm(&'static str),
+    Answered { question: String, text: String },
+    Failed(String),
+}
+
+/// Whether Ask can be pressed, and the line that says where the text goes or
+/// why it can't.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AskOffer {
+    pub usable: bool,
+    pub line: String,
+}
+
+pub(crate) fn ask_offer(ready: Option<&crate::recorder::AskState>) -> AskOffer {
+    let Some(ready) = ready else {
+        return AskOffer { usable: false, line: STOPPED.into() };
+    };
+    if let Some(reason) = &ready.blocked {
+        return AskOffer { usable: false, line: reason.clone() };
+    }
+    let line = match cloud_service(&ready.runner) {
+        Some(service) => format!("Ask sends raw, unredacted text to {service}."),
+        None => "Ask sends text to Ollama on this Mac.".into(),
+    };
+    AskOffer { usable: true, line }
+}
+
+/// Whether a question may go to the runner now. A runner that sends text
+/// off this Mac needs a yes for its company once per window.
+fn may_send(service: Option<&'static str>, agreed: Option<&'static str>) -> bool {
+    service.is_none() || service == agreed
 }
 
 /// What the open call moment holds, once read.
@@ -146,8 +191,30 @@ pub struct Timeline {
     loading_call: Task<()>,
     loading_pictures: Option<Task<()>>,
     asking: Task<()>,
+    asked: Asked,
+    /// The company the reader agreed to send questions to.
+    agreed: Option<&'static str>,
+    /// Whether Ask can answer, as the window's state check last read it.
+    ask_ready: Option<crate::recorder::AskState>,
+    answering: Task<()>,
     _watching: Vec<Subscription>,
     _watching_calls: Task<()>,
+}
+
+impl Timeline {
+    /// What holds the keyboard when the timeline first opens.
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(crate) fn focus_question(&self, window: &mut Window, cx: &mut App) {
+        self.question.focus_handle(cx).focus(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn question_focused(&self, window: &Window, cx: &App) -> bool {
+        self.question.focus_handle(cx).is_focused(window)
+    }
 }
 
 pub type MicrophoneCheck = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
@@ -209,6 +276,10 @@ impl Timeline {
             loading_call: Task::ready(()),
             loading_pictures: None,
             asking: Task::ready(()),
+            asked: Asked::Idle,
+            agreed: None,
+            ask_ready: None,
+            answering: Task::ready(()),
             _watching: watching,
             _watching_calls: Task::ready(()),
         };
@@ -556,6 +627,9 @@ impl Timeline {
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let question = self.question.read(cx).text().trim().to_string();
         self.result = None;
+        // An answer belongs to the question it was asked with.
+        self.asked = Asked::Idle;
+        self.answering = Task::ready(());
         if question.is_empty() {
             self.asking = Task::ready(());
             if self.side == Side::Results {
@@ -586,6 +660,87 @@ impl Timeline {
                 cx.notify();
             });
         });
+        cx.notify();
+    }
+
+    /// Sends the question to the notes runner, after a yes for a runner that
+    /// sends text off this Mac.
+    fn ask_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let question = self.question.read(cx).text().trim().to_string();
+        if question.is_empty() || self.asked == Asked::Waiting {
+            return;
+        }
+        let offer = ask_offer(self.ask_ready.as_ref());
+        if !offer.usable {
+            self.side = Side::Results;
+            return self.answered(Asked::Failed(offer.line), cx);
+        }
+        if let Asked::Confirm(service) = self.asked {
+            self.agreed = Some(service);
+        }
+        self.asked = Asked::Waiting;
+        // A search still under way would replace the sources.
+        self.asking = Task::ready(());
+        self.side = Side::Results;
+        let (background, data_dir, agreed) = (self.background.clone(), self.data_dir.clone(), self.agreed);
+        self.answering = cx.spawn_in(window, async move |this, cx| {
+            let dir = data_dir.clone();
+            let settings = background.spawn(async move { crate::recorder::settings(&dir).await }).await;
+            let checked = match settings {
+                Ok(Ok(Some(settings))) => match cloud_service(&settings.notes_runner) {
+                    service if may_send(service, agreed) => Ok(settings.notes_runner),
+                    Some(service) => Err(Asked::Confirm(service)),
+                    None => Ok(settings.notes_runner),
+                },
+                Ok(Ok(None)) => Err(Asked::Failed(STOPPED.into())),
+                Ok(Err(error)) => Err(Asked::Failed(format!("{error:#}"))),
+                Err(_) => Err(Asked::Failed(ASK_FAILED.into())),
+            };
+            let runner = match checked {
+                Ok(runner) => runner,
+                Err(held) => {
+                    let _ = this.update(cx, |this, cx| this.answered(held, cx));
+                    return;
+                }
+            };
+            let sent = question.clone();
+            let reply = background.spawn(async move { ask(&data_dir, &sent, &runner).await }).await;
+            let _ = this.update(cx, |this, cx| match reply {
+                Ok(Ok(Some(reply))) => {
+                    this.search = Search::Answered(reply.sources);
+                    this.result = None;
+                    this.rows.scroll_to_item(0, ScrollStrategy::Top);
+                    this.answered(Asked::Answered { question, text: reply.text }, cx)
+                }
+                Ok(Ok(None)) => this.answered(Asked::Failed(STOPPED.into()), cx),
+                Ok(Err(error)) => this.answered(Asked::Failed(format!("{error:#}")), cx),
+                Err(_) => this.answered(Asked::Failed(ASK_FAILED.into()), cx),
+            });
+        });
+        cx.notify();
+    }
+
+    pub fn set_ask_ready(&mut self, ready: Option<crate::recorder::AskState>, cx: &mut Context<Self>) {
+        if self.ask_ready != ready {
+            self.ask_ready = ready;
+            cx.notify();
+        }
+    }
+
+    pub fn ask_ready(&self) -> Option<&crate::recorder::AskState> {
+        self.ask_ready.as_ref()
+    }
+
+    /// Drops a question waiting for a yes.
+    fn cancel_ask(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.asked, Asked::Confirm(_)) {
+            self.asked = Asked::Idle;
+            cx.notify();
+        }
+    }
+
+    fn answered(&mut self, asked: Asked, cx: &mut Context<Self>) {
+        self.asked = asked;
         cx.notify();
     }
 

@@ -436,6 +436,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
 
     // From here the menu bar reads and changes the running config.
     let live_config_rx = misa_engine::live_settings::publish_config(config.user_config.clone());
+    misa_engine::live_settings::follow_excluded_apps(config.live_ignored.clone(), live_config_rx.clone());
     misa_engine::live_settings::set_microphone_required(!config.disable_audio);
 
     // Crash diagnostics. Integrators embed this binary as a child process
@@ -902,6 +903,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         std::sync::Arc::new(tokio::sync::RwLock::new(None));
 
     let api_token = misa_engine::api_token::load_or_create_token(&local_data_dir)?;
+    let control_token = misa_engine::api_token::load_or_create_control_token(&local_data_dir)?;
     info!(
         "API server listening on 127.0.0.1:{} (localhost only); `misa auth token` prints the token",
         config.port
@@ -915,6 +917,12 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         audio_manager.clone(),
         api_token,
     );
+    server.control_token = Some(control_token);
+    server.recorder_control = Some(misa_engine::server::RecorderControl {
+        data_dir: local_data_dir.clone(),
+        controls: Arc::new(misa_engine::tray_menu::LiveRecorder),
+        runner_programs: misa_jobs::RunnerPrograms::default(),
+    });
     server.vision_metrics = vision_metrics;
     server.audio_metrics = audio_manager.metrics.clone();
     server.meaning_search = Some(MeaningSearch {
@@ -1148,7 +1156,8 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                 capture_trigger_tx,
                 input_activity,
                 linker_tx,
-                config.ignored_windows.clone(),
+                // Excluded apps arrive through the live list in the config.
+                config.base_ignored_windows.clone(),
                 true, // CLI: show native TCC dialogs for accessibility + input monitoring
             )
             .await
@@ -1196,8 +1205,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     info!("local retention: {:?}", retention_limits);
     misa_engine::retention::start_retention(db.clone(), live_config_rx);
 
-    let notes_runner = config.user_config.notes_runner;
-    if notes_runner == misa_config::NotesRunner::None {
+    if config.user_config.notes_runner == misa_config::NotesRunner::None {
         info!("note jobs: off (notes runner none)");
     }
     {
@@ -1210,7 +1218,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         let _note_jobs = misa_jobs::start(
             misa_jobs::JobSettings {
                 data_dir: local_data_dir.clone(),
-                config_runner: notes_runner,
+                current_runner: Arc::new(misa_engine::live_settings::current_notes_runner),
                 programs: misa_jobs::RunnerPrograms::default(),
                 timeout: misa_jobs::RUNNER_TIMEOUT,
             },

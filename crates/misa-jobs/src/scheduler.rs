@@ -60,11 +60,15 @@ pub trait RecordSource: Send + Sync {
     fn day_records(&self, day: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>>;
 }
 
-#[derive(Debug, Clone)]
+/// Returns `[notes] runner` as it is now, so a runner chosen while misa runs
+/// writes the next note without a restart.
+pub type CurrentRunner = Arc<dyn Fn() -> NotesRunner + Send + Sync>;
+
+#[derive(Clone)]
 pub struct JobSettings {
     pub data_dir: PathBuf,
     /// `[notes] runner`: used by jobs that name no runner.
-    pub config_runner: NotesRunner,
+    pub current_runner: CurrentRunner,
     pub programs: RunnerPrograms,
     pub timeout: Duration,
 }
@@ -74,8 +78,12 @@ impl JobSettings {
         self.data_dir.join("jobs")
     }
 
+    fn config_runner(&self) -> NotesRunner {
+        (self.current_runner)()
+    }
+
     fn runner_for(&self, job: &JobFile) -> NotesRunner {
-        job.runner.unwrap_or(self.config_runner)
+        job.runner.unwrap_or_else(|| self.config_runner())
     }
 }
 
@@ -335,6 +343,11 @@ impl Scheduler {
     /// notes written.
     pub async fn tick(&mut self) -> Vec<PathBuf> {
         let now = self.clock.now();
+        if self.settings.config_runner() != NotesRunner::None {
+            if let Err(e) = ensure_default_jobs(&self.settings.jobs_dir()) {
+                self.report_invalid("daily-note".into(), format!("could not write the default job.md: {e}"));
+            }
+        }
         let mut jobs = Vec::new();
         for job in read_jobs(&self.settings.jobs_dir()) {
             match job {
@@ -356,7 +369,7 @@ impl Scheduler {
     /// Whether `job` writes notes now: enabled, with notes on and a runner.
     fn is_on(&self, job: &JobFile) -> bool {
         job.enabled
-            && self.settings.config_runner != NotesRunner::None
+            && self.settings.config_runner() != NotesRunner::None
             && self.settings.runner_for(job) != NotesRunner::None
     }
 
@@ -448,16 +461,16 @@ impl Scheduler {
     }
 }
 
-/// Starts the scheduler. With `[notes] runner` set to `none` it writes no
+/// Starts the scheduler. While `[notes] runner` is `none` it writes no
 /// note: it only keeps each job's first owed day past now, so notes turned on
-/// later don't make up the days they were off. Otherwise it writes the default
-/// daily-note job if missing. Every job outcome goes to `report`.
+/// later don't make up the days they were off. Otherwise each check writes the
+/// default daily-note job if missing. Every job outcome goes to `report`.
 pub fn start(
     settings: JobSettings,
     records: Arc<dyn RecordSource>,
     report: OutcomeReporter,
 ) -> tokio::task::JoinHandle<()> {
-    if settings.config_runner == NotesRunner::None {
+    if settings.config_runner() == NotesRunner::None {
         let mut scheduler = Scheduler::new(settings, Arc::new(SystemClock), records).reporting_to(report);
         return tokio::spawn(async move {
             loop {
@@ -529,7 +542,7 @@ mod tests {
     fn settings(data_dir: &Path, runner: NotesRunner, programs: RunnerPrograms) -> JobSettings {
         JobSettings {
             data_dir: data_dir.to_path_buf(),
-            config_runner: runner,
+            current_runner: Arc::new(move || runner),
             programs,
             timeout: Duration::from_secs(10),
         }
@@ -787,6 +800,26 @@ mod tests {
         clock.set("2026-12-22 19:00");
         let note = data.path().join("notes/daily/2026-12-22.md");
         assert_eq!(block_on(scheduler.tick()), vec![note], "only the day it was on");
+    }
+
+    #[test]
+    fn a_runner_chosen_after_start_writes_the_next_note() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "a note");
+        let chosen = Arc::new(Mutex::new(NotesRunner::None));
+        let mut config = settings(data.path(), NotesRunner::None, all_fake(&fake));
+        let read = chosen.clone();
+        config.current_runner = Arc::new(move || *read.lock().unwrap());
+        let clock = FakeClock::at("2026-12-21 17:59");
+        let mut scheduler = Scheduler::new(config, clock.clone(), fixture_records());
+        assert!(block_on(scheduler.tick()).is_empty());
+
+        *chosen.lock().unwrap() = NotesRunner::Claude;
+        clock.set("2026-12-21 18:00");
+        let note = data.path().join("notes/daily/2026-12-21.md");
+        assert_eq!(block_on(scheduler.tick()), vec![note]);
+        assert_eq!(recorded_argv(bin.path())[0], "-p");
     }
 
     #[test]

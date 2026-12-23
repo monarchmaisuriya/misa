@@ -5,7 +5,7 @@
 
 use crate::permission_watch::{self, PermissionWatch};
 use crate::recorder_permissions::{missing_permissions, SystemPermissions};
-use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, LoginItemState, MenuChoice, MenuEntry, RecorderControls, TrayStatus};
+use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, IMAGE_EXTENSIONS, LoginItemState, MenuChoice, MenuEntry, RecorderControls, TrayStatus};
 use misa_config::MenuBarIcon;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -28,8 +28,6 @@ const ICON_HEIGHT: f64 = 14.0;
 const ICON_MAX_WIDTH: f64 = 40.0;
 /// `NSMenuItem.ImageVisibility.visible`, which the AppKit bindings do not have yet.
 const IMAGE_VISIBLE: isize = 1;
-/// The file kinds "Choose image..." offers.
-const IMAGE_EXTENSIONS: [&str; 7] = ["png", "pdf", "svg", "icns", "tiff", "jpg", "jpeg"];
 
 struct MenuState {
     data_dir: PathBuf,
@@ -115,13 +113,18 @@ impl MenuTarget {
             .unwrap_or_default();
         self.show_icon(mtm, status.icon(&icons));
         let last_note_failure = crate::live_settings::last_note_failure();
+        let login_item = config.as_ref().map_or(LoginItemState::Off, |_| crate::login_item::state());
+        crate::live_settings::publish_menu_snapshot(crate::live_settings::MenuSnapshot {
+            status_line: status.status_line(),
+            login_item,
+        });
         let entries = menu_entries(
             &status,
             crate::live_settings::user_paused(),
             config.as_ref(),
             last_note_failure.as_deref(),
             self.ivars().unreadable_icon.borrow().as_deref(),
-            config.as_ref().map_or(LoginItemState::Off, |_| crate::login_item::state()),
+            login_item,
         );
 
         let mut choices = Vec::new();

@@ -3,9 +3,16 @@
 //! A program of its own. It reads what Misa recorded and cannot change it, so
 //! it works while Misa is stopped and cannot disturb a recording.
 
+mod cli;
+mod controls;
 mod day;
+pub mod fonts;
+mod local_api;
 mod picture;
+mod recorder;
 mod search;
+mod sections;
+pub mod shell;
 mod sound;
 mod text_field;
 mod theme;

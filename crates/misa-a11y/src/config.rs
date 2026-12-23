@@ -103,6 +103,11 @@ pub struct UiCaptureConfig {
     #[serde(skip)]
     pub included_window_patterns: Vec<WindowPattern>,
 
+    /// The user's excluded apps, which can change while capture runs.
+    /// Checked together with `ignored_windows`.
+    #[serde(skip)]
+    pub live_ignored: crate::LiveIgnoreList,
+
     // === Retention Settings ===
     /// Days to keep UI events
     pub retention_days: u32,
@@ -218,6 +223,7 @@ impl Default for UiCaptureConfig {
             included_windows: Vec::new(),
             ignored_window_patterns: Vec::new(),
             included_window_patterns: Vec::new(),
+            live_ignored: crate::LiveIgnoreList::default(),
 
             // Retention
             retention_days: 30,
@@ -298,6 +304,7 @@ impl UiCaptureConfig {
 
         // Pass empty title: scoped patterns naturally do not match here.
         !window_pattern::matches_any(&self.resolved_ignored(), &app_lower, "")
+            && !self.live_ignored.matches(&app_lower, "")
     }
 
     /// Check if a window should be captured by title alone. Like
@@ -318,6 +325,7 @@ impl UiCaptureConfig {
 
         let title_lower = window_title.to_lowercase();
         !window_pattern::matches_any(&self.resolved_ignored(), "", &title_lower)
+            && !self.live_ignored.matches("", &title_lower)
     }
 
     /// Check a concrete app/window pair against all capture filters.
@@ -548,4 +556,16 @@ mod tests {
         assert!(config.is_password_field(None, Some("API Key")));
         assert!(!config.is_password_field(Some("AXTextField"), Some("Email")));
     }
+
+    #[test]
+    fn an_app_excluded_while_running_stops_and_resumes_capture() {
+        let config = UiCaptureConfig::new();
+        assert!(config.should_capture_app("Signal"));
+        config.live_ignored.set(&["Signal".to_string()]);
+        assert!(!config.should_capture_app("Signal"));
+        assert!(!config.should_capture_target("Signal", Some("Chats")));
+        config.live_ignored.set(&[]);
+        assert!(config.should_capture_app("Signal"));
+    }
+
 }

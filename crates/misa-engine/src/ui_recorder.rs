@@ -3,7 +3,7 @@
 //! Integrates misa-a11y capture with the server's recording loop.
 
 use anyhow::Result;
-use misa_a11y::{ExtractionThreadPriority, UiCaptureConfig, UiRecorder};
+use misa_a11y::{ExtractionThreadPriority, LiveIgnoreList, UiCaptureConfig, UiRecorder};
 use misa_core::window_pattern::{self, WindowPattern};
 use misa_db::{DatabaseManager, InsertUiEvent};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -103,6 +103,9 @@ pub struct UiRecorderConfig {
     pub ignored_windows: Vec<String>,
     /// User-configured included windows (whitelist for tree walker)
     pub included_windows: Vec<String>,
+    /// The user's excluded apps, which can change while recording. Checked
+    /// together with `excluded_windows` and `ignored_windows`.
+    pub live_ignored: LiveIgnoreList,
     /// Batch size for database inserts
     pub batch_size: usize,
     /// Batch timeout in milliseconds
@@ -152,6 +155,7 @@ impl Default for UiRecorderConfig {
             excluded_windows: Vec::new(),
             ignored_windows: Vec::new(),
             included_windows: Vec::new(),
+            live_ignored: LiveIgnoreList::default(),
             batch_size: 100,
             batch_timeout_ms: 1000,
             enable_tree_walker: true,
@@ -204,6 +208,7 @@ impl UiRecorderConfig {
 
         config.ignored_windows = self.ignored_windows.clone();
         config.included_windows = self.included_windows.clone();
+        config.live_ignored = self.live_ignored.clone();
 
         config
     }
@@ -555,11 +560,15 @@ pub async fn start_ui_recording(
         true,
     );
 
-    // Parse user-configured ignore patterns once — the spawned task fires on
+    // Parse the fixed ignore patterns once — the spawned task fires on
     // every UI event, so re-parsing per-event would burn CPU in keystroke
     // storms. Supports both legacy unscoped strings and `App::Title` scoped
-    // patterns (see `misa-core::window_pattern`).
-    let ignored_patterns = WindowPattern::parse_list(&ignored_windows);
+    // patterns (see `misa-core::window_pattern`). The user's excluded apps
+    // come from the live list, so a change applies to the next event.
+    let ignored = IgnoredWindows {
+        fixed: WindowPattern::parse_list(&ignored_windows),
+        live: config.live_ignored.clone(),
+    };
 
     // Spawn the event processing task
     let task_handle = tokio::spawn(async move {
@@ -596,8 +605,7 @@ pub async fn start_ui_recording(
                         .as_deref()
                         .unwrap_or_default()
                         .to_lowercase();
-                    let is_ignored =
-                        window_pattern::matches_any(&ignored_patterns, &app_lower, &title_lower);
+                    let is_ignored = ignored.matches(&app_lower, &title_lower);
                     let should_record_event = record_input_events
                         && !is_ignored
                         && should_record_input_event(
@@ -619,7 +627,7 @@ pub async fn start_ui_recording(
                     let is_scroll =
                         matches!(db_event.event_type, misa_db::UiEventType::Scroll);
                     let trigger_kind =
-                        capture_trigger_kind(&db_event, &ignored_patterns, trigger_gates);
+                        capture_trigger_kind(&db_event, &ignored, trigger_gates);
                     // A correlation id is only useful if there's somewhere
                     // for both halves to land: a live capture-loop receiver
                     // to produce the frame AND a linker to pair them. If
@@ -887,9 +895,23 @@ fn event_target_point(db_event: &InsertUiEvent) -> Option<(i32, i32)> {
 /// returns `None` for Key / Clipboard when their respective gate in
 /// `gates` is off, so no correlation_id is minted for triggers the
 /// capture loop will drop at the same gate.
+/// The windows whose UI events are dropped: a fixed list given at start, and
+/// the user's excluded apps, which can change while recording.
+#[derive(Default)]
+struct IgnoredWindows {
+    fixed: Vec<WindowPattern>,
+    live: LiveIgnoreList,
+}
+
+impl IgnoredWindows {
+    fn matches(&self, app_lc: &str, title_lc: &str) -> bool {
+        window_pattern::matches_any(&self.fixed, app_lc, title_lc) || self.live.matches(app_lc, title_lc)
+    }
+}
+
 fn capture_trigger_kind(
     db_event: &InsertUiEvent,
-    ignored_patterns: &[WindowPattern],
+    ignored: &IgnoredWindows,
     _gates: TriggerGates,
 ) -> Option<crate::event_driven_capture::CaptureTrigger> {
     use crate::event_driven_capture::CaptureTrigger;
@@ -900,7 +922,7 @@ fn capture_trigger_kind(
     let title = db_event.window_title.clone().unwrap_or_default();
     let app_lower = app.to_lowercase();
     let title_lower = title.to_lowercase();
-    let is_ignored = window_pattern::matches_any(ignored_patterns, &app_lower, &title_lower);
+    let is_ignored = ignored.matches(&app_lower, &title_lower);
     let target = event_target_point(db_event);
     match &db_event.event_type {
         misa_db::UiEventType::AppSwitch => {
@@ -1227,13 +1249,13 @@ mod capture_trigger_kind_tests {
 
     #[test]
     fn key_event_triggers_even_when_legacy_gate_off() {
-        let result = capture_trigger_kind(&evt(UiEventType::Key), &[], gates(false, true));
+        let result = capture_trigger_kind(&evt(UiEventType::Key), &IgnoredWindows::default(), gates(false, true));
         assert!(matches!(result, Some(CaptureTrigger::KeyPress)));
     }
 
     #[test]
     fn key_event_fires_when_keystroke_gate_on() {
-        let result = capture_trigger_kind(&evt(UiEventType::Key), &[], gates(true, true));
+        let result = capture_trigger_kind(&evt(UiEventType::Key), &IgnoredWindows::default(), gates(true, true));
         assert!(matches!(result, Some(CaptureTrigger::KeyPress)));
     }
 
@@ -1287,14 +1309,14 @@ mod capture_trigger_kind_tests {
 
         assert!(!should_record_input_event(&event, false, true));
         assert!(matches!(
-            capture_trigger_kind(&event, &[], gates(true, true)),
+            capture_trigger_kind(&event, &IgnoredWindows::default(), gates(true, true)),
             Some(CaptureTrigger::KeyPress)
         ));
     }
 
     #[test]
     fn clipboard_event_triggers_even_when_legacy_gate_off() {
-        let result = capture_trigger_kind(&evt(UiEventType::Clipboard), &[], gates(false, false));
+        let result = capture_trigger_kind(&evt(UiEventType::Clipboard), &IgnoredWindows::default(), gates(false, false));
         assert!(matches!(result, Some(CaptureTrigger::Clipboard)));
     }
 
@@ -1303,7 +1325,7 @@ mod capture_trigger_kind_tests {
         let mut e = evt(UiEventType::Click);
         e.x = Some(123);
         e.y = Some(456);
-        let result = capture_trigger_kind(&e, &[], gates(false, false));
+        let result = capture_trigger_kind(&e, &IgnoredWindows::default(), gates(false, false));
         assert!(matches!(
             result,
             Some(CaptureTrigger::Click { x: 123, y: 456 })
@@ -1312,13 +1334,13 @@ mod capture_trigger_kind_tests {
 
     #[test]
     fn click_event_without_coordinates_still_captures() {
-        let result = capture_trigger_kind(&evt(UiEventType::Click), &[], gates(false, false));
+        let result = capture_trigger_kind(&evt(UiEventType::Click), &IgnoredWindows::default(), gates(false, false));
         assert!(matches!(result, Some(CaptureTrigger::Manual)));
     }
 
     #[test]
     fn clipboard_event_fires_when_clipboard_gate_on() {
-        let result = capture_trigger_kind(&evt(UiEventType::Clipboard), &[], gates(false, true));
+        let result = capture_trigger_kind(&evt(UiEventType::Clipboard), &IgnoredWindows::default(), gates(false, true));
         assert!(matches!(result, Some(CaptureTrigger::Clipboard)));
     }
 
@@ -1328,7 +1350,7 @@ mod capture_trigger_kind_tests {
 
         assert!(!should_record_input_event(&event, true, false));
         assert!(matches!(
-            capture_trigger_kind(&event, &[], gates(true, true)),
+            capture_trigger_kind(&event, &IgnoredWindows::default(), gates(true, true)),
             Some(CaptureTrigger::Clipboard)
         ));
     }
@@ -1337,8 +1359,8 @@ mod capture_trigger_kind_tests {
     fn text_event_unaffected_by_gates() {
         // TypingPause / ScrollStop don't have a capture-loop gate, so
         // their behavior must not change regardless of TriggerGates.
-        let off = capture_trigger_kind(&evt(UiEventType::Text), &[], gates(false, false));
-        let on = capture_trigger_kind(&evt(UiEventType::Text), &[], gates(true, true));
+        let off = capture_trigger_kind(&evt(UiEventType::Text), &IgnoredWindows::default(), gates(false, false));
+        let on = capture_trigger_kind(&evt(UiEventType::Text), &IgnoredWindows::default(), gates(true, true));
         assert!(matches!(off, Some(CaptureTrigger::TypingPause)));
         assert!(matches!(on, Some(CaptureTrigger::TypingPause)));
     }
@@ -1347,20 +1369,38 @@ mod capture_trigger_kind_tests {
     fn scroll_event_returns_none_regardless_of_gates() {
         // Scroll triggers are deferred to ScrollBurstTracker; the
         // immediate-fire path returns None either way.
-        let off = capture_trigger_kind(&evt(UiEventType::Scroll), &[], gates(false, false));
-        let on = capture_trigger_kind(&evt(UiEventType::Scroll), &[], gates(true, true));
+        let off = capture_trigger_kind(&evt(UiEventType::Scroll), &IgnoredWindows::default(), gates(false, false));
+        let on = capture_trigger_kind(&evt(UiEventType::Scroll), &IgnoredWindows::default(), gates(true, true));
         assert!(off.is_none());
         assert!(on.is_none());
     }
 
     #[test]
     fn move_and_idle_never_trigger() {
-        let m = capture_trigger_kind(&evt(UiEventType::Move), &[], gates(true, true));
+        let m = capture_trigger_kind(&evt(UiEventType::Move), &IgnoredWindows::default(), gates(true, true));
         assert!(m.is_none());
     }
 
-    fn parse(raw: &[&str]) -> Vec<WindowPattern> {
-        WindowPattern::parse_list(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    fn parse(raw: &[&str]) -> IgnoredWindows {
+        IgnoredWindows {
+            fixed: WindowPattern::parse_list(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_app_excluded_while_recording_drops_its_next_event() {
+        let ignored = IgnoredWindows::default();
+        let mut e = evt(UiEventType::AppSwitch);
+        e.app_name = Some("Signal".to_string());
+        assert!(capture_trigger_kind(&e, &ignored, gates(true, true)).is_some());
+        // The settings change reaches the recorder through a clone of the list.
+        let from_settings = ignored.live.clone();
+        from_settings.set(&["Signal".to_string()]);
+        assert!(ignored.matches("signal", ""));
+        assert!(capture_trigger_kind(&e, &ignored, gates(true, true)).is_none());
+        from_settings.set(&[]);
+        assert!(capture_trigger_kind(&e, &ignored, gates(true, true)).is_some());
     }
 
     #[test]

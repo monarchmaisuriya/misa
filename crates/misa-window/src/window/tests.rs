@@ -160,7 +160,10 @@ impl Shown {
         let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
         let mut cx = HeadlessAppContext::with_platform(text, Arc::new(Icons), gpui_platform::current_headless_renderer);
         cx.allow_parking();
-        cx.update(|cx| cx.bind_keys(keys()));
+        cx.update(|cx| {
+            cx.bind_keys(keys());
+            crate::fonts::register(cx).unwrap();
+        });
         let sound = Rc::new(RefCell::new(Told::default()));
         let microphone = Arc::new(AtomicBool::new(false));
         let (path, handle, speaker) = (folder.path().to_path_buf(), runtime.handle().clone(), FakeSound(sound.clone()));
@@ -469,6 +472,60 @@ fn search_says_when_misa_is_stopped() {
     shown.wait(TYPING_ENDS);
     shown.until("an answer", |this| !matches!(this.search, Search::Asking));
     assert!(shown.act(|this, _, _| matches!(this.search, Search::MisaStopped)));
+}
+
+#[test]
+fn a_cloud_runner_needs_a_yes_for_its_company_once() {
+    assert!(may_send(None, None), "a runner on this Mac sends at once");
+    assert!(!may_send(Some("Anthropic"), None));
+    assert!(may_send(Some("Anthropic"), Some("Anthropic")));
+    assert!(!may_send(Some("OpenAI"), Some("Anthropic")), "a yes for one company is not one for another");
+}
+
+#[test]
+fn ask_names_where_text_goes_and_why_it_cannot_run() {
+    use crate::recorder::AskState;
+    let ready = |runner: &str, blocked: Option<&str>| AskState { runner: runner.into(), blocked: blocked.map(Into::into) };
+    assert_eq!(ask_offer(None), AskOffer { usable: false, line: "Start Misa to ask.".into() });
+    assert_eq!(
+        ask_offer(Some(&ready("none", Some("Choose a notes runner in Settings")))),
+        AskOffer { usable: false, line: "Choose a notes runner in Settings".into() }
+    );
+    assert_eq!(
+        ask_offer(Some(&ready("ollama", None))),
+        AskOffer { usable: true, line: "Ask sends text to Ollama on this Mac.".into() }
+    );
+    assert_eq!(
+        ask_offer(Some(&ready("claude", None))),
+        AskOffer { usable: true, line: "Ask sends raw, unredacted text to Anthropic.".into() }
+    );
+}
+
+#[test]
+fn ask_says_when_misa_is_stopped_and_typing_clears_the_answer() {
+    let mut shown = Shown::at(3);
+    shown.press("cmd-f a");
+    shown.press("cmd-enter");
+    shown.until("an answer", |this| this.asked != Asked::Waiting);
+    assert_eq!(shown.act(|this, _, _| this.asked.clone()), Asked::Failed(STOPPED.into()));
+    shown.draw();
+    shown.press("b");
+    assert_eq!(shown.act(|this, _, _| this.asked.clone()), Asked::Idle);
+}
+
+#[test]
+fn pressing_ask_again_after_the_warning_is_the_yes() {
+    let mut shown = Shown::at(3);
+    shown.press("cmd-f a");
+    shown.act(|this, _, _| {
+        // The warning only shows while Misa runs with a cloud notes runner.
+        this.ask_ready = Some(crate::recorder::AskState { runner: "claude".into(), blocked: None });
+        this.asked = Asked::Confirm("Anthropic");
+    });
+    shown.draw();
+    shown.press("cmd-enter");
+    assert_eq!(shown.act(|this, _, _| this.agreed), Some("Anthropic"));
+    shown.until("an answer", |this| this.asked != Asked::Waiting);
 }
 
 #[test]

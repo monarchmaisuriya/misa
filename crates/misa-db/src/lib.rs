@@ -9,7 +9,7 @@ mod types;
 mod video_db;
 pub mod write_queue;
 
-pub use day_reader::{CallLine, CallSide, DayMoment, DayMomentKind, DayReader, PicturePlace};
+pub use day_reader::{CallLine, CallSide, DayMoment, DayMomentKind, DayReader, PicturePlace, RecordedCall};
 pub use db::{
     copy_missing_tables, open_with_misa_functions, quick_check, run_sql_script, find_matching_a11y_positions, mixed_search_includes_audio, parse_all_text_positions,
     DatabaseManager, DeleteTimeRangeResult, ImmediateTx, NewMeetingTranscriptSegment,

@@ -298,14 +298,29 @@ fn server_is_running() -> bool {
     .is_ok()
 }
 
-fn ensure_app_quit(force: bool) -> Result<()> {
-    if !force && server_is_running() {
+/// Refuses while Misa runs, and returns the data folder's instance lock, which
+/// keeps Misa from starting until the caller drops it. `--force` skips both.
+fn ensure_app_quit(data_dir: &Path, force: bool) -> Result<Option<crate::data_folder::InstanceLock>> {
+    if force {
+        return Ok(None);
+    }
+    if server_is_running() {
         bail!(
             "Misa is currently running (port {} is open). quit the app from the menubar first, or pass --force to override (only safe if you know nothing is writing to the db).",
             misa_config::DEFAULT_API_PORT
         );
     }
-    Ok(())
+    claim_data_folder(data_dir).map(Some)
+}
+
+/// The recorder holds `misa.lock` for its whole life, whatever port it uses,
+/// so holding it proves no recorder writes this folder's database.
+fn claim_data_folder(data_dir: &Path) -> Result<crate::data_folder::InstanceLock> {
+    crate::data_folder::acquire_instance_lock(data_dir).map_err(|reason| {
+        anyhow::anyhow!(
+            "Misa is currently running ({reason}). quit the app from the menubar first, or pass --force to override (only safe if you know nothing is writing to the db)."
+        )
+    })
 }
 
 fn ensure_sqlite_recover_capable() -> Result<()> {
@@ -394,7 +409,7 @@ async fn integrity_check(db_path: &Path) -> Result<()> {
 // ── recover ────────────────────────────────────────────────────────────
 
 async fn recover(data_dir: &Path, force: bool) -> Result<()> {
-    ensure_app_quit(force)?;
+    let _quit = ensure_app_quit(data_dir, force)?;
     ensure_sqlite_recover_capable()?;
 
     let live = data_dir.join("db.sqlite");
@@ -637,7 +652,7 @@ const NEVER_DELETE: &[&str] = &[
 ];
 
 async fn cleanup(data_dir: &Path, apply: bool, force: bool) -> Result<()> {
-    ensure_app_quit(force)?;
+    let _quit = ensure_app_quit(data_dir, force)?;
     let _lock = DbLock::acquire(data_dir, "cleanup")?;
 
     let mut targets: Vec<(PathBuf, u64, bool)> = Vec::new(); // (path, size, is_dir)
@@ -771,4 +786,27 @@ fn unlock(data_dir: &Path, force: bool) -> Result<()> {
     fs::remove_file(&path).context("failed to delete lock file")?;
     println!("✓ lock file removed.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_refuses_while_misa_holds_the_data_folder_on_any_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = crate::data_folder::acquire_instance_lock(dir.path()).unwrap();
+        let refused = claim_data_folder(dir.path()).err().unwrap().to_string();
+        assert!(refused.contains("Misa is currently running"), "{refused}");
+        drop(running);
+    }
+
+    #[test]
+    fn misa_cannot_start_while_a_repair_holds_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repairing = claim_data_folder(dir.path()).unwrap();
+        assert!(crate::data_folder::acquire_instance_lock(dir.path()).is_err());
+        drop(repairing);
+        assert!(crate::data_folder::acquire_instance_lock(dir.path()).is_ok());
+    }
 }

@@ -1,0 +1,239 @@
+//! Notes: what the notes runner wrote about each day, read from
+//! `<data dir>/notes/<job>/<YYYY-MM-DD>.md`.
+
+use crate::controls::{filled, pressable};
+use crate::sections::{date_in_words, page, says};
+use crate::theme::{Theme, ROW};
+use gpui::{div, prelude::*, px, relative, AnyElement, Context, FontWeight, Role, Window};
+use misa_time::NaiveDate;
+use std::path::{Path, PathBuf};
+
+/// 18:00 is when the daily note job runs (misa-jobs, job_file.rs).
+pub const NO_NOTES: &str = "Notes appear after 18:00 when a notes runner is chosen.";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub date: NaiveDate,
+    /// The job that wrote it, which is also its folder's name.
+    pub job: String,
+    pub path: PathBuf,
+}
+
+/// Every note under `folder`, newest day first. No folder means no notes yet.
+pub fn list(folder: &Path) -> std::io::Result<Vec<Note>> {
+    let jobs = match std::fs::read_dir(folder) {
+        Ok(jobs) => jobs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut notes = Vec::new();
+    for job in jobs {
+        let job = job?;
+        if !job.file_type()?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(job.path())? {
+            let path = file?.path();
+            let day = path.extension().filter(|&kind| kind == "md").and(path.file_stem()).and_then(|stem| stem.to_str());
+            if let Some(date) = day.and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()) {
+                notes.push(Note { date, job: job.file_name().to_string_lossy().into_owned(), path });
+            }
+        }
+    }
+    notes.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.job.cmp(&b.job)));
+    Ok(notes)
+}
+
+pub struct Notes {
+    folder: PathBuf,
+    pub(crate) notes: Result<Vec<Note>, String>,
+    open: usize,
+    /// The open note's text.
+    text: Option<Result<String, String>>,
+}
+
+impl Notes {
+    pub fn new(data_dir: &Path) -> Self {
+        let mut notes = Self { folder: data_dir.join("notes"), notes: Ok(Vec::new()), open: 0, text: None };
+        notes.reload();
+        notes
+    }
+
+    /// Reads the folder again and keeps the open note open.
+    pub fn reload(&mut self) {
+        let was = self.open_note().map(|note| note.path.clone());
+        self.notes = list(&self.folder).map_err(|error| error.to_string());
+        let open = match (&self.notes, was) {
+            (Ok(notes), Some(path)) => notes.iter().position(|note| note.path == path).unwrap_or(0),
+            _ => 0,
+        };
+        self.show(open);
+    }
+
+    fn open_note(&self) -> Option<&Note> {
+        self.notes.as_ref().ok()?.get(self.open)
+    }
+
+    fn show(&mut self, position: usize) {
+        self.open = position;
+        self.text = self.open_note().map(|note| std::fs::read_to_string(&note.path).map_err(|error| error.to_string()));
+    }
+
+    fn list_rows(&self, notes: &[Note], theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("notes")
+            .role(Role::List)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(240.))
+            .gap_0p5()
+            .px_4()
+            .pb_4()
+            .overflow_y_scroll()
+            .children(notes.iter().enumerate().map(|(position, note)| {
+                let open = position == self.open;
+                let day = date_in_words(note.date);
+                pressable(("note", position), format!("{day}, {}", note.job), theme)
+                    .aria_selected(open)
+                    .flex_none()
+                    .gap_2()
+                    .h(ROW)
+                    .px_2()
+                    .when(open, |row| row.bg(theme.open))
+                    .child(div().flex_1().min_w_0().truncate().when(open, |day| day.font_weight(FontWeight::MEDIUM)).child(day))
+                    .child(div().flex_none().text_color(theme.muted).child(note.job.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show(position);
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    fn reader(&self, theme: Theme) -> impl IntoElement {
+        let lines: Vec<AnyElement> = match &self.text {
+            None => Vec::new(),
+            Some(Err(error)) => vec![says(format!("Couldn't read this note: {error}"), theme).px_0().into_any_element()],
+            Some(Ok(text)) => text.lines().map(|line| line_of_note(line, theme)).collect(),
+        };
+        div()
+            .id("note")
+            .role(Role::Document)
+            .flex_1()
+            .min_w_0()
+            .pr_6()
+            .pb_6()
+            .overflow_y_scroll()
+            .child(div().flex().flex_col().max_w(px(680.)).line_height(relative(1.5)).children(lines))
+    }
+}
+
+/// A heading (`#` to `######`) set in its own size; any other line as it is.
+fn line_of_note(line: &str, theme: Theme) -> AnyElement {
+    let level = line.chars().take_while(|&c| c == '#').count();
+    let heading = (1..=6).contains(&level).then(|| line[level..].strip_prefix(' ')).flatten();
+    match (heading, level) {
+        (Some(words), 1) => div().id("heading").role(Role::Heading).aria_level(1).mt_4().mb_1().text_lg().font_weight(FontWeight::SEMIBOLD).child(words.to_string()),
+        (Some(words), 2) => div().id("heading").role(Role::Heading).aria_level(2).mt_4().mb_1().text_base().font_weight(FontWeight::SEMIBOLD).child(words.to_string()),
+        (Some(words), level) => div().id("heading").role(Role::Heading).aria_level(level).mt_2().font_weight(FontWeight::SEMIBOLD).child(words.to_string()),
+        (None, _) if line.trim().is_empty() => return div().h_2().into_any_element(),
+        (None, _) => return div().text_color(theme.text).child(line.to_string()).into_any_element(),
+    }
+    .into_any_element()
+}
+
+impl Render for Notes {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window);
+        let folder = self.folder.clone();
+        let open_folder = self.folder.is_dir().then(|| {
+            filled("open-folder", "Open folder", theme)
+                .h_8()
+                .px_3()
+                .font_weight(FontWeight::MEDIUM)
+                .child("Open folder")
+                .on_click(move |_, _, cx| cx.open_with_system(&folder))
+        });
+        let body = match &self.notes {
+            Err(error) => says(format!("Couldn't read the notes folder: {error}"), theme).into_any_element(),
+            Ok(notes) if notes.is_empty() => says(NO_NOTES, theme).into_any_element(),
+            Ok(notes) => div()
+                .flex()
+                .size_full()
+                .child(self.list_rows(notes, theme, cx))
+                .child(self.reader(theme))
+                .into_any_element(),
+        };
+        page("Notes", open_folder, body, theme)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sections::harness::Shown;
+
+    fn write(folder: &Path, name: &str, text: &str) {
+        let file = folder.join("notes").join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
+    fn date(text: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn notes_list_newest_day_first_and_skip_other_files() {
+        let folder = tempfile::tempdir().unwrap();
+        write(folder.path(), "daily/2026-12-20.md", "# Sunday");
+        write(folder.path(), "daily/2026-12-21.md", "# Monday");
+        write(folder.path(), "weekly/2026-12-21.md", "# Week");
+        write(folder.path(), "daily/draft.md", "not a day");
+        write(folder.path(), "daily/2026-12-22.txt", "not a note");
+        write(folder.path(), "stray.md", "outside a job");
+        let found: Vec<_> = list(&folder.path().join("notes"))
+            .unwrap()
+            .into_iter()
+            .map(|note| (note.date, note.job))
+            .collect();
+        assert_eq!(
+            found,
+            vec![(date("2026-12-21"), "daily".into()), (date("2026-12-21"), "weekly".into()), (date("2026-12-20"), "daily".into())]
+        );
+    }
+
+    #[test]
+    fn no_notes_folder_means_no_notes() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(list(&folder.path().join("notes")).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn the_newest_note_opens_and_another_can_be_read() {
+        let folder = tempfile::tempdir().unwrap();
+        write(folder.path(), "daily/2026-12-20.md", "# Sunday\n\nRested.");
+        write(folder.path(), "daily/2026-12-21.md", "# Monday\n\n## Work\n- Wrote the calls list\n### Later\nShipped.");
+        let path = folder.path().to_path_buf();
+        let mut shown = Shown::new(move |_, _| Notes::new(&path));
+        let text = |shown: &mut Shown<Notes>| shown.act(|this, _, _| this.text.clone().unwrap().unwrap());
+        assert!(text(&mut shown).starts_with("# Monday"));
+        shown.draw("notes");
+        shown.act(|this, _, _| this.show(1));
+        assert_eq!(text(&mut shown), "# Sunday\n\nRested.");
+
+        write(folder.path(), "daily/2026-12-22.md", "# Tuesday");
+        shown.act(|this, _, _| this.reload());
+        assert_eq!(text(&mut shown), "# Sunday\n\nRested.", "a new note moved the open one");
+        assert_eq!(shown.act(|this, _, _| this.notes.as_ref().unwrap().len()), 3);
+    }
+
+    #[test]
+    fn an_empty_folder_says_what_fills_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().to_path_buf();
+        let mut shown = Shown::new(move |_, _| Notes::new(&path));
+        assert_eq!(shown.act(|this, _, _| this.notes.clone()), Ok(Vec::new()));
+        shown.draw("notes-empty");
+    }
+}

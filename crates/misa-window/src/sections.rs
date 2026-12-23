@@ -1,0 +1,167 @@
+//! The sections beside the timeline, and what they share.
+
+pub mod agents;
+pub mod calls;
+pub mod health;
+pub mod notes;
+pub mod settings;
+
+use crate::fonts::BODY;
+use crate::theme::{Theme, TOP};
+use gpui::{div, prelude::*, px, Div, FontWeight, Role, Stateful};
+use misa_time::{Local, NaiveDate};
+
+/// A section: its title with at most one action beside it, then `body`.
+pub(crate) fn page(title: &'static str, action: Option<impl IntoElement>, body: impl IntoElement, theme: Theme) -> Div {
+    div()
+        .size_full()
+        .bg(theme.background)
+        .text_color(theme.text)
+        .font_family(BODY)
+        .text_size(px(13.))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .h(TOP)
+                .px_6()
+                .child(div().id("section-title").role(Role::Heading).text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
+                .children(action),
+        )
+        .child(div().flex().flex_1().min_h_0().child(body))
+}
+
+/// One line that says why there is nothing to show, and what fills it.
+pub(crate) fn says(line: impl Into<gpui::SharedString>, theme: Theme) -> Stateful<Div> {
+    let line = line.into();
+    div().id("status").px_6().role(Role::Status).aria_label(line.clone()).text_color(theme.muted).child(line)
+}
+
+pub(crate) fn date_in_words(date: NaiveDate) -> String {
+    match (Local::now().date_naive() - date).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => date.format("%a %-d %b %Y").to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod harness {
+    //! Opens one section in a window without a screen.
+
+    use crate::theme::{tests::DARK, Icons};
+    use gpui::{px, size, AppContext, Context, HeadlessAppContext, Render, Window, WindowHandle};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    pub struct Shown<V: 'static> {
+        pub cx: HeadlessAppContext,
+        pub window: WindowHandle<V>,
+    }
+
+    impl<V: Render + 'static> Shown<V> {
+        pub fn new(build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static) -> Self {
+            let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
+            let mut cx =
+                HeadlessAppContext::with_platform(text, Arc::new(Icons), gpui_platform::current_headless_renderer);
+            cx.allow_parking();
+            cx.update(|cx| crate::fonts::register(cx).unwrap());
+            let window = cx.open_window(size(px(980.), px(700.)), move |window, cx| cx.new(|cx| build(window, cx))).unwrap();
+            Self { cx, window }
+        }
+
+        pub fn act<R>(&mut self, act: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R) -> R {
+            let view = self.window;
+            let done = self.cx.update(|cx| view.update(cx, act)).unwrap();
+            self.cx.run_until_parked();
+            done
+        }
+
+        pub fn until(&mut self, what: &str, ready: impl Fn(&V) -> bool) {
+            let started = Instant::now();
+            loop {
+                self.cx.run_until_parked();
+                if self.act(|this, _, _| ready(this)) {
+                    return;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "waited too long for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Draws in both looks, and keeps the pictures when `MISA_WINDOW_SHOTS` names a folder.
+        pub fn draw(&mut self, name: &str) {
+            for (dark, look) in [(false, "light"), (true, "dark")] {
+                DARK.set(dark);
+                self.cx
+                    .update_window(self.window.into(), |_, window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    })
+                    .unwrap();
+                if let Some(folder) = std::env::var_os("MISA_WINDOW_SHOTS") {
+                    let image = self.cx.capture_screenshot(self.window.into()).unwrap();
+                    image.save(std::path::Path::new(&folder).join(format!("{name}-{look}.png"))).unwrap();
+                }
+            }
+            DARK.set(false);
+        }
+    }
+
+    /// A temporary Misa folder, and a runtime for the work a section sends away.
+    pub struct Folder {
+        folder: tempfile::TempDir,
+        pub runtime: tokio::runtime::Runtime,
+    }
+
+    impl Folder {
+        pub fn new() -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            Self { folder: tempfile::tempdir().unwrap(), runtime }
+        }
+
+        pub fn path(&self) -> &std::path::Path {
+            self.folder.path()
+        }
+    }
+
+    /// A stand-in for `misa` in `folder` that runs the shell `body` there.
+    pub fn fake_misa_program(folder: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = folder.join("misa");
+        std::fs::write(&program, format!("#!/bin/sh\ncd '{}'\n{body}\n", folder.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// Makes `folder` look like a running Misa: a control token, and a port
+    /// that answers `/control/state` as recording.
+    pub fn running_misa(folder: &std::path::Path) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(folder.join("config.toml"), format!("api_port = {port}\n")).unwrap();
+        std::fs::write(folder.join("control-token"), "control\n").unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                let body = r#"{"paused":false,"status":null,"login_item":null,"last_note_failure":null}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+    }
+}

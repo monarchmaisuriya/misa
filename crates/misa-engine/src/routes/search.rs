@@ -364,7 +364,56 @@ pub(crate) async fn search(
     Query(query): Query<SearchQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Result<JsonResponse<SearchResponse>, (StatusCode, JsonResponse<serde_json::Value>)> {
+    debug!(
+        "received search request: query='{}', content_type={:?}, limit={}, offset={}, start_time={:?}, end_time={:?}, app_name={:?}, window_name={:?}, min_length={:?}, max_length={:?}, speaker_ids={:?}, frame_name={:?}, browser_url={:?}, focused={:?}",
+        query.q.as_deref().unwrap_or(""),
+        query.content_type,
+        query.pagination.limit,
+        query.pagination.offset,
+        query.start_time,
+        query.end_time,
+        query.app_name,
+        query.window_name,
+        query.min_length,
+        query.max_length,
+        query.speaker_ids,
+        query.frame_name,
+        query.browser_url,
+        query.focused,
+    );
     run_search(&state, query).await.map(JsonResponse)
+}
+
+/// The moments Ask hands to the notes runner: the same combined search as
+/// `/search`, text only. Never logs the question.
+pub(crate) async fn search_for_question(
+    state: &AppState,
+    question: &str,
+    limit: u32,
+) -> Result<SearchResponse, (StatusCode, JsonResponse<serde_json::Value>)> {
+    let query = SearchQuery {
+        q: Some(question.to_string()),
+        pagination: PaginationQuery { limit, offset: 0 },
+        content_type: ContentType::All,
+        start_time: None,
+        end_time: None,
+        app_name: None,
+        window_name: None,
+        frame_name: None,
+        include_frames: false,
+        min_length: None,
+        max_length: None,
+        speaker_ids: None,
+        focused: None,
+        on_screen: None,
+        browser_url: None,
+        speaker_name: None,
+        max_content_length: None,
+        device_name: None,
+        machine_id: None,
+        tags: None,
+    };
+    run_search(state, query).await
 }
 
 const TIMELINE_MAX_LIMIT: u32 = 200;
@@ -580,23 +629,6 @@ async fn run_search(
     state: &AppState,
     query: SearchQuery,
 ) -> Result<SearchResponse, (StatusCode, JsonResponse<serde_json::Value>)> {
-    debug!(
-        "received search request: query='{}', content_type={:?}, limit={}, offset={}, start_time={:?}, end_time={:?}, app_name={:?}, window_name={:?}, min_length={:?}, max_length={:?}, speaker_ids={:?}, frame_name={:?}, browser_url={:?}, focused={:?}",
-        query.q.as_deref().unwrap_or(""),
-        query.content_type,
-        query.pagination.limit,
-        query.pagination.offset,
-        query.start_time,
-        query.end_time,
-        query.app_name,
-        query.window_name,
-        query.min_length,
-        query.max_length,
-        query.speaker_ids,
-        query.frame_name,
-        query.browser_url,
-        query.focused,
-    );
 
     if query.include_frames {
         return Err((

@@ -61,6 +61,21 @@ pub struct CallLine {
     pub text: String,
 }
 
+/// A call Misa noticed, with the clips recorded during it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedCall {
+    pub id: i64,
+    pub start: DateTime<Utc>,
+    /// `None` while the call goes on.
+    pub end: Option<DateTime<Utc>>,
+    pub app: String,
+    pub title: Option<String>,
+    /// The clips `misa export --meeting-id` puts in the call's video.
+    pub clips: Vec<i64>,
+    /// The start as stored, so the next page begins exactly after this call.
+    stored_start: String,
+}
+
 pub struct DayReader {
     pool: SqlitePool,
     data_dir: PathBuf,
@@ -202,6 +217,56 @@ impl DayReader {
         Ok(lines.into_iter().map(|(_, line)| line).collect())
     }
 
+    /// Up to `limit` calls, newest first; only those older than `older_than` when given.
+    pub async fn calls(&self, older_than: Option<&RecordedCall>, limit: u32) -> Result<Vec<RecordedCall>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, meeting_start, meeting_end, meeting_app, title FROM meetings
+             WHERE ?1 IS NULL OR (meeting_start, id) < (?1, ?2)
+             ORDER BY meeting_start DESC, id DESC LIMIT ?3",
+        )
+        .bind(older_than.map(|call| call.stored_start.clone()))
+        .bind(older_than.map(|call| call.id))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut calls = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let time = |text: &str| {
+                DateTime::parse_from_rfc3339(text)
+                    .map(|time| time.with_timezone(&Utc))
+                    .map_err(|error| sqlx::Error::Decode(format!("call {id} has a bad time '{text}': {error}").into()))
+            };
+            let stored_start: String = row.try_get("meeting_start")?;
+            let start = time(&stored_start)?;
+            let end = match row.try_get::<Option<String>, _>("meeting_end")?.filter(|end| !end.is_empty()) {
+                Some(end) => Some(time(&end)?),
+                None => None,
+            };
+            // As `misa export --meeting-id` chooses its sound: both ends
+            // included, a call still going on runs to now.
+            let clips = sqlx::query_scalar(
+                "SELECT id FROM audio_chunks
+                 WHERE timestamp >= ?1 AND timestamp <= ?2 AND file_path NOT LIKE 'cloud://%'
+                 ORDER BY timestamp, id",
+            )
+            .bind(start)
+            .bind(end.unwrap_or_else(Utc::now))
+            .fetch_all(&self.pool)
+            .await?;
+            calls.push(RecordedCall {
+                id,
+                start,
+                end,
+                app: row.try_get("meeting_app")?,
+                title: row.try_get::<Option<String>, _>("title")?.filter(|title| !title.is_empty()),
+                clips,
+                stored_start,
+            });
+        }
+        Ok(calls)
+    }
+
     /// True while Misa is recording a call: the call's row has no end yet.
     pub async fn call_in_progress(&self) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM meetings WHERE meeting_end IS NULL)")
@@ -261,6 +326,59 @@ mod tests {
             let error = sqlx::query(change).execute(&reader.pool).await.unwrap_err().to_string();
             assert!(error.contains("readonly"), "{change}: {error}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn calls_come_newest_first_with_the_clips_their_export_holds() {
+        let dir = std::env::temp_dir().join(format!("day-reader-calls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = DatabaseManager::new(dir.join("db.sqlite").to_str().unwrap(), Default::default()).await.unwrap();
+        let time = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc);
+        let meeting = |start: &str, end: Option<&str>, app: &str, title: Option<&str>| {
+            sqlx::query("INSERT INTO meetings (meeting_start, meeting_end, meeting_app, title) VALUES (?1, ?2, ?3, ?4)")
+                .bind(start.to_string())
+                .bind(end.map(str::to_string))
+                .bind(app.to_string())
+                .bind(title.map(str::to_string))
+                .execute(&db.pool)
+        };
+        let standup = meeting("2026-12-22T10:00:00.000Z", Some("2026-12-22T10:30:00+00:00"), "zoom", Some("Standup"))
+            .await.unwrap().last_insert_rowid();
+        let short = meeting("2026-12-22T12:00:00.000Z", Some("2026-12-22T12:05:00+00:00"), "Google Meet", None)
+            .await.unwrap().last_insert_rowid();
+        let live = meeting("2026-12-22T14:00:00.000Z", None, "Slack", Some("Huddle")).await.unwrap().last_insert_rowid();
+        let clip = |path: &'static str, at: &'static str| {
+            let db = &db;
+            async move { db.insert_audio_chunk(path, Some(time(at))).await.unwrap() }
+        };
+        clip("before.mp4", "2026-12-22T09:59:59Z").await;
+        let microphone = clip("mic.mp4", "2026-12-22T10:05:00Z").await;
+        let speakers = clip("speakers.mp4", "2026-12-22T10:05:01Z").await;
+        let last = clip("last.mp4", "2026-12-22T10:30:00Z").await;
+        clip("after.mp4", "2026-12-22T10:30:01Z").await;
+        clip("cloud://elsewhere.mp4", "2026-12-22T12:01:00Z").await;
+        let now = clip("now.mp4", "2026-12-22T14:10:00Z").await;
+
+        let reader = DayReader::open(&dir).await.unwrap().unwrap();
+        let calls = reader.calls(None, 10).await.unwrap();
+        let seen: Vec<_> = calls.iter().map(|call| (call.id, call.app.as_str(), call.title.as_deref(), call.clips.clone())).collect();
+        assert_eq!(
+            seen,
+            vec![
+                (live, "Slack", Some("Huddle"), vec![now]),
+                (short, "Google Meet", None, vec![]),
+                (standup, "zoom", Some("Standup"), vec![microphone, speakers, last]),
+            ]
+        );
+        assert_eq!(calls[2].start, time("2026-12-22T10:00:00Z"));
+        assert_eq!(calls[2].end, Some(time("2026-12-22T10:30:00Z")));
+        assert_eq!(calls[0].end, None);
+
+        let first_page = reader.calls(None, 2).await.unwrap();
+        assert_eq!(first_page.iter().map(|call| call.id).collect::<Vec<_>>(), vec![live, short]);
+        let next_page = reader.calls(Some(&first_page[1]), 2).await.unwrap();
+        assert_eq!(next_page.iter().map(|call| call.id).collect::<Vec<_>>(), vec![standup]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
