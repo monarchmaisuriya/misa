@@ -56,11 +56,13 @@ pub struct Calls {
     loading: Task<()>,
     reading: Task<()>,
     exporting: Task<()>,
+    _closes_reader_on_quit: gpui::Subscription,
 }
 
 impl Calls {
     pub fn new(data_dir: &Path, background: Handle, misa: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut calls = Self {
+            _closes_reader_on_quit: super::close_reader_on_quit(cx, |this: &mut Self| this.reader.clone(), background.clone()),
             data_dir: data_dir.into(),
             background,
             misa,

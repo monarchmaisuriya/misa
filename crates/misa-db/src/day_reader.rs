@@ -4,7 +4,7 @@
 
 use crate::meaning_index::Moment;
 use misa_time::{DateTime, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{Row, SqlitePool};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -88,15 +88,21 @@ impl DayReader {
         if !database.exists() {
             return Ok(None);
         }
-        let options = SqliteConnectOptions::new()
-            .filename(&database)
-            .read_only(true)
+        crate::encrypt_in_place::wait_while_encrypting(&database).await.map_err(|e| sqlx::Error::Io(std::io::Error::other(e)))?;
+        let options = crate::data_file::connect_options(&database, true)
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(2)
             .connect_with(options)
             .await?;
         Ok(Some(Self { pool, data_dir: data_dir.canonicalize()? }))
+    }
+
+    /// Closes the reader's connections and waits until each one is closed.
+    /// Call it before the process ends: a keyed connection still closing
+    /// when the process exits crashes it.
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     /// Everything recorded from `from` up to, not including, `until`, oldest

@@ -380,7 +380,37 @@ pub async fn handle_db_command(command: &DbCommand) -> Result<()> {
         DbCommand::Recover { force } => recover(&data_dir, *force).await,
         DbCommand::Cleanup { apply, force } => cleanup(&data_dir, *apply, *force).await,
         DbCommand::Unlock { force } => unlock(&data_dir, *force),
+        DbCommand::Decrypt => decrypt(&data_dir).await,
     }
+}
+
+// ── decrypt ────────────────────────────────────────────────────────────
+
+/// Never forced: a running Misa would keep writing encrypted pages and
+/// sealed files while this writes them back plain.
+#[cfg(target_os = "macos")]
+async fn decrypt(data_dir: &Path) -> Result<()> {
+    let _quit = ensure_app_quit(data_dir, false)?;
+    let database = data_dir.join("db.sqlite");
+    match misa_db::decrypt_database(&database).await.map_err(anyhow::Error::msg)? {
+        misa_db::DatabaseDecryption::Missing => println!("  no database at {}", database.display()),
+        misa_db::DatabaseDecryption::AlreadyPlain => println!("  the database is already plain"),
+        misa_db::DatabaseDecryption::Decrypted { tables, rows } => {
+            println!("  ✓ database decrypted: {tables} tables, {rows} rows checked")
+        }
+    }
+    let files = crate::seal_old_files::unseal_all_files(data_dir);
+    println!("  ✓ {} recorded files decrypted", files.changed);
+    if files.failed > 0 {
+        bail!("{} files could not be decrypted; they are still encrypted, see the log", files.failed);
+    }
+    println!("  note: this build encrypts everything again the next time Misa starts");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn decrypt(_data_dir: &Path) -> Result<()> {
+    bail!("Misa encrypts its data only on macOS")
 }
 
 // ── check ──────────────────────────────────────────────────────────────
@@ -408,7 +438,7 @@ async fn integrity_check(db_path: &Path) -> Result<()> {
 
 // ── recover ────────────────────────────────────────────────────────────
 
-async fn recover(data_dir: &Path, force: bool) -> Result<()> {
+pub async fn recover(data_dir: &Path, force: bool) -> Result<()> {
     let _quit = ensure_app_quit(data_dir, force)?;
     ensure_sqlite_recover_capable()?;
 
@@ -428,11 +458,13 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
     let mut conn = misa_db::open_with_misa_functions(&live, false)
         .await
         .context("could not open db.sqlite to checkpoint it")?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+    let checkpoint = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&mut conn)
-        .await
-        .context("WAL checkpoint failed — original db.sqlite untouched")?;
-    drop(conn);
+        .await;
+    // Closed and waited for: a dropped keyed connection that is still closing
+    // when the process exits crashes it.
+    let _ = sqlx::Connection::close(conn).await;
+    checkpoint.context("WAL checkpoint failed — original db.sqlite untouched")?;
 
     let ts = misa_time::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let snapshot = data_dir.join(format!("db.sqlite.corrupt-{ts}"));
@@ -462,7 +494,7 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
     if recovered.exists() {
         let _ = fs::remove_file(&recovered);
     }
-    if let Err(e) = sqlite_pipe_recover(&live, &recovered).await {
+    if let Err(e) = sqlite_pipe_recover(data_dir, &live, &recovered).await {
         let _ = fs::remove_file(&recovered);
         return Err(e.context("`.recover` pipeline failed — original db.sqlite untouched"));
     }
@@ -535,14 +567,25 @@ async fn recover(data_dir: &Path, force: bool) -> Result<()> {
 // The `sqlite3` program only reads the damaged pages (`.recover`); Misa
 // applies the SQL it prints, because a table that uses a vector function
 // cannot be created without Misa's functions and would be left out.
-async fn sqlite_pipe_recover(source: &Path, dest: &Path) -> Result<()> {
-    let mut dump = Command::new("sqlite3")
-        .arg(source)
+//
+// The system `sqlite3` cannot read an encrypted file, so it reads a
+// decrypted copy instead. The copy lives in a file that has no name from
+// the moment it is created, under the owner-only `tmp` folder, so no other
+// program can open it and it disappears when this process ends.
+async fn sqlite_pipe_recover(data_dir: &Path, source: &Path, dest: &Path) -> Result<()> {
+    let plain = decrypted_copy(data_dir, source)?;
+    let mut command = Command::new("sqlite3");
+    command
+        .arg("-readonly")
+        .arg(format!("/dev/fd/{RECOVER_INPUT_FD}"))
         .arg(".recover")
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    hand_over_as_fd(&mut command, &plain);
+    let mut dump = command
         .spawn()
         .context("failed to spawn `sqlite3 .recover`")?;
+    drop(plain);
     let dump_stdout = dump.stdout.take().expect("piped stdout");
     let failed = misa_db::run_sql_script(dest, std::io::BufReader::new(dump_stdout))
         .await
@@ -568,15 +611,67 @@ async fn sqlite_pipe_recover(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The descriptor number `sqlite3` reads the decrypted copy from.
+const RECOVER_INPUT_FD: i32 = 3;
+
+/// Writes the plain form of `source` into an unnamed owner-only file.
+/// The header is switched from WAL to rollback mode: the caller has already
+/// checkpointed, and the system `sqlite3` cannot make WAL side files for a
+/// descriptor path.
+fn decrypted_copy(data_dir: &Path, source: &Path) -> Result<fs::File> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
+    let tmp = data_dir.join("tmp");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&tmp)
+        .with_context(|| format!("failed to create {}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+    let mut file = tempfile::tempfile_in(&tmp)
+        .with_context(|| format!("failed to make a temporary file in {}", tmp.display()))?;
+    misa_db::write_plain_image(source, &mut file)
+        .context("failed to decrypt the database for `.recover`")?;
+    if file.metadata()?.len() >= 20 {
+        file.write_all_at(&[1, 1], 18)?;
+    }
+    file.flush()?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
+/// Makes `file` the child's descriptor `RECOVER_INPUT_FD`, open across exec.
+fn hand_over_as_fd(command: &mut Command, file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let raw = file.as_raw_fd();
+    // SAFETY: only async-signal-safe calls (dup2, fcntl) run in the child.
+    unsafe {
+        command.pre_exec(move || {
+            if raw == RECOVER_INPUT_FD {
+                let flags = libc::fcntl(raw, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else if libc::dup2(raw, RECOVER_INPUT_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 async fn missing_tables(source: &Path, recovered: &Path) -> Result<Vec<String>> {
     let names = |path: &Path| {
         let path = path.to_path_buf();
         async move {
-            let mut conn = misa_db::open_with_misa_functions(&path, true).await?;
-            sqlx::query_scalar::<_, String>(
-                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .fetch_all(&mut conn)
+            misa_db::with_misa_connection(&path, true, async |conn| {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                )
+                .fetch_all(&mut *conn)
+                .await
+            })
             .await
         }
     };
@@ -608,6 +703,9 @@ async fn best_effort_counts(db_path: &Path) -> Vec<(&'static str, u64)> {
         };
         out.push((t, n));
     }
+    if let Some(conn) = conn {
+        let _ = sqlx::Connection::close(conn).await;
+    }
     out
 }
 
@@ -620,12 +718,14 @@ fn format_counts(counts: &[(&'static str, u64)]) -> String {
 }
 
 async fn table_count(db_path: &Path) -> Option<u64> {
-    let mut conn = misa_db::open_with_misa_functions(db_path, true).await.ok()?;
-    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")
-        .fetch_one(&mut conn)
-        .await
-        .ok()
-        .map(|n| n as u64)
+    misa_db::with_misa_connection(db_path, true, async |conn| {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")
+            .fetch_one(&mut *conn)
+            .await
+    })
+    .await
+    .ok()
+    .map(|n| n as u64)
 }
 
 // ── cleanup ────────────────────────────────────────────────────────────

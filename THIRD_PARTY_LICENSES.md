@@ -220,6 +220,40 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### SQLCipher 4.20.0, SQLite 3.54.1 and LibTomCrypt 1.18.2
+
+- Source: the `sqlcipher-src` 420.0.0 crate, which carries the C source that the build compiles into the binary. The crate's own files are MIT licensed, Copyright (c) 2026 Luca Cappelletti.
+- SQLite is in the public domain.
+- LibTomCrypt is offered under two licences; Misa uses it under the first: "LibTomCrypt is public domain."
+- SQLCipher:
+
+```
+Copyright (c) 2025, ZETETIC LLC
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the ZETETIC LLC nor the
+      names of its contributors may be used to endorse or promote products
+      derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY ZETETIC LLC ''AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL ZETETIC LLC BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## Models stored in this repository
 
 Both files sit in `models/` and are embedded in the misa binary by `crates/misa-audio/src/speaker/models.rs`. Nothing is downloaded at run time.
@@ -405,7 +439,7 @@ It covers the crates built into the macOS binary (target `aarch64-apple-darwin`)
 
 Licence counts:
 
-- MIT License (MIT): 489 crates
+- MIT License (MIT): 495 crates
 - Apache License 2.0 (Apache-2.0): 53 crates
 - Unicode License v3 (Unicode-3.0): 22 crates
 - Mozilla Public License 2.0 (MPL-2.0): 15 crates
@@ -4040,6 +4074,42 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
+- hkdf 0.13.0
+
+```text
+Copyright (c) 2015-2018 Vlad Filippov
+Copyright (c) 2018-2021 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### MIT License (MIT)
+
+Used by:
+
 - poly1305 0.8.0
 
 ```text
@@ -4700,6 +4770,7 @@ THE SOFTWARE.
 Used by:
 
 - digest 0.10.7
+- hmac 0.13.0
 
 ```text
 Copyright (c) 2017 Artyom Pavlov
@@ -6630,6 +6701,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
+- const-oid 0.10.3
 - cpufeatures 0.3.2
 
 ```text
@@ -6870,6 +6942,7 @@ THE SOFTWARE.
 
 Used by:
 
+- cmov 0.5.4
 - hybrid-array 0.4.16
 
 ```text
@@ -7056,6 +7129,41 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+```
+
+### MIT License (MIT)
+
+Used by:
+
+- ctutils 0.4.9
+
+```text
+Copyright (c) 2025-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ```
 
@@ -8562,6 +8670,7 @@ Used by:
 - objc2-foundation 0.2.2
 - objc2-foundation 0.3.2
 - objc2-image-io 0.3.2
+- objc2-local-authentication 0.3.2
 - objc2-media-toolbox 0.3.2
 - objc2-metal 0.3.2
 - objc2-quartz-core 0.3.2

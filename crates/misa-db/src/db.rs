@@ -4,7 +4,6 @@ use image::DynamicImage;
 use libsqlite3_sys::sqlite3_auto_extension;
 use misa_config::DbConfig;
 use sqlite_vec::sqlite3_vec_init;
-use sqlx::migrate::MigrateDatabase;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::Arguments;
@@ -450,41 +449,71 @@ pub async fn open_with_misa_functions(
     database_path: &std::path::Path,
     read_only: bool,
 ) -> Result<sqlx::SqliteConnection, sqlx::Error> {
+    crate::encrypt_in_place::wait_while_encrypting(database_path).await.map_err(|e| sqlx::Error::Io(std::io::Error::other(e)))?;
     register_vector_functions();
-    SqliteConnectOptions::new()
-        .filename(database_path)
-        .read_only(read_only)
-        .create_if_missing(!read_only)
-        .connect()
-        .await
+    crate::data_file::connect_options(database_path, read_only).connect().await
+}
+
+/// Opens one connection with Misa's SQL functions, runs `work` on it, then
+/// closes it and waits for the close, whether `work` succeeded or not.
+///
+/// A dropped connection closes later on its sqlx worker thread. If the
+/// process exits first, SQLCipher's exit-time clean-up frees state that the
+/// closing keyed connection still uses, and the process crashes.
+pub async fn with_misa_connection<T>(
+    database_path: &std::path::Path,
+    read_only: bool,
+    work: impl AsyncFnOnce(&mut sqlx::SqliteConnection) -> Result<T, sqlx::Error>,
+) -> Result<T, sqlx::Error> {
+    let mut conn = open_with_misa_functions(database_path, read_only).await?;
+    let result = work(&mut conn).await;
+    let closed = sqlx::Connection::close(conn).await;
+    let value = result?;
+    closed?;
+    Ok(value)
 }
 
 /// Runs SQLite's quick check on a database file, read-only, with Misa's SQL
 /// functions available. Returns the problems found; empty means healthy.
 pub async fn quick_check(database_path: &std::path::Path) -> Result<Vec<String>, sqlx::Error> {
-    let mut conn = open_with_misa_functions(database_path, true).await?;
-    let lines: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
-        .fetch_all(&mut conn)
-        .await?;
-    Ok(lines.into_iter().filter(|line| line != "ok").collect())
+    with_misa_connection(database_path, true, async |conn| {
+        let lines: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_all(&mut *conn)
+            .await?;
+        Ok(lines.into_iter().filter(|line| line != "ok").collect())
+    })
+    .await
 }
 
 /// Runs a SQL script, such as the `.recover` output of the `sqlite3`
 /// program, on a database: one complete statement at a time, with Misa's
 /// SQL functions available. Returns each statement that failed, with its
 /// error; an empty list means every statement ran.
+///
+/// A damaged page can hold bytes that are not valid text, and `.recover`
+/// prints them as they are inside a quoted value. Misa only ever writes valid
+/// text, so such bytes belong to a damaged value: each run of them becomes
+/// U+FFFD and the rest of the dump still loads. Quotes and other ASCII bytes
+/// are never part of such a run, so the statements keep their shape.
 pub async fn run_sql_script(
     database_path: &std::path::Path,
     script: impl std::io::BufRead,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let mut conn = open_with_misa_functions(database_path, false).await?;
+    with_misa_connection(database_path, false, async |conn| run_sql_script_on(conn, script).await).await
+}
+
+async fn run_sql_script_on(
+    conn: &mut sqlx::SqliteConnection,
+    script: impl std::io::BufRead,
+) -> Result<Vec<String>, sqlx::Error> {
     // A dump holds each table's rows in turn, so a row can come before the row
     // it points to. The `sqlite3` program loads dumps with this off as well.
-    sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut conn).await?;
+    sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut *conn).await?;
     let mut failed = Vec::new();
     let mut statement = String::new();
-    for line in script.lines() {
+    for line in script.split(b'\n') {
         let line = line?;
+        let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line));
         // A line that starts with `.` between statements is a command for the
         // `sqlite3` program, not SQL. `.recover` writes one.
         if statement.is_empty() && line.starts_with('.') {
@@ -512,7 +541,7 @@ pub async fn run_sql_script(
         if !complete {
             continue;
         }
-        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(&*statement)).persistent(false).execute(&mut conn).await {
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(&*statement)).persistent(false).execute(&mut *conn).await {
             failed.push(format!("{e}: {}", statement.chars().take(120).collect::<String>()));
         }
         statement.clear();
@@ -531,21 +560,28 @@ pub async fn copy_missing_tables(
     source: &std::path::Path,
     dest: &std::path::Path,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let mut conn = open_with_misa_functions(dest, false).await?;
-    sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut conn).await?;
-    sqlx::query("ATTACH DATABASE ? AS source")
+    with_misa_connection(dest, false, async |conn| copy_missing_tables_on(conn, source).await).await
+}
+
+async fn copy_missing_tables_on(
+    conn: &mut sqlx::SqliteConnection,
+    source: &std::path::Path,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut *conn).await?;
+    sqlx::query("ATTACH DATABASE ? AS source KEY ?")
         .bind(source.to_string_lossy().into_owned())
-        .execute(&mut conn)
+        .bind(crate::data_file::attach_key(source))
+        .execute(&mut *conn)
         .await?;
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT name, sql FROM source.sqlite_schema
          WHERE type = 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
          ORDER BY rootpage",
     )
-    .fetch_all(&mut conn)
+    .fetch_all(&mut *conn)
     .await?;
     let mut copied = Vec::new();
-    let mut tx = sqlx::Connection::begin(&mut conn).await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     for (name, sql) in tables {
         // Checked one at a time: a virtual table makes its own tables.
         let present: bool = sqlx::query_scalar(
@@ -576,11 +612,23 @@ pub async fn copy_missing_tables(
         copied.push(name);
     }
     tx.commit().await?;
-    sqlx::query("DETACH DATABASE source").execute(&mut conn).await?;
+    sqlx::query("DETACH DATABASE source").execute(&mut *conn).await?;
     Ok(copied)
 }
 
 impl DatabaseManager {
+    /// Closes every connection and waits until each one is closed.
+    ///
+    /// Call it before the process ends. SQLCipher frees its shared state
+    /// when the process exits, so a keyed connection that is still closing
+    /// on an sqlx worker thread at that moment crashes the process.
+    /// Dropping the manager is not enough: a dropped pool closes its
+    /// connections in the background.
+    pub async fn close(&self) {
+        self.pool.close().await;
+        self.write_pool.close().await;
+    }
+
     pub async fn new(database_path: &str, config: DbConfig) -> Result<Self, sqlx::Error> {
         debug!(
             "Initializing DatabaseManager with database path: {} (mmap={}MB, cache={}KB, read_pool={})",
@@ -590,6 +638,7 @@ impl DatabaseManager {
             config.read_pool_max,
         );
         let connection_string = format!("sqlite:{}", database_path);
+        crate::encrypt_in_place::wait_while_encrypting(std::path::Path::new(database_path)).await.map_err(|e| sqlx::Error::Io(std::io::Error::other(e)))?;
 
         register_vector_functions();
 
@@ -599,11 +648,9 @@ impl DatabaseManager {
         // write_queue's runtime recovery (see ensure_db_parent_dir).
         crate::write_queue::ensure_db_parent_dir(database_path, true);
 
-        // Create the database if it doesn't exist
-        if !sqlx::Sqlite::database_exists(&connection_string).await? {
-            sqlx::Sqlite::create_database(&connection_string).await?;
-        }
-
+        // The first keyed connection below creates a missing file; the pools
+        // never do. sqlx's create_database is not used: it writes the file
+        // unkeyed, so a new database would start out unencrypted.
         let connect_options: SqliteConnectOptions = connection_string
             .parse::<SqliteConnectOptions>()?
             // busy_timeout is per-connection; setting it here ensures ALL pooled
@@ -625,6 +672,8 @@ impl DatabaseManager {
             // during idle periods instead. WAL grows to ~16MB max (+12MB).
             // Crash recovery: ~200ms replay at most.
             .pragma("wal_autocheckpoint", "4000");
+        let connect_options =
+            crate::data_file::with_data_key(connect_options, std::path::Path::new(database_path));
 
         // Fresh DB conversion to journal_mode=WAL requires an exclusive lock.
         // When the pool opens read_pool + write_pool connections concurrently,
@@ -634,7 +683,7 @@ impl DatabaseManager {
         // connection before pool creation makes pool connections see a WAL'd
         // DB and skip conversion entirely — no race.
         {
-            let mut conn = connect_options.connect().await?;
+            let mut conn = connect_options.clone().create_if_missing(true).connect().await?;
             sqlx::query("PRAGMA journal_mode=WAL")
                 .execute(&mut conn)
                 .await?;

@@ -16,6 +16,12 @@ pub mod hot_frame_cache;
 #[cfg(unix)]
 pub mod daily_records;
 pub mod data_folder;
+#[cfg(target_os = "macos")]
+pub mod data_unlock;
+#[cfg(target_os = "macos")]
+pub mod seal_old_files;
+#[cfg(target_os = "macos")]
+pub mod user_presence;
 pub mod live_settings;
 pub mod local_api_client;
 #[cfg(target_os = "macos")]

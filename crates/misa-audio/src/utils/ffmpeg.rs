@@ -29,7 +29,24 @@ fn encode_single_audio(
         anyhow::anyhow!("output path is not valid UTF-8: {}", output_path.display())
     })?;
 
+    // With a data key, ffmpeg writes into a file with no name and Misa seals
+    // that content into `output_path`. ffmpeg's faststart pass corrupts audio
+    // written through a file descriptor, so the sealed form leaves it out.
+    let sealed_output = if misa_db::sealed::seals_new_files() {
+        Some(misa_db::sealed::unnamed_file(&misa_db::sealed::work_folder()?)?)
+    } else {
+        None
+    };
+    const OUTPUT_FD: i32 = 3;
+    let output_args: Vec<std::ffi::OsString> = match sealed_output {
+        Some(_) => ["-f", "mp4", "-fd", "3", "fd:"].map(Into::into).to_vec(),
+        None => ["-movflags", "+faststart", "-f", "mp4", output_path_str].map(Into::into).to_vec(),
+    };
+
     let mut command = misa_core::ffmpeg_cmd(ffmpeg_path);
+    if let Some(file) = &sealed_output {
+        misa_db::sealed::give_to_child(&mut command, file, OUTPUT_FD);
+    }
     command
         .args([
             "-hide_banner",
@@ -51,12 +68,8 @@ fn encode_single_audio(
             "64k", // Reduced bitrate for higher compression
             "-profile:a",
             "aac_low", // Use AAC-LC profile for better compatibility
-            "-movflags",
-            "+faststart", // Optimize for web streaming
-            "-f",
-            "mp4",
-            output_path_str,
         ])
+        .args(&output_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -105,6 +118,15 @@ fn encode_single_audio(
         ));
     }
 
+    if let Some(mut file) = sealed_output {
+        use std::io::{Read, Seek};
+        let mut content = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut content)?;
+        anyhow::ensure!(!content.is_empty(), "ffmpeg wrote no audio");
+        misa_db::sealed::write_data_file(output_path, &content)?;
+    }
+
     Ok(())
 }
 
@@ -134,11 +156,12 @@ pub fn read_audio_from_file(path: &Path) -> Result<(Vec<f32>, u32)> {
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8: {}", path.display()))?;
 
+    let input = misa_db::sealed::tool_input(Path::new(path_str))?;
     let mut command = misa_core::ffmpeg_cmd(ffmpeg_path);
+    input.attach(&mut command, 3);
     command
+        .args(input.ffmpeg_input_args(3))
         .args([
-            "-i",
-            path_str,
             "-f",
             "f32le",
             "-ar",

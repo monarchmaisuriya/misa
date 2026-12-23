@@ -22,6 +22,7 @@ image = { workspace = true }
 misa-config = { path = "../misa-config" }
 misa-core = { path = "../misa-core" }
 misa-db = { path = "../misa-db" }
+misa-secrets = { path = "../misa-secrets" }
 misa-mic = { path = "../misa-mic" }
 objc2 = "0.6"
 objc2-avf-audio = "0.3.2"

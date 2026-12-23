@@ -28,6 +28,22 @@ pub struct DoctorFacts {
     pub ffmpeg_found: bool,
     pub notes_runner: Result<NotesRunner, String>,
     pub search_by_meaning: Result<SearchByMeaning, String>,
+    pub encryption: Encryption,
+}
+
+/// Whether recordings are encrypted at rest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Encryption {
+    /// The data key was found in the login keychain.
+    pub key_present: bool,
+    /// The login keychain could not be read, so the key's state is unknown.
+    pub key_read_error: Option<String>,
+    /// None when there is no database yet.
+    pub database_encrypted: Option<bool>,
+    /// Recording files that are not sealed yet.
+    pub unsealed_files: u64,
+    /// Misa is encrypting the database right now.
+    pub encrypting_now: bool,
 }
 
 /// How much of the record search by meaning covers.
@@ -144,6 +160,41 @@ pub fn render_doctor(facts: &DoctorFacts) -> (Vec<String>, bool) {
         Err(e) => check(format!("search by meaning: cannot tell: {e}"), false),
     }
 
+    let encryption = &facts.encryption;
+    match (encryption.key_present, encryption.database_encrypted) {
+        _ if encryption.key_read_error.is_some() => check(
+            format!(
+                "data key: cannot read the login keychain: {}",
+                encryption.key_read_error.as_deref().unwrap_or_default()
+            ),
+            false,
+        ),
+        (true, _) => check("data key: in the login keychain".to_string(), true),
+        (false, Some(true)) => check(
+            "data key: missing, so the encrypted database cannot open (run: misa key restore)".to_string(),
+            false,
+        ),
+        (false, _) => check("data key: none yet (made on first start)".to_string(), true),
+    }
+    // Misa encrypts a plain database when it starts, so a plain one is only
+    // a fault while Misa runs.
+    match encryption.database_encrypted {
+        Some(true) => check("database: encrypted".to_string(), true),
+        Some(false) if encryption.encrypting_now => check("database: being encrypted now".to_string(), true),
+        Some(false) if facts.port_listening => {
+            check("database: plain while Misa is running (restart Misa to encrypt it)".to_string(), false)
+        }
+        Some(false) => check("database: plain (Misa encrypts it at its next start)".to_string(), true),
+        None => check("database: no database yet".to_string(), true),
+    }
+    match encryption.unsealed_files {
+        0 => check("files not yet encrypted: none".to_string(), true),
+        count => check(
+            format!("files not yet encrypted: {count} (Misa encrypts them in the background while running)"),
+            true,
+        ),
+    }
+
     (lines, ok)
 }
 
@@ -155,7 +206,12 @@ fn gigabytes(bytes: u64) -> String {
 }
 
 /// Reads the real state of this Mac and the data folder.
-pub async fn gather_doctor_facts(data_dir: &Path, port: u16, probe: &impl PermissionProbe) -> DoctorFacts {
+pub async fn gather_doctor_facts(
+    data_dir: &Path,
+    port: u16,
+    probe: &impl PermissionProbe,
+    key_read_error: Option<String>,
+) -> DoctorFacts {
     let db_path = data_dir.join("db.sqlite");
     let db_exists = db_path.exists();
     let (last_frame, last_audio) = if db_exists {
@@ -185,6 +241,14 @@ pub async fn gather_doctor_facts(data_dir: &Path, port: u16, probe: &impl Permis
         ffmpeg_found: misa_core::find_ffmpeg_path().is_some(),
         notes_runner: misa_config::load_user_config(data_dir).map(|c| c.notes_runner),
         search_by_meaning: search_by_meaning(data_dir, &db_path).await,
+        encryption: Encryption {
+            key_present: misa_db::has_data_key(),
+            key_read_error,
+            database_encrypted: (std::fs::metadata(&db_path).is_ok_and(|m| m.len() > 0))
+                .then(|| !misa_db::is_plain_database(&db_path)),
+            unsealed_files: crate::seal_old_files::count_unsealed_files(data_dir).changed,
+            encrypting_now: data_dir.join(misa_db::ENCRYPTING_MARKER).exists(),
+        },
     }
 }
 
@@ -214,14 +278,11 @@ where
     (T,): for<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow>,
 {
     use sqlx::Connection;
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(db_path).read_only(true);
+    let options = misa_db::connect_options(db_path, true);
     let mut conn = sqlx::SqliteConnection::connect_with(&options).await.map_err(|e| e.to_string())?;
-    let value: T = sqlx::query_scalar(sql)
-        .fetch_one(&mut conn)
-        .await
-        .map_err(|e| e.to_string())?;
+    let value = sqlx::query_scalar::<_, T>(sql).fetch_one(&mut conn).await;
     let _ = conn.close().await;
-    Ok(value)
+    value.map_err(|e| e.to_string())
 }
 
 #[cfg(unix)]
@@ -270,6 +331,13 @@ mod tests {
             ffmpeg_found: true,
             notes_runner: Ok(NotesRunner::Ollama),
             search_by_meaning: Ok(SearchByMeaning::Ready { waiting: 0 }),
+            encryption: Encryption {
+                key_present: true,
+                key_read_error: None,
+                database_encrypted: Some(true),
+                unsealed_files: 0,
+                encrypting_now: false,
+            },
         }
     }
 
@@ -295,6 +363,54 @@ mod tests {
         assert_eq!(line_with(&lines, "api port 3131:"), "  api port 3131: listening (Misa is running)");
         assert_eq!(line_with(&lines, "ffmpeg:"), "  ffmpeg: ok");
         assert_eq!(line_with(&lines, "notes runner:"), "  notes runner: ollama");
+        assert_eq!(line_with(&lines, "data key:"), "  data key: in the login keychain");
+        assert_eq!(line_with(&lines, "database:"), "  database: encrypted");
+        assert_eq!(line_with(&lines, "files not yet encrypted:"), "  files not yet encrypted: none");
+    }
+
+    #[test]
+    fn an_unreadable_keychain_is_reported_and_fails() {
+        let mut facts = healthy();
+        facts.encryption.key_present = false;
+        facts.encryption.key_read_error = Some("keychain locked".to_string());
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        assert_eq!(line_with(&lines, "data key:"), "  data key: cannot read the login keychain: keychain locked");
+    }
+
+    #[test]
+    fn an_encrypted_database_without_its_key_fails() {
+        let mut facts = healthy();
+        facts.encryption.key_present = false;
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        assert!(line_with(&lines, "data key:").contains("misa key restore"));
+    }
+
+    #[test]
+    fn a_plain_database_fails_only_while_misa_runs() {
+        let mut facts = healthy();
+        facts.encryption.database_encrypted = Some(false);
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok, "{lines:#?}");
+        facts.encryption.encrypting_now = true;
+        let (lines, ok) = render_doctor(&facts);
+        assert!(ok, "{lines:#?}");
+        assert_eq!(line_with(&lines, "database:"), "  database: being encrypted now");
+        facts.encryption.encrypting_now = false;
+        facts.port_listening = false;
+        let (lines, ok) = render_doctor(&facts);
+        assert!(ok, "{lines:#?}");
+        assert_eq!(line_with(&lines, "database:"), "  database: plain (Misa encrypts it at its next start)");
+    }
+
+    #[test]
+    fn files_waiting_for_encryption_are_counted() {
+        let mut facts = healthy();
+        facts.encryption.unsealed_files = 12;
+        let (lines, ok) = render_doctor(&facts);
+        assert!(ok);
+        assert!(line_with(&lines, "files not yet encrypted:").starts_with("  files not yet encrypted: 12 "));
     }
 
     #[test]
@@ -425,7 +541,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let probe = FakePermissions(vec![Permission::Accessibility]);
-        let facts = gather_doctor_facts(dir.path(), port, &probe).await;
+        let facts = gather_doctor_facts(dir.path(), port, &probe, None).await;
 
         assert_eq!(facts.last_frame, Ok(Some("2026-12-21 11:00:00".to_string())));
         assert_eq!(facts.last_audio, Ok(None));
@@ -439,7 +555,7 @@ mod tests {
         assert!(facts.permissions.contains(&(Permission::ScreenRecording, PermissionStatus::Granted)));
 
         drop(listener);
-        let facts = gather_doctor_facts(dir.path(), port, &probe).await;
+        let facts = gather_doctor_facts(dir.path(), port, &probe, None).await;
         assert!(!facts.port_listening);
     }
 }

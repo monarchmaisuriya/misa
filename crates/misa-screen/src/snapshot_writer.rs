@@ -9,7 +9,6 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::DynamicImage;
 use std::fs;
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use tracing::{debug, error};
@@ -77,12 +76,9 @@ impl SnapshotWriter {
             image
         };
 
-        let file = fs::File::create(&path)?;
-        let mut writer = BufWriter::new(file);
-        let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
-        encoder.encode_image(img)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
+        let mut jpeg = Vec::with_capacity(512 * 1024);
+        JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(img)?;
+        misa_db::sealed::write_data_file(&path, &jpeg)?;
 
         debug!(
             "snapshot written: {} ({}x{} -> {}x{}, q={})",

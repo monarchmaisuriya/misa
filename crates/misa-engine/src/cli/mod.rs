@@ -5,6 +5,7 @@ pub mod db;
 pub mod doctor;
 pub mod export;
 pub mod install_skills;
+pub mod key;
 pub mod plugins_jobs;
 pub mod search;
 pub mod status;
@@ -217,6 +218,13 @@ pub enum Command {
     Auth {
         #[command(subcommand)]
         subcommand: AuthCommand,
+    },
+
+    /// Show or restore the key that encrypts Misa's data. Asks for Touch ID
+    /// or the login password first.
+    Key {
+        #[command(subcommand)]
+        subcommand: KeyCommand,
     },
 
     /// Database recovery + storage cleanup (corruption repair, free disk)
@@ -1169,6 +1177,10 @@ pub enum DbCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Write the database and every recorded file back without encryption,
+    /// for going back to a build without it. Refuses while Misa runs. This
+    /// build encrypts everything again the next time Misa starts.
+    Decrypt,
     /// Force-clear the .db_recovery.lock file (escape hatch if a previous
     /// `misa db ...` run was killed without releasing the lock).
     Unlock {
@@ -1177,6 +1189,29 @@ pub enum DbCommand {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum KeyCommand {
+    /// Print the recovery code: the data key as 8 groups of 8 characters.
+    /// Keep it somewhere safe; it opens all of Misa's data.
+    RecoveryCode,
+    /// Put a recovery code back in the login keychain, for example after the
+    /// keychain was reset. Reads the code from standard input, never from an
+    /// argument, and refuses a code that does not open Misa's data.
+    Restore,
+}
+
+/// The reason shown in the Touch ID or password prompt for commands that
+/// reveal Misa's data or its key, or take encryption off. None for the rest.
+pub fn owner_confirmation_reason(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Export(_) => Some("export a Misa recording"),
+        Command::Key { subcommand: KeyCommand::RecoveryCode } => Some("show Misa's recovery code"),
+        Command::Key { subcommand: KeyCommand::Restore } => Some("restore Misa's data key"),
+        Command::Db { subcommand: DbCommand::Decrypt } => Some("decrypt Misa's data"),
+        _ => None,
+    }
 }
 
 #[derive(Subcommand)]
@@ -1323,6 +1358,20 @@ mod tests {
     fn record_sources<const N: usize>(args: [&str; N]) -> RecordArgSources {
         let matches = Cli::command().try_get_matches_from(args).unwrap();
         RecordArgSources::from_cli_matches(&matches)
+    }
+
+    #[test]
+    fn only_commands_that_reveal_or_unlock_data_ask_the_owner_first() {
+        let reason = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            owner_confirmation_reason(&cli.command)
+        };
+        assert_eq!(reason(&["misa", "key", "recovery-code"]), Some("show Misa's recovery code"));
+        assert_eq!(reason(&["misa", "key", "restore"]), Some("restore Misa's data key"));
+        assert_eq!(reason(&["misa", "db", "decrypt"]), Some("decrypt Misa's data"));
+        assert_eq!(reason(&["misa", "export", "--meeting-id", "1"]), Some("export a Misa recording"));
+        assert_eq!(reason(&["misa", "status"]), None);
+        assert_eq!(reason(&["misa", "db", "check"]), None);
     }
 
     #[test]

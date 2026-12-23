@@ -215,7 +215,10 @@ async fn compact_chunk(
     let (frame_w, frame_h) = {
         let mut dims = None;
         for (_, snapshot_path, _) in frames {
-            if let Ok(img) = image::open(Path::new(snapshot_path)) {
+            let decoded = misa_db::sealed::read_data_file(Path::new(snapshot_path))
+                .ok()
+                .and_then(|bytes| image::load_from_memory(&bytes).ok());
+            if let Some(img) = decoded {
                 dims = Some((img.width(), img.height()));
                 break;
             }
@@ -250,7 +253,15 @@ async fn compact_chunk(
     );
 
     // Encode JPEGs → MP4 via ffmpeg (low-priority, capped threads, JPEG passthrough)
-    let mut child = start_ffmpeg_lowpri(&mp4_path_str, fps, video_quality).await?;
+    // With a data key, ffmpeg writes into a file with no name, and the result
+    // is sealed into mp4_path afterwards, so the plain video never has a name.
+    let unnamed_output = if misa_db::sealed::seals_new_files() {
+        Some(misa_db::sealed::unnamed_file(&misa_db::sealed::work_folder()?)?)
+    } else {
+        None
+    };
+    let mut child =
+        start_ffmpeg_lowpri(&mp4_path_str, unnamed_output.as_ref(), fps, video_quality).await?;
     let mut stdin = child
         .stdin
         .take()
@@ -275,7 +286,12 @@ async fn compact_chunk(
         }
 
         // Pass raw JPEG bytes directly to ffmpeg (no Rust-side decode needed)
-        match tokio::fs::read(jpeg_path).await {
+        let read_path = jpeg_path.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || misa_db::sealed::read_data_file(&read_path))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result);
+        match read {
             Ok(jpeg_bytes) => {
                 if let Err(e) = write_frame_to_ffmpeg(&mut stdin, &jpeg_bytes).await {
                     error!("failed to write frame to ffmpeg: {}", e);
@@ -294,6 +310,17 @@ async fn compact_chunk(
     }
 
     finish_ffmpeg_process(child, Some(stdin)).await;
+
+    if let (Some(mut output), false) = (unnamed_output, encoded_frames.is_empty()) {
+        use std::io::{Read, Seek};
+        let mut video = Vec::new();
+        output.seek(std::io::SeekFrom::Start(0))?;
+        output.read_to_end(&mut video)?;
+        if video.is_empty() {
+            return Err(anyhow::anyhow!("ffmpeg produced empty MP4"));
+        }
+        misa_db::sealed::write_data_file(&mp4_path, &video)?;
+    }
 
     if encoded_frames.is_empty() {
         let _ = tokio::fs::remove_file(&mp4_path).await;
@@ -334,7 +361,7 @@ async fn compact_chunk(
     // Step 3: Delete source JPEGs (safe — DB already points to MP4)
     let mut deleted = 0u32;
     for (_, snapshot_path, _) in frames {
-        match tokio::fs::remove_file(snapshot_path).await {
+        match misa_db::sealed::remove_data_file(std::path::Path::new(snapshot_path)) {
             Ok(_) => deleted += 1,
             Err(e) => debug!(
                 "failed to delete compacted snapshot {}: {}",
@@ -372,8 +399,12 @@ async fn compact_chunk(
 /// Uses `nice` on unix / IDLE_PRIORITY_CLASS on Windows.
 /// Accepts JPEG passthrough (image2pipe mjpeg) so Rust doesn't need to decode.
 /// Limits x265 internal threading to 1 pool with 1 thread.
+/// The file descriptor ffmpeg writes a sealed compaction's video to.
+const COMPACT_OUTPUT_FD: i32 = 3;
+
 async fn start_ffmpeg_lowpri(
     output_file: &str,
+    unnamed_output: Option<&std::fs::File>,
     fps: f64,
     video_quality: &str,
 ) -> Result<tokio::process::Child> {
@@ -423,8 +454,17 @@ async fn start_ffmpeg_lowpri(
             "frag_keyframe+empty_moov+default_base_moof",
             "-pix_fmt",
             "yuv420p",
-            output_file,
-        ])
+        ]);
+    match unnamed_output {
+        Some(file) => {
+            misa_db::sealed::give_to_child(command.as_std_mut(), file, COMPACT_OUTPUT_FD);
+            command.args(["-f", "mp4", "-fd", "3", "fd:"]);
+        }
+        None => {
+            command.arg(output_file);
+        }
+    }
+    command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

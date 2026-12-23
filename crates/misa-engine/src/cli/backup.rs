@@ -25,7 +25,9 @@ pub async fn handle_backup_command(
                 misa_db::DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
                     .await?;
 
-            let (busy, log_pages, checkpointed) = db.wal_checkpoint().await?;
+            let checkpoint = db.wal_checkpoint().await;
+            db.close().await;
+            let (busy, log_pages, checkpointed) = checkpoint?;
 
             if busy != 0 {
                 eprintln!("warning: checkpoint was busy (another process holds the database)");
@@ -59,7 +61,9 @@ pub async fn handle_backup_command(
                 misa_db::DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
                     .await?;
 
-            db.backup_to(&dest).await.inspect_err(|_e| {
+            let backup = db.backup_to(&dest).await;
+            db.close().await;
+            backup.inspect_err(|_e| {
                 let _ = std::fs::remove_file(&dest);
             })?;
 

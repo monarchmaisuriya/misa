@@ -99,7 +99,7 @@ pub enum MenuChoice {
     /// Asks the user for an image file.
     PickIconImage(IconState),
     OpenTimeline,
-    OpenNotesFolder,
+    OpenNotes,
     Quit,
 }
 
@@ -220,7 +220,7 @@ pub fn menu_entries(
     }
     entries.push(MenuEntry::Separator);
     entries.push(item_with_symbol("Open Timeline", "clock.arrow.circlepath", MenuChoice::OpenTimeline));
-    entries.push(item_with_symbol("Open notes folder", "folder", MenuChoice::OpenNotesFolder));
+    entries.push(item_with_symbol("Open notes", "note.text", MenuChoice::OpenNotes));
     entries.push(item_with_symbol("Quit Misa", "power", MenuChoice::Quit));
     entries
 }
@@ -336,9 +336,9 @@ pub trait RecorderControls {
     fn set_paused(&self, paused: bool);
     /// Hands the saved config to the running recorder.
     fn apply_config(&self, config: UserConfig);
-    /// Opens the timeline window on the recordings in `data_dir`.
-    fn open_timeline(&self, data_dir: &Path) -> Result<(), String>;
-    fn open_folder(&self, path: &Path) -> Result<(), String>;
+    /// Opens the window on the recordings in `data_dir`, on `section` when given
+    /// (a name the window takes after `--section`, such as "notes").
+    fn open_timeline(&self, data_dir: &Path, section: Option<&str>) -> Result<(), String>;
     /// Lets the user pick an image file; None when they cancel.
     fn pick_image(&self) -> Option<PathBuf>;
     fn quit(&self);
@@ -373,16 +373,12 @@ pub fn apply_menu_choice(
                 use_icon_image(data_dir, state, &source, controls)?;
             }
         }
-        MenuChoice::OpenTimeline => {
+        // Notes are sealed on disk, so they are read in the window, not in Finder.
+        MenuChoice::OpenTimeline | MenuChoice::OpenNotes => {
             let data_dir = std::path::absolute(data_dir)
                 .map_err(|e| format!("no full path for {}: {}", data_dir.display(), e))?;
-            controls.open_timeline(&data_dir)?;
-        }
-        MenuChoice::OpenNotesFolder => {
-            let folder = notes_folder(data_dir);
-            std::fs::create_dir_all(&folder)
-                .map_err(|e| format!("failed to create {}: {}", folder.display(), e))?;
-            controls.open_folder(&folder)?;
+            let section = (choice == MenuChoice::OpenNotes).then_some("notes");
+            controls.open_timeline(&data_dir, section)?;
         }
         MenuChoice::Quit => controls.quit(),
     }
@@ -461,10 +457,6 @@ fn run_open(arguments: &[&OsStr]) -> Result<(), String> {
     }
 }
 
-pub fn notes_folder(data_dir: &Path) -> PathBuf {
-    data_dir.join("notes")
-}
-
 /// macOS starts an app bundle's binary with no arguments. Inside a bundle
 /// that means "record with the menu-bar icon"; anywhere else the arguments
 /// are left alone, so a bare `misa` in a terminal still prints help.
@@ -500,17 +492,17 @@ impl RecorderControls for LiveRecorder {
         crate::live_settings::publish_config(config);
     }
 
-    fn open_timeline(&self, data_dir: &Path) -> Result<(), String> {
+    fn open_timeline(&self, data_dir: &Path, section: Option<&str>) -> Result<(), String> {
         // The command in a terminal can be a link to the program in the app.
         let program = std::env::current_exe()
             .and_then(|program| program.canonicalize())
             .map_err(|e| format!("failed to find this program: {}", e))?;
         let app = timeline_app(&program)?;
-        run_open(&[app.as_os_str(), "--args".as_ref(), "--data-dir".as_ref(), data_dir.as_os_str()])
-    }
-
-    fn open_folder(&self, path: &Path) -> Result<(), String> {
-        run_open(&[path.as_os_str()])
+        let mut arguments = vec![app.as_os_str(), "--args".as_ref(), "--data-dir".as_ref(), data_dir.as_os_str()];
+        if let Some(section) = section {
+            arguments.extend([std::ffi::OsStr::new("--section"), std::ffi::OsStr::new(section)]);
+        }
+        run_open(&arguments)
     }
 
     fn pick_image(&self) -> Option<PathBuf> {
@@ -548,8 +540,7 @@ mod tests {
     struct FakeControls {
         paused: RefCell<Option<bool>>,
         applied: RefCell<Vec<UserConfig>>,
-        opened: RefCell<Vec<PathBuf>>,
-        timelines: RefCell<Vec<PathBuf>>,
+        timelines: RefCell<Vec<(PathBuf, Option<String>)>>,
         picked: Option<PathBuf>,
         quit: RefCell<bool>,
         start_at_login: RefCell<Vec<bool>>,
@@ -562,12 +553,8 @@ mod tests {
         fn apply_config(&self, config: UserConfig) {
             self.applied.borrow_mut().push(config);
         }
-        fn open_timeline(&self, data_dir: &Path) -> Result<(), String> {
-            self.timelines.borrow_mut().push(data_dir.to_path_buf());
-            Ok(())
-        }
-        fn open_folder(&self, path: &Path) -> Result<(), String> {
-            self.opened.borrow_mut().push(path.to_path_buf());
+        fn open_timeline(&self, data_dir: &Path, section: Option<&str>) -> Result<(), String> {
+            self.timelines.borrow_mut().push((data_dir.to_path_buf(), section.map(str::to_string)));
             Ok(())
         }
         fn pick_image(&self) -> Option<PathBuf> {
@@ -721,7 +708,7 @@ mod tests {
         assert!(is_enabled(find_item(&entries, "Stop")));
         assert!(!has_item(&entries, "Start"));
         assert!(is_enabled(find_item(&entries, "Open Timeline")));
-        assert!(is_enabled(find_item(&entries, "Open notes folder")));
+        assert!(is_enabled(find_item(&entries, "Open notes")));
         assert!(is_enabled(find_item(&entries, "Quit Misa")));
 
         let modes = submenu(&entries, "Capture mode");
@@ -866,12 +853,12 @@ mod tests {
         assert_eq!(*controls.paused.borrow(), Some(false));
 
         apply_menu_choice(dir.path(), MenuChoice::OpenTimeline, &controls).unwrap();
-        assert_eq!(*controls.timelines.borrow(), vec![dir.path().to_path_buf()]);
-
-        apply_menu_choice(dir.path(), MenuChoice::OpenNotesFolder, &controls).unwrap();
-        let notes = dir.path().join("notes");
-        assert!(notes.is_dir());
-        assert_eq!(*controls.opened.borrow(), vec![notes]);
+        apply_menu_choice(dir.path(), MenuChoice::OpenNotes, &controls).unwrap();
+        assert_eq!(
+            *controls.timelines.borrow(),
+            vec![(dir.path().to_path_buf(), None), (dir.path().to_path_buf(), Some("notes".to_string()))]
+        );
+        assert!(!dir.path().join("notes").exists(), "opening notes must not create a plain folder");
 
         apply_menu_choice(dir.path(), MenuChoice::Quit, &controls).unwrap();
         assert!(*controls.quit.borrow());

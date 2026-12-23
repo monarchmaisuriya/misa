@@ -15,7 +15,6 @@
 //! to ~5ms amortized over the entire batch.
 
 use misa_time::{DateTime, Utc};
-use sqlx::migrate::MigrateDatabase;
 use sqlx::{Pool, Sqlite};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1581,11 +1580,13 @@ async fn ensure_db_openable(db_path: &str) -> bool {
         Some(p) if !p.as_os_str().is_empty() && !p.exists() => return false,
         _ => {}
     }
-    let connection_string = format!("sqlite:{}", db_path);
-    // create_database opens with create_if_missing(true) then closes; it is a
-    // no-op (does not truncate) if the file already exists.
-    match sqlx::Sqlite::create_database(&connection_string).await {
-        Ok(_) => {
+    // Opening with create_if_missing then closing creates the file, keyed
+    // like every other open; it is a no-op (does not truncate) if the file
+    // already exists.
+    let options = crate::data_file::connect_options(std::path::Path::new(db_path), false);
+    match sqlx::ConnectOptions::connect(&options).await {
+        Ok(conn) => {
+            let _ = sqlx::Connection::close(conn).await;
             warn!("db: recreated empty database file {}", db_path);
             true
         }
@@ -1601,6 +1602,7 @@ async fn ensure_db_openable(db_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::migrate::MigrateDatabase;
     use sqlx::sqlite::SqlitePoolOptions;
 
     #[test]

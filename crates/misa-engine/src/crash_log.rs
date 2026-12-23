@@ -36,11 +36,11 @@ pub fn rotate_panic_log(dir: &Path) {
 pub fn write_panic_log(dir: &Path, record: &str) {
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join(PANIC_LOG);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, crate::logging::LOG_FILE_MODE);
+    if let Ok(mut f) = options.open(&path) {
         use std::io::Write;
         let _ = writeln!(f, "{}", record);
         let _ = f.sync_all(); // fsync before a possible abort() kills us
@@ -50,6 +50,15 @@ pub fn write_panic_log(dir: &Path, record: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panic_log_is_readable_only_by_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_panic_log(dir.path(), "a panic");
+        let mode = std::fs::metadata(dir.path().join(PANIC_LOG)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn write_then_append_accumulates_records() {

@@ -93,7 +93,17 @@ bash scripts/check-recorder-deps.sh
 
 It must print `check-recorder-deps: ok`: the recorder does not depend on the window library.
 
-## 8. Commit, tag and push
+## 8. Data is encrypted after install
+
+Install the build, let Misa start once, and wait until `misa doctor` says "files not yet encrypted: none". Then run:
+
+```sh
+bash scripts/check-encrypted.sh
+```
+
+It must print `plain databases: 0` and `unsealed files: 0`, and exit 0. It prints counts only, never file names. `misa doctor` must also show "data key: in the login keychain" and "database: encrypted".
+
+## 9. Commit, tag and push
 
 Run one command at a time and check its result before the next.
 

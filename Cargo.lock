@@ -4820,6 +4820,7 @@ checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
+ "sqlcipher-src",
  "vcpkg",
 ]
 
@@ -5307,10 +5308,14 @@ name = "misa-db"
 version = "0.4.15"
 dependencies = [
  "anyhow",
+ "chacha20poly1305",
  "criterion 0.5.1",
  "futures",
+ "hkdf",
  "image",
+ "libc",
  "libsqlite3-sys",
+ "log",
  "misa-config",
  "misa-core",
  "misa-time",
@@ -5319,8 +5324,10 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sqlite-vec",
  "sqlx",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5335,6 +5342,7 @@ dependencies = [
  "arc-swap",
  "axum 0.7.9",
  "base64 0.22.1",
+ "block2 0.6.2",
  "cidre 0.15.1 (git+https://github.com/yury/cidre.git?rev=8481f3f0dc7dd39bb5be80d9424bfac0cad3801a)",
  "clap",
  "colored",
@@ -5372,6 +5380,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-local-authentication",
  "objc2-service-management",
  "once_cell",
  "port_check",
@@ -5543,6 +5552,8 @@ dependencies = [
  "chacha20poly1305",
  "keyring",
  "misa-time",
+ "objc2-core-foundation",
+ "objc2-security",
  "rand 0.8.6",
  "serde",
  "serde_json",
@@ -5591,6 +5602,7 @@ dependencies = [
  "misa-core",
  "misa-db",
  "misa-mic",
+ "misa-secrets",
  "misa-time",
  "objc2 0.6.4",
  "objc2-avf-audio",
@@ -6347,6 +6359,17 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.4",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-local-authentication"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48e0b8b339e0d9d2ed4416b7f93f9d4daadff7d4dd797f89867cde11aeac607"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -8612,6 +8635,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlcipher-src"
+version = "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd6b5280ed2593d07b2816ec531821c15c306903bcca224716f1fbcc2bbfedfe"
+
+[[package]]
 name = "sqlite-vec"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8628,6 +8657,7 @@ checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
  "rsqlite-vfs",
+ "sqlcipher-src",
 ]
 
 [[package]]

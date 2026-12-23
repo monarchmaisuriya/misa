@@ -95,3 +95,26 @@ async fn a_table_the_rebuild_left_out_is_copied_from_the_source() {
     assert_eq!(copied, vec!["voices".to_string()]);
     assert_eq!((voices, notes, index), (1, 1, 1));
 }
+
+/// A damaged page can hold bytes that are not valid text. `.recover` prints
+/// them as they are, inside a quoted value; the rest of the dump must still
+/// load, and the damaged value keeps its readable characters.
+#[tokio::test]
+async fn a_value_with_bytes_that_are_not_text_does_not_stop_the_rebuild() {
+    let dir = std::env::temp_dir().join(format!("sql-script-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("db.sqlite");
+    let mut script = b"CREATE TABLE notes (text TEXT);\nINSERT INTO notes VALUES ('ok');\nINSERT INTO notes VALUES ('a".to_vec();
+    script.extend_from_slice(&[0xAB, 0xFF]);
+    script.extend_from_slice(b"b');\nINSERT INTO notes VALUES ('after');\n");
+
+    let failed = misa_db::run_sql_script(&path, Cursor::new(script)).await.unwrap();
+    let mut conn = misa_db::open_with_misa_functions(&path, true).await.unwrap();
+    let notes: Vec<String> = sqlx::query_scalar("SELECT text FROM notes ORDER BY rowid").fetch_all(&mut conn).await.unwrap();
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(failed, Vec::<String>::new());
+    assert_eq!(notes, vec!["ok".to_string(), "a\u{FFFD}\u{FFFD}b".to_string(), "after".to_string()]);
+}

@@ -91,6 +91,7 @@ fn replace_with_merged_audio(
     // playback and displayed duration describe the same media.
     let tmp_path = merged_audio_temp_path(primary_path);
     write_audio_to_file(samples, sample_rate, &tmp_path, false)?;
+    let _held = misa_db::sealed::lock_path(primary_path);
     std::fs::rename(&tmp_path, primary_path).or_else(|rename_err| {
         let _ = std::fs::remove_file(primary_path);
         std::fs::rename(&tmp_path, primary_path).map_err(|_| rename_err)
@@ -403,7 +404,7 @@ pub async fn reconcile_untranscribed(
                 } else {
                     consecutive_db_errors = 0;
                     for chunk in &old_chunks {
-                        let _ = std::fs::remove_file(&chunk.file_path);
+                        let _ = misa_db::sealed::remove_data_file(std::path::Path::new(&chunk.file_path));
                     }
                     success_count += old_chunks.len();
                 }
@@ -571,7 +572,7 @@ fn write_pending(data_dir: &Path, pending: &PendingTranscription) -> std::io::Re
     let filename = format!("chunk-{}.json", pending.audio_chunk_id);
     let path = dir.join(filename);
     let json = serde_json::to_string(pending).map_err(std::io::Error::other)?;
-    std::fs::write(&path, json)?;
+    misa_db::sealed::write_data_file(&path, json.as_bytes())?;
     debug!(
         "reconciliation: wrote pending transcription for chunk {} to {:?}",
         pending.audio_chunk_id, path
@@ -582,7 +583,7 @@ fn write_pending(data_dir: &Path, pending: &PendingTranscription) -> std::io::Re
 /// Remove the pending JSON file for a given chunk id.
 fn remove_pending(data_dir: &Path, audio_chunk_id: i64) {
     let path = pending_dir(data_dir).join(format!("chunk-{}.json", audio_chunk_id));
-    let _ = std::fs::remove_file(&path);
+    let _ = misa_db::sealed::remove_data_file(&path);
 }
 
 /// Attempt DB write, callback notification, and secondary chunk cleanup.
@@ -760,7 +761,7 @@ async fn finalize_batch(
             );
         }
         for path in secondary_file_paths {
-            let _ = std::fs::remove_file(path);
+            let _ = misa_db::sealed::remove_data_file(std::path::Path::new(&path));
         }
         count += pending.secondary_chunk_ids.len();
     }
@@ -788,7 +789,9 @@ async fn retry_pending_transcriptions(
             continue;
         }
 
-        let content = match std::fs::read_to_string(&path) {
+        let content = match misa_db::sealed::read_data_file(&path)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+        {
             Ok(c) => c,
             Err(e) => {
                 warn!(
@@ -807,7 +810,7 @@ async fn retry_pending_transcriptions(
                     path, e
                 );
                 // Remove corrupted file
-                let _ = std::fs::remove_file(&path);
+                let _ = misa_db::sealed::remove_data_file(&path);
                 continue;
             }
         };
@@ -826,7 +829,7 @@ async fn retry_pending_transcriptions(
                 "reconciliation: dropping orphaned pending file for deleted chunk {}",
                 pending.audio_chunk_id
             );
-            let _ = std::fs::remove_file(&path);
+            let _ = misa_db::sealed::remove_data_file(&path);
             continue;
         }
 

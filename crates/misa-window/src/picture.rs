@@ -71,7 +71,8 @@ fn ready(read: Result<Arc<RenderImage>>) -> Picture {
 }
 
 fn read_file(path: &Path) -> Result<Arc<RenderImage>> {
-    let mut image = image::open(path)?.into_rgba8();
+    let bytes = misa_db::sealed::read_data_file(path)?;
+    let mut image = image::load_from_memory(&bytes)?.into_rgba8();
     // The window draws blue first.
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -82,6 +83,9 @@ fn read_file(path: &Path) -> Result<Arc<RenderImage>> {
 fn for_window(blue_first: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec![Frame::new(blue_first)]))
 }
+
+/// The file descriptor ffmpeg reads a decrypted video from.
+const TOOL_INPUT_FD: i32 = 3;
 
 /// `count` pictures from `first` on. Fewer when the video ends before that.
 async fn read_from_video(
@@ -94,9 +98,15 @@ async fn read_from_video(
     let ffmpeg = misa_core::find_ffmpeg_path().context("ffmpeg was not found")?;
     // Half a picture early, so rounding cannot skip the first one.
     let start = (f64::from(first) - 0.5).max(0.0) / pictures_per_second;
-    let output = misa_core::ffmpeg_cmd_async(ffmpeg)
-        .args(["-nostdin", "-loglevel", "error", "-ss", &start.to_string(), "-i"])
-        .arg(video)
+    let input = {
+        let video = video.to_path_buf();
+        tokio::task::spawn_blocking(move || misa_db::sealed::tool_input(&video)).await??
+    };
+    let mut command = misa_core::ffmpeg_cmd_async(ffmpeg);
+    command.args(["-nostdin", "-loglevel", "error", "-ss", &start.to_string()]);
+    command.args(input.ffmpeg_input_args(TOOL_INPUT_FD));
+    input.attach(command.as_std_mut(), TOOL_INPUT_FD);
+    let output = command
         .args(["-frames:v", &count.to_string(), "-fps_mode", "passthrough", "-an"])
         .args(["-c:v", "bmp", "-pix_fmt", "bgra", "-f", "image2pipe", "-"])
         .kill_on_drop(true)
@@ -184,6 +194,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A data key lasts for the whole process, so the sealed checks run in
+    /// a child process of this test binary.
+    #[test]
+    fn sealed_pictures_videos_and_sounds_are_read() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "picture::tests::sealed_files_in_this_process", "--ignored", "--nocapture"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "the sealed checks failed in their own process");
+    }
+
+    #[tokio::test]
+    #[ignore = "sets a process-wide data key; run by sealed_pictures_videos_and_sounds_are_read"]
+    async fn sealed_files_in_this_process() {
+        use misa_db::sealed;
+        assert!(misa_db::set_data_key([7u8; 32]));
+        let folder = tempfile::tempdir().unwrap();
+        let work = folder.path().join("tmp");
+        std::fs::create_dir_all(&work).unwrap();
+        sealed::set_work_dir(work);
+        let seal_copy = |plain: &Path, name: &str| {
+            let path = folder.path().join(name);
+            sealed::write_data_file(&path, &std::fs::read(plain).unwrap()).unwrap();
+            assert!(sealed::is_sealed(&std::fs::read(&path).unwrap()), "{name} was not sealed");
+            path
+        };
+
+        let png = folder.path().join("plain.png");
+        image::RgbImage::from_pixel(8, 4, image::Rgb([grey(3); 3])).save(&png).unwrap();
+        let picture = read_file(&seal_copy(&png, "picture.png")).unwrap();
+        assert_eq!(first_byte(&picture), i32::from(grey(3)));
+
+        let video = folder.path().join("plain.mp4");
+        packed_video(&video, 6, "1");
+        let read = read_from_video(&seal_copy(&video, "video.mp4"), 4, 1.0, 2).await.unwrap();
+        assert_eq!(read.len(), 2);
+        assert!((first_byte(&read[0]) - i32::from(grey(4))).abs() <= 2);
+
+        let wav = folder.path().join("plain.wav");
+        std::fs::write(&wav, silent_wav()).unwrap();
+        use crate::sound::Sound;
+        let mut speakers = crate::sound::Speakers::default();
+        assert!(speakers.play(&[seal_copy(&wav, "sound.wav")], 1.0), "the sealed sound did not open");
+        speakers.stop();
+    }
+
+    /// A tenth of a second of 16 kHz mono silence.
+    fn silent_wav() -> Vec<u8> {
+        let samples = 1600u32;
+        let data = samples * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 0);
+        wav
     }
 
     #[tokio::test]

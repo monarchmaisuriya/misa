@@ -168,7 +168,7 @@ pub fn read_chat(dir: &Path, id: &str) -> Result<Option<Chat>, String> {
         return Ok(None);
     }
     let path = dir.join(file_name(id));
-    match std::fs::read_to_string(&path) {
+    match misa_db::sealed::read_data_text(&path) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
             .map_err(|e| format!("{} can't be read: {e}", path.display())),
@@ -179,7 +179,8 @@ pub fn read_chat(dir: &Path, id: &str) -> Result<Option<Chat>, String> {
 
 pub fn write_chat(dir: &Path, chat: &Chat) -> Result<(), String> {
     let text = serde_json::to_string_pretty(chat).map_err(|e| format!("could not save the chat: {e}"))?;
-    misa_config::write_private_atomically(dir, &file_name(&chat.id), &text)
+    let path = dir.join(file_name(&chat.id));
+    misa_db::sealed::write_data_file(&path, text.as_bytes()).map_err(|e| format!("could not save {}: {e}", path.display()))
 }
 
 /// Every chat, newest first.
@@ -607,7 +608,7 @@ async fn delete(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>
         with_chats(&dir, |dir| {
             let Some(chat) = read_chat(dir, &id)? else { return Ok(None) };
             let path = dir.join(file_name(&id));
-            std::fs::remove_file(&path).map_err(|e| format!("could not delete {}: {e}", path.display()))?;
+            misa_db::sealed::remove_data_file(&path).map_err(|e| format!("could not delete {}: {e}", path.display()))?;
             Ok(Some(chat.pending.and_then(|p| p.job_id)))
         })
     })

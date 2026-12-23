@@ -145,6 +145,11 @@ impl Section {
         }
     }
 
+    /// The section named on the command line (`--section notes`), any case.
+    pub fn from_argument(argument: &str) -> Option<Section> {
+        Section::ALL.into_iter().find(|section| section.name().eq_ignore_ascii_case(argument))
+    }
+
     /// The plugin that provides the section. While it is off, the sidebar
     /// hides the section.
     pub fn plugin(self) -> Option<&'static str> {
@@ -656,6 +661,13 @@ mod tests {
                 .unwrap();
             self.cx.run_until_parked();
         }
+    }
+
+    #[test]
+    fn a_section_is_found_by_its_name_on_the_command_line() {
+        assert_eq!(Section::from_argument("notes"), Some(Section::Notes));
+        assert_eq!(Section::from_argument("Chat"), Some(Section::Chat));
+        assert_eq!(Section::from_argument("notes-folder"), None);
     }
 
     #[test]

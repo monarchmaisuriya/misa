@@ -96,12 +96,15 @@ pub async fn handle_export_command(args: &ExportArgs) -> anyhow::Result<()> {
     // Ctrl-C drops the export: that stops ffmpeg and removes its partial file, so no
     // half-written video is left at the output path.
     let summary = tokio::select! {
-        result = export => result?,
+        result = export => result,
         _ = tokio::signal::ctrl_c() => {
             eprintln!("export cancelled");
+            db.close().await;
             std::process::exit(130);
         }
     };
+    db.close().await;
+    let summary = summary?;
 
     println!(
         "done: {} frames, {} audio chunks, {:.1}s, {:.1} MB",

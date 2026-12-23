@@ -31,6 +31,10 @@
 
 use misa_time::Local;
 use std::fs::{self, File, OpenOptions};
+
+/// Log lines can name apps and speakers, so only the owner may read them.
+#[cfg(unix)]
+pub(crate) const LOG_FILE_MODE: u32 = 0o600;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -122,7 +126,11 @@ impl SizedRollingWriter {
         index: u32,
     ) -> io::Result<(File, u64)> {
         let path = dir.join(Self::filename(prefix, suffix, date, index));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, LOG_FILE_MODE);
+        let file = options.open(&path)?;
         let size = file.metadata()?.len();
         Ok((file, size))
     }
@@ -270,6 +278,7 @@ impl Builder {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "directory is required"))?;
 
         fs::create_dir_all(&dir)?;
+        keep_old_logs_private(&dir, &self.prefix, &self.suffix)?;
 
         let date_str = today_string();
 
@@ -344,6 +353,17 @@ struct LogFileEntry {
     modified: SystemTime,
 }
 
+/// Log files written before logs were made owner-only stay readable by
+/// other users until their mode is tightened, so every start tightens them.
+fn keep_old_logs_private(dir: &Path, prefix: &str, suffix: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    for log in collect_log_files(dir, prefix, suffix)? {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&log.path, fs::Permissions::from_mode(LOG_FILE_MODE))?;
+    }
+    Ok(())
+}
+
 /// Collect all log files matching `{prefix}.*.{suffix}` in `dir`.
 fn collect_log_files(dir: &Path, prefix: &str, suffix: &str) -> io::Result<Vec<LogFileEntry>> {
     let dot_prefix = format!("{}.", prefix);
@@ -404,6 +424,36 @@ fn scan_existing(dir: &Path, prefix: &str, suffix: &str, date: &str) -> (u32, u6
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn new_log_files_are_readable_only_by_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = test_writer(dir.path(), 1024, 4096);
+        writer.write_all(b"line\n").unwrap();
+        writer.flush().unwrap();
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let mode = entry.unwrap().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn older_log_files_become_readable_only_by_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("test.2026-01-01.0.log");
+        fs::write(&old, "old line\n").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+        let other = dir.path().join("notes.txt");
+        fs::write(&other, "not a log").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _writer = test_writer(dir.path(), 1024, 4096);
+
+        assert_eq!(fs::metadata(&old).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o644, "only log files change");
+    }
 
     /// Helper: create a writer with small limits for testing.
     fn test_writer(dir: &Path, max_file: u64, max_total: u64) -> SizedRollingWriter {

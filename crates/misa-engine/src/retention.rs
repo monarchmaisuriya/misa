@@ -151,7 +151,7 @@ async fn do_local_cleanup(
                             .chain(result.audio_files.iter())
                             .chain(result.snapshot_files.iter())
                         {
-                            if let Err(e) = tokio::fs::remove_file(path).await {
+                            if let Err(e) = misa_db::sealed::remove_data_file(std::path::Path::new(path)) {
                                 warn!("retention: failed to delete file {}: {}", path, e);
                             }
                         }
@@ -192,7 +192,7 @@ async fn do_local_cleanup(
                         .chain(result.audio_files.iter())
                         .chain(result.snapshot_files.iter())
                     {
-                        if let Err(e) = tokio::fs::remove_file(path).await {
+                        if let Err(e) = misa_db::sealed::remove_data_file(std::path::Path::new(path)) {
                             warn!("retention: failed to evict file {}: {}", path, e);
                         }
                     }

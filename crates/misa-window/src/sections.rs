@@ -186,3 +186,21 @@ pub(crate) mod harness {
         });
     }
 }
+
+/// Closes a section's database reader when the window quits, and waits for
+/// it within GPUI's quit timeout. A keyed connection still closing when the
+/// process exits crashes it, because SQLCipher frees its state at exit.
+pub(crate) fn close_reader_on_quit<T: 'static>(
+    cx: &mut gpui::Context<T>,
+    reader: impl Fn(&mut T) -> Option<std::sync::Arc<misa_db::DayReader>> + 'static,
+    background: tokio::runtime::Handle,
+) -> gpui::Subscription {
+    cx.on_app_quit(move |this, _| {
+        let closing = reader(this).map(|reader| background.spawn(async move { reader.close().await }));
+        async move {
+            if let Some(closing) = closing {
+                let _ = closing.await;
+            }
+        }
+    })
+}

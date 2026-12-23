@@ -1,21 +1,43 @@
 use gpui::{point, prelude::*, px, size, App, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions};
 use misa_core::TIMELINE_APP_NAME;
-use misa_window::shell::Shell;
+use misa_window::shell::{Section, Shell};
 use misa_window::{fonts, keys, microphone_in_use, Icons, Quit, Speakers, Timeline};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn data_dir() -> anyhow::Result<PathBuf> {
+/// `misa-timeline [--data-dir <folder>] [--section <name>]`, in either order.
+fn arguments() -> anyhow::Result<(PathBuf, Option<Section>)> {
+    const USAGE: &str = "usage: misa-timeline [--data-dir <folder>] [--section <name>]";
+    let (mut data_dir, mut section) = (None, None);
     let mut arguments = std::env::args_os().skip(1);
-    match (arguments.next(), arguments.next()) {
-        (None, _) => Ok(misa_core::paths::default_misa_data_dir()),
-        (Some(name), Some(folder)) if name == "--data-dir" => Ok(folder.into()),
-        _ => anyhow::bail!("usage: misa-timeline [--data-dir <folder>]"),
+    while let Some(name) = arguments.next() {
+        let Some(value) = arguments.next() else { anyhow::bail!(USAGE) };
+        if name == "--data-dir" && data_dir.is_none() {
+            data_dir = Some(PathBuf::from(value));
+        } else if name == "--section" && section.is_none() {
+            let value = value.to_string_lossy();
+            let Some(found) = Section::from_argument(&value) else { anyhow::bail!("no section named {value:?}; {USAGE}") };
+            section = Some(found);
+        } else {
+            anyhow::bail!(USAGE);
+        }
     }
+    Ok((data_dir.unwrap_or_else(misa_core::paths::default_misa_data_dir), section))
+}
+
+/// The window only reads: it uses the data key if one exists and never makes one.
+fn unlock_data(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    let keychain = misa_secrets::data_key::LoginKeychain::for_this_app()?;
+    if let Some(key) = misa_secrets::data_key::load(&keychain)? {
+        anyhow::ensure!(misa_db::set_data_key(key), "a different data key was already in use");
+        misa_db::sealed::set_work_dir(data_dir.join("tmp"));
+    }
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
-    let data_dir = data_dir()?;
+    let (data_dir, section) = arguments()?;
+    unlock_data(&data_dir)?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let background = runtime.handle().clone();
     gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
@@ -47,11 +69,15 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         };
         let (state_dir, state_handle) = (data_dir.clone(), background.clone());
-        let opening = cx.open_window(options, |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             let timeline = cx.new(|cx| {
                 Timeline::new(data_dir, background, Box::<Speakers>::default(), Arc::new(microphone_in_use), window, cx)
             });
-            cx.new(|cx| Shell::new(timeline, state_dir, state_handle, cx))
+            let shell = cx.new(|cx| Shell::new(timeline, state_dir, state_handle, cx));
+            if let Some(section) = section {
+                shell.update(cx, |shell, cx| shell.show(section, window, cx));
+            }
+            shell
         });
         cx.spawn(async move |cx| match opening.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),

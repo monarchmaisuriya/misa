@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use misa_time::{DateTime, Utc};
 use misa_core::{ffmpeg_cmd_async, find_ffmpeg_path};
+use misa_db::sealed::{new_work_folder, seals_new_files, tool_input, work_folder, ToolInput};
 use misa_db::DatabaseManager;
 use serde::Serialize;
 use tracing::{info, warn};
@@ -144,7 +145,8 @@ pub async fn export_range_to_mp4(
     let (target_w, target_h) = {
         let mut dims = None;
         for (_, file_path, _, _, _) in &frames {
-            if let Ok(d) = ffprobe_dimensions(&ffprobe_path, file_path).await {
+            let Ok(input) = tool_file(file_path).await else { continue };
+            if let Ok(d) = ffprobe_dimensions(&ffprobe_path, &input).await {
                 dims = Some(d);
                 break;
             }
@@ -156,8 +158,18 @@ pub async fn export_range_to_mp4(
     info!("export target dims {}x{}", target_w, target_h);
 
     // 3. Working dir for normalized PNG frames + the concat list.
-    let work = tempfile::tempdir().context("failed to create temp dir")?;
-    let frames_dir = work.path().join("frames");
+    // With encryption on, the work folder sits in Misa's own private folder, not in $TMPDIR,
+    // because the frames and sound copies in it are plain while the export runs.
+    // A crashed export leaves its folder behind; the next export or the
+    // recorder's next start removes it.
+    let work: Box<dyn AsRef<Path> + Send + Sync> = if seals_new_files() {
+        let parent = work_folder().context("no work folder for encrypted files")?;
+        Box::new(new_work_folder(&parent).context("failed to create work folder")?)
+    } else {
+        Box::new(tempfile::tempdir().context("failed to create temp dir")?)
+    };
+    let work_path: &Path = (*work).as_ref();
+    let frames_dir = work_path.join("frames");
     tokio::fs::create_dir_all(&frames_dir)
         .await
         .context("failed to create frames dir")?;
@@ -175,7 +187,11 @@ pub async fn export_range_to_mp4(
             continue;
         }
         let out = frames_dir.join(format!("s_{i:06}.png"));
-        match extract_snapshot_frame(&ffmpeg_path, file_path, target_w, target_h, &out).await {
+        let extracted = match tool_file(file_path).await {
+            Ok(input) => extract_snapshot_frame(&ffmpeg_path, &input, target_w, target_h, &out).await,
+            Err(e) => Err(e),
+        };
+        match extracted {
             Ok(()) => frame_out[i] = Some(out),
             Err(e) => warn!(
                 "skipping snapshot frame {} ({}): {}",
@@ -197,10 +213,14 @@ pub async fn export_range_to_mp4(
         offs.sort_unstable();
         offs.dedup();
         let pattern = frames_dir.join(format!("c{gid}_%05d.png"));
-        if let Err(e) =
-            extract_chunk_frames_batch(&ffmpeg_path, file_path, &offs, target_w, target_h, &pattern)
-                .await
-        {
+        let extracted = match tool_file(file_path).await {
+            Ok(input) => {
+                extract_chunk_frames_batch(&ffmpeg_path, &input, &offs, target_w, target_h, &pattern)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = extracted {
             warn!(
                 "skipping chunk {} ({} frames): {}",
                 file_path,
@@ -237,7 +257,9 @@ pub async fn export_range_to_mp4(
 
     // 5. Keep only audio chunks whose files exist and probe cleanly, so one bad file can't abort
     //    the single mux. Record each chunk's real duration for the timeline tail.
-    let mut audio: Vec<(String, DateTime<Utc>, f64)> = Vec::new();
+    //    Each entry is (recorded path, start, duration, path ffmpeg reads for the mux).
+    let audio_dir = work_path.join("audio");
+    let mut audio: Vec<(String, DateTime<Utc>, f64, PathBuf)> = Vec::new();
     for (_id, file_path, ts) in &audio_all {
         if audio.len() >= MAX_AUDIO_INPUTS {
             warn!(
@@ -250,8 +272,21 @@ pub async fn export_range_to_mp4(
             warn!("audio chunk file missing, skipping: {}", file_path);
             continue;
         }
-        match ffprobe_duration(&ffprobe_path, file_path).await {
-            Ok(dur) if dur > 0.0 => audio.push((file_path.clone(), *ts, dur)),
+        let input = match tool_file(file_path).await {
+            Ok(input) => input,
+            Err(e) => {
+                warn!("audio chunk unreadable, skipping {}: {}", file_path, e);
+                continue;
+            }
+        };
+        match ffprobe_duration(&ffprobe_path, &input).await {
+            Ok(dur) if dur > 0.0 => {
+                let dest = audio_dir.join(format!("a{:04}.{}", audio.len(), extension_of(file_path)));
+                match mux_path(input, dest).await {
+                    Ok(path) => audio.push((file_path.clone(), *ts, dur, path)),
+                    Err(e) => warn!("audio chunk unreadable, skipping {}: {}", file_path, e),
+                }
+            }
             Ok(_) => warn!("audio chunk has zero duration, skipping: {}", file_path),
             Err(e) => warn!("audio chunk unreadable, skipping {}: {}", file_path, e),
         }
@@ -270,7 +305,7 @@ pub async fn export_range_to_mp4(
     if !audio.is_empty() {
         // distinct devices with whether they're a loopback/output and their chunk count.
         let mut devices: Vec<(String, bool, usize)> = Vec::new();
-        for (fp, _, _) in &audio {
+        for (fp, _, _, _) in &audio {
             let (key, is_output) = audio_device_key(fp);
             if let Some(d) = devices.iter_mut().find(|d| d.0 == key) {
                 d.2 += 1;
@@ -290,7 +325,7 @@ pub async fn export_range_to_mp4(
                 .map(|d| d.0.clone())
                 .unwrap();
             let before = audio.len();
-            audio.retain(|(fp, _, _)| audio_device_key(fp).0 == chosen);
+            audio.retain(|(fp, _, _, _)| audio_device_key(fp).0 == chosen);
             info!(
                 "recording captured on {} audio devices; using only '{}' ({} of {} chunks) to avoid echo",
                 devices.len(),
@@ -305,7 +340,7 @@ pub async fn export_range_to_mp4(
     let first_frame_ts = surviving[0].1;
     let origin = audio
         .iter()
-        .map(|(_, ts, _)| *ts)
+        .map(|(_, ts, _, _)| *ts)
         .min()
         .map(|a| a.min(first_frame_ts))
         .unwrap_or(first_frame_ts);
@@ -313,7 +348,7 @@ pub async fn export_range_to_mp4(
     let last_frame_ts = surviving[surviving.len() - 1].1;
     let audio_end = audio
         .iter()
-        .map(|(_, ts, dur)| secs_since(origin, *ts) + *dur)
+        .map(|(_, ts, dur, _)| secs_since(origin, *ts) + *dur)
         .fold(0.0_f64, f64::max);
     // End of timeline (seconds from origin): cover the last frame and any trailing audio.
     let timeline_end = (secs_since(origin, last_frame_ts) + MIN_FRAME_DURATION_SECS.max(1.0))
@@ -322,7 +357,7 @@ pub async fn export_range_to_mp4(
 
     // 7. Write the concat list with real per-frame durations. Frame 0 is held from `origin`
     //    (covering any leading audio gap); the last frame is extended to `timeline_end`.
-    let concat_path = work.path().join("frames.txt");
+    let concat_path = work_path.join("frames.txt");
     let concat_body = build_concat_list(&surviving, origin, timeline_end)?;
     tokio::fs::write(&concat_path, concat_body)
         .await
@@ -454,7 +489,7 @@ fn normalize_vf(w: u32, h: u32) -> String {
 /// since they're the largest), so earlier positions stay correctly aligned.
 async fn extract_chunk_frames_batch(
     ffmpeg_path: &Path,
-    chunk_path: &str,
+    chunk: &ToolInput,
     offsets: &[i64],
     w: u32,
     h: u32,
@@ -470,13 +505,10 @@ async fn extract_chunk_frames_batch(
         .join("+");
     let vf = format!("select={select},{}", normalize_vf(w, h));
     let mut cmd = ffmpeg_cmd_async(ffmpeg_path);
+    cmd.args(["-nostdin", "-y", "-loglevel", "error"]);
+    cmd.args(chunk.ffmpeg_input_args(TOOL_INPUT_FD));
+    chunk.attach(cmd.as_std_mut(), TOOL_INPUT_FD);
     cmd.args([
-        "-nostdin",
-        "-y",
-        "-loglevel",
-        "error",
-        "-i",
-        chunk_path,
         "-vf",
         &vf,
         // passthrough: write exactly the frames `select` kept, no CFR dup/drop.
@@ -491,19 +523,16 @@ async fn extract_chunk_frames_batch(
 
 async fn extract_snapshot_frame(
     ffmpeg_path: &Path,
-    jpeg_path: &str,
+    jpeg: &ToolInput,
     w: u32,
     h: u32,
     out: &Path,
 ) -> Result<()> {
     let mut cmd = ffmpeg_cmd_async(ffmpeg_path);
+    cmd.args(["-nostdin", "-y", "-loglevel", "error"]);
+    cmd.args(jpeg.ffmpeg_input_args(TOOL_INPUT_FD));
+    jpeg.attach(cmd.as_std_mut(), TOOL_INPUT_FD);
     cmd.args([
-        "-nostdin",
-        "-y",
-        "-loglevel",
-        "error",
-        "-i",
-        jpeg_path,
         "-frames:v",
         "1",
         "-vf",
@@ -594,7 +623,7 @@ impl Drop for PartialFile {
 async fn run_mux(
     ffmpeg_path: &Path,
     concat_path: &Path,
-    audio: &[(String, DateTime<Utc>, f64)],
+    audio: &[(String, DateTime<Utc>, f64, PathBuf)],
     origin: DateTime<Utc>,
     output_path: &Path,
 ) -> Result<()> {
@@ -606,7 +635,7 @@ async fn run_mux(
     cmd.args(["-f", "concat", "-safe", "0", "-i"]);
     cmd.arg(concat_path);
     // Inputs 1..=K: audio chunks.
-    for (path, _, _) in audio {
+    for (_, _, _, path) in audio {
         cmd.arg("-i").arg(path);
     }
 
@@ -636,7 +665,7 @@ async fn run_mux(
     // has already reduced this to a single device, so these chunks are sequential and never
     // overlap — the mix is just stitching one continuous stream back together, with no echo.
     let mut graph = String::new();
-    for (j, (_, ts, _)) in audio.iter().enumerate() {
+    for (j, (_, ts, _, _)) in audio.iter().enumerate() {
         let delay_ms = secs_since(origin, *ts).max(0.0) * 1000.0;
         let delay_ms = delay_ms.round() as i64;
         let input_idx = j + 1;
@@ -686,6 +715,54 @@ async fn run_mux(
     run_checked(cmd, "mux").await
 }
 
+/// The file descriptor an encrypted recording is handed to ffmpeg or ffprobe as.
+const TOOL_INPUT_FD: i32 = 3;
+
+/// Prepares a recorded file for ffmpeg or ffprobe. An encrypted file is decrypted into a
+/// file with no name that only the tool reaches.
+async fn tool_file(path: &str) -> Result<ToolInput> {
+    let path = PathBuf::from(path);
+    tokio::task::spawn_blocking(move || tool_input(&path))
+        .await
+        .context("file preparation task failed")?
+        .context("failed to prepare recorded file")
+}
+
+/// The path ffmpeg reads a sound chunk from in the mux, which takes up to
+/// `MAX_AUDIO_INPUTS` files at once: too many to hand over as open files. A plain chunk is
+/// read in place. An encrypted chunk's content is copied to `dest` in the export's private
+/// work folder, readable only by this user, and removed with that folder.
+async fn mux_path(input: ToolInput, dest: PathBuf) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+        match input {
+            ToolInput::Path(path) => Ok(path),
+            ToolInput::Unnamed(mut file) => {
+                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                if let Some(parent) = dest.parent() {
+                    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+                }
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&dest)?;
+                // ffprobe read this file already and moved the shared read position.
+                std::io::Seek::rewind(&mut file)?;
+                std::io::copy(&mut file, &mut out)?;
+                Ok(dest)
+            }
+        }
+    })
+    .await
+    .context("sound copy task failed")?
+    .context("failed to copy sound chunk for the mux")
+}
+
+/// A file's extension, so a copy keeps the container ffmpeg expects.
+fn extension_of(path: &str) -> &str {
+    Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("mp4")
+}
+
 async fn run_checked(mut cmd: tokio::process::Command, what: &str) -> Result<()> {
     let output = cmd
         .output()
@@ -698,7 +775,7 @@ async fn run_checked(mut cmd: tokio::process::Command, what: &str) -> Result<()>
     Ok(())
 }
 
-async fn ffprobe_dimensions(ffprobe_path: &Path, file: &str) -> Result<(u32, u32)> {
+async fn ffprobe_dimensions(ffprobe_path: &Path, file: &ToolInput) -> Result<(u32, u32)> {
     let out = run_ffprobe(
         ffprobe_path,
         &[
@@ -710,8 +787,8 @@ async fn ffprobe_dimensions(ffprobe_path: &Path, file: &str) -> Result<(u32, u32
             "stream=width,height",
             "-of",
             "csv=s=x:p=0",
-            file,
         ],
+        file,
     )
     .await?;
     let line = out.trim();
@@ -721,7 +798,7 @@ async fn ffprobe_dimensions(ffprobe_path: &Path, file: &str) -> Result<(u32, u32
     Ok((w.trim().parse()?, h.trim().parse()?))
 }
 
-async fn ffprobe_duration(ffprobe_path: &Path, file: &str) -> Result<f64> {
+async fn ffprobe_duration(ffprobe_path: &Path, file: &ToolInput) -> Result<f64> {
     let out = run_ffprobe(
         ffprobe_path,
         &[
@@ -731,8 +808,8 @@ async fn ffprobe_duration(ffprobe_path: &Path, file: &str) -> Result<f64> {
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-            file,
         ],
+        file,
     )
     .await?;
     out.trim()
@@ -740,9 +817,11 @@ async fn ffprobe_duration(ffprobe_path: &Path, file: &str) -> Result<f64> {
         .with_context(|| format!("unexpected ffprobe duration output: {:?}", out.trim()))
 }
 
-async fn run_ffprobe(ffprobe_path: &Path, args: &[&str]) -> Result<String> {
+async fn run_ffprobe(ffprobe_path: &Path, args: &[&str], file: &ToolInput) -> Result<String> {
     let mut cmd = tokio::process::Command::new(ffprobe_path);
     cmd.args(args);
+    cmd.args(file.probe_args(TOOL_INPUT_FD));
+    file.attach(cmd.as_std_mut(), TOOL_INPUT_FD);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

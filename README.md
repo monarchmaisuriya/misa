@@ -148,9 +148,14 @@ The binary inside the app is `/Applications/Misa.app/Contents/MacOS/misa`. The e
 | `misa timeline` | Lists recorded moments in a time range, by default from the start of today until now. Needs Misa running. |
 | `misa mcp` | Serves `search`, `timeline` and `get_note` as read-only MCP tools over stdin and stdout, for coding agents. |
 | `misa install-skills` | Installs the Misa skill for Claude Code, Codex and OpenCode. `--list` shows where each one is, `--remove` deletes the files Misa wrote, and `--agent claude`, `codex` or `opencode` limits it to one agent. |
-| `misa doctor` | Checks permissions, last capture, free disk, folder and token file modes, ffmpeg, and the notes runner. |
+| `misa doctor` | Checks permissions, last capture, free disk, folder and token file modes, ffmpeg, the notes runner, the data key, and whether the database and files are encrypted. |
 | `misa auth token` | Prints the local API token. |
 | `misa db`, `misa backup`, `misa export` | Database repair and cleanup, database backup, and export of a recording to one MP4 file. Run each with `--help` for details. |
+| `misa key recovery-code` | Prints the recovery code for your data key. Write it down: it is the only way back to your data if the key leaves the keychain. |
+| `misa key restore` | Puts a data key back in the keychain from its recovery code. It refuses when the database is missing or not encrypted, and when the code does not open the database. |
+| `misa db decrypt` | Turns the database and every file back into plain form. It refuses while Misa runs. Misa encrypts them again at its next start, so use it before uninstalling or moving the data elsewhere. |
+
+`misa export`, `misa key recovery-code`, `misa key restore` and `misa db decrypt` first ask for Touch ID or your login password.
 
 Filters for `misa search` and `misa timeline`:
 
@@ -229,22 +234,27 @@ excluded_apps = ["Signal"]
 
 Everything is in `~/.misa`, which Misa keeps at mode 0700 (only your user can open it).
 
+The database, screenshots, audio, notes and saved chats are encrypted with a key that Misa keeps in your login keychain (service `dev.misa.data`). Misa encrypts an older plain database at its next start, and older files in the background while it runs. `misa doctor` shows how far it got, and `misa key recovery-code` shows the code that restores the key.
+
 | Path | What it holds |
 | --- | --- |
-| `db.sqlite` | The database: screen text, transcripts, times and apps. |
-| `data/` | Screenshots and audio files. |
+| `db.sqlite` | The database: screen text, transcripts, times and apps. Encrypted. |
+| `data/` | Screenshots and audio files. Encrypted. |
 | `token` | The local API token (mode 0600). |
 | `config.toml` | Your settings. |
 | `store.bin` | Saved `misa record` flags and other settings. Not encrypted, unless you run `misa record --encrypt-secrets` once: Misa then keeps an encryption key in your login keychain (service `com.misa.app`). |
 | `jobs/<name>/job.md` | Notes jobs, one folder each. |
-| `notes/daily/` | Written daily notes. |
+| `notes/daily/` | Written daily notes. Encrypted; the window shows them. |
+| `chats/` | Saved chats from the window. Encrypted. |
+| `exports/` | MP4 files from `misa export`. Plain, so other apps can play them. |
+| `tmp/` | Short-lived working files. |
 | `misa.lock` | Stops a second Misa from using the same folder. |
-| `misa.*.log` | Logs, at most 50 MB per file and 200 MB in total. |
+| `misa.*.log` | Logs, at most 50 MB per file and 200 MB in total. New log files are mode 0600. |
 | `last-panic.log` | Details of the last crash, if there was one. |
 
 ## Privacy and v1 limits
 
-- **Any program running as your user can read `~/.misa`.** The folder mode keeps other users out, not other programs of yours (an install script, a compromised agent). This is the same exposure as your browser history. Use FileVault to encrypt the disk.
+- **Recorded data is encrypted, but not everything in `~/.misa` is.** Another program of yours that copies the database or files gets unreadable bytes, and reading the key from the keychain shows you a prompt. Your settings, logs, job files and exports stay plain, and a program that runs while you are signed in can still watch your screen itself. FileVault encrypts the whole disk.
 - **Redaction works by patterns.** It catches secrets with a known shape (keys, tokens, passwords in common formats, card numbers). It does not redact names or postal addresses, and it can miss a secret with an unusual shape.
 - **The image redactor is off.** Misa does not blur secrets inside screenshots. It drops the whole screenshot when the screen text holds a secret, but a secret that appears only as pixels, with no readable text, stays in the screenshot.
 - **Audio is recorded only during detected calls.** Detection works from app names and window text, so it can miss a call in an app it has no rules for. The first seconds of a call are kept for your microphone only, not for the sound your Mac plays, and only on macOS 14.4 and later.
@@ -259,7 +269,7 @@ Everything is in `~/.misa`, which Misa keeps at mode 0700 (only your user can op
 4. Delete `/Applications/Misa.app`.
 5. Delete `~/.misa`. This deletes everything Misa recorded.
 6. In System Settings > Privacy & Security, remove Misa from Screen Recording, Microphone, Accessibility (or "Device Control and Data Access") and Input Monitoring.
-7. Optional: in Keychain Access, delete the "misa local signing" certificate, and the `com.misa.app` key if you used `--encrypt-secrets`. Delete the Whisper model from your Hugging Face cache folder, and the search model in `~/Library/Caches/misa/meaning`.
+7. Optional: in Keychain Access, delete the "misa local signing" certificate, the `dev.misa.data` data key, and the `com.misa.app` key if you used `--encrypt-secrets`. Delete the Whisper model from your Hugging Face cache folder, and the search model in `~/Library/Caches/misa/meaning`.
 
 ## Licence
 

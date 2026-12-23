@@ -5,6 +5,7 @@
 //! The encryption key lives in the OS keychain.
 
 pub mod crypto;
+pub mod data_key;
 pub mod keychain;
 mod migration;
 mod state;

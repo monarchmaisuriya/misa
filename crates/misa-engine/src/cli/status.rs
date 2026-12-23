@@ -48,6 +48,7 @@ pub async fn handle_status_command(
                         .map(|row| row.get::<String, _>("timestamp"))
                         .unwrap_or_else(|| "never".to_string());
 
+                db.close().await;
                 (frames, audio, last)
             }
             Err(_) => (0, 0, "error reading db".to_string()),

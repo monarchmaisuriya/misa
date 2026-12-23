@@ -50,13 +50,26 @@ pub struct Notes {
     open: usize,
     /// The open note's text.
     text: Option<Result<String, String>>,
+    /// True when notes are sealed on disk, so Finder could only show unreadable files.
+    sealed: bool,
 }
 
 impl Notes {
     pub fn new(data_dir: &Path) -> Self {
-        let mut notes = Self { folder: data_dir.join("notes"), notes: Ok(Vec::new()), open: 0, text: None };
+        let mut notes = Self {
+            folder: data_dir.join("notes"),
+            notes: Ok(Vec::new()),
+            open: 0,
+            text: None,
+            sealed: misa_db::has_data_key(),
+        };
         notes.reload();
         notes
+    }
+
+    /// Finder shows the notes only while they are plain files.
+    fn folder_can_open(&self) -> bool {
+        !self.sealed && self.folder.is_dir()
     }
 
     /// Reads the folder again and keeps the open note open.
@@ -76,7 +89,7 @@ impl Notes {
 
     fn show(&mut self, position: usize) {
         self.open = position;
-        self.text = self.open_note().map(|note| std::fs::read_to_string(&note.path).map_err(|error| error.to_string()));
+        self.text = self.open_note().map(|note| misa_db::sealed::read_data_text(&note.path).map_err(|error| error.to_string()));
     }
 
     fn list_rows(&self, notes: &[Note], theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -146,7 +159,7 @@ impl Render for Notes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
         let folder = self.folder.clone();
-        let open_folder = self.folder.is_dir().then(|| {
+        let open_folder = self.folder_can_open().then(|| {
             filled("open-folder", "Open folder", theme)
                 .h_8()
                 .px_3()
@@ -226,6 +239,18 @@ mod tests {
         shown.act(|this, _, _| this.reload());
         assert_eq!(text(&mut shown), "# Sunday\n\nRested.", "a new note moved the open one");
         assert_eq!(shown.act(|this, _, _| this.notes.as_ref().unwrap().len()), 3);
+    }
+
+    #[test]
+    fn the_folder_button_is_offered_only_for_plain_notes() {
+        let folder = tempfile::tempdir().unwrap();
+        write(folder.path(), "daily/2026-12-21.md", "# Sunday");
+        let path = folder.path().to_path_buf();
+        let mut shown = Shown::new(move |_, _| Notes::new(&path));
+        shown.act(|this, _, _| this.sealed = false);
+        assert!(shown.act(|this, _, _| this.folder_can_open()));
+        shown.act(|this, _, _| this.sealed = true);
+        assert!(!shown.act(|this, _, _| this.folder_can_open()), "Finder would show sealed files");
     }
 
     #[test]

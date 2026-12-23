@@ -289,5 +289,5 @@ pub fn read_note(notes_dir: &Path, note: &str) -> Result<String> {
     if !path.starts_with(&root) {
         bail!("note {} leads outside the notes folder", relative.display());
     }
-    std::fs::read_to_string(&path).with_context(|| format!("reading {}", relative.display()))
+    misa_db::sealed::read_data_text(&path).with_context(|| format!("reading {}", relative.display()))
 }

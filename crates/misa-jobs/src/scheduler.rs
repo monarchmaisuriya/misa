@@ -262,7 +262,7 @@ pub async fn run_job(
     let note = note_path(settings, job, day);
     std::fs::create_dir_all(note.parent().expect("note has a folder"))
         .map_err(|e| format!("creating the notes folder: {e}"))?;
-    write_whole(&note, &reply)?;
+    misa_db::sealed::write_data_file(&note, reply.as_bytes()).map_err(|e| format!("writing {}: {e}", note.display()))?;
     Ok(Some(note))
 }
 
@@ -764,6 +764,33 @@ mod tests {
         };
         let found = first_valid_instant(start, skips_two_am).unwrap();
         assert_eq!(found.format("%Y-%m-%d %H:%M").to_string(), "2027-03-28 03:00");
+    }
+
+    #[test]
+    fn a_daily_note_is_sealed_when_a_data_key_is_set() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "scheduler::tests::sealed_note_in_this_process", "--ignored", "--nocapture"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "the sealed note check failed in its own process");
+    }
+
+    #[test]
+    #[ignore = "sets a process-wide data key; run by a_daily_note_is_sealed_when_a_data_key_is_set"]
+    fn sealed_note_in_this_process() {
+        assert!(misa_db::set_data_key([6u8; 32]));
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "## Summary\nFixed the deploy.");
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let clock = FakeClock::at("2026-12-21 18:00");
+        let mut scheduler =
+            Scheduler::new(settings(data.path(), NotesRunner::Claude, all_fake(&fake)), clock, fixture_records());
+
+        let note = data.path().join("notes/daily/2026-12-21.md");
+        assert_eq!(block_on(scheduler.tick()), vec![note.clone()]);
+        assert!(misa_db::sealed::is_sealed(&std::fs::read(&note).unwrap()), "the note is sealed on disk");
+        assert_eq!(misa_db::sealed::read_data_text(&note).unwrap(), "## Summary\nFixed the deploy.");
     }
 
     #[test]

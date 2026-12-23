@@ -126,10 +126,7 @@ impl RecorderControls for FakeControls {
     fn apply_config(&self, config: UserConfig) {
         self.applied.lock().unwrap().push(config);
     }
-    fn open_timeline(&self, _data_dir: &Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn open_folder(&self, _path: &Path) -> Result<(), String> {
+    fn open_timeline(&self, _data_dir: &Path, _section: Option<&str>) -> Result<(), String> {
         Ok(())
     }
     fn pick_image(&self) -> Option<PathBuf> {

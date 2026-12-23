@@ -3,7 +3,7 @@
 use objc2::rc::Retained;
 use objc2::AnyThread;
 use objc2_avf_audio::AVAudioPlayer;
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::NSData;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -36,9 +36,15 @@ impl Sound for Speakers {
     fn play(&mut self, files: &[PathBuf], speed: f32) -> bool {
         self.stop();
         for file in files {
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+            let bytes = match misa_db::sealed::read_data_file(file) {
+                Ok(bytes) => NSData::with_bytes(&bytes),
+                Err(error) => {
+                    eprintln!("could not read a call's sound: {error}");
+                    continue;
+                }
+            };
             // SAFETY: a new player, used only on this thread.
-            match unsafe { AVAudioPlayer::initWithContentsOfURL_error(AVAudioPlayer::alloc(), &url) } {
+            match unsafe { AVAudioPlayer::initWithData_error(AVAudioPlayer::alloc(), &bytes) } {
                 Ok(player) => {
                     unsafe { player.setEnableRate(true) };
                     self.players.push(player);

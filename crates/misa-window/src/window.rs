@@ -235,6 +235,7 @@ impl Timeline {
     ) -> Self {
         let question = cx.new(|cx| TextField::new("Search", cx));
         let watching = vec![
+            crate::sections::close_reader_on_quit(cx, |this: &mut Self| this.reader.clone(), background.clone()),
             cx.subscribe_in(&question, window, |this, _, _: &Changed, window, cx| this.ask(window, cx)),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {

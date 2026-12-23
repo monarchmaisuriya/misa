@@ -319,6 +319,11 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     let record_arg_sources = RecordArgSources::from_cli_matches(&matches);
     let cli = Cli::from_arg_matches(&matches)?;
 
+    #[cfg(target_os = "macos")]
+    if let Some(reason) = misa_engine::cli::owner_confirmation_reason(&cli.command) {
+        misa_engine::user_presence::confirm_owner(reason)?;
+    }
+
     // Dispatch subcommands — non-recording commands return early
     let record_args = match cli.command {
         Command::Status {
@@ -328,6 +333,8 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         } => {
             let local_data_dir = get_base_dir(data_dir)?;
             let _log_guard = Some(setup_logging(&local_data_dir, false)?);
+            #[cfg(target_os = "macos")]
+            misa_engine::data_unlock::unlock_for_reading(&local_data_dir)?;
             handle_status_command(json, data_dir, port).await?;
             return Ok(());
         }
@@ -341,6 +348,19 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         }
         // Stdout carries only MCP messages, so no logging is set up here.
         Command::Mcp(ref args) => {
+            // Notes are encrypted, and get_note reads them from disk. Without
+            // the key, search and timeline still work over the local API and
+            // get_note reports that the note cannot be opened.
+            #[cfg(target_os = "macos")]
+            if let Err(e) = misa_engine::data_unlock::unlock_for_reading(
+                &args
+                    .data_dir
+                    .as_ref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(paths::default_misa_data_dir),
+            ) {
+                eprintln!("misa mcp: notes cannot be read: {e:#}");
+            }
             handle_mcp_command(args).await?;
             return Ok(());
         }
@@ -370,7 +390,13 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             misa_engine::cli::auth::handle_auth_command(subcommand).await?;
             return Ok(());
         }
+        Command::Key { ref subcommand } => {
+            misa_engine::cli::key::handle_key_command(subcommand, &paths::default_misa_data_dir()).await?;
+            return Ok(());
+        }
         Command::Db { ref subcommand } => {
+            #[cfg(target_os = "macos")]
+            misa_engine::data_unlock::unlock_for_reading(&paths::default_misa_data_dir())?;
             misa_engine::cli::db::handle_db_command(subcommand).await?;
             return Ok(());
         }
@@ -378,14 +404,28 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             ref subcommand,
             ref data_dir,
         } => {
+            #[cfg(target_os = "macos")]
+            misa_engine::data_unlock::unlock_for_reading(&paths::data_dir_from(data_dir.as_deref())?)?;
             misa_engine::cli::backup::handle_backup_command(subcommand, data_dir).await?;
             return Ok(());
         }
         Command::Export(ref args) => {
+            #[cfg(target_os = "macos")]
+            misa_engine::data_unlock::unlock_for_reading(&paths::default_misa_data_dir())?;
             misa_engine::cli::export::handle_export_command(args).await?;
             return Ok(());
         }
         Command::Doctor { ref data_dir, port } => {
+            // A keychain that cannot be read is a doctor finding, not a reason
+            // to skip every other check.
+            #[cfg(target_os = "macos")]
+            let key_read_error = misa_engine::data_unlock::unlock_for_reading(&paths::data_dir_from(
+                data_dir.as_deref(),
+            )?)
+            .err()
+            .map(|e| format!("{e:#}"));
+            #[cfg(not(target_os = "macos"))]
+            let key_read_error = None;
             // Not get_base_dir: the doctor reports on the folder and must not
             // create it.
             let local_data_dir = data_dir
@@ -403,6 +443,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                 &local_data_dir,
                 port,
                 &misa_engine::recorder_permissions::SystemPermissions,
+                key_read_error,
             )
             .await;
             let (lines, facts_ok) = misa_engine::cli::doctor::render_doctor(&facts);
@@ -430,6 +471,9 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         misa_engine::data_folder::make_private(&local_data_dir)?;
         misa_engine::data_folder::acquire_instance_lock(&local_data_dir).map_err(anyhow::Error::msg)?
     };
+    // After the lock, so only one recorder can create the key.
+    #[cfg(target_os = "macos")]
+    misa_engine::data_unlock::unlock_for_recording(&local_data_dir)?;
 
     // Build unified RecordingConfig from shared app settings plus explicit CLI args.
     let config = record_args
@@ -439,6 +483,20 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
 
     // Store the guard in a variable that lives for the entire main function
     let _log_guard = Some(setup_logging(&local_data_dir, record_args.debug)?);
+
+    // Before any pool opens, while the lock keeps other writers out. A
+    // failure leaves the plain database as it was, and the recorder stops
+    // rather than record into it unencrypted.
+    #[cfg(target_os = "macos")]
+    match misa_db::encrypt_plain_database(&local_data_dir.join("db.sqlite")).await {
+        Ok(misa_db::DatabaseEncryption::Encrypted { tables, rows }) => {
+            info!("encrypted the database: {tables} tables, {rows} rows")
+        }
+        Ok(_) => {}
+        Err(e) => anyhow::bail!("{e}"),
+    }
+    #[cfg(target_os = "macos")]
+    misa_engine::seal_old_files::start(&local_data_dir);
 
     // From here the menu bar reads and changes the running config.
     let live_config_rx = misa_engine::live_settings::publish_config(config.user_config.clone());
@@ -1449,6 +1507,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     tokio::task::block_in_place(|| {
         drop(audio_manager);
     });
+    db.close().await;
 
     info!("shutdown complete");
 
