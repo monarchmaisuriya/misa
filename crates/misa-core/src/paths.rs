@@ -17,6 +17,16 @@ pub fn default_misa_data_dir() -> PathBuf {
         })
 }
 
+/// The data folder from a `--data-dir` option, or the default one. A relative
+/// path is made absolute against the current folder once, here, so programs
+/// Misa starts in another folder (note runners) get a path that still works.
+pub fn data_dir_from(custom_path: Option<&str>) -> std::io::Result<PathBuf> {
+    match custom_path {
+        Some(path) => std::path::absolute(path),
+        None => Ok(default_misa_data_dir()),
+    }
+}
+
 /// Recursively copy the directory tree at `src` into `dst`, creating `dst`
 /// (and parents) if missing and overwriting any existing files. Symlinks are
 /// skipped to avoid cycles and surprising escapes outside the tree. Used to
@@ -55,5 +65,18 @@ pub fn ensure_spotlight_excluded(dir: &Path) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = dir;
+    }
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_data_dir_becomes_absolute_against_the_current_folder() {
+        let dir = data_dir_from(Some("mydata")).unwrap();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert_eq!(dir, env::current_dir().unwrap().join("mydata"));
+        assert_eq!(data_dir_from(Some("/a/b")).unwrap(), PathBuf::from("/a/b"));
     }
 }

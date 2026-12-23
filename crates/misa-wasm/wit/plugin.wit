@@ -1,0 +1,19 @@
+package misa:plugin@0.1.0;
+
+/// What Misa offers an outside plugin. Nothing else is reachable: the
+/// plugin has no files, no network, no environment and no clock beyond what
+/// WASI's empty context gives.
+interface host {
+  /// Writes one line to Misa's log, tagged with the plugin's id.
+  log: func(message: string);
+  /// Runs one of Misa's agent tools that the plugin's manifest lists under
+  /// `uses`. `input` and the answer are JSON text.
+  call-misa: func(tool: string, input: string) -> result<string, string>;
+}
+
+world plugin {
+  import host;
+  /// Runs one of the tools the plugin's manifest lists. `input` and the
+  /// answer are JSON text.
+  export call-tool: func(name: string, input: string) -> result<string, string>;
+}

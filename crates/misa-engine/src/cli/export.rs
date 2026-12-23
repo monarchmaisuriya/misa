@@ -68,27 +68,38 @@ pub async fn handle_export_command(args: &ExportArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to open {}", db_path.display()))?;
 
-    let summary = match mode {
-        Mode::Meeting(id) => {
-            let output_path = match &args.output {
-                Some(p) => PathBuf::from(p),
-                None => default_output(format!("meeting_{id}")),
-            };
-            println!("exporting meeting {id} → {}", output_path.display());
-            export_meeting_to_mp4(&db, id, &output_path).await?
+    let export = async {
+        match mode {
+            Mode::Meeting(id) => {
+                let output_path = match &args.output {
+                    Some(p) => PathBuf::from(p),
+                    None => default_output(format!("meeting_{id}")),
+                };
+                println!("exporting meeting {id} → {}", output_path.display());
+                export_meeting_to_mp4(&db, id, &output_path).await
+            }
+            Mode::Range(start, end) => {
+                let output_path = match &args.output {
+                    Some(p) => PathBuf::from(p),
+                    None => default_output("export".to_string()),
+                };
+                println!(
+                    "exporting {} .. {} → {}",
+                    start.to_rfc3339(),
+                    end.to_rfc3339(),
+                    output_path.display()
+                );
+                export_range_to_mp4(&db, start, end, &output_path).await
+            }
         }
-        Mode::Range(start, end) => {
-            let output_path = match &args.output {
-                Some(p) => PathBuf::from(p),
-                None => default_output("export".to_string()),
-            };
-            println!(
-                "exporting {} .. {} → {}",
-                start.to_rfc3339(),
-                end.to_rfc3339(),
-                output_path.display()
-            );
-            export_range_to_mp4(&db, start, end, &output_path).await?
+    };
+    // Ctrl-C drops the export: that stops ffmpeg and removes its partial file, so no
+    // half-written video is left at the output path.
+    let summary = tokio::select! {
+        result = export => result?,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("export cancelled");
+            std::process::exit(130);
         }
     };
 

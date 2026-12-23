@@ -26,6 +26,8 @@ misa-capture = { path = "../misa-capture" }
 misa-config = { path = "../misa-config" }
 misa-secrets = { path = "../misa-secrets" }
 misa-jobs = { path = "../misa-jobs" }
+misa-plugin = { path = "../misa-plugin" }
+misa-wasm = { path = "../misa-wasm" }
 misa-meaning = { path = "../misa-meaning" }
 
 
@@ -50,6 +52,7 @@ moka = { version = "0.12", features = ["future"] }
 axum = { version = "0.7.5", features = ["ws", "multipart"] }
 http-body-util = "0.1"
 tokio = { version = "1.15", features = ["full", "tracing"] }
+tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5.2", features = ["cors", "trace"] }
 
 # Log
@@ -119,7 +122,6 @@ tikv-jemallocator = { version = "0.6", optional = true }
 [dev-dependencies]
 env_logger = "0.11"
 tempfile = "3.3.0"
-tower = { version = "0.4", features = ["util"] }
 
 # Benches
 criterion = { workspace = true }

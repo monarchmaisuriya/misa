@@ -40,7 +40,7 @@ pub fn start_snapshot_compaction(
     mut shutdown_rx: broadcast::Receiver<()>,
     power_manager: Arc<PowerManagerHandle>,
     hot_frame_cache: Option<Arc<HotFrameCache>>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         info!(
             "snapshot compaction worker started (min_age={}s, poll={}s)",
@@ -115,7 +115,7 @@ pub fn start_snapshot_compaction(
                 }
             }
         }
-    });
+    })
 }
 
 /// One compaction cycle: find eligible snapshots, group by monitor, encode to MP4.

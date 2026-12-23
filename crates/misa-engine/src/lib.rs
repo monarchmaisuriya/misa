@@ -31,6 +31,8 @@ pub mod meeting_watcher;
 pub mod menu_bar;
 pub mod permission_monitor;
 pub mod permission_watch;
+pub mod outside_plugins;
+pub mod plugins;
 pub mod power;
 pub mod recorder_permissions;
 pub mod recording_config;

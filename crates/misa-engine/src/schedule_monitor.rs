@@ -83,7 +83,7 @@ pub fn current_record_mode(rules: &[ScheduleRule]) -> Option<String> {
 ///
 /// Checks every 30 seconds whether the current local time falls within the
 /// configured schedule rules. Updates `SCHEDULE_PAUSED` accordingly.
-pub fn start_schedule_monitor(rules: Vec<ScheduleRule>, mut shutdown: broadcast::Receiver<()>) {
+pub fn start_schedule_monitor(rules: Vec<ScheduleRule>, mut shutdown: broadcast::Receiver<()>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         info!("schedule monitor started with {} rules", rules.len());
 
@@ -113,7 +113,7 @@ pub fn start_schedule_monitor(rules: Vec<ScheduleRule>, mut shutdown: broadcast:
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

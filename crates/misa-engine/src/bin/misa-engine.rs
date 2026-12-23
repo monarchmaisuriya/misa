@@ -28,6 +28,7 @@ use misa_engine::{
     },
     crash_log,
     hot_frame_cache::HotFrameCache,
+    plugins::{abort_when_stopped, run_until_stopped, start_service, AbortOnDrop, EngineRegistry, ServicePlugin},
     meaning_worker::start_meaning_worker,
     shared_meaning_model::{MeaningSearch, SharedMeaningModel},
     start_meeting_watcher, start_power_manager, start_sleep_monitor, start_speaker_identification,
@@ -149,12 +150,7 @@ async fn doctor_check_system_audio_capture() -> bool {
 }
 
 fn get_base_dir(custom_path: &Option<String>) -> anyhow::Result<PathBuf> {
-    let default_path = paths::default_misa_data_dir();
-
-    let base_dir = custom_path
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or(default_path);
+    let base_dir = paths::data_dir_from(custom_path.as_deref())?;
     let data_dir = base_dir.join("data");
 
     fs::create_dir_all(&data_dir)?;
@@ -358,6 +354,16 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         }
         Command::Vision { ref subcommand } => {
             handle_vision_command(subcommand).await?;
+            return Ok(());
+        }
+        Command::Plugins { ref data_dir, port } => {
+            let dir = data_dir.as_ref().map(PathBuf::from).unwrap_or_else(paths::default_misa_data_dir);
+            misa_engine::cli::plugins_jobs::handle_plugins_command(&dir, port).await?;
+            return Ok(());
+        }
+        Command::Jobs { failed, ref data_dir, port } => {
+            let dir = data_dir.as_ref().map(PathBuf::from).unwrap_or_else(paths::default_misa_data_dir);
+            misa_engine::cli::plugins_jobs::handle_jobs_command(&dir, port, failed).await?;
             return Ok(());
         }
         Command::Auth { ref subcommand } => {
@@ -706,26 +712,39 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
 
     let languages = config.languages.clone();
 
-    let (shutdown_tx, _) = broadcast::channel::<()>(1);
+    // Every background service is a built-in plugin: the registry starts,
+    // restarts and stops it. Each is added and started where it always
+    // started, so the start order is unchanged.
+    let (plugin_registry, mut plugin_exits) = EngineRegistry::new(
+        misa_engine::plugins::EngineShared { db: db_server.clone() },
+        config.user_config.plugins.clone(),
+        misa_plugin::SupervisorTiming::default(),
+    );
+    let plugin_registry = Arc::new(plugin_registry);
 
     // Reset schedule pause flag before (optionally) starting the monitor.
     // Ensures a clean state on every startup.
     misa_engine::schedule_monitor::reset_schedule_paused();
 
-    // Start work-hours schedule monitor if enabled
-    if config.schedule_enabled {
-        misa_engine::schedule_monitor::start_schedule_monitor(
-            config.schedule_rules.clone(),
-            shutdown_tx.subscribe(),
-        );
-        info!("work-hours schedule monitor started");
-    }
+    let schedule_rules = config.schedule_rules.clone();
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("schedule-monitor", "Work-hours schedule", move |cx| {
+            let rules = schedule_rules.clone();
+            async move {
+                let (stop, stopped) = broadcast::channel(1);
+                let task = misa_engine::schedule_monitor::start_schedule_monitor(rules, stopped);
+                info!("work-hours schedule monitor started");
+                run_until_stopped(cx, task, move || drop(stop.send(()))).await
+            }
+        }),
+        (!config.schedule_enabled).then_some("schedule_enabled is off"),
+    );
 
     let vision_handle = Handle::current();
 
     let db_clone = Arc::clone(&db);
     let output_path_clone = Arc::new(local_data_dir.join("data").to_string_lossy().into_owned());
-    let shutdown_tx_clone = shutdown_tx.clone();
 
     let ignored_windows_clone = config.ignored_windows.clone();
     let included_windows_clone = config.included_windows.clone();
@@ -816,32 +835,47 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     // Start background snapshot compaction (JPEG → MP4) unless explicitly disabled.
     // Skipping the worker avoids the ffmpeg H.265 encoding load for users who don't
     // need the MP4 timeline UI (task-mining tools, headless analysis pipelines, etc.).
-    if !config.disable_snapshot_compaction {
-        misa_engine::start_snapshot_compaction(
-            db.clone(),
-            config.video_quality.clone(),
-            shutdown_tx.subscribe(),
-            power_manager.clone(),
-            Some(hot_frame_cache.clone()),
-        );
-    } else {
+    if config.disable_snapshot_compaction {
         info!("snapshot compaction disabled via --disable-snapshot-compaction");
     }
+    let (compaction_db, video_quality, compaction_power, compaction_cache) =
+        (db.clone(), config.video_quality.clone(), power_manager.clone(), hot_frame_cache.clone());
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("snapshot-compaction", "Snapshot compaction", move |cx| {
+            let (db, quality, power, cache) =
+                (compaction_db.clone(), video_quality.clone(), compaction_power.clone(), compaction_cache.clone());
+            async move {
+                let (stop, stopped) = broadcast::channel(1);
+                let task = misa_engine::start_snapshot_compaction(db, quality, stopped, power, Some(cache));
+                run_until_stopped(cx, task, move || drop(stop.send(()))).await
+            }
+        }),
+        config.disable_snapshot_compaction.then_some("--disable-snapshot-compaction"),
+    );
 
     let meaning_model = Arc::new(SharedMeaningModel::in_own_process(
         env::current_exe()?,
         misa_meaning::default_model_dir()?,
     ));
-    start_meaning_worker(
-        db.clone(),
-        meaning_model.clone(),
-        live_config_rx.clone(),
-        power_manager.clone(),
-        shutdown_tx.subscribe(),
+    let (meaning_db, meaning_worker_model, meaning_config, meaning_power) =
+        (db.clone(), meaning_model.clone(), live_config_rx.clone(), power_manager.clone());
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("meaning-index", "Search by meaning", move |cx| {
+            let (db, model, config, power) =
+                (meaning_db.clone(), meaning_worker_model.clone(), meaning_config.clone(), meaning_power.clone());
+            async move {
+                let (stop, stopped) = broadcast::channel(1);
+                let task = start_meaning_worker(db, model, config, power, stopped);
+                run_until_stopped(cx, task, move || drop(stop.send(()))).await
+            }
+        }),
+        None,
     );
 
     // Create VisionManager for event-driven capture on all monitors
-    let (handle, capture_trigger_tx, input_activity, linker_tx) = if !config.disable_vision {
+    let (capture_trigger_tx, input_activity, linker_tx) = if !config.disable_vision {
         let vision_config =
             config.to_vision_manager_config(output_path_clone.to_string(), vision_metrics.clone());
         // Hot frame cache is only consumed by the timeline streaming endpoint;
@@ -867,34 +901,44 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         let linker_tx = vision_manager.linker_sender();
         let input_activity = vision_manager.input_activity();
 
-        let vm_clone = vision_manager.clone();
         let audio_manager_for_drm = if !config.disable_audio {
             Some((*audio_manager).clone())
         } else {
             None
         };
-        let shutdown_tx_clone2 = shutdown_tx_clone.clone();
-        let runtime = &tokio::runtime::Handle::current();
-        let h = runtime.spawn(async move {
-            run_until_shutdown(
-                vm_clone.start(),
-                // Dynamic monitor detection (with audio DRM pause support)
-                start_monitor_watcher(vm_clone.clone(), audio_manager_for_drm),
-                shutdown_tx_clone2.subscribe(),
-            )
-            .await;
-
-            // Stop monitor watcher and VisionManager
-            let _ = stop_monitor_watcher().await;
-            if let Err(e) = vm_clone.shutdown().await {
-                error!("Error shutting down VisionManager: {:?}", e);
-            }
-        });
-        (h, Some(trigger_tx), Some(input_activity), Some(linker_tx))
+        // Misa stops when screen capture ends: the manager cannot start
+        // again after its shutdown.
+        start_service(
+            &plugin_registry,
+            ServicePlugin::new("vision", "Screen capture", move |cx| {
+                let (vm, drm) = (vision_manager.clone(), audio_manager_for_drm.clone());
+                async move {
+                    let (stop, stopped) = broadcast::channel(1);
+                    let capture = vm.clone();
+                    let task = tokio::spawn(async move {
+                        run_until_shutdown(
+                            capture.start(),
+                            // Dynamic monitor detection (with audio DRM pause support)
+                            start_monitor_watcher(capture.clone(), drm),
+                            stopped,
+                        )
+                        .await;
+                    });
+                    let result = run_until_stopped(cx, task, move || drop(stop.send(()))).await;
+                    // Stop monitor watcher and VisionManager
+                    let _ = stop_monitor_watcher().await;
+                    if let Err(e) = vm.shutdown().await {
+                        error!("Error shutting down VisionManager: {:?}", e);
+                    }
+                    result
+                }
+            })
+            .stops_misa(),
+            None,
+        );
+        (Some(trigger_tx), Some(input_activity), Some(linker_tx))
     } else {
-        // Vision disabled — spawn a pending task so `handle` never completes
-        // (otherwise the no-op future wins the tokio::select! race and shuts down the server)
-        (tokio::spawn(std::future::pending::<()>()), None, None, None)
+        (None, None, None)
     };
 
     // Manual meeting lock read by the meeting persister; a manually started
@@ -918,6 +962,14 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         api_token,
     );
     server.control_token = Some(control_token);
+    server.data_dir = Some(local_data_dir.clone());
+    server.registry = Some(plugin_registry.clone());
+    // Outside plugins load before the server starts, so `start_all` covers
+    // them; each stays off until its `[plugins]` switch turns it on.
+    match misa_engine::outside_plugins::add_outside_plugins(&plugin_registry, &local_data_dir, config.port) {
+        Ok(count) => info!("outside plugins found: {count}"),
+        Err(e) => error!("outside plugins were not loaded: {e:#}"),
+    }
     server.recorder_control = Some(misa_engine::server::RecorderControl {
         data_dir: local_data_dir.clone(),
         controls: Arc::new(misa_engine::tray_menu::LiveRecorder),
@@ -1122,80 +1174,145 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     // the meeting detector reports a call and stops it when the call ends or
     // recording is paused.
     if let (false, Some(detector)) = (config.disable_audio, meeting_detector.clone()) {
-        let capture = misa_engine::call_audio_gate::AudioCapture {
-            audio_manager: audio_manager.clone(),
-            pause_on_drm_content: config.pause_on_drm_content,
-        };
-        // Wakes call detection as soon as another app opens the microphone,
-        // and keeps the last 30 s of microphone sound in memory meanwhile,
-        // except while recording is paused or the screen is locked.
-        let pre_roll_audio = audio_manager.clone();
-        misa_audio::core::mic_watcher::spawn_mic_watcher(detector.clone(), move |onset| {
-            let audio = pre_roll_audio.clone();
-            let allowed = !misa_engine::live_settings::recording_paused()
-                && !misa_config::should_pause_audio_for_lock();
-            async move { audio.set_mic_takers(onset.filter(|_| allowed)).await }
-        });
-        tokio::spawn(misa_engine::call_audio_gate::run_call_audio_gate(
-            detector,
-            capture,
-            misa_engine::call_audio_gate::CALL_CHECK_INTERVAL,
-            misa_engine::live_settings::recording_paused,
-        ));
+        let (call_audio, pause_on_drm_content) = (audio_manager.clone(), config.pause_on_drm_content);
+        start_service(
+            &plugin_registry,
+            ServicePlugin::new("call-audio", "Call audio", move |cx| {
+                let (detector, audio) = (detector.clone(), call_audio.clone());
+                async move {
+                    let capture = misa_engine::call_audio_gate::AudioCapture {
+                        audio_manager: audio.clone(),
+                        pause_on_drm_content,
+                    };
+                    // Wakes call detection as soon as another app opens the microphone,
+                    // and keeps the last 30 s of microphone sound in memory meanwhile,
+                    // except while recording is paused or the screen is locked.
+                    let pre_roll_audio = audio.clone();
+                    let mic_watcher = misa_audio::core::mic_watcher::spawn_mic_watcher(detector.clone(), move |onset| {
+                        let audio = pre_roll_audio.clone();
+                        let allowed = !misa_engine::live_settings::recording_paused()
+                            && !misa_config::should_pause_audio_for_lock();
+                        async move { audio.set_mic_takers(onset.filter(|_| allowed)).await }
+                    })
+                    .map(AbortOnDrop);
+                    let task = tokio::spawn(async move {
+                        let _mic_watcher = mic_watcher;
+                        misa_engine::call_audio_gate::run_call_audio_gate(
+                            detector,
+                            capture,
+                            misa_engine::call_audio_gate::CALL_CHECK_INTERVAL,
+                            misa_engine::live_settings::recording_paused,
+                        )
+                        .await
+                    });
+                    abort_when_stopped(cx, task).await
+                }
+            }),
+            None,
+        );
     } else if !config.disable_audio {
         info!("audio stays off: it records only during calls and the meeting detector is disabled");
     }
 
     // Start UI event recording (database recording of accessibility events)
-    let ui_recorder_handle = {
-        if ui_recorder_config.enabled {
-            info!("starting UI event capture");
-            match start_ui_recording(
-                db.clone(),
-                ui_recorder_config,
-                capture_trigger_tx,
-                input_activity,
-                linker_tx,
-                // Excluded apps arrive through the live list in the config.
-                config.base_ignored_windows.clone(),
-                true, // CLI: show native TCC dialogs for accessibility + input monitoring
-            )
-            .await
-            {
-                Ok(handle) => Some(handle),
-                Err(e) => {
-                    error!("failed to start UI event recording: {}", e);
-                    None
-                }
+    if !ui_recorder_config.enabled {
+        debug!("UI event capture is disabled");
+    }
+    let ui_recording_off = (!ui_recorder_config.enabled).then_some("UI event capture is disabled");
+    let (ui_db, ui_ignored) = (db.clone(), config.base_ignored_windows.clone());
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("ui-recording", "UI event capture", move |mut cx| {
+            let (db, ui_config, ignored) = (ui_db.clone(), ui_recorder_config.clone(), ui_ignored.clone());
+            let (trigger, input, linker) = (capture_trigger_tx.clone(), input_activity.clone(), linker_tx.clone());
+            async move {
+                info!("starting UI event capture");
+                let handle = start_ui_recording(
+                    db,
+                    ui_config,
+                    trigger,
+                    input,
+                    linker,
+                    // Excluded apps arrive through the live list in the config.
+                    ignored,
+                    true, // CLI: show native TCC dialogs for accessibility + input monitoring
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to start UI event recording: {e}"))?;
+                cx.stopped().await;
+                info!("stopping UI event capture");
+                handle.stop();
+                handle.join().await;
+                Ok(())
             }
-        } else {
-            debug!("UI event capture is disabled");
-            None
-        }
-    };
+        }),
+        ui_recording_off,
+    );
 
     // Start v2 meeting detection (UI scanning for call controls) when audio is enabled.
-    let _meeting_watcher_handle = if let Some(meeting_detector) = meeting_detector.clone() {
-        let v2_in_meeting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Some(start_meeting_watcher(
-            db.clone(),
-            v2_in_meeting,
-            manual_meeting.clone(),
-            shutdown_tx.subscribe(),
-            Some(meeting_detector),
-            true,
-            config.ignored_meeting_apps.clone(),
-        ))
+    if let Some(meeting_detector) = meeting_detector.clone() {
+        let (watcher_db, watcher_manual, watcher_ignored) =
+            (db.clone(), manual_meeting.clone(), config.ignored_meeting_apps.clone());
+        start_service(
+            &plugin_registry,
+            ServicePlugin::new("meeting-watcher", "Meeting detection", move |cx| {
+                let (db, manual, detector, ignored) =
+                    (watcher_db.clone(), watcher_manual.clone(), meeting_detector.clone(), watcher_ignored.clone());
+                async move {
+                    let (stop, stopped) = broadcast::channel(1);
+                    let v2_in_meeting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let task = start_meeting_watcher(db, v2_in_meeting, manual, stopped, Some(detector), true, ignored);
+                    run_until_stopped(cx, task, move || drop(stop.send(()))).await
+                }
+            }),
+            None,
+        );
     } else {
         info!("meeting watcher skipped because audio capture is disabled");
-        None
-    };
+    }
 
     // Start calendar-assisted speaker identification
-    let _speaker_id_handle = start_speaker_identification(db.clone(), config.user_name.clone());
+    let (speaker_db, user_name) = (db.clone(), config.user_name.clone());
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("speaker-id", "Speaker identification", move |cx| {
+            let task = start_speaker_identification(speaker_db.clone(), user_name.clone());
+            abort_when_stopped(cx, task)
+        }),
+        None,
+    );
 
     // Periodic WAL checkpoint to prevent unbounded WAL growth
-    db.start_wal_maintenance();
+    let wal_db = db.clone();
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("wal-maintenance", "Database upkeep", move |cx| {
+            abort_when_stopped(cx, wal_db.start_wal_maintenance())
+        }),
+        None,
+    );
+
+    // Note jobs are prepared before the API starts, because the notes plugin
+    // the API adds runs them.
+    if config.user_config.notes_runner == misa_config::NotesRunner::None {
+        info!("note jobs: off (notes runner none)");
+    }
+    let job_queue = misa_jobs::queue::Queue::new(db.clone());
+    let records = misa_engine::daily_records::DailyRecords(
+        misa_engine::local_api_client::LocalApiClient::over_http(local_data_dir.clone(), config.port)?,
+    );
+    let note_jobs = misa_jobs::prepare(
+        misa_jobs::JobSettings {
+            data_dir: local_data_dir.clone(),
+            current_runner: Arc::new(misa_engine::live_settings::current_notes_runner),
+            programs: misa_jobs::RunnerPrograms::default(),
+            timeout: misa_jobs::RUNNER_TIMEOUT,
+        },
+        Arc::new(records),
+        Arc::new(misa_engine::live_settings::record_job_outcome),
+    );
+    server.note_jobs = Some(misa_engine::plugins::NotesJobs { jobs: Arc::new(note_jobs), queue: job_queue.clone() });
+    server.job_queue = Some(job_queue.clone());
 
     let server_future = server.start();
     pin_mut!(server_future);
@@ -1203,29 +1320,37 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     let retention_limits =
         misa_engine::retention::RetentionLimits::from_user_config(&config.user_config);
     info!("local retention: {:?}", retention_limits);
-    misa_engine::retention::start_retention(db.clone(), live_config_rx);
+    let retention_db = db.clone();
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("retention", "Retention", move |cx| {
+            let task = misa_engine::retention::start_retention(retention_db.clone(), live_config_rx.clone());
+            abort_when_stopped(cx, task)
+        }),
+        None,
+    );
 
-    if config.user_config.notes_runner == misa_config::NotesRunner::None {
-        info!("note jobs: off (notes runner none)");
-    }
-    {
-        let records = misa_engine::daily_records::DailyRecords(
-            misa_engine::local_api_client::LocalApiClient::over_http(
-                local_data_dir.clone(),
-                config.port,
-            )?,
-        );
-        let _note_jobs = misa_jobs::start(
-            misa_jobs::JobSettings {
-                data_dir: local_data_dir.clone(),
-                current_runner: Arc::new(misa_engine::live_settings::current_notes_runner),
-                programs: misa_jobs::RunnerPrograms::default(),
-                timeout: misa_jobs::RUNNER_TIMEOUT,
-            },
-            Arc::new(records),
-            Arc::new(misa_engine::live_settings::record_job_outcome),
-        );
-    }
+    // The job worker runs the kinds the turned-on plugins offer, and looks
+    // again whenever a plugin turns on or off.
+    let wake = job_queue.wake_signal();
+    plugin_registry.on_change(move || wake.notify_one());
+    let kinds_registry = Arc::downgrade(&plugin_registry);
+    start_service(
+        &plugin_registry,
+        ServicePlugin::new("jobs", "Background jobs", move |cx| {
+            let (queue, kinds_registry) = (job_queue.clone(), kinds_registry.clone());
+            async move {
+                let mut worker = misa_jobs::worker::Worker::new(queue, misa_jobs::worker::WorkerTiming::default());
+                worker.follow(Arc::new(move || {
+                    kinds_registry.upgrade().map_or_else(Vec::new, |registry| {
+                        registry.job_kinds().into_iter().map(|kind| (kind.spec, kind.handler)).collect()
+                    })
+                }));
+                worker.run(cx.stop).await
+            }
+        }),
+        None,
+    );
 
     // Spawn the async PII reconciliation worker.
     // Off by default — only runs when `--async-pii-redaction` is set.
@@ -1249,36 +1374,48 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         // their licences or model sources do not allow an MIT release.
         let pool = db.pool.clone();
         let labels = config.pii_redaction_labels.clone();
-        tokio::spawn(async move {
-            let policy = TextRedactionPolicy::from_labels(&labels);
-            let pipeline = Pipeline::regex_only_with_policy(policy);
-            let pipeline_arc = Arc::new(pipeline) as Arc<dyn Redactor>;
+        start_service(
+            &plugin_registry,
+            ServicePlugin::new("pii-redaction", "Text redaction", move |cx| {
+                let policy = TextRedactionPolicy::from_labels(&labels);
+                let pipeline = Pipeline::regex_only_with_policy(policy);
+                let pipeline_arc = Arc::new(pipeline) as Arc<dyn Redactor>;
 
-            let worker_cfg = WorkerConfig {
-                tables: ALL_TARGET_TABLES.to_vec(),
-                ..Default::default()
-            };
-            let _worker_handle = Worker::new(pool, pipeline_arc, worker_cfg).spawn();
-            // The worker runs for the lifetime of the engine. We don't
-            // join its handle — when the process exits the runtime
-            // tears down the task. If we ever want graceful shutdown
-            // (drain in-flight HTTP calls), wire `_worker_handle` into
-            // the shutdown_tx flow.
-        });
+                let worker_cfg = WorkerConfig {
+                    tables: ALL_TARGET_TABLES.to_vec(),
+                    ..Default::default()
+                };
+                abort_when_stopped(cx, Worker::new(pool.clone(), pipeline_arc, worker_cfg).spawn())
+            }),
+            None,
+        );
     }
 
     // Add auto-destruct watcher
     if let Some(pid) = record_args.auto_destruct_pid {
         info!("watching pid {} for auto-destruction", pid);
-        let shutdown_tx_clone = shutdown_tx.clone();
-        tokio::spawn(async move {
-            // sleep for 1 seconds
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if watch_pid(pid).await {
-                info!("Watched pid ({}) has stopped, initiating shutdown", pid);
-                let _ = shutdown_tx_clone.send(());
-            }
-        });
+        // Ending without a stop request asks Misa to stop.
+        start_service(
+            &plugin_registry,
+            ServicePlugin::new("auto-destruct", "Stop with parent", move |cx| async move {
+                let mut cx = cx;
+                let watched = async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    watch_pid(pid).await
+                };
+                tokio::select! {
+                    _ = cx.stopped() => return Ok(()),
+                    stopped = watched => if stopped {
+                        info!("Watched pid ({}) has stopped, initiating shutdown", pid);
+                        return Ok(());
+                    },
+                }
+                cx.stopped().await;
+                Ok(())
+            })
+            .stops_misa(),
+            None,
+        );
     }
 
     let stop_requested = async {
@@ -1290,29 +1427,23 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     pin_mut!(stop_requested);
 
     tokio::select! {
-        _ = handle => info!("recording completed"),
+        Some(exit) = plugin_exits.recv() => info!("plugin {} ended: {}, initiating shutdown", exit.plugin, exit.reason),
         result = &mut server_future => {
             match result {
                 Ok(_) => info!("server stopped normally"),
                 Err(e) => error!("server stopped with error: {:?}", e),
             }
         }
-        reason = stop_requested => {
-            info!("received {}, initiating shutdown", reason);
-            audio_manager.shutdown().await?;
-            // Stop UI recorder if running
-            if let Some(ref handle) = ui_recorder_handle {
-                info!("stopping UI event capture");
-                handle.stop();
-            }
-            let _ = shutdown_tx.send(());
-        }
+        reason = stop_requested => info!("received {}, initiating shutdown", reason),
     }
 
-    // Wait for UI recorder to finish
-    if let Some(handle) = ui_recorder_handle {
-        handle.join().await;
+    // The same stop order on every path: audio, then UI capture, then the
+    // remaining services in reverse start order.
+    if let Err(e) = audio_manager.shutdown().await {
+        error!("audio shutdown failed: {e:#}");
     }
+    plugin_registry.stop("ui-recording").await;
+    plugin_registry.shutdown().await;
 
     tokio::task::block_in_place(|| {
         drop(audio_manager);

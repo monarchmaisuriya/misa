@@ -202,4 +202,38 @@ mod tests {
         let writer = SnapshotWriter::new("/tmp", 0, 0);
         assert_eq!(writer.quality.load(Ordering::Relaxed), 1);
     }
+
+    /// Save-time guardrail: run with
+    /// `cargo test --release -p misa-screen snapshot_save_time -- --ignored --nocapture`
+    /// before and after a change that could slow capture, and compare the p95.
+    #[test]
+    #[ignore]
+    fn snapshot_save_time() {
+        const FRAMES: usize = 300;
+        let tmp = TempDir::new().unwrap();
+        let writer = SnapshotWriter::new(tmp.path(), 80, 1920);
+        // A busy 2880x1800 frame so the encoder does real work.
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(2880, 1800, |x, y| {
+            let v = x.wrapping_mul(31) ^ y.wrapping_mul(17);
+            image::Rgb([v as u8, (v >> 3) as u8, (x ^ y) as u8])
+        }));
+        let start = Utc::now();
+        let mut times: Vec<u128> = (0..FRAMES)
+            .map(|i| {
+                let t = std::time::Instant::now();
+                writer
+                    .write(&image, start + misa_time::Duration::milliseconds(i as i64), 0)
+                    .unwrap();
+                t.elapsed().as_micros()
+            })
+            .collect();
+        times.sort_unstable();
+        let pct = |p: usize| times[(FRAMES * p / 100).min(FRAMES - 1)] as f64 / 1000.0;
+        println!(
+            "snapshot_save_time frames={FRAMES} p50_ms={:.2} p95_ms={:.2} max_ms={:.2}",
+            pct(50),
+            pct(95),
+            pct(100)
+        );
+    }
 }

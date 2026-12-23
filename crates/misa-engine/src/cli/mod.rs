@@ -5,6 +5,7 @@ pub mod db;
 pub mod doctor;
 pub mod export;
 pub mod install_skills;
+pub mod plugins_jobs;
 pub mod search;
 pub mod status;
 mod store_file;
@@ -185,6 +186,29 @@ pub enum Command {
         #[arg(long, value_hint = ValueHint::DirPath)]
         data_dir: Option<String>,
         /// API port to check. Default: `api_port` from config.toml, else 3131
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+    },
+
+    /// List Misa's plugins with their state (needs Misa running)
+    Plugins {
+        /// Data directory. Default to $HOME/.misa
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<String>,
+        /// API port. Default: `api_port` from config.toml, else 3131
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+    },
+
+    /// List Misa's background jobs, newest first (needs Misa running)
+    Jobs {
+        /// Only jobs that ran out of retries
+        #[arg(long)]
+        failed: bool,
+        /// Data directory. Default to $HOME/.misa
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<String>,
+        /// API port. Default: `api_port` from config.toml, else 3131
         #[arg(short = 'p', long)]
         port: Option<u16>,
     },

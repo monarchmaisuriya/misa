@@ -335,15 +335,19 @@ pub async fn export_range_to_mp4(
     }
 
     // 8. Single ffmpeg mux: concat (video) + N audio inputs → re-timed video + mixed audio.
-    run_mux(&ffmpeg_path, &concat_path, &audio, origin, output_path).await?;
+    //    ffmpeg writes a partial file next to the output; only a finished, non-empty file is
+    //    renamed onto the output path, so a failed or cancelled export never leaves a broken one.
+    let partial = PartialFile::new(output_path);
+    run_mux(&ffmpeg_path, &concat_path, &audio, origin, partial.path()).await?;
 
-    let file_size_bytes = tokio::fs::metadata(output_path)
+    let file_size_bytes = tokio::fs::metadata(partial.path())
         .await
         .map(|m| m.len())
         .unwrap_or(0);
     if file_size_bytes == 0 {
         return Err(anyhow!("export produced an empty file"));
     }
+    partial.finish()?;
 
     let summary = MeetingExportSummary {
         output_path: output_path.to_string_lossy().to_string(),
@@ -476,8 +480,8 @@ async fn extract_chunk_frames_batch(
         "-vf",
         &vf,
         // passthrough: write exactly the frames `select` kept, no CFR dup/drop.
-        "-vsync",
-        "0",
+        "-fps_mode",
+        "passthrough",
         "-c:v",
         "png",
         out_pattern.to_str().unwrap(),
@@ -542,6 +546,51 @@ fn escape_concat(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "'\\''")
 }
 
+/// The name ffmpeg writes to before the export is finished: `meeting_1.mp4` becomes
+/// `meeting_1.partial.mp4`, keeping the extension so ffmpeg still picks the mp4 format from it.
+pub fn partial_path(output_path: &Path) -> PathBuf {
+    let stem = output_path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match output_path.extension() {
+        Some(ext) => format!("{stem}.partial.{}", ext.to_string_lossy()),
+        None => format!("{stem}.partial"),
+    };
+    output_path.with_file_name(name)
+}
+
+/// A partial export file. Removed when dropped unless `finish` renamed it onto the output,
+/// so an error, or the export future being dropped on Ctrl-C, cleans it up.
+struct PartialFile {
+    partial: PathBuf,
+    output: PathBuf,
+    finished: bool,
+}
+
+impl PartialFile {
+    fn new(output: &Path) -> Self {
+        Self { partial: partial_path(output), output: output.to_path_buf(), finished: false }
+    }
+
+    fn path(&self) -> &Path {
+        &self.partial
+    }
+
+    fn finish(mut self) -> Result<()> {
+        std::fs::rename(&self.partial, &self.output).with_context(|| {
+            format!("failed to move {} to {}", self.partial.display(), self.output.display())
+        })?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.partial);
+        }
+    }
+}
+
 async fn run_mux(
     ffmpeg_path: &Path,
     concat_path: &Path,
@@ -550,6 +599,8 @@ async fn run_mux(
     output_path: &Path,
 ) -> Result<()> {
     let mut cmd = ffmpeg_cmd_async(ffmpeg_path);
+    // A cancelled export drops this future; ffmpeg must stop writing then, not run on.
+    cmd.kill_on_drop(true);
     cmd.args(["-nostdin", "-y", "-loglevel", "error"]);
     // Input 0: the frame slideshow.
     cmd.args(["-f", "concat", "-safe", "0", "-i"]);
@@ -572,7 +623,7 @@ async fn run_mux(
             "veryfast",
             "-crf",
             "23",
-            "-vsync",
+            "-fps_mode",
             "vfr",
             "-movflags",
             "+faststart",
@@ -620,7 +671,7 @@ async fn run_mux(
         "veryfast",
         "-crf",
         "23",
-        "-vsync",
+        "-fps_mode",
         "vfr",
         "-c:a",
         "aac",
@@ -708,6 +759,65 @@ async fn run_ffprobe(ffprobe_path: &Path, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_name_keeps_the_extension_so_ffmpeg_picks_the_format() {
+        assert_eq!(partial_path(Path::new("/x/meeting_1.mp4")), PathBuf::from("/x/meeting_1.partial.mp4"));
+        assert_eq!(partial_path(Path::new("/x/clip")), PathBuf::from("/x/clip.partial"));
+    }
+
+    #[test]
+    fn an_unfinished_partial_file_is_removed_and_the_output_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("meeting_1.mp4");
+        std::fs::write(&output, "older export").unwrap();
+        {
+            let partial = PartialFile::new(&output);
+            std::fs::write(partial.path(), "half written").unwrap();
+            // Dropped here, as on an error or Ctrl-C.
+        }
+        assert!(!partial_path(&output).exists());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "older export");
+    }
+
+    #[test]
+    fn a_finished_partial_file_replaces_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("meeting_1.mp4");
+        std::fs::write(&output, "older export").unwrap();
+        let partial = PartialFile::new(&output);
+        std::fs::write(partial.path(), "new export").unwrap();
+        partial.finish().unwrap();
+        assert!(!partial_path(&output).exists());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "new export");
+    }
+
+    /// Writing through the partial name and renaming gives the same bytes as ffmpeg writing the
+    /// output directly. Needs ffmpeg on PATH; skipped (passes) when it is missing.
+    #[tokio::test]
+    async fn the_partial_route_gives_the_same_bytes_as_a_direct_write() {
+        let Some(ffmpeg) = find_ffmpeg_path() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("f.png");
+        let status = std::process::Command::new(&ffmpeg)
+            .args(["-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=1", "-frames:v", "1"])
+            .arg(&frame)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let origin = Utc::now();
+        let list = dir.path().join("frames.txt");
+        std::fs::write(&list, build_concat_list(&[(frame.clone(), origin), (frame, origin + misa_time::TimeDelta::seconds(1))], origin, 2.0).unwrap()).unwrap();
+
+        let direct = dir.path().join("direct.mp4");
+        run_mux(&ffmpeg, &list, &[], origin, &direct).await.unwrap();
+        let routed = dir.path().join("routed.mp4");
+        let partial = PartialFile::new(&routed);
+        run_mux(&ffmpeg, &list, &[], origin, partial.path()).await.unwrap();
+        partial.finish().unwrap();
+
+        assert_eq!(std::fs::read(&direct).unwrap(), std::fs::read(&routed).unwrap());
+    }
 
     #[test]
     fn target_dims_caps_longest_edge_and_evens() {

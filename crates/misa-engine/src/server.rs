@@ -13,7 +13,12 @@ use crate::routes::{
     health::health_check,
     search::{search, timeline},
 };
+use crate::plugins::{add_api_plugins, live_routes, EngineRegistry, EngineShared};
 use crate::shared_meaning_model::MeaningSearch;
+use misa_plugin::SupervisorTiming;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use tower::ServiceExt;
 use moka::future::Cache as MokaCache;
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -64,7 +69,7 @@ pub use crate::routes::health::health_check as health_check_handler;
 pub type SearchCache = MokaCache<u64, Arc<SearchResponse>>;
 
 /// Every HTTP path the server answers. Anything else gets 404.
-pub const ALLOWED_ROUTES: &[&str] = &["/search", "/timeline", "/health"];
+pub const ALLOWED_ROUTES: &[&str] = &["/search", "/timeline", "/health", "/tools"];
 
 pub struct AppState {
     pub db: Arc<DatabaseManager>,
@@ -82,6 +87,11 @@ pub struct AppState {
     pub meaning_search: Option<MeaningSearch>,
     /// What the control routes act on; `None` refuses the routes that change something.
     pub recorder_control: Option<RecorderControl>,
+    /// The plugins and jobs `/control/plugins` and `/control/jobs` show.
+    /// Weak, because the registry's plugins hold this state.
+    pub registry: std::sync::Weak<EngineRegistry>,
+    /// `None` when this program runs no jobs.
+    pub job_queue: Option<misa_jobs::queue::Queue>,
     pub api_port: u16,
 }
 
@@ -110,18 +120,28 @@ pub struct SCServer {
     /// `None` refuses every control request.
     pub control_token: Option<String>,
     pub recorder_control: Option<RecorderControl>,
+    /// The plugins that add routes and tools. `None` makes a registry with
+    /// every built-in plugin on.
+    pub registry: Option<Arc<EngineRegistry>>,
+    /// The daily-note scheduler and the queue its jobs go on. `None`: the
+    /// notes plugin adds only its agent tool.
+    pub note_jobs: Option<crate::plugins::NotesJobs>,
+    /// Misa's durable job queue; `None` when this program runs no jobs.
+    pub job_queue: Option<misa_jobs::queue::Queue>,
+    /// Misa's data folder, which the agent tools read their token and notes
+    /// from. `None` makes those tools answer with an error.
+    pub data_dir: Option<PathBuf>,
 }
 
-/// Builds the router for `ALLOWED_ROUTES`.
-fn allowlisted_api() -> Router<Arc<AppState>> {
+/// The search routes in `ALLOWED_ROUTES`, added by the search plugin.
+pub(crate) fn search_api() -> Router<Arc<AppState>> {
     Router::new()
         .route("/search", get(search))
         .route("/timeline", get(timeline))
-        .route("/health", get(health_check))
 }
 
-/// Builds the router for `CONTROL_ROUTES`.
-fn control_api() -> Router<Arc<AppState>> {
+/// Builds the router for `CONTROL_ROUTES`, added by the control plugin.
+pub(crate) fn control_api() -> Router<Arc<AppState>> {
     use crate::routes::control;
     Router::new()
         .route("/control/state", get(control::control_state))
@@ -130,6 +150,10 @@ fn control_api() -> Router<Arc<AppState>> {
         .route("/control/menu-icon-image", post(control::use_menu_icon_image))
         .route("/control/quit", post(control::quit))
         .route("/control/ask", post(control::ask))
+        .route("/control/plugins", get(control::list_plugins))
+        .route("/control/plugins/:id/:action", post(control::switch_plugin))
+        .route("/control/jobs", get(control::list_jobs))
+        .route("/control/jobs/:id/:action", post(control::act_on_job))
 }
 
 impl SCServer {
@@ -154,6 +178,10 @@ impl SCServer {
             api_token,
             control_token: None,
             recorder_control: None,
+            registry: None,
+            note_jobs: None,
+            job_queue: None,
+            data_dir: None,
         }
     }
 
@@ -177,6 +205,10 @@ impl SCServer {
     }
 
     pub async fn create_router(&self) -> Router {
+        let registry = self.registry.clone().unwrap_or_else(|| {
+            let shared = EngineShared { db: self.db.clone() };
+            Arc::new(EngineRegistry::new(shared, BTreeMap::new(), SupervisorTiming::default()).0)
+        });
         let app_state = Arc::new(AppState {
             db: self.db.clone(),
             audio_manager: self.audio_manager.clone(),
@@ -192,6 +224,8 @@ impl SCServer {
             audio_metrics: self.audio_metrics.clone(),
             meaning_search: self.meaning_search.clone(),
             recorder_control: self.recorder_control.clone(),
+            registry: Arc::downgrade(&registry),
+            job_queue: self.job_queue.clone(),
             api_port: self.addr.port(),
         });
 
@@ -200,10 +234,29 @@ impl SCServer {
         let api_token = self.api_token.clone();
         let control_token = self.control_token.clone().unwrap_or_default();
         let port = self.addr.port();
+        add_api_plugins(&registry, app_state.clone(), self.data_dir.clone(), self.note_jobs.clone());
+        let plugin_routes = live_routes(&registry);
+        registry.start_all();
+        // Plugin routes change while Misa runs, so each request reads the
+        // current set. A path no plugin serves gets 404, as before.
+        let plugin_api = tower::service_fn(move |req: axum::extract::Request| {
+            let routes = plugin_routes.read().unwrap_or_else(|e| e.into_inner()).clone();
+            routes.oneshot(req)
+        });
         Router::new()
-            .merge(allowlisted_api())
-            .merge(control_api())
+            .route("/health", get(health_check))
             .with_state(app_state)
+            .route("/tools", get({
+                let registry = registry.clone();
+                move || list_tools(registry.clone())
+            }))
+            .route("/tools/:name", post(
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      axum::Json(input): axum::Json<serde_json::Value>| {
+                    call_tool(registry.clone(), name, input)
+                },
+            ))
+            .fallback_service(plugin_api)
             .layer(axum::middleware::from_fn(
                 crate::routes::timezone::timestamp_middleware,
             ))
@@ -239,6 +292,35 @@ impl SCServer {
                 },
             ))
             .layer(TraceLayer::new_for_http().make_span_with(DefaultMakeSpan::default()))
+    }
+}
+
+/// `GET /tools`: the agent tools of plugins that are on, in MCP's
+/// `tools/list` shape.
+async fn list_tools(registry: Arc<EngineRegistry>) -> axum::Json<serde_json::Value> {
+    let tools: Vec<_> = registry.tools().into_iter().map(|tool| tool.spec).collect();
+    axum::Json(serde_json::json!({ "tools": tools }))
+}
+
+/// `POST /tools/{name}`: runs one agent tool of a plugin that is on, with
+/// the JSON body as its input. A tool no plugin that is on offers gets 404;
+/// a tool that fails answers 422 with its message, so the caller can tell
+/// the two apart.
+async fn call_tool(
+    registry: Arc<EngineRegistry>,
+    name: String,
+    input: serde_json::Value,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(tool) = registry.tools().into_iter().find(|tool| tool.spec.name == name) else {
+        return json_error(
+            axum::http::StatusCode::NOT_FOUND,
+            &format!("no plugin that is on offers the tool {name:?}"),
+        );
+    };
+    match (tool.handler)(input).await {
+        Ok(result) => axum::Json(serde_json::json!({ "result": result })).into_response(),
+        Err(e) => json_error(axum::http::StatusCode::UNPROCESSABLE_ENTITY, &format!("{e:#}")),
     }
 }
 

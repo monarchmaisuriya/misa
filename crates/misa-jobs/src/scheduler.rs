@@ -17,7 +17,9 @@
 //! last note failed.
 
 use crate::job_file::{ensure_default_jobs, read_jobs, JobFile};
+use crate::queue::{Enqueued, NewJob, Queue, RetryPolicy};
 use crate::runner::{run_runner, RunnerPrograms};
+use crate::worker::{Handler, JobContext, JobError, KindSpec};
 use misa_time::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use futures::future::BoxFuture;
 use misa_config::NotesRunner;
@@ -343,27 +345,65 @@ impl Scheduler {
     /// notes written.
     pub async fn tick(&mut self) -> Vec<PathBuf> {
         let now = self.clock.now();
+        let mut written = Vec::new();
+        for job in self.jobs_on(now) {
+            for (day, skip_if_empty) in self.owed_days(&job, now) {
+                if let Ok(Some(note)) = self.run_day(&job, day, skip_if_empty).await {
+                    written.push(note);
+                }
+            }
+        }
+        written
+    }
+
+    /// Queues one `notes.daily` job per owed day, instead of running it. The
+    /// job's handler writes the note; a day already queued or running is
+    /// not queued twice. Returns how many jobs were added.
+    pub async fn enqueue_owed(&mut self, queue: &Queue) -> usize {
+        let now = self.clock.now();
+        let mut added = 0;
+        for job in self.jobs_on(now) {
+            for (day, skip_if_empty) in self.owed_days(&job, now) {
+                let day_text = day.format(DATE_FORMAT).to_string();
+                let new = NewJob {
+                    kind: NOTES_JOB_KIND.into(),
+                    payload: serde_json::json!({
+                        "job": job.name,
+                        "day": day_text,
+                        "skip_if_empty": skip_if_empty,
+                    }),
+                    max_attempts: 1,
+                    dedupe_key: Some(format!("{}/{}", job.name, day_text)),
+                    run_after_ms: crate::worker::now_ms(),
+                };
+                match queue.enqueue(&new, crate::worker::now_ms()).await {
+                    Ok(Enqueued::Added(_)) => added += 1,
+                    Ok(Enqueued::AlreadyQueued(_)) => {}
+                    Err(e) => warn!("job_failed name={} reason=could not queue the note for {day_text}: {e:#}", job.name),
+                }
+            }
+        }
+        added
+    }
+
+    /// The jobs that write notes at `now`. Writes the default job when notes
+    /// are on, reports invalid job files once, and moves each off job's first
+    /// owed day past `now`.
+    fn jobs_on(&mut self, now: DateTime<Local>) -> Vec<JobFile> {
         if self.settings.config_runner() != NotesRunner::None {
             if let Err(e) = ensure_default_jobs(&self.settings.jobs_dir()) {
                 self.report_invalid("daily-note".into(), format!("could not write the default job.md: {e}"));
             }
         }
-        let mut jobs = Vec::new();
+        let mut on = Vec::new();
         for job in read_jobs(&self.settings.jobs_dir()) {
             match job {
-                Ok(job) => jobs.push(job),
+                Ok(job) if self.is_on(&job) => on.push(job),
+                Ok(job) => self.owe_nothing_until_after(&job, now),
                 Err((name, reason)) => self.report_invalid(name, format!("invalid job.md: {reason}")),
             }
         }
-        let mut written = Vec::new();
-        for job in &jobs {
-            if self.is_on(job) {
-                written.extend(self.run_owed_days(job, now).await);
-            } else {
-                self.owe_nothing_until_after(job, now);
-            }
-        }
-        written
+        on
     }
 
     /// Whether `job` writes notes now: enabled, with notes on and a runner.
@@ -408,7 +448,10 @@ impl Scheduler {
         }
     }
 
-    async fn run_owed_days(&mut self, job: &JobFile, now: DateTime<Local>) -> Vec<PathBuf> {
+    /// The days `job` owes at `now` that may be tried, oldest first, each
+    /// with whether a day with nothing recorded is skipped. Marks days whose
+    /// note is already on disk as done.
+    fn owed_days(&mut self, job: &JobFile, now: DateTime<Local>) -> Vec<(NaiveDate, bool)> {
         let today = now.date_naive();
         let path = Progress::path(&self.settings.jobs_dir(), job);
         let mut progress = match Progress::load(&path) {
@@ -420,7 +463,7 @@ impl Scheduler {
             }
         };
         let before = progress.clone();
-        let mut written = Vec::new();
+        let mut owed = Vec::new();
         for day in days_owed(job.schedule, progress.first_seen, &progress.done, today, now) {
             if !progress.may_try(day, now) {
                 continue;
@@ -429,27 +472,7 @@ impl Scheduler {
                 progress.done.insert(day);
                 continue;
             }
-            let catching_up = day < today;
-            match run_job(job, &self.settings, self.records.as_ref(), day, catching_up).await {
-                Ok(Some(note)) => {
-                    info!("job_done name={} note={}", job.name, note.display());
-                    (self.report)(JobOutcome::Done { name: job.name.clone(), note: note.clone() });
-                    progress.done.insert(day);
-                    progress.tries.remove(&day);
-                    written.push(note);
-                }
-                Ok(None) => {
-                    info!("job_skipped name={} day={} reason=nothing was recorded", job.name, day.format(DATE_FORMAT));
-                    progress.done.insert(day);
-                    progress.tries.remove(&day);
-                }
-                Err(reason) => {
-                    warn!("job_failed name={} reason={reason}", job.name);
-                    (self.report)(JobOutcome::Failed { name: job.name.clone(), reason });
-                    let tries = progress.tries.entry(day).or_insert((0, 0));
-                    *tries = (tries.0 + 1, now.timestamp());
-                }
-            }
+            owed.push((day, day < today));
         }
         progress.forget_before(today - TimeDelta::days(CATCH_UP_DAYS - 1));
         if progress != before || !path.exists() {
@@ -457,42 +480,140 @@ impl Scheduler {
                 self.report_invalid(job.name.clone(), reason);
             }
         }
-        written
+        owed
+    }
+
+    /// Writes `job`'s note for `day` and records the outcome in its progress.
+    /// A note already on disk is kept and the day marked done, so a day run
+    /// twice (after a crash) still writes its note once.
+    async fn run_day(&mut self, job: &JobFile, day: NaiveDate, skip_if_empty: bool) -> Result<Option<PathBuf>, String> {
+        let path = Progress::path(&self.settings.jobs_dir(), job);
+        let already = note_path(&self.settings, job, day).exists();
+        let outcome = if already {
+            Ok(None)
+        } else {
+            run_job(job, &self.settings, self.records.as_ref(), day, skip_if_empty).await
+        };
+        let now = self.clock.now();
+        let mut progress = match Progress::load(&path) {
+            Ok(Some(progress)) => progress,
+            Ok(None) => Progress::new(day),
+            Err(reason) => {
+                self.report_invalid(job.name.clone(), reason.clone());
+                return Err(reason);
+            }
+        };
+        match &outcome {
+            Ok(Some(note)) => {
+                info!("job_done name={} note={}", job.name, note.display());
+                (self.report)(JobOutcome::Done { name: job.name.clone(), note: note.clone() });
+                progress.done.insert(day);
+                progress.tries.remove(&day);
+            }
+            Ok(None) => {
+                if !already {
+                    info!("job_skipped name={} day={} reason=nothing was recorded", job.name, day.format(DATE_FORMAT));
+                }
+                progress.done.insert(day);
+                progress.tries.remove(&day);
+            }
+            Err(reason) => {
+                warn!("job_failed name={} reason={reason}", job.name);
+                (self.report)(JobOutcome::Failed { name: job.name.clone(), reason: reason.clone() });
+                let tries = progress.tries.entry(day).or_insert((0, 0));
+                *tries = (tries.0 + 1, now.timestamp());
+            }
+        }
+        if let Err(reason) = write_whole(&path, &progress.to_json()) {
+            self.report_invalid(job.name.clone(), reason);
+        }
+        outcome
+    }
+
+    /// Runs one queued `notes.daily` job. A job whose `job.md` is gone, or
+    /// that was turned off after it was queued, writes nothing.
+    async fn run_queued(&mut self, payload: &serde_json::Value) -> Result<Option<PathBuf>, String> {
+        let name = payload["job"].as_str().ok_or("the job has no name")?;
+        let day = payload["day"]
+            .as_str()
+            .and_then(|d| NaiveDate::parse_from_str(d, DATE_FORMAT).ok())
+            .ok_or("the job has no valid day")?;
+        let skip_if_empty = payload["skip_if_empty"].as_bool().unwrap_or(false);
+        let job = read_jobs(&self.settings.jobs_dir())
+            .into_iter()
+            .flatten()
+            .find(|job| job.name == name);
+        match job {
+            Some(job) if self.is_on(&job) => self.run_day(&job, day, skip_if_empty).await,
+            _ => {
+                info!("job_skipped name={name} day={} reason=the job is gone or off", day.format(DATE_FORMAT));
+                Ok(None)
+            }
+        }
     }
 }
 
-/// Starts the scheduler. While `[notes] runner` is `none` it writes no
-/// note: it only keeps each job's first owed day past now, so notes turned on
-/// later don't make up the days they were off. Otherwise each check writes the
-/// default daily-note job if missing. Every job outcome goes to `report`.
-pub fn start(
-    settings: JobSettings,
-    records: Arc<dyn RecordSource>,
-    report: OutcomeReporter,
-) -> tokio::task::JoinHandle<()> {
-    if settings.config_runner() == NotesRunner::None {
-        let mut scheduler = Scheduler::new(settings, Arc::new(SystemClock), records).reporting_to(report);
-        return tokio::spawn(async move {
-            loop {
-                scheduler.tick().await;
-                tokio::time::sleep(CHECK_INTERVAL).await;
+/// The job kind that writes one day's note.
+pub const NOTES_JOB_KIND: &str = "notes.daily";
+
+/// The `notes.daily` kind and its handler. The handler shares `scheduler`
+/// with the loop that queues days, so each job's `progress.json` has one
+/// writer at a time.
+pub fn notes_job(scheduler: Arc<tokio::sync::Mutex<Scheduler>>) -> (KindSpec, impl Handler) {
+    let spec = KindSpec { retry: RetryPolicy::ONCE, ..KindSpec::new(NOTES_JOB_KIND) };
+    let handler = move |_ctx: JobContext, payload: serde_json::Value| {
+        let scheduler = scheduler.clone();
+        async move {
+            match scheduler.lock().await.run_queued(&payload).await {
+                Ok(note) => Ok(note.map(|n| serde_json::json!({ "note": n.display().to_string() }))),
+                Err(reason) => Err(JobError::permanent(reason)),
             }
-        });
-    }
-    if let Err(e) = ensure_default_jobs(&settings.jobs_dir()) {
-        let reason = format!("could not write the default job.md: {e}");
-        warn!("job_failed name=daily-note reason={reason}");
-        report(JobOutcome::Failed { name: "daily-note".into(), reason });
-    }
-    let mut scheduler = Scheduler::new(settings, Arc::new(SystemClock), records).reporting_to(report);
-    scheduler.log_start_notices();
-    info!("note jobs: checking {} every {}s", scheduler.settings.jobs_dir().display(), CHECK_INTERVAL.as_secs());
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(CHECK_INTERVAL).await;
-            scheduler.tick().await;
         }
-    })
+    };
+    (spec, handler)
+}
+
+/// The note scheduler, ready to queue owed days. `notes_job` turns its
+/// `scheduler` into the handler that writes the notes.
+pub struct NoteJobs {
+    pub scheduler: Arc<tokio::sync::Mutex<Scheduler>>,
+    notes_on: bool,
+}
+
+/// Sets up the note scheduler. When notes are on, writes the default
+/// daily-note job if missing and logs the start notices. Every job outcome
+/// goes to `report`.
+pub fn prepare(settings: JobSettings, records: Arc<dyn RecordSource>, report: OutcomeReporter) -> NoteJobs {
+    let notes_on = settings.config_runner() != NotesRunner::None;
+    if notes_on {
+        if let Err(e) = ensure_default_jobs(&settings.jobs_dir()) {
+            let reason = format!("could not write the default job.md: {e}");
+            warn!("job_failed name=daily-note reason={reason}");
+            report(JobOutcome::Failed { name: "daily-note".into(), reason });
+        }
+    }
+    let scheduler = Scheduler::new(settings, Arc::new(SystemClock), records).reporting_to(report);
+    if notes_on {
+        scheduler.log_start_notices();
+        info!("note jobs: checking {} every {}s", scheduler.settings.jobs_dir().display(), CHECK_INTERVAL.as_secs());
+    }
+    NoteJobs { scheduler: Arc::new(tokio::sync::Mutex::new(scheduler)), notes_on }
+}
+
+impl NoteJobs {
+    /// Queues owed days on `queue` every `CHECK_INTERVAL`, until the future
+    /// is dropped. While `[notes] runner` is `none` it queues nothing: it
+    /// only keeps each job's first owed day past now, so notes turned on
+    /// later don't make up the days they were off.
+    pub async fn queue_owed_days(&self, queue: &Queue) {
+        if self.notes_on {
+            tokio::time::sleep(CHECK_INTERVAL).await;
+        }
+        loop {
+            self.scheduler.lock().await.enqueue_owed(queue).await;
+            tokio::time::sleep(CHECK_INTERVAL).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -699,6 +820,150 @@ mod tests {
 
     fn runs(dir: &Path) -> usize {
         std::fs::read_to_string(dir.join("count")).map(|text| text.lines().count()).unwrap_or(0)
+    }
+
+    async fn memory_queue() -> Queue {
+        let db = misa_db::DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap();
+        Queue::new(Arc::new(db))
+    }
+
+    /// Counts its runs in `<dir>/count` and replies "note".
+    fn counting_success(dir: &Path) -> PathBuf {
+        let count = dir.join("count");
+        write_script(
+            dir,
+            "succeeding",
+            &format!(
+                "#!/bin/sh\necho run >> '{}'\nout=''\nprev=''\n\
+                 for a in \"$@\"; do [ \"$prev\" = '-o' ] && out=\"$a\"; prev=\"$a\"; done\n\
+                 [ -n \"$out\" ] && printf note > \"$out\"\nprintf note\n",
+                count.display()
+            ),
+        )
+    }
+
+    /// Runs the job worker with the notes handler until no job is queued or
+    /// running.
+    async fn work_off(queue: &Queue, scheduler: Arc<tokio::sync::Mutex<Scheduler>>) {
+        let mut worker = crate::worker::Worker::new(queue.clone(), crate::worker::WorkerTiming::default());
+        let (spec, handler) = notes_job(scheduler);
+        worker.register(spec, handler).unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(worker.run(stopped));
+        for _ in 0..500 {
+            let rows = queue.list(None, 100).await.unwrap();
+            if rows.iter().all(|r| !matches!(r.state, crate::queue::JobState::Queued | crate::queue::JobState::Running)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.send(true).unwrap();
+        running.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_owed_day_is_queued_once_and_its_note_written_by_the_job_worker() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let program = counting_success(bin.path());
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let clock = FakeClock::at("2026-12-21 18:00");
+        let scheduler = Arc::new(tokio::sync::Mutex::new(Scheduler::new(
+            settings(data.path(), NotesRunner::Claude, all_fake(&program)),
+            clock.clone(),
+            fixture_records(),
+        )));
+        block_on(async {
+            let queue = memory_queue().await;
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 1);
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 0, "a queued day was queued again");
+            work_off(&queue, scheduler.clone()).await;
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 0, "a written day was queued again");
+            let rows = queue.list(None, 10).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, crate::queue::JobState::Succeeded);
+        });
+        assert_eq!(std::fs::read_to_string(data.path().join("notes/daily/2026-12-21.md")).unwrap(), "note");
+        assert_eq!(runs(bin.path()), 1);
+    }
+
+    #[test]
+    fn a_failed_queued_day_is_not_queued_again_before_thirty_minutes() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let failing = counting_failure(bin.path());
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let clock = FakeClock::at("2026-12-21 18:00");
+        let scheduler = Arc::new(tokio::sync::Mutex::new(Scheduler::new(
+            settings(data.path(), NotesRunner::Codex, all_fake(&failing)),
+            clock.clone(),
+            fixture_records(),
+        )));
+        block_on(async {
+            let queue = memory_queue().await;
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 1);
+            work_off(&queue, scheduler.clone()).await;
+            let rows = queue.list(Some(crate::queue::JobState::Failed), 10).await.unwrap();
+            assert_eq!(rows.len(), 1, "the failed note is not listed as a failed job");
+            assert!(rows[0].last_error.as_deref().unwrap_or("").contains("codex exited with"), "{:?}", rows[0].last_error);
+            clock.set("2026-12-21 18:29");
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 0, "queued again before 30 minutes");
+            clock.set("2026-12-21 18:30");
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 1);
+        });
+        assert_eq!(runs(bin.path()), 1);
+    }
+
+    #[test]
+    fn a_note_job_killed_mid_run_writes_its_note_once_after_a_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let program = counting_success(bin.path());
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let clock = FakeClock::at("2026-12-21 18:00");
+        let config = settings(data.path(), NotesRunner::Claude, all_fake(&program));
+        block_on(async {
+            let queue = memory_queue().await;
+            let before = Arc::new(tokio::sync::Mutex::new(Scheduler::new(config.clone(), clock.clone(), fixture_records())));
+            assert_eq!(before.lock().await.enqueue_owed(&queue).await, 1);
+            // The worker claims the job, then Misa is killed: nothing finishes it.
+            let claimed = queue.claim(NOTES_JOB_KIND, 1, Duration::from_millis(1), crate::worker::now_ms()).await.unwrap();
+            assert!(claimed.is_some());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            let restarted = Arc::new(tokio::sync::Mutex::new(Scheduler::new(config.clone(), clock.clone(), fixture_records())));
+            queue.recover_expired(crate::worker::now_ms()).await.unwrap();
+            assert_eq!(restarted.lock().await.enqueue_owed(&queue).await, 1, "the day was not queued again after the crash");
+            work_off(&queue, restarted.clone()).await;
+            assert_eq!(restarted.lock().await.enqueue_owed(&queue).await, 0);
+        });
+        assert_eq!(std::fs::read_to_string(data.path().join("notes/daily/2026-12-21.md")).unwrap(), "note");
+        assert_eq!(runs(bin.path()), 1, "the note was written more than once");
+    }
+
+    #[test]
+    fn a_note_written_just_before_a_crash_is_kept_and_not_written_again() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let program = counting_success(bin.path());
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let clock = FakeClock::at("2026-12-21 18:00");
+        let scheduler = Arc::new(tokio::sync::Mutex::new(Scheduler::new(
+            settings(data.path(), NotesRunner::Claude, all_fake(&program)),
+            clock.clone(),
+            fixture_records(),
+        )));
+        block_on(async {
+            let queue = memory_queue().await;
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 1);
+            // Killed after the note reached disk but before progress.json was updated.
+            std::fs::create_dir_all(data.path().join("notes/daily")).unwrap();
+            std::fs::write(data.path().join("notes/daily/2026-12-21.md"), "first").unwrap();
+            work_off(&queue, scheduler.clone()).await;
+            assert_eq!(scheduler.lock().await.enqueue_owed(&queue).await, 0);
+        });
+        assert_eq!(std::fs::read_to_string(data.path().join("notes/daily/2026-12-21.md")).unwrap(), "first");
+        assert_eq!(runs(bin.path()), 0, "the runner ran for a day whose note was on disk");
     }
 
     #[test]
@@ -993,9 +1258,9 @@ mod tests {
     fn notes_runner_none_writes_no_job_and_no_note() {
         let data = tempfile::tempdir().unwrap();
         block_on(async {
-            let checking = start(settings(data.path(), NotesRunner::None, RunnerPrograms::default()), fixture_records(), Arc::new(|_| {}));
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            checking.abort();
+            let jobs = prepare(settings(data.path(), NotesRunner::None, RunnerPrograms::default()), fixture_records(), Arc::new(|_| {}));
+            let queue = memory_queue().await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), jobs.queue_owed_days(&queue)).await;
         });
         assert!(!data.path().join("jobs").exists(), "default job written with notes off");
         assert!(!data.path().join("notes").exists(), "a note written with notes off");

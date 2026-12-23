@@ -1,0 +1,15 @@
+# A test plugin, built by tests/outside_plugins_test.rs for wasm32-wasip2.
+# Each tool misbehaves in one way, so the tests can check every limit.
+[package]
+name = "misa-test-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.64.1"
+
+[workspace]

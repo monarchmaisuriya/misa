@@ -4,6 +4,7 @@
 //! typo never silently keeps data longer or shorter than the user asked.
 
 use misa_core::Language;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "config.toml";
@@ -171,6 +172,9 @@ pub struct UserConfig {
     pub menu_bar_icon_active: MenuBarIcon,
     /// Shown while starting, paused or waiting for a permission.
     pub menu_bar_icon_inactive: MenuBarIcon,
+    /// `[plugins] <id> = true|false`. A plugin missing here uses its
+    /// manifest's default.
+    pub plugins: BTreeMap<String, bool>,
 }
 
 impl UserConfig {
@@ -213,6 +217,7 @@ impl Default for UserConfig {
             start_at_login: true,
             menu_bar_icon_active: MenuBarIcon::Misa,
             menu_bar_icon_inactive: MenuBarIcon::MisaDimmed,
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -229,7 +234,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 13] = [
+const KNOWN_KEYS: [&str; 14] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -243,7 +248,18 @@ const KNOWN_KEYS: [&str; 13] = [
     "menu_bar_icon_active",
     "menu_bar_icon_inactive",
     "notes",
+    "plugins",
 ];
+
+/// A plugin id: a lowercase letter, then up to 63 lowercase letters, digits,
+/// `-` or `.`. The id names the plugin's folder and its config key, so it
+/// can never hold a path separator.
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    matches!(chars.next(), Some('a'..='z'))
+        && id.len() <= 64
+        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '.'))
+}
 
 /// Validates config.toml text.
 pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
@@ -358,6 +374,17 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         }
     }
 
+    if let Some(value) = table.get("plugins") {
+        let plugins = value.as_table().ok_or("plugins must be a table of plugin ids set to true or false")?;
+        for (id, on) in plugins {
+            if !is_valid_plugin_id(id) {
+                return Err(format!("plugins.{id}: not a valid plugin id"));
+            }
+            let on = on.as_bool().ok_or_else(|| format!("plugins.{id} must be true or false"))?;
+            config.plugins.insert(id.clone(), on);
+        }
+    }
+
     Ok(config)
 }
 
@@ -380,6 +407,8 @@ pub enum ConfigChange {
     ExcludedAppsRemoved(String),
     ContinuousIntervalSeconds(u32),
     SearchByMeaning(bool),
+    /// Turns one plugin on or off under `[plugins]`; other plugin keys are kept.
+    PluginEnabled { id: String, enabled: bool },
 }
 
 /// The file every settings save holds an exclusive lock on, so two saves
@@ -403,9 +432,16 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
 
 /// Opens `path` for writing with mode 0600 from the start. `truncate` empties
 /// an existing file.
-fn open_private(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
+/// Opens `path` for writing with mode 0600. With `fresh`, the file must not
+/// exist yet, so it is always created with that mode; an existing file keeps
+/// the mode it already has, which may be wider.
+fn open_private(path: &Path, fresh: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(truncate);
+    if fresh {
+        options.write(true).create_new(true);
+    } else {
+        options.write(true).create(true).truncate(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -483,6 +519,30 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
             ("continuous_interval_s", toml_edit::value(i64::from(seconds)))
         }
         ConfigChange::SearchByMeaning(on) => ("search_by_meaning", toml_edit::value(on)),
+        ConfigChange::PluginEnabled { id, enabled } => {
+            if !is_valid_plugin_id(&id) {
+                return Err(format!("{id} is not a valid plugin id"));
+            }
+            let plugins = match doc.get("plugins") {
+                None => {
+                    let mut table = toml_edit::Table::new();
+                    table[id.as_str()] = toml_edit::value(enabled);
+                    toml_edit::Item::Table(table)
+                }
+                Some(toml_edit::Item::Table(table)) => {
+                    let mut table = table.clone();
+                    table[id.as_str()] = toml_edit::value(enabled);
+                    toml_edit::Item::Table(table)
+                }
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => {
+                    let mut table = table.clone();
+                    table.insert(&id, enabled.into());
+                    toml_edit::value(table)
+                }
+                Some(other) => return Err(format!("plugins must be a table, not {}", other.type_name())),
+            };
+            ("plugins", plugins)
+        }
     };
     doc[key] = value;
     let new_text = doc.to_string();
@@ -493,6 +553,12 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
     let temp = data_dir.join(format!(".{}.tmp", CONFIG_FILE_NAME));
     let write_temp = || -> std::io::Result<()> {
         use std::io::Write;
+        // A temp file left by a crash may have any mode, so it is replaced,
+        // never reused. The settings lock keeps another save away meanwhile.
+        match std::fs::remove_file(&temp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let mut file = open_private(&temp, true)?;
         file.write_all(new_text.as_bytes())?;
         file.sync_all()
@@ -828,6 +894,19 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_world_readable_temp_file_left_by_a_crash_never_becomes_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(format!(".{}.tmp", CONFIG_FILE_NAME));
+        std::fs::write(&temp, "half written").unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_config_change(dir.path(), ConfigChange::KeepMediaDays(KeepDays::Days(7))).unwrap();
+        let mode = std::fs::metadata(dir.path().join(CONFIG_FILE_NAME)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     #[test]
     fn a_saved_notes_runner_goes_under_notes_and_keeps_other_keys_and_comments() {
         let dir = tempfile::tempdir().unwrap();
@@ -846,6 +925,42 @@ mod tests {
         let saved = save_config_change(fresh.path(), ConfigChange::NotesRunner(NotesRunner::Claude)).unwrap();
         assert_eq!(load_user_config(fresh.path()).unwrap().notes_runner, NotesRunner::Claude);
         assert_eq!(saved.notes_runner, NotesRunner::Claude);
+    }
+
+    #[test]
+    fn a_plugin_switch_is_saved_under_plugins_and_keeps_other_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "# mine\n[plugins]\n# keep this one\nmeaning-search = false\n").unwrap();
+        let change = ConfigChange::PluginEnabled { id: "notes".into(), enabled: false };
+        let saved = save_config_change(dir.path(), change).unwrap();
+        assert_eq!(saved.plugins.get("meaning-search"), Some(&false));
+        assert_eq!(saved.plugins.get("notes"), Some(&false));
+        let text = std::fs::read_to_string(&path).unwrap();
+        for kept in ["# mine", "# keep this one", "meaning-search = false", "notes = false"] {
+            assert!(text.contains(kept), "{kept} lost: {text}");
+        }
+        assert_eq!(load_user_config(dir.path()).unwrap(), saved);
+
+        let saved = save_config_change(dir.path(), ConfigChange::PluginEnabled { id: "notes".into(), enabled: true }).unwrap();
+        assert_eq!(saved.plugins.get("notes"), Some(&true));
+        assert_eq!(saved.plugins.get("meaning-search"), Some(&false));
+    }
+
+    #[test]
+    fn a_plugin_id_that_could_name_a_path_is_refused() {
+        for bad in ["", "../x", "a/b", "Notes", "1x", "a b", &"a".repeat(65)] {
+            assert!(!is_valid_plugin_id(bad), "{bad} accepted");
+            let dir = tempfile::tempdir().unwrap();
+            let change = ConfigChange::PluginEnabled { id: bad.to_string(), enabled: true };
+            assert!(save_config_change(dir.path(), change).is_err(), "{bad} saved");
+        }
+        for good in ["notes", "meaning-search", "x.y-2", &"a".repeat(64)] {
+            assert!(is_valid_plugin_id(good), "{good} refused");
+        }
+        assert!(parse_user_config("[plugins]\n\"../x\" = true\n").is_err());
+        assert!(parse_user_config("[plugins]\nnotes = \"yes\"\n").is_err());
+        assert!(parse_user_config("plugins = 3\n").is_err());
     }
 
     #[test]

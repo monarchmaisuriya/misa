@@ -550,3 +550,118 @@ pub fn ask_prompt(question: &str, moments: &[crate::routes::content::ContentItem
     }
     prompt
 }
+
+/// The plugin that serves these routes. Turning it off from here would leave
+/// the window no way to turn anything back on.
+const CONTROL_PLUGIN: &str = "control";
+
+fn registry_of(state: &AppState) -> Result<Arc<crate::plugins::EngineRegistry>, Response> {
+    state
+        .registry
+        .upgrade()
+        .ok_or_else(|| json_error(StatusCode::SERVICE_UNAVAILABLE, "Misa is shutting down"))
+}
+
+/// `GET /control/plugins`: every plugin, with its state and what it may use.
+pub async fn list_plugins(State(state): State<Arc<AppState>>) -> Response {
+    match registry_of(&state) {
+        Ok(registry) => Json(serde_json::json!({ "plugins": registry.list() })).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// `POST /control/plugins/{id}/enable|disable`: saves the choice to
+/// config.toml, then turns the plugin on or off now.
+pub async fn switch_plugin(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((id, action)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let enabled = match action.as_str() {
+        "enable" => true,
+        "disable" => false,
+        _ => return json_error(StatusCode::NOT_FOUND, "the action must be enable or disable"),
+    };
+    let registry = match registry_of(&state) {
+        Ok(registry) => registry,
+        Err(response) => return response,
+    };
+    if !registry.list().iter().any(|plugin| plugin.id == id) {
+        return json_error(StatusCode::NOT_FOUND, &format!("no plugin {id:?}"));
+    }
+    if !enabled && id == CONTROL_PLUGIN {
+        return json_error(
+            StatusCode::CONFLICT,
+            "the window controls cannot be turned off from the window; set `control = false` under [plugins] in config.toml",
+        );
+    }
+    let change = ConfigChange::PluginEnabled { id: id.clone(), enabled };
+    let saved = act(&state, "plugin", move |data_dir, controls| {
+        apply_menu_choice(data_dir, MenuChoice::Change(change), controls)
+    })
+    .await;
+    if !saved.status().is_success() {
+        return saved;
+    }
+    let outcome = if enabled { registry.enable(&id).await } else { registry.disable(&id, "user").await };
+    match outcome {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct JobsQuery {
+    pub state: Option<String>,
+    pub limit: Option<u32>,
+}
+
+fn queue_of(state: &AppState) -> Result<misa_jobs::queue::Queue, Response> {
+    state
+        .job_queue
+        .clone()
+        .ok_or_else(|| json_error(StatusCode::SERVICE_UNAVAILABLE, "this server runs no jobs"))
+}
+
+/// `GET /control/jobs?state=failed&limit=50`: the newest jobs first.
+pub async fn list_jobs(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<JobsQuery>,
+) -> Response {
+    let queue = match queue_of(&state) {
+        Ok(queue) => queue,
+        Err(response) => return response,
+    };
+    let filter = match query.state.as_deref().map(misa_jobs::queue::JobState::parse).transpose() {
+        Ok(filter) => filter,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    match queue.list(filter, limit).await {
+        Ok(jobs) => Json(serde_json::json!({ "jobs": jobs })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+/// `POST /control/jobs/{id}/cancel|retry`. 409 when the job is not in a
+/// state that allows it: only a queued or running job can be cancelled, and
+/// only a failed or cancelled job can be retried.
+pub async fn act_on_job(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((id, action)): axum::extract::Path<(i64, String)>,
+) -> Response {
+    let queue = match queue_of(&state) {
+        Ok(queue) => queue,
+        Err(response) => return response,
+    };
+    let now = misa_jobs::worker::now_ms();
+    let (done, refusal) = match action.as_str() {
+        "cancel" => (queue.cancel(id, now).await, "is finished or does not exist"),
+        "retry" => (queue.retry(id, now).await, "has not failed or been cancelled, or does not exist"),
+        _ => return json_error(StatusCode::NOT_FOUND, "the action must be cancel or retry"),
+    };
+    match done {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => json_error(StatusCode::CONFLICT, &format!("job {id} {refusal}")),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}

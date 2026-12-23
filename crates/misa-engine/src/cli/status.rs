@@ -89,12 +89,7 @@ pub async fn handle_status_command(
 }
 
 fn get_base_dir(custom_path: &Option<String>) -> anyhow::Result<PathBuf> {
-    let default_path = paths::default_misa_data_dir();
-
-    Ok(custom_path
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or(default_path))
+    Ok(paths::data_dir_from(custom_path.as_deref())?)
 }
 
 fn dir_size(path: &PathBuf) -> std::io::Result<u64> {

@@ -8,6 +8,7 @@
 
 use crate::local_api_client::{LocalApiClient, MomentFilter, MAX_RESULT_LIMIT};
 use anyhow::{bail, Context, Result};
+use misa_plugin::ToolSpec;
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -69,7 +70,7 @@ impl McpServer {
         let result = match method {
             "initialize" => Ok(initialize_result(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/list" => Ok(self.list_tools().await),
             "tools/call" => self.call_tool(&params).await,
             other => Err((METHOD_NOT_FOUND, format!("unknown method: {other}"))),
         };
@@ -82,11 +83,18 @@ impl McpServer {
     async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        let outcome = match name {
-            "search" => self.search(&args).await,
-            "timeline" => self.timeline(&args).await,
-            "get_note" => read_note_argument(&self.notes_dir, &args),
-            other => return Err((INVALID_PARAMS, format!("unknown tool: {other}"))),
+        let outcome = match run_builtin_tool(&self.api, &self.notes_dir, name, &args).await {
+            Some(outcome) => outcome,
+            // Every other tool belongs to a plugin, which Misa runs.
+            None => match self.api.call_tool(name, &args).await {
+                Ok(Ok(Value::String(text))) => Ok(text),
+                Ok(Ok(value)) => Ok(value.to_string()),
+                Ok(Err(message)) => Err(anyhow::anyhow!(message)),
+                Err(e) if e.to_string().starts_with("unknown tool:") => {
+                    return Err((INVALID_PARAMS, e.to_string()))
+                }
+                Err(e) => Err(e),
+            },
         };
         // Tool failures go back as a result the agent can read and act on.
         Ok(match outcome {
@@ -95,18 +103,43 @@ impl McpServer {
         })
     }
 
-    async fn search(&self, args: &Value) -> Result<String> {
-        let Some(query) = args.get("query").and_then(Value::as_str) else {
-            bail!("search needs a query");
-        };
-        let response = self.api.search(query, &filter_from_arguments(args)?).await?;
-        Ok(serde_json::to_string(&response)?)
+    /// The tools of Misa's plugins that are on. When Misa is not running, or
+    /// its answer cannot be read, the three built-in tools, so `get_note`
+    /// still works.
+    async fn list_tools(&self) -> Value {
+        match self.api.tools().await {
+            Ok(tools) => json!({ "tools": tools }),
+            Err(e) => {
+                // Stderr is the MCP log channel; stdout carries only messages.
+                eprintln!("misa mcp: offering the built-in tools, because Misa's tool list could not be read: {e:#}");
+                json!({ "tools": tool_definitions() })
+            }
+        }
     }
+}
 
-    async fn timeline(&self, args: &Value) -> Result<String> {
-        let response = self.api.timeline(&filter_from_arguments(args)?).await?;
-        Ok(serde_json::to_string(&response)?)
-    }
+/// Runs one of the three built-in tools, or `None` for another name. The
+/// engine's plugins run their tools through this too.
+pub async fn run_builtin_tool(api: &LocalApiClient, notes_dir: &Path, name: &str, args: &Value) -> Option<Result<String>> {
+    Some(match name {
+        "search" => search_tool(api, args).await,
+        "timeline" => timeline_tool(api, args).await,
+        "get_note" => read_note_argument(notes_dir, args),
+        _ => return None,
+    })
+}
+
+async fn search_tool(api: &LocalApiClient, args: &Value) -> Result<String> {
+    let Some(query) = args.get("query").and_then(Value::as_str) else {
+        bail!("search needs a query");
+    };
+    let response = api.search(query, &filter_from_arguments(args)?).await?;
+    Ok(serde_json::to_string(&response)?)
+}
+
+async fn timeline_tool(api: &LocalApiClient, args: &Value) -> Result<String> {
+    let response = api.timeline(&filter_from_arguments(args)?).await?;
+    Ok(serde_json::to_string(&response)?)
 }
 
 fn error_reply(id: Value, code: i64, message: &str) -> Value {
@@ -175,6 +208,21 @@ fn tool_definitions() -> Value {
             "annotations": read_only
         }
     ])
+}
+
+/// The three built-in tools: the list `misa mcp` offers when Misa is not
+/// running, and the specs the engine's plugins add.
+pub fn builtin_tool_specs() -> Vec<ToolSpec> {
+    let tools = tool_definitions().as_array().cloned().unwrap_or_default();
+    tools
+        .into_iter()
+        .map(|tool| ToolSpec {
+            name: tool["name"].as_str().unwrap_or_default().to_string(),
+            description: tool["description"].as_str().unwrap_or_default().to_string(),
+            input_schema: tool["inputSchema"].clone(),
+            annotations: tool["annotations"].clone(),
+        })
+        .collect()
 }
 
 fn read_note_argument(notes_dir: &Path, args: &Value) -> Result<String> {

@@ -743,8 +743,8 @@ async fn extract_frame(
         "12",
         "-qmax",
         "15",
-        "-vsync",
-        "0",
+        "-fps_mode",
+        "passthrough",
         "-threads",
         "1",         // Limit to single thread
         "-cpu-used", // Faster encoding

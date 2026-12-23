@@ -10,11 +10,14 @@ edition = { workspace = true }
 
 [dependencies]
 misa-config = { path = "../misa-config" }
+misa-db = { path = "../misa-db" }
 anyhow = "1.0.86"
 misa-time = { path = "../misa-time" }
 futures = "0.3.31"
 reqwest = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

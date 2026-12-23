@@ -9,7 +9,7 @@
 use crate::api_token::{read_token, token_path};
 use crate::routes::search::SearchResponse;
 use crate::routes::time::parse_flexible_datetime;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use misa_time::{DateTime, Utc};
 use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
@@ -213,6 +213,43 @@ impl LocalApiClient {
             Some(MomentKind::Audio) => params.push(("content_type", "audio".to_string())),
         }
         self.fetch("/timeline", params, filter).await
+    }
+
+    /// The agent tools of Misa's plugins that are on, from `GET /tools`.
+    pub async fn tools(&self) -> Result<serde_json::Value> {
+        let request = authorized_get(&self.data_dir, self.port, "/tools", Vec::new())?;
+        let (status, body) = self.transport.send(request).await?;
+        ensure!(status == 200, "Misa answered {status} for its tool list");
+        let answer: serde_json::Value =
+            serde_json::from_slice(&body).context("Misa's tool list is not JSON")?;
+        answer
+            .get("tools")
+            .filter(|tools| tools.is_array())
+            .cloned()
+            .context("Misa's tool list has no tools array")
+    }
+
+    /// Runs one plugin tool through `POST /tools/{name}`. The outer error
+    /// means Misa could not be asked; the inner one is the tool's own
+    /// failure, which an agent can read and act on.
+    pub async fn call_tool(&self, name: &str, input: &serde_json::Value) -> Result<std::result::Result<serde_json::Value, String>> {
+        let mut request = authorized_get(&self.data_dir, self.port, &format!("/tools/{name}"), Vec::new())?;
+        *request.method_mut() = reqwest::Method::POST;
+        request.headers_mut().insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        *request.body_mut() = Some(serde_json::to_vec(input)?.into());
+        let (status, body) = self.transport.send(request).await?;
+        let answer: serde_json::Value = serde_json::from_slice(&body)
+            .with_context(|| format!("Misa answered {status} for the tool {name}, and the answer is not JSON"))?;
+        let message = || answer.get("error").and_then(|e| e.as_str()).unwrap_or("no message").to_string();
+        match status {
+            200 => answer.get("result").cloned().map(Ok).context("Misa's tool answer has no result"),
+            404 => Err(anyhow!("unknown tool: {name}")),
+            422 => Ok(Err(message())),
+            _ => Err(anyhow!("Misa answered {status} for the tool {name}: {}", message())),
+        }
     }
 
     async fn fetch(

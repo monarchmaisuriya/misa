@@ -8720,7 +8720,7 @@ LIMIT ? OFFSET ?
 
     /// Spawn a background task that runs `PRAGMA wal_checkpoint(TRUNCATE)` every 5 minutes.
     /// This prevents unbounded WAL growth when long-running readers block auto-checkpoint.
-    pub fn start_wal_maintenance(&self) {
+    pub fn start_wal_maintenance(&self) -> tokio::task::JoinHandle<()> {
         let pool = self.pool.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
@@ -8749,7 +8749,7 @@ LIMIT ? OFFSET ?
                     Err(e) => warn!("wal checkpoint failed: {}", e),
                 }
             }
-        });
+        })
     }
 
     /// Spawn a one-shot background `PRAGMA quick_check` shortly after startup.

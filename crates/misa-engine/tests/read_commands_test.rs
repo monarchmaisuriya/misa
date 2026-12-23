@@ -102,12 +102,14 @@ impl ApiTransport for RouterTransport {
     fn send(&self, request: reqwest::Request) -> BoxFuture<'_, anyhow::Result<(u16, Vec<u8>)>> {
         let url = request.url();
         let mut builder = Request::builder()
+            .method(request.method().as_str())
             .uri(format!("{}?{}", url.path(), url.query().unwrap_or("")))
             .header("Host", format!("{}:{}", url.host_str().unwrap(), url.port().unwrap()));
         for (name, value) in request.headers() {
             builder = builder.header(name.as_str(), value.as_bytes());
         }
-        let request = builder.body(Body::empty()).unwrap();
+        let body = request.body().and_then(|b| b.as_bytes()).map(<[u8]>::to_vec).unwrap_or_default();
+        let request = builder.body(Body::from(body)).unwrap();
         let router = self.0.clone();
         Box::pin(async move {
             let response = router.oneshot(request).await.unwrap();
