@@ -426,7 +426,7 @@ impl Render for Calls {
                 .child(self.open_call_view(theme))
                 .into_any_element(),
         };
-        page("Calls", action, body, theme)
+        page("Calls", "phone", action, body, theme)
     }
 }
 

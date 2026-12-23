@@ -164,7 +164,7 @@ impl Render for Notes {
                 .child(self.reader(theme))
                 .into_any_element(),
         };
-        page("Notes", open_folder, body, theme)
+        page("Notes", "notebook-pen", open_folder, body, theme)
     }
 }
 

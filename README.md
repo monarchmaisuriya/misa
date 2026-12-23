@@ -97,7 +97,7 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 "Open Timeline" in the menu opens a window that shows one day: every screen and call in a list, the picture or the call's words beside it, and a strip of the whole day below. Play shows the screens one after another and plays the sound of a call.
 
-The window has six sections in a sidebar, so everything the menu and the `misa` commands do can also be done from it:
+The window has nine sections in a sidebar, so everything the menu and the `misa` commands do can also be done from it. Cmd+1 to Cmd+9 open them, and Cmd+\\ collapses the sidebar to icons:
 
 | Section | What it holds |
 | --- | --- |
@@ -107,8 +107,13 @@ The window has six sections in a sidebar, so everything the menu and the `misa` 
 | Settings | Every setting in `config.toml`, changed while Misa runs |
 | Health | Status, doctor, database check, backup, unlock, cleanup and repair |
 | Agents | Install or remove agent skills, and the API token |
+| Models | The runner and model for daily notes, Ask and chat; the speech-to-text model; the search-by-meaning model (shown, not changeable) |
+| Chat | Conversations with Misa, saved in `~/.misa/chats/` |
+| Plugins | Turn each plugin on or off, and see background jobs, with Retry or Cancel |
 
 The sidebar footer shows whether Misa is recording, with a Start or Stop button.
+
+**Chat** lets you talk to Misa the way an agent does through its MCP tools: the model can search your moments, read the timeline and open notes, and shows which tools it used. Chat uses the runner and model set for it on the Models page, or Ask's when none is set. Each chat is a file in `~/.misa/chats/`, readable only by you. Enter sends, Shift+Enter starts a new line, and "Ask again" retries a question that went unanswered. A cloud runner asks once per window before any text leaves the Mac.
 
 **Ask** (Cmd Enter, or the Ask button in the search box) sends your question and the text of up to 20 matching moments to the notes runner set in Settings, and shows its answer above those moments. With Ollama it uses the model of the daily note job. With Claude, Codex or OpenCode the text leaves this Mac, so the window says which company gets it, and pressing Ask again sends it. That yes lasts until the window closes. Ask sends recorded text as it was recorded, which can include anything typed on screen.
 
@@ -175,7 +180,7 @@ Misa can write a daily note from what it saw that day. This is **off by default*
 
 - Runners:
   - `ollama`: a local model served by Ollama on `127.0.0.1:11434`. Nothing leaves the Mac. Set the model name with `model:` in the job file, for example `model: gemma4:12b` (a 7.7 GB download with `ollama pull gemma4:12b`). Do not use a model whose name ends in `cloud`: Ollama sends those prompts to its own servers. Misa asks Ollama for enough room to read the whole day; if the day still does not fit, the note fails instead of covering only part of it.
-  - `claude`, `codex` or `opencode`: the command line tool of that name, which must be installed and logged in. Misa looks for it on PATH, then in `~/.local/bin`, `~/.opencode/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. **These are cloud runners: when a note job runs, that day's screen text and call transcripts are sent to the provider.** Misa writes this notice to its log when it starts.
+  - `claude`, `codex` or `opencode`: the command line tool of that name, which must be installed and logged in. Misa looks for it on PATH, then in `~/.local/bin`, `~/.opencode/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. **These are cloud runners: when a note job runs, that day's screen text and call transcripts are sent to the provider.** Misa writes this notice to its log when it starts. Misa runs each tool with its own tools turned off: Codex may only read, with your Codex settings and MCP servers left out (`--ignore-user-config`), and OpenCode runs as a Misa agent that may only read its prompt and call Misa's tools. Claude Code gets only Misa's tools.
 - The default job, `~/.misa/jobs/daily-note/job.md`, runs at 18:00 and writes `~/.misa/notes/daily/<date>.md`. Edit the file to change the time, the prompt, the runner or the model. Set `enabled: false` in it to pause the daily note, or delete its folder to remove it for good: Misa writes the default job only once. Each folder under `~/.misa/jobs/` with a `job.md` file is a job.
 - A note is written from every word of your calls and a short preview of each window, listed at most once every 5 minutes. After 200,000 characters the rest of the day is left out.
 - A note missed while the Mac was off or asleep is written later, for its own date, for up to the last 7 days (a missed day with nothing recorded is skipped). Days when the job was disabled, or notes were off, are not made up. A failed note is tried up to 3 times, 30 minutes apart. A note you delete is not written again. The menu shows "Last note failed: <job>" until a later note is written. "Open notes folder" in the menu opens `~/.misa/notes`.

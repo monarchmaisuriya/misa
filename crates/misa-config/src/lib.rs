@@ -17,11 +17,13 @@
 //! engine consumes.
 
 mod defaults;
+mod models;
 mod recording;
 pub mod screen_lock;
 mod user_config;
 
 pub use defaults::*;
+pub use models::*;
 pub use recording::*;
 pub use user_config::*;
 pub use screen_lock::{

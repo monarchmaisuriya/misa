@@ -2,17 +2,27 @@
 
 pub mod agents;
 pub mod calls;
+pub mod chat;
 pub mod health;
+pub mod models;
 pub mod notes;
+pub mod plugins;
 pub mod settings;
 
 use crate::fonts::BODY;
-use crate::theme::{Theme, TOP};
+use crate::theme::{icon, Theme, TOP};
 use gpui::{div, prelude::*, px, Div, FontWeight, Role, Stateful};
 use misa_time::{Local, NaiveDate};
 
-/// A section: its title with at most one action beside it, then `body`.
-pub(crate) fn page(title: &'static str, action: Option<impl IntoElement>, body: impl IntoElement, theme: Theme) -> Div {
+/// A section: its icon and title with at most one action beside it, a
+/// line, then `body`. The icon is the one beside the section in the sidebar.
+pub(crate) fn page(
+    title: &'static str,
+    glyph: &'static str,
+    action: Option<impl IntoElement>,
+    body: impl IntoElement,
+    theme: Theme,
+) -> Div {
     div()
         .size_full()
         .bg(theme.background)
@@ -30,7 +40,16 @@ pub(crate) fn page(title: &'static str, action: Option<impl IntoElement>, body: 
                 .gap_4()
                 .h(TOP)
                 .px_6()
-                .child(div().id("section-title").role(Role::Heading).text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
+                .border_b_1()
+                .border_color(theme.line)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(glyph, theme.muted))
+                        .child(div().id("section-title").role(Role::Heading).text_lg().font_weight(FontWeight::SEMIBOLD).child(title)),
+                )
                 .children(action),
         )
         .child(div().flex().flex_1().min_h_0().child(body))
@@ -82,9 +101,11 @@ pub(crate) mod harness {
             done
         }
 
+        /// Waits for `ready`, moving GPUI's test clock 50 ms per try so timed reads run.
         pub fn until(&mut self, what: &str, ready: impl Fn(&V) -> bool) {
             let started = Instant::now();
             loop {
+                self.cx.advance_clock(Duration::from_millis(50));
                 self.cx.run_until_parked();
                 if self.act(|this, _, _| ready(this)) {
                     return;

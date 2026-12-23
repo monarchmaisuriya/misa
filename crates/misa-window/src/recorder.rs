@@ -17,6 +17,12 @@ pub struct RecorderState {
     pub settings: Option<SettingsState>,
     /// Whether Ask can answer now; `None` from a Misa without a recorder.
     pub ask: Option<AskState>,
+    /// The same for chat, which can have its own runner.
+    #[serde(default)]
+    pub chat: Option<AskState>,
+    /// Plugins turned off; the sections they provide are hidden.
+    #[serde(default)]
+    pub plugins_off: Vec<String>,
 }
 
 /// Whether Ask can answer, and the runner it sends text to. Misa decides
@@ -81,11 +87,47 @@ pub async fn quit(data_dir: &Path) -> Result<()> {
     change(data_dir, "quit", serde_json::json!({})).await
 }
 
+/// Which runner and model one agent job uses, as `/control/models` says.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JobModels {
+    /// "notes", "ask" or "chat".
+    pub job: String,
+    /// What the job uses now.
+    pub runner: String,
+    pub model: Option<String>,
+    /// What models.toml holds for the job.
+    pub chosen_runner: Option<String>,
+    pub chosen_model: Option<String>,
+    /// The daily note's job.md names its runner, which wins over the choice.
+    pub runner_from_job_file: bool,
+}
+
+/// Everything the Models section shows.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModelsState {
+    pub jobs: Vec<JobModels>,
+    pub runners: Vec<String>,
+    /// The speech engine from Misa's next start, and the choices.
+    pub speech_engine: String,
+    pub speech_engines: Vec<String>,
+    pub meaning_model: String,
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn models(data_dir: &Path) -> Result<Option<ModelsState>> {
+    read(data_dir, "models").await
+}
+
 async fn read_state<T: serde::de::DeserializeOwned>(data_dir: &Path) -> Result<Option<T>> {
+    read(data_dir, "state").await
+}
+
+/// Reads `/control/<route>`. `Ok(None)` when Misa is not running.
+async fn read<T: serde::de::DeserializeOwned>(data_dir: &Path, route: &str) -> Result<Option<T>> {
     let port = crate::local_api::port(data_dir)?;
     let Some(token) = crate::local_api::token(data_dir, "control-token")? else { return Ok(None) };
     let sent = crate::local_api::client(Duration::from_secs(5))?
-        .get(format!("http://127.0.0.1:{port}/control/state"))
+        .get(format!("http://127.0.0.1:{port}/control/{route}"))
         .bearer_auth(token)
         .send()
         .await;
@@ -104,22 +146,28 @@ pub async fn set_recording(data_dir: &Path, on: bool) -> Result<()> {
 /// Sends one change to `/control/<route>`. Misa's own words come back as the
 /// error when it refuses.
 pub async fn change(data_dir: &Path, route: &str, body: serde_json::Value) -> Result<()> {
+    request(data_dir, reqwest::Method::POST, route, Some(body)).await.map(|_| ())
+}
+
+/// Sends `method` to `/control/<route>` and returns the reply's body. Misa's
+/// own words come back as the error when it refuses.
+async fn request(data_dir: &Path, method: reqwest::Method, route: &str, body: Option<serde_json::Value>) -> Result<String> {
     let port = crate::local_api::port(data_dir)?;
     let Some(token) = crate::local_api::token(data_dir, "control-token")? else { anyhow::bail!(NOT_RUNNING) };
-    let sent = crate::local_api::client(Duration::from_secs(30))?
-        .post(format!("http://127.0.0.1:{port}/control/{route}"))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await;
-    let response = match sent {
+    let mut sending = crate::local_api::client(Duration::from_secs(30))?
+        .request(method, format!("http://127.0.0.1:{port}/control/{route}"))
+        .bearer_auth(token);
+    if let Some(body) = body {
+        sending = sending.json(&body);
+    }
+    let response = match sending.send().await {
         Err(error) if error.is_connect() => anyhow::bail!(NOT_RUNNING),
         sent => sent?,
     };
-    if response.status().is_success() {
-        return Ok(());
-    }
     let status = response.status();
+    if status.is_success() {
+        return Ok(response.text().await?);
+    }
     #[derive(Deserialize)]
     struct Refused {
         error: String,
@@ -128,6 +176,165 @@ pub async fn change(data_dir: &Path, route: &str, body: serde_json::Value) -> Re
         Ok(refused) => anyhow::bail!(refused.error),
         Err(_) => anyhow::bail!("Misa answered {status}"),
     }
+}
+
+/// One saved chat, as `/control/chats/<id>` gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Chat {
+    pub id: String,
+    pub title: String,
+    pub messages: Vec<ChatMessage>,
+    pub pending: Option<ChatPending>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    /// "user" or "assistant".
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub tools: Vec<ToolUse>,
+    /// On a question: why it got no answer.
+    pub error: Option<String>,
+}
+
+/// A tool the model called, with what it looked up.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ToolUse {
+    pub name: String,
+    pub summary: String,
+}
+
+/// The turn being answered now.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatPending {
+    pub message_id: String,
+    pub runner: String,
+    #[serde(default)]
+    pub tools: Vec<ToolUse>,
+}
+
+/// One line of the chat list, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatSummary {
+    pub id: String,
+    pub title: String,
+    pub messages: usize,
+    pub answering: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatList {
+    pub chats: Vec<ChatSummary>,
+    /// Chat files Misa could not read.
+    pub unreadable: usize,
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn chats(data_dir: &Path) -> Result<Option<ChatList>> {
+    read(data_dir, "chats").await
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn chat(data_dir: &Path, id: &str) -> Result<Option<Chat>> {
+    read(data_dir, &format!("chats/{id}")).await
+}
+
+pub async fn new_chat(data_dir: &Path) -> Result<Chat> {
+    Ok(serde_json::from_str(&request(data_dir, reqwest::Method::POST, "chats", None).await?)?)
+}
+
+/// Sends `text` to the chat, for the runner the window showed.
+pub async fn send_message(data_dir: &Path, id: &str, text: &str, runner: &str) -> Result<()> {
+    let body = serde_json::json!({ "text": text, "runner": runner });
+    request(data_dir, reqwest::Method::POST, &format!("chats/{id}/messages"), Some(body)).await.map(|_| ())
+}
+
+/// Asks again for chat `id`'s last, unanswered message, with `runner`.
+pub async fn retry_chat(data_dir: &Path, id: &str, runner: &str) -> Result<()> {
+    let body = serde_json::json!({ "runner": runner });
+    request(data_dir, reqwest::Method::POST, &format!("chats/{id}/retry"), Some(body)).await.map(|_| ())
+}
+
+pub async fn stop_chat(data_dir: &Path, id: &str) -> Result<()> {
+    request(data_dir, reqwest::Method::POST, &format!("chats/{id}/stop"), None).await.map(|_| ())
+}
+
+pub async fn delete_chat(data_dir: &Path, id: &str) -> Result<()> {
+    request(data_dir, reqwest::Method::DELETE, &format!("chats/{id}"), None).await.map(|_| ())
+}
+
+/// One plugin, as `/control/plugins` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// "built_in" or "outside".
+    pub kind: String,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    /// not_started, starting, active, running, stopped, failed or disabled.
+    pub state: String,
+    /// Why a failed plugin stopped.
+    pub error: Option<String>,
+    pub restarts_last_hour: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PluginList {
+    pub plugins: Vec<Plugin>,
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn plugins(data_dir: &Path) -> Result<Option<PluginList>> {
+    read(data_dir, "plugins").await
+}
+
+/// Turns a plugin on or off. `Ok(true)` when the change waits for Misa's
+/// next start.
+pub async fn switch_plugin(data_dir: &Path, id: &str, on: bool) -> Result<bool> {
+    let action = if on { "enable" } else { "disable" };
+    let reply = request(data_dir, reqwest::Method::POST, &format!("plugins/{id}/{action}"), None).await?;
+    #[derive(Deserialize)]
+    struct Switched {
+        #[serde(default)]
+        after_restart: bool,
+    }
+    Ok(serde_json::from_str::<Switched>(&reply)?.after_restart)
+}
+
+/// One background job, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Job {
+    pub id: i64,
+    pub kind: String,
+    /// queued, running, succeeded, failed or cancelled.
+    pub state: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JobList {
+    pub jobs: Vec<Job>,
+}
+
+/// The newest jobs, only those in `state` when given. `Ok(None)` when Misa
+/// is not running.
+pub async fn jobs(data_dir: &Path, state: Option<&str>) -> Result<Option<JobList>> {
+    match state {
+        Some(state) => read(data_dir, &format!("jobs?state={state}")).await,
+        None => read(data_dir, "jobs").await,
+    }
+}
+
+/// `act` is "cancel" or "retry".
+pub async fn act_on_job(data_dir: &Path, id: i64, act: &str) -> Result<()> {
+    request(data_dir, reqwest::Method::POST, &format!("jobs/{id}/{act}"), None).await.map(|_| ())
 }
 
 const NOT_RUNNING: &str = "Misa isn't running";
@@ -167,6 +374,8 @@ mod tests {
                 last_note_failure: None,
                 settings: None,
                 ask: None,
+                chat: None,
+                plugins_off: Vec::new(),
             })
         );
         let asked = served.join().unwrap();

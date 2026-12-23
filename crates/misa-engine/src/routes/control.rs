@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use misa_config::{
-    CaptureMode, ConfigChange, KeepDays, MenuBarIcon, NotesRunner, TranscriptLanguage, UserConfig,
+    CaptureMode, ConfigChange, KeepDays, MenuBarIcon, ModelJob, ModelsConfig, NotesRunner,
+    TranscriptLanguage, UserConfig,
     DEFAULT_EXCLUDED_APPS,
 };
 use misa_core::Language;
@@ -29,6 +30,9 @@ pub const CONTROL_ROUTES: &[&str] = &[
     "/control/menu-icon-image",
     "/control/quit",
     "/control/ask",
+    "/control/models",
+    "/control/models/speech",
+    "/control/chats",
 ];
 
 /// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
@@ -63,6 +67,10 @@ pub struct ControlState {
     pub settings: Option<Settings>,
     /// `None` when this server has no recorder to control.
     pub ask: Option<AskReadiness>,
+    /// The same for chat, which can have its own runner.
+    pub chat: Option<AskReadiness>,
+    /// Plugins turned off, so the window hides the sections they provide.
+    pub plugins_off: Vec<String>,
 }
 
 /// Whether Ask can answer now, and the runner it would send the text to.
@@ -74,16 +82,186 @@ pub struct AskReadiness {
     pub blocked: Option<&'static str>,
 }
 
-/// The live runner, the daily note job's model, and why Ask can't run.
-fn ask_readiness(data_dir: &Path) -> (NotesRunner, Option<String>, Option<&'static str>) {
-    let runner = live_settings::current_notes_runner();
-    let model = daily_note_model(data_dir);
+/// The runner and model Ask or chat uses, and why it can't run. The runner
+/// is the one chosen for the job in models.toml, else the live notes runner.
+/// The model follows `misa_config::model_for`.
+pub(crate) fn job_readiness(data_dir: &Path, job: ModelJob) -> (NotesRunner, Option<String>, Option<&'static str>) {
+    let models = match misa_config::load_models_config(data_dir) {
+        Ok(models) => models,
+        Err(_) => return (live_settings::current_notes_runner(), None, Some("models.toml can't be read; fix it in Models")),
+    };
+    let (runner, model) = job_runner_and_model(job, &models, daily_note_job(data_dir).as_ref());
     let blocked = match runner {
         NotesRunner::None => Some("Choose a notes runner in Settings"),
         NotesRunner::Ollama if model.is_none() => Some("Set a model in the daily note job"),
         _ => None,
     };
     (runner, model, blocked)
+}
+
+/// The runner and model a job uses now. Notes: job.md's runner, else the
+/// notes runner in Settings. Ask: its own runner, else the notes runner in
+/// Settings. Chat: its own runner and model, else what Ask resolves to. The
+/// model follows `misa_config::model_for`.
+fn job_runner_and_model(
+    job: ModelJob,
+    models: &ModelsConfig,
+    daily_note: Option<&misa_jobs::JobFile>,
+) -> (NotesRunner, Option<String>) {
+    let choice = models.choice(job);
+    let ollama_model = daily_note.and_then(|note| note.model.as_deref());
+    let runner = match job {
+        ModelJob::Notes => daily_note.and_then(|note| note.runner),
+        ModelJob::Ask => choice.runner,
+        ModelJob::Chat => {
+            let (ask_runner, ask_model) = job_runner_and_model(ModelJob::Ask, models, daily_note);
+            if choice.runner.is_none() && choice.model.is_none() {
+                return (ask_runner, ask_model);
+            }
+            Some(choice.runner.unwrap_or(ask_runner))
+        }
+    }
+    .unwrap_or_else(live_settings::current_notes_runner);
+    (runner, misa_config::model_for(runner, choice, ollama_model))
+}
+
+/// One job on the Models page.
+#[derive(Debug, Serialize)]
+pub struct JobModels {
+    pub job: &'static str,
+    /// The runner and model the job uses now.
+    pub runner: &'static str,
+    pub model: Option<String>,
+    /// What models.toml holds for the job.
+    pub chosen_runner: Option<&'static str>,
+    pub chosen_model: Option<String>,
+    /// True when the daily note's job.md names its runner, which then wins
+    /// over Settings.
+    pub runner_from_job_file: bool,
+}
+
+/// Everything the Models page shows.
+#[derive(Debug, Serialize)]
+pub struct ModelsView {
+    pub jobs: Vec<JobModels>,
+    /// Runner names a job can be given.
+    pub runners: Vec<&'static str>,
+    /// The speech engine from the next start, and the choices.
+    pub speech_engine: String,
+    pub speech_engines: Vec<&'static str>,
+    /// Fixed: changing it needs a full re-index.
+    pub meaning_model: &'static str,
+}
+
+/// The Models page: each job's runner and model, speech and meaning models.
+pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
+    let Some(control) = state.recorder_control.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
+    };
+    let outcome = tokio::task::spawn_blocking(move || -> Result<ModelsView, String> {
+        let data_dir = &control.data_dir;
+        let models = misa_config::load_models_config(data_dir)?;
+        let daily_note = daily_note_job(data_dir);
+        let jobs = [ModelJob::Notes, ModelJob::Ask, ModelJob::Chat]
+            .into_iter()
+            .map(|job| {
+                let (runner, model) = job_runner_and_model(job, &models, daily_note.as_ref());
+                let choice = models.choice(job);
+                JobModels {
+                    job: job.name(),
+                    runner: runner.name(),
+                    model,
+                    chosen_runner: choice.runner.map(NotesRunner::name),
+                    chosen_model: choice.model.clone(),
+                    runner_from_job_file: job == ModelJob::Notes
+                        && daily_note.as_ref().is_some_and(|note| note.runner.is_some()),
+                }
+            })
+            .collect();
+        Ok(ModelsView {
+            jobs,
+            runners: NotesRunner::ALL.into_iter().filter(|r| *r != NotesRunner::None).map(NotesRunner::name).collect(),
+            speech_engine: crate::cli::stored_speech_engine(data_dir).map_err(|e| format!("{e:#}"))?,
+            speech_engines: crate::cli::speech_engine_names(),
+            meaning_model: misa_meaning::MeaningModel::ID,
+        })
+    })
+    .await;
+    match outcome {
+        Ok(Ok(view)) => Json(view).into_response(),
+        Ok(Err(message)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("reading models stopped: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ModelChoiceRequest {
+    pub job: String,
+    /// `None` clears the job's choice.
+    pub runner: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Saves one job's runner and model in models.toml. The next run reads it.
+pub async fn choose_model(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ModelChoiceRequest>,
+) -> Response {
+    let Some(control) = state.recorder_control.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
+    };
+    let jobs = [ModelJob::Notes, ModelJob::Ask, ModelJob::Chat];
+    let Some(job) = jobs.into_iter().find(|job| job.name() == request.job) else {
+        return json_error(StatusCode::BAD_REQUEST, "unknown job; known jobs: notes, ask, chat");
+    };
+    let runner = match request.runner.as_deref() {
+        None => None,
+        Some(name) => match NotesRunner::ALL.into_iter().find(|runner| runner.name() == name) {
+            Some(runner) => Some(runner),
+            None => return json_error(StatusCode::BAD_REQUEST, "unknown runner; known runners: ollama, claude, codex, opencode"),
+        },
+    };
+    let choice = misa_config::ModelChoice { runner, model: request.model };
+    saved(&control.data_dir, "model choice", move |data_dir| {
+        misa_config::save_model_choice(data_dir, job, &choice).map(|_| ())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct SpeechEngineRequest {
+    pub engine: String,
+}
+
+/// Saves the speech engine. Misa uses it from its next start.
+pub async fn choose_speech_engine(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SpeechEngineRequest>,
+) -> Response {
+    let Some(control) = state.recorder_control.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
+    };
+    saved(&control.data_dir, "speech engine", move |data_dir| {
+        crate::cli::save_speech_engine(data_dir, &request.engine)
+    })
+    .await
+}
+
+/// Runs a file save off the async threads. A refused value is a 400.
+async fn saved(
+    data_dir: &Path,
+    what: &'static str,
+    save: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+) -> Response {
+    let data_dir = data_dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || save(&data_dir)).await {
+        Ok(Ok(())) => {
+            tracing::info!("control: saved {what}, source window");
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, &message),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("the save stopped before it finished: {e}")),
+    }
 }
 
 /// The running config, with the same names and values `/control/settings`
@@ -152,9 +330,24 @@ pub async fn control_state(State(state): State<Arc<AppState>>) -> Json<ControlSt
         settings: live_settings::current_config()
             .map(|config| Settings::from_config(&config, state.api_port)),
         ask: state.recorder_control.as_ref().map(|control| {
-            let (runner, _, blocked) = ask_readiness(&control.data_dir);
+            let (runner, _, blocked) = job_readiness(&control.data_dir, ModelJob::Ask);
             AskReadiness { runner: runner.name(), blocked }
         }),
+        chat: state.recorder_control.as_ref().map(|control| {
+            let (runner, _, blocked) = job_readiness(&control.data_dir, ModelJob::Chat);
+            AskReadiness { runner: runner.name(), blocked }
+        }),
+        plugins_off: registry_of(&state).map_or_else(
+            |_| Vec::new(),
+            |registry| {
+                registry
+                    .list()
+                    .into_iter()
+                    .filter(|plugin| matches!(plugin.state, misa_plugin::PluginState::Disabled { .. }))
+                    .map(|plugin| plugin.id)
+                    .collect()
+            },
+        ),
     })
 }
 
@@ -387,6 +580,18 @@ mod tests {
     }
 
     #[test]
+    fn chat_with_nothing_chosen_uses_what_ask_resolves_to() {
+        let mut models = ModelsConfig::default();
+        models.ask = misa_config::ModelChoice { runner: Some(NotesRunner::Claude), model: Some("opus".into()) };
+        assert_eq!(
+            job_runner_and_model(ModelJob::Chat, &models, None),
+            (NotesRunner::Claude, Some("opus".to_string()))
+        );
+        models.chat = misa_config::ModelChoice { runner: Some(NotesRunner::Codex), model: None };
+        assert_eq!(job_runner_and_model(ModelJob::Chat, &models, None), (NotesRunner::Codex, None));
+    }
+
+    #[test]
     fn a_value_of_the_wrong_type_is_refused() {
         for (kind, value) in [
             ("capture_mode", json!("sometimes")),
@@ -459,14 +664,14 @@ pub async fn ask(State(state): State<Arc<AppState>>, Json(request): Json<AskRequ
     if question.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "type a question first");
     }
-    let (runner, model, blocked) = ask_readiness(&control.data_dir);
+    let (runner, model, blocked) = job_readiness(&control.data_dir, ModelJob::Ask);
     if let Some(reason) = blocked {
         return json_error(StatusCode::BAD_REQUEST, reason);
     }
     if request.runner != runner.name() {
         return json_error(
             StatusCode::CONFLICT,
-            &format!("The notes runner changed to {}. Check it and ask again.", runner.name()),
+            &format!("Ask's runner changed to {}. Check it and ask again.", runner.name()),
         );
     }
     let Some(_turn) = AskTurn::take() else {
@@ -514,9 +719,9 @@ pub async fn ask(State(state): State<Arc<AppState>>, Json(request): Json<AskRequ
 }
 
 /// The model the daily note job names, which Ask uses too.
-fn daily_note_model(data_dir: &Path) -> Option<String> {
+fn daily_note_job(data_dir: &Path) -> Option<misa_jobs::JobFile> {
     let text = std::fs::read_to_string(data_dir.join("jobs/daily-note/job.md")).ok()?;
-    misa_jobs::parse_job_file("daily-note", &text).ok()?.model
+    misa_jobs::parse_job_file("daily-note", &text).ok()
 }
 
 /// The moments Ask sends to the runner: screen and call text only. The reply
@@ -658,6 +863,17 @@ pub async fn act_on_job(
         Err(response) => return response,
     };
     let now = misa_jobs::worker::now_ms();
+    // A chat reply's job only answers while its chat still waits for it; the
+    // chat's own Retry starts a new wait and a new job.
+    if action == "retry" {
+        match queue.kind_of(id).await {
+            Ok(Some(kind)) if kind == crate::chat::CHAT_TURN_KIND => {
+                return json_error(StatusCode::CONFLICT, "retry this reply from its chat");
+            }
+            Ok(_) => {}
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        }
+    }
     let (done, refusal) = match action.as_str() {
         "cancel" => (queue.cancel(id, now).await, "is finished or does not exist"),
         "retry" => (queue.retry(id, now).await, "has not failed or been cancelled, or does not exist"),

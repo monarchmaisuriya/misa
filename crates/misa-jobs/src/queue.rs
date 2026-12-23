@@ -460,6 +460,23 @@ impl Queue {
             .collect()
     }
 
+    /// The state of one job; `None` when no job has that id.
+    pub async fn state_of(&self, id: i64) -> Result<Option<JobState>> {
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM jobs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.db.pool)
+            .await?;
+        state.as_deref().map(JobState::parse).transpose()
+    }
+
+    /// The kind of one job; `None` when no job has that id.
+    pub async fn kind_of(&self, id: i64) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT kind FROM jobs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.db.pool)
+            .await?)
+    }
+
     /// Deletes finished jobs that finished before `cutoff_ms`. Returns how many.
     pub async fn delete_finished_before(&self, cutoff_ms: i64) -> Result<u64> {
         let mut tx = self.db.begin_immediate_with_retry().await?;
@@ -553,6 +570,18 @@ mod tests {
             q.enqueue(&job("k", Some("daily/2026-12-23"), 1), 0).await.unwrap(),
             Enqueued::Added(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn state_of_follows_one_job_and_is_none_for_an_unknown_id() {
+        let q = queue().await;
+        let id = q.enqueue(&job("k", None, 1), 0).await.unwrap().id();
+        assert_eq!(q.state_of(id).await.unwrap(), Some(JobState::Queued));
+        let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        assert_eq!(q.state_of(id).await.unwrap(), Some(JobState::Running));
+        assert!(q.succeed(&c, None, 2_000).await.unwrap());
+        assert_eq!(q.state_of(id).await.unwrap(), Some(JobState::Succeeded));
+        assert_eq!(q.state_of(id + 1).await.unwrap(), None);
     }
 
     #[tokio::test]

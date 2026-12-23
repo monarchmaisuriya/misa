@@ -370,7 +370,7 @@ impl Render for Health {
             .child(heading("Repair"))
             .children(repairs)
             .when_some(note, |body, note| body.child(div().pt_3().child(says(note, theme))));
-        page("Health", None::<Div>, body, theme)
+        page("Health", "heart-pulse", None::<Div>, body, theme)
     }
 }
 

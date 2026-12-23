@@ -641,8 +641,8 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
         let (values, live) = match &self.shown {
-            Shown::Reading => return page("Settings", None::<Div>, says("Reading settings", theme), theme),
-            Shown::Failed(error) => return page("Settings", None::<Div>, says(error.clone(), theme), theme),
+            Shown::Reading => return page("Settings", "settings", None::<Div>, says("Reading settings", theme), theme),
+            Shown::Failed(error) => return page("Settings", "settings", None::<Div>, says(error.clone(), theme), theme),
             Shown::Live(values) => (values.clone(), true),
             Shown::FromFile(values) => (values.clone(), false),
         };
@@ -715,7 +715,7 @@ impl Render for Settings {
                 )
             })
             .children(groups);
-        page("Settings", None::<Div>, body, theme)
+        page("Settings", "settings", None::<Div>, body, theme)
     }
 }
 

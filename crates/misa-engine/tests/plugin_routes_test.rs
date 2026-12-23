@@ -130,3 +130,21 @@ async fn misa_mcp_offers_the_built_in_tools_when_misa_cannot_list_them() {
     // A router with no routes answers 404, as an older Misa would.
     assert_eq!(mcp_tool_names(Router::new()).await, ["search", "timeline", "get_note"]);
 }
+
+#[tokio::test]
+async fn misa_mcp_with_an_allow_list_lists_and_runs_only_those_tools() {
+    let (router, _registry) = router_with(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("token"), TOKEN).unwrap();
+    let api = LocalApiClient::with_transport(dir.path().to_path_buf(), PORT, Box::new(RouterTransport(router)));
+    let server = McpServer::new(api, dir.path().join("notes")).only(vec!["search".into(), "get_note".into()]);
+
+    let list = server.handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string()).await.unwrap();
+    assert_eq!(tool_names(&list["result"]["tools"]), ["search", "get_note"]);
+
+    for name in ["timeline", "some_plugin_tool"] {
+        let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": name, "arguments": {} } });
+        let reply = server.handle_line(&call.to_string()).await.unwrap();
+        assert_eq!(reply["error"]["code"], -32602, "{name} must be refused: {reply}");
+    }
+}

@@ -1,21 +1,26 @@
 //! The window around every section: a list of sections on the left, and the
 //! open one beside it.
 
-use crate::controls::{pressable, button};
+use crate::controls::{pressable, button, Hint};
 use crate::fonts::BODY;
 use crate::recorder::RecorderState;
-use crate::sections::{agents::Agents, calls::Calls, health::Health, notes::Notes, settings::Settings};
-use crate::theme::{Theme, ROW, TOP};
+use crate::sections::{agents::Agents, calls::Calls, health::Health, models::Models, notes::Notes, settings::Settings};
+use crate::sections::chat::Chat;
+use crate::sections::plugins::Plugins;
+use crate::theme::{icon, Theme, ROW, TOP};
+use crate::window_prefs::WindowPrefs;
 use crate::window::{Close, NextControl, PreviousControl, Timeline};
 use gpui::{
-    div, prelude::*, px, Action, Context, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton, Pixels, Role,
-    Task, Window,
+    div, prelude::*, px, Action, AnyView, Context, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton, Pixels,
+    Role, SharedString, Task, Window,
 };
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::runtime::Handle;
 
-const SIDEBAR: Pixels = px(220.);
+const SIDEBAR: Pixels = px(240.);
+/// The sidebar when collapsed: icons only.
+const SIDEBAR_COLLAPSED: Pixels = px(56.);
 /// How often the footer asks Misa whether it is recording.
 const STATE_CHECK: Duration = Duration::from_secs(2);
 
@@ -43,6 +48,14 @@ impl FooterAction {
             FooterAction::Start => "Start",
             FooterAction::Stop => "Stop",
             FooterAction::OpenMisa => "Open Misa",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            FooterAction::Start => "play",
+            FooterAction::Stop => "square",
+            FooterAction::OpenMisa => "forward",
         }
     }
 }
@@ -85,12 +98,38 @@ pub enum Section {
     Settings,
     Health,
     Agents,
+    Models,
+    Chat,
+    Plugins,
 }
 
 impl Section {
-    /// In the order the sidebar lists them, which is also Cmd+1 to Cmd+6.
-    pub const ALL: [Section; 6] =
-        [Section::Timeline, Section::Notes, Section::Calls, Section::Settings, Section::Health, Section::Agents];
+    /// In the order the sidebar lists them, which is also Cmd+1 to Cmd+9.
+    pub const ALL: [Section; 9] = [
+        Section::Timeline,
+        Section::Notes,
+        Section::Calls,
+        Section::Settings,
+        Section::Health,
+        Section::Agents,
+        Section::Models,
+        Section::Chat,
+        Section::Plugins,
+    ];
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Section::Timeline => "clock",
+            Section::Notes => "notebook-pen",
+            Section::Calls => "phone",
+            Section::Settings => "settings",
+            Section::Health => "heart-pulse",
+            Section::Agents => "bot",
+            Section::Models => "cpu",
+            Section::Chat => "message-square",
+            Section::Plugins => "puzzle",
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -100,6 +139,20 @@ impl Section {
             Section::Settings => "Settings",
             Section::Health => "Health",
             Section::Agents => "Agents",
+            Section::Models => "Models",
+            Section::Chat => "Chat",
+            Section::Plugins => "Plugins",
+        }
+    }
+
+    /// The plugin that provides the section. While it is off, the sidebar
+    /// hides the section.
+    pub fn plugin(self) -> Option<&'static str> {
+        match self {
+            Section::Notes => Some("notes"),
+            Section::Models => Some("models"),
+            Section::Chat => Some("chat"),
+            _ => None,
         }
     }
 }
@@ -109,13 +162,18 @@ impl Section {
 #[action(namespace = shell, no_json)]
 pub struct Ask;
 
+/// Collapses the sidebar to icons, or opens it again.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = shell, no_json)]
+pub struct ToggleSidebar;
+
 /// Opens one section.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = shell, no_json)]
 pub struct Show(pub Section);
 
-const SHORTCUTS: [&str; 6] = ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6"];
-const SHORTCUT_NAMES: [&str; 6] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6"];
+const SHORTCUTS: [&str; 9] = ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9"];
+const SHORTCUT_NAMES: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
 
 pub fn keys() -> Vec<KeyBinding> {
     let shell = Some("Shell");
@@ -123,6 +181,7 @@ pub fn keys() -> Vec<KeyBinding> {
         Section::ALL.iter().zip(SHORTCUTS).map(|(&section, keys)| KeyBinding::new(keys, Show(section), shell)).collect();
     keys.extend([
         KeyBinding::new("cmd-k", Ask, shell),
+        KeyBinding::new("cmd-\\", ToggleSidebar, shell),
         KeyBinding::new("cmd-w", Close, shell),
         KeyBinding::new("tab", NextControl, shell),
         KeyBinding::new("shift-tab", PreviousControl, shell),
@@ -138,11 +197,17 @@ pub struct Shell {
     settings: Entity<Settings>,
     health: Entity<Health>,
     agents: Entity<Agents>,
+    models: Entity<Models>,
+    chat: Entity<Chat>,
+    plugins: Entity<Plugins>,
     /// Holds the keyboard while a section without its own controls is open.
     focus: FocusHandle,
     reading: Reading,
+    collapsed: bool,
     /// Why the last Start, Stop or Open Misa did not happen.
     refused: Option<String>,
+    /// Set when a hidden section closed itself, so the next draw moves focus to the timeline.
+    refocus: bool,
     data_dir: PathBuf,
     background: Handle,
     /// `Misa.app`, when the window runs inside it.
@@ -160,6 +225,9 @@ impl Shell {
         let settings = cx.new(|cx| Settings::new(&data_dir, background.clone(), misa.clone(), cx));
         let health = cx.new(|cx| Health::new(&data_dir, background.clone(), misa.clone(), cx));
         let agents = cx.new(|cx| Agents::new(&data_dir, background.clone(), misa, cx));
+        let models = cx.new(|cx| Models::new(&data_dir, background.clone(), cx));
+        let chat = cx.new(|cx| Chat::new(&data_dir, background.clone(), cx));
+        let plugins = cx.new(|_| Plugins::new(&data_dir, background.clone()));
         let watch = Self::watch_state(data_dir.clone(), background.clone(), cx);
         Self {
             open: Section::Timeline,
@@ -169,9 +237,14 @@ impl Shell {
             settings,
             health,
             agents,
+            models,
+            chat,
+            plugins,
             focus: cx.focus_handle(),
             reading: Reading::Unknown,
+            collapsed: WindowPrefs::load(&data_dir).sidebar_collapsed,
             refused: None,
+            refocus: false,
             data_dir,
             background,
             app,
@@ -197,16 +270,22 @@ impl Shell {
     fn heard(&mut self, reading: Reading, cx: &mut Context<Self>) {
         if self.reading != reading {
             // A change made in the menu shows here within one check.
-            let (settings, ask) = match &reading {
-                Reading::Running(state) => (state.settings.clone(), state.ask.clone()),
-                _ => (None, None),
+            let (settings, ask, chat) = match &reading {
+                Reading::Running(state) => (state.settings.clone(), state.ask.clone(), state.chat.clone()),
+                _ => (None, None, None),
             };
             if let Some(live) = settings {
                 self.settings.update(cx, |section, cx| section.heard(live, cx));
             }
             self.timeline.update(cx, |timeline, cx| timeline.set_ask_ready(ask, cx));
+            self.chat.update(cx, |section, cx| section.set_ready(chat, cx));
             self.reading = reading;
             self.refused = None;
+            if self.hidden(self.open) {
+                // Focus still sits in the hidden section, so shortcuts would stop working.
+                self.open = Section::Timeline;
+                self.refocus = true;
+            }
             cx.notify();
         }
     }
@@ -257,8 +336,17 @@ impl Shell {
         self.open
     }
 
+    /// True while the plugin that provides `section` is off.
+    fn hidden(&self, section: Section) -> bool {
+        let Reading::Running(state) = &self.reading else { return false };
+        section.plugin().is_some_and(|plugin| state.plugins_off.iter().any(|off| off == plugin))
+    }
+
     /// Opens `section` and puts the keyboard in it.
     pub fn show(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hidden(section) {
+            return;
+        }
         self.open = section;
         match section {
             Section::Notes => self.notes.update(cx, |notes, cx| {
@@ -269,43 +357,82 @@ impl Shell {
             Section::Settings => self.settings.update(cx, |settings, cx| settings.reload(cx)),
             Section::Health => self.health.update(cx, |health, cx| health.reload(cx)),
             Section::Agents => self.agents.update(cx, |agents, cx| agents.reload(cx)),
+            Section::Models => self.models.update(cx, |models, cx| models.reload(cx)),
+            Section::Chat => self.chat.update(cx, |chat, cx| chat.reload(cx)),
+            Section::Plugins => self.plugins.update(cx, |plugins, cx| plugins.reload(cx)),
             Section::Timeline => {}
         }
         let focus = match section {
             Section::Timeline => self.timeline.read(cx).focus_handle(),
+            Section::Chat => self.chat.read(cx).focus_handle(cx),
             _ => self.focus.clone(),
         };
         focus.focus(window, cx);
         cx.notify();
     }
 
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.collapsed = !self.collapsed;
+        let prefs = WindowPrefs { sidebar_collapsed: self.collapsed };
+        if let Err(e) = prefs.save(&self.data_dir) {
+            eprintln!("could not save window.json: {e}");
+        }
+        cx.notify();
+    }
+
     fn sidebar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.collapsed;
+        let toggle_name = if collapsed { "Open sidebar" } else { "Collapse sidebar" };
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(SIDEBAR)
+            .w(if collapsed { SIDEBAR_COLLAPSED } else { SIDEBAR })
             .h_full()
             .bg(theme.panel)
             .border_r_1()
             .border_color(theme.line)
-            .child(div().flex_none().h(TOP).on_mouse_down(MouseButton::Left, |event, window, _| {
-                match event.click_count {
-                    2 => window.titlebar_double_click(),
-                    _ => window.start_window_move(),
-                }
-            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_end()
+                    .justify_end()
+                    .h(TOP)
+                    .px_2()
+                    .on_mouse_down(MouseButton::Left, |event, window, _| match event.click_count {
+                        2 => window.titlebar_double_click(),
+                        _ => window.start_window_move(),
+                    })
+                    .child(
+                        pressable("toggle-sidebar", toggle_name, theme)
+                            .aria_keyshortcuts("⌘\\")
+                            .size_8()
+                            .justify_center()
+                            .child(icon("panel-left", theme.muted))
+                            .tooltip(move |_, cx| -> AnyView { cx.new(|_| Hint(format!("{toggle_name}  ⌘\\").into())).into() })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                    ),
+            )
             .child(div().id("sections").flex().flex_col().gap_0p5().px_2().role(Role::List).children(
-                Section::ALL.iter().zip(SHORTCUT_NAMES).map(|(&section, keys)| {
+                Section::ALL.iter().zip(SHORTCUT_NAMES).filter(|(&section, _)| !self.hidden(section)).map(|(&section, keys)| {
                     let open = section == self.open;
-                    pressable(section.name(), section.name(), theme)
+                    let name = section.name();
+                    pressable(name, name, theme)
                         .aria_selected(open)
                         .aria_keyshortcuts(keys)
                         .h(ROW)
                         .px_2()
+                        .gap_2()
+                        .when(collapsed, |row| {
+                            row.justify_center().tooltip(move |_, cx| -> AnyView {
+                                cx.new(|_| Hint(format!("{name}  {keys}").into())).into()
+                            })
+                        })
                         .when(open, |row| row.bg(theme.open).font_weight(FontWeight::MEDIUM))
                         .when(!open, |row| row.text_color(theme.muted))
-                        .child(section.name())
+                        .child(icon(section.icon(), if open { theme.text } else { theme.muted }))
+                        .when(!collapsed, |row| row.child(name))
                         .on_click(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))
                 }),
             ))
@@ -330,25 +457,39 @@ impl Shell {
             .mb_2()
             .px_2()
             .text_color(theme.muted)
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(7.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if recording { theme.text } else { theme.muted })
-                    .when(recording, |dot| dot.bg(theme.text)),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(footer_text(&self.reading, &self.refused)))
+            .when(self.collapsed, |row| row.justify_center().px_0())
+            .when(!self.collapsed, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .size(px(7.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if recording { theme.text } else { theme.muted })
+                        .when(recording, |dot| dot.bg(theme.text)),
+                )
+            })
+            .when(!self.collapsed, |row| {
+                row.child(div().flex_1().min_w_0().truncate().child(footer_text(&self.reading, &self.refused)))
+            })
             .children(action.map(|action| {
+                let collapsed = self.collapsed;
+                let status: SharedString = footer_text(&self.reading, &self.refused).into();
                 button("footer-action", action.name(), theme)
                     .flex_none()
                     .h_6()
                     .px_2()
+                    .gap_1()
                     .border_color(theme.line)
                     .text_color(theme.text)
                     .hover(|style| style.bg(theme.hover))
-                    .child(action.name())
+                    .child(icon(action.icon(), theme.text))
+                    .when(!collapsed, |button| button.child(action.name()))
+                    .when(collapsed, |button| {
+                        button.tooltip(move |_, cx| -> AnyView {
+                            cx.new(|_| Hint(format!("{}: {status}", action.name()).into())).into()
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.press_footer(action, cx)))
             }))
     }
@@ -361,6 +502,9 @@ impl Shell {
             Section::Settings => div().size_full().track_focus(&self.focus).child(self.settings.clone()),
             Section::Health => div().size_full().track_focus(&self.focus).child(self.health.clone()),
             Section::Agents => div().size_full().track_focus(&self.focus).child(self.agents.clone()),
+            Section::Models => div().size_full().track_focus(&self.focus).child(self.models.clone()),
+            Section::Chat => div().size_full().child(self.chat.clone()),
+            Section::Plugins => div().size_full().track_focus(&self.focus).child(self.plugins.clone()),
         }
     }
 }
@@ -368,6 +512,9 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
+        if std::mem::take(&mut self.refocus) {
+            self.timeline.read(cx).focus_handle().focus(window, cx);
+        }
         div()
             .id("shell")
             .key_context("Shell")
@@ -376,6 +523,7 @@ impl Render for Shell {
                 this.show(Section::Timeline, window, cx);
                 this.timeline.clone().update(cx, |timeline, cx| timeline.focus_question(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
@@ -436,8 +584,18 @@ mod tests {
 
     impl Shown {
         fn new() -> Self {
+            Self::in_folder(tempfile::tempdir().unwrap())
+        }
+
+        /// Opens the window again over the same data folder, as a relaunch would.
+        fn reopen(self) -> Self {
+            let Self { cx, window: _, _folder, _runtime } = self;
+            drop(cx);
+            Self::in_folder(_folder)
+        }
+
+        fn in_folder(folder: tempfile::TempDir) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-            let folder = tempfile::tempdir().unwrap();
             let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
             let mut cx = HeadlessAppContext::with_platform(text, Arc::new(Icons), gpui_platform::current_headless_renderer);
             cx.allow_parking();
@@ -460,6 +618,11 @@ mod tests {
         fn open(&mut self) -> Section {
             let shell = self.window;
             self.cx.update(|cx| shell.read_with(cx, |this, _| this.open_section())).unwrap()
+        }
+
+        fn collapsed(&mut self) -> bool {
+            let shell = self.window;
+            self.cx.update(|cx| shell.read_with(cx, |this, _| this.collapsed)).unwrap()
         }
 
         fn click(&mut self, at: Point<Pixels>) {
@@ -513,6 +676,8 @@ mod tests {
             last_note_failure: None,
             settings: None,
             ask: None,
+            chat: None,
+            plugins_off: Vec::new(),
         })
     }
 
@@ -537,6 +702,8 @@ mod tests {
             last_note_failure: None,
             settings: Some(live.clone()),
             ask: Some(ask.clone()),
+            chat: None,
+            plugins_off: Vec::new(),
         });
         shown.cx.update(|cx| shell.update(cx, |this, _, cx| this.heard(reading, cx))).unwrap();
         let (shown_settings, ask_ready) = shown
@@ -698,6 +865,55 @@ mod tests {
             // Rows sit under the top bar, 2 px apart.
             shown.click(point(px(40.), TOP + (ROW + px(2.)) * row as f32 + ROW / 2.));
             assert_eq!(shown.open(), section, "after clicking row {row}");
+        }
+    }
+
+    #[test]
+    fn a_turned_off_plugin_hides_its_section_and_leaves_it_when_open() {
+        let mut shown = Shown::new();
+        shown.press("cmd-8");
+        assert_eq!(shown.open(), Section::Chat);
+        let mut off = running(false, None);
+        if let Reading::Running(state) = &mut off {
+            state.plugins_off = vec!["chat".into(), "ui-recording".into()];
+        }
+        let shell = shown.window;
+        shown.cx.update(|cx| shell.update(cx, |this, _, cx| this.heard(off, cx))).unwrap();
+        assert_eq!(shown.open(), Section::Timeline);
+        shown.press("cmd-8");
+        assert_eq!(shown.open(), Section::Timeline, "a hidden section's shortcut does nothing");
+        let hidden: Vec<_> =
+            shown.cx.update(|cx| shell.read_with(cx, |this, _| Section::ALL.into_iter().filter(|s| this.hidden(*s)).collect())).unwrap();
+        assert_eq!(hidden, [Section::Chat]);
+        shown.press("cmd-9");
+        assert_eq!(shown.open(), Section::Plugins, "the next row still opens");
+    }
+
+    #[test]
+    fn cmd_backslash_collapses_the_sidebar_and_opens_it_again() {
+        let mut shown = Shown::new();
+        assert!(!shown.collapsed());
+        shown.press("cmd-\\");
+        assert!(shown.collapsed());
+        shown.press("cmd-\\");
+        assert!(!shown.collapsed());
+    }
+
+    #[test]
+    fn a_collapsed_sidebar_stays_collapsed_after_reopening() {
+        let mut shown = Shown::new();
+        shown.press("cmd-\\");
+        let mut shown = shown.reopen();
+        assert!(shown.collapsed());
+    }
+
+    #[test]
+    fn clicking_a_collapsed_sidebar_icon_opens_its_section() {
+        let mut shown = Shown::new();
+        shown.press("cmd-\\");
+        for (row, &section) in Section::ALL.iter().enumerate().rev() {
+            shown.click(point(SIDEBAR_COLLAPSED / 2., TOP + (ROW + px(2.)) * row as f32 + ROW / 2.));
+            assert_eq!(shown.open(), section, "after clicking icon {row}");
         }
     }
 }

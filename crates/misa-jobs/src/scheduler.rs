@@ -247,9 +247,11 @@ pub async fn run_job(
     let work_dir = settings.jobs_dir().join(&job.name).join("work");
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| format!("creating {}: {e}", work_dir.display()))?;
+    let models = misa_config::load_models_config(&settings.data_dir)?;
+    let model = misa_config::model_for(runner, models.choice(misa_config::ModelJob::Notes), job.model.as_deref());
     let reply = run_runner(
         runner,
-        job.model.as_deref(),
+        model.as_deref(),
         &prompt,
         &settings.programs,
         &work_dir,
@@ -795,6 +797,27 @@ mod tests {
 
         clock.set("2026-12-21 18:30");
         assert!(block_on(scheduler.tick()).is_empty(), "the job ran twice");
+    }
+
+    #[test]
+    fn an_ollama_model_line_is_not_passed_to_an_agent_cli_but_a_model_chosen_for_it_is() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = fake_runner(bin.path(), "note");
+        write_job(data.path(), "daily-note", &DAILY_NOTE_JOB.replace("# model: llama3.2", "model: llama3.2"));
+        let clock = FakeClock::at("2026-12-21 18:01");
+        let mut scheduler =
+            Scheduler::new(settings(data.path(), NotesRunner::Claude, all_fake(&fake)), clock.clone(), fixture_records());
+        assert_eq!(block_on(scheduler.tick()).len(), 1);
+        let argv = recorded_argv(bin.path());
+        assert!(!argv.iter().any(|a| a == "--model" || a == "llama3.2"), "{argv:?}");
+
+        let sonnet = misa_config::ModelChoice { runner: Some(NotesRunner::Claude), model: Some("sonnet".into()) };
+        misa_config::save_model_choice(data.path(), misa_config::ModelJob::Notes, &sonnet).unwrap();
+        clock.set("2026-12-22 18:01");
+        assert_eq!(block_on(scheduler.tick()).len(), 1);
+        let argv = recorded_argv(bin.path());
+        assert!(argv.windows(2).any(|w| w == ["--model", "sonnet"]), "{argv:?}");
     }
 
     #[test]

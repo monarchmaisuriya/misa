@@ -70,6 +70,7 @@ pub fn keys() -> Vec<KeyBinding> {
     ];
     keys.extend(text_field::keys());
     keys.extend(crate::shell::keys());
+    keys.extend(crate::sections::chat::keys());
     keys
 }
 

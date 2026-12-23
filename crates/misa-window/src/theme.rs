@@ -77,7 +77,7 @@ macro_rules! icons {
         }
     };
 }
-icons!("back", "forward", "search", "list", "play", "pause");
+icons!("back", "forward", "search", "list", "play", "pause", "bot", "chevron-down", "chevron-right", "circle-x", "clock", "cpu", "heart-pulse", "info", "list-checks", "message-square", "notebook-pen", "panel-left", "phone", "plus", "puzzle", "refresh-cw", "send-horizontal", "settings", "square", "trash", "wrench", "x");
 
 pub fn icon(name: &'static str, color: Hsla) -> Svg {
     svg().path(name).size_4().flex_none().text_color(color)

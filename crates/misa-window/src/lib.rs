@@ -17,6 +17,7 @@ mod sound;
 mod text_field;
 mod theme;
 mod window;
+mod window_prefs;
 
 pub use sound::{microphone_in_use, Sound, Speakers};
 pub use theme::Icons;

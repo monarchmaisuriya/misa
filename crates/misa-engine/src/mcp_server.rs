@@ -27,11 +27,24 @@ const INVALID_PARAMS: i64 = -32602;
 pub struct McpServer {
     api: LocalApiClient,
     notes_dir: PathBuf,
+    /// When set, the only tool names this server lists and runs. Chat turns
+    /// use it, so an agent CLI reaches Misa's own tools and nothing else.
+    only: Option<Vec<String>>,
 }
 
 impl McpServer {
     pub fn new(api: LocalApiClient, notes_dir: PathBuf) -> Self {
-        Self { api, notes_dir }
+        Self { api, notes_dir, only: None }
+    }
+
+    /// Lists and runs only `names`; any other call is refused.
+    pub fn only(mut self, names: Vec<String>) -> Self {
+        self.only = Some(names);
+        self
+    }
+
+    fn offers(&self, name: &str) -> bool {
+        self.only.as_ref().is_none_or(|names| names.iter().any(|n| n == name))
     }
 
     /// Answers each request line until the input closes.
@@ -83,6 +96,9 @@ impl McpServer {
     async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        if !self.offers(name) {
+            return Err((INVALID_PARAMS, format!("unknown tool: {name}")));
+        }
         let outcome = match run_builtin_tool(&self.api, &self.notes_dir, name, &args).await {
             Some(outcome) => outcome,
             // Every other tool belongs to a plugin, which Misa runs.
@@ -107,14 +123,22 @@ impl McpServer {
     /// its answer cannot be read, the three built-in tools, so `get_note`
     /// still works.
     async fn list_tools(&self) -> Value {
-        match self.api.tools().await {
-            Ok(tools) => json!({ "tools": tools }),
+        let tools = match self.api.tools().await {
+            Ok(tools) => tools,
             Err(e) => {
                 // Stderr is the MCP log channel; stdout carries only messages.
                 eprintln!("misa mcp: offering the built-in tools, because Misa's tool list could not be read: {e:#}");
-                json!({ "tools": tool_definitions() })
+                tool_definitions()
             }
-        }
+        };
+        let tools: Vec<Value> = tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tool| tool.get("name").and_then(Value::as_str).is_some_and(|name| self.offers(name)))
+            .cloned()
+            .collect();
+        json!({ "tools": tools })
     }
 }
 

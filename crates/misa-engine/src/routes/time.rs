@@ -1,4 +1,4 @@
-use misa_time::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use misa_time::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer};
 
 /// Parse a relative time string like "16h ago", "2d ago", "30m ago", "1w ago"
@@ -41,6 +41,12 @@ fn parse_relative_time(s: &str) -> Option<DateTime<Utc>> {
 /// (`9am`, `9:30pm`, `14:05`).
 fn parse_local_clock_time(s: &str) -> Option<DateTime<Utc>> {
     let s = s.trim().to_ascii_lowercase();
+    // A date and time with no zone, as models often write: read on the local clock.
+    for format in ["%Y-%m-%dt%H:%M:%S", "%Y-%m-%dt%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&s, format) {
+            return Local.from_local_datetime(&naive).earliest().map(|t| t.with_timezone(&Utc));
+        }
+    }
     let today = Local::now().date_naive();
     let (date, time) = match s.as_str() {
         "today" => (today, NaiveTime::MIN),
@@ -209,6 +215,25 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(parse_flexible_datetime("2026-12-20").unwrap(), expected);
+    }
+
+    #[test]
+    fn iso_time_without_a_zone_means_the_local_clock() {
+        let local = |h, m, s| {
+            Local
+                .from_local_datetime(
+                    &NaiveDate::from_ymd_opt(2026, 12, 20)
+                        .unwrap()
+                        .and_hms_opt(h, m, s)
+                        .unwrap(),
+                )
+                .earliest()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        assert_eq!(parse_flexible_datetime("2026-12-20T09:30:15").unwrap(), local(9, 30, 15));
+        assert_eq!(parse_flexible_datetime("2026-12-20T09:30").unwrap(), local(9, 30, 0));
+        assert_eq!(parse_flexible_datetime("2026-12-20 14:05").unwrap(), local(14, 5, 0));
     }
 
     #[test]

@@ -324,8 +324,9 @@ fn agent_facing_code_never_mentions_the_control_token() {
 fn fake_claude(dir: &Path) -> RunnerPrograms {
     let program = dir.join("claude");
     let script = format!(
-        "#!/bin/sh\ncat > '{prompt}'\nwhile [ -e '{hold}' ] && [ ! -e '{release}' ]; do sleep 0.05; done\necho 'It was on Tuesday.'\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\ncat > '{prompt}'\nwhile [ -e '{hold}' ] && [ ! -e '{release}' ]; do sleep 0.05; done\necho 'It was on Tuesday.'\n",
         prompt = dir.join("prompt.txt").display(),
+        args = dir.join("args.txt").display(),
         hold = dir.join("hold").display(),
         release = dir.join("release").display(),
     );
@@ -456,6 +457,24 @@ async fn ask_with_ollama_needs_the_daily_note_model() {
 }
 
 #[tokio::test]
+async fn ask_uses_the_runner_and_model_chosen_for_it_over_the_notes_runner() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = memory_db_with_screens(3, "dentist appointment").await;
+    let router = router_with_parts(dir.path(), Arc::new(FakeControls::default()), db, fake_claude(dir.path())).await;
+    use_runner(NotesRunner::Ollama);
+    let sonnet = misa_config::ModelChoice { runner: Some(NotesRunner::Claude), model: Some("sonnet".into()) };
+    misa_config::save_model_choice(dir.path(), misa_config::ModelJob::Ask, &sonnet).unwrap();
+
+    let stale = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "dentist", "runner": "ollama" })).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let response = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "dentist", "runner": "claude" })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(args.contains("--model\nsonnet\n"), "{args}");
+}
+
+#[tokio::test]
 async fn the_agent_token_cannot_ask() {
     let dir = tempfile::tempdir().unwrap();
     let router = router_with_controls_and_programs(dir.path(), fake_claude(dir.path())).await;
@@ -512,4 +531,97 @@ async fn the_state_says_whether_ask_can_answer_and_why_not() {
     use_runner(NotesRunner::Claude);
     let state = json(get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await).await;
     assert_eq!(state["ask"], json!({ "runner": "claude", "blocked": null }));
+}
+
+fn write_daily_note(dir: &Path, header: &str) {
+    std::fs::create_dir_all(dir.join("jobs/daily-note")).unwrap();
+    std::fs::write(dir.join("jobs/daily-note/job.md"), format!("---\nschedule: 18:00\nenabled: true\n{header}\n---\nSummarise my day.\n")).unwrap();
+}
+
+fn job<'a>(view: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    view["jobs"].as_array().unwrap().iter().find(|job| job["job"] == name).unwrap()
+}
+
+#[tokio::test]
+async fn the_agent_token_cannot_read_or_change_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    assert_eq!(get(&router, "/control/models", &local_host(), AGENT_TOKEN).await.status(), StatusCode::UNAUTHORIZED);
+    let saved = post(&router, "/control/models", AGENT_TOKEN, json!({ "job": "ask", "runner": "claude", "model": "sonnet" })).await;
+    assert_eq!(saved.status(), StatusCode::UNAUTHORIZED);
+    let speech = post(&router, "/control/models/speech", AGENT_TOKEN, json!({ "engine": "whisper-tiny" })).await;
+    assert_eq!(speech.status(), StatusCode::UNAUTHORIZED);
+    assert!(!dir.path().join("models.toml").exists());
+}
+
+#[tokio::test]
+async fn a_saved_model_choice_is_read_back_for_its_job_only() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    use_runner(NotesRunner::Claude);
+    write_daily_note(dir.path(), "model: gemma4:12b");
+
+    let saved = post(&router, "/control/models", CONTROL_TOKEN, json!({ "job": "ask", "runner": "codex", "model": "gpt-5" })).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let view = json(get(&router, "/control/models", &local_host(), CONTROL_TOKEN).await).await;
+
+    let ask = job(&view, "ask");
+    assert_eq!((&ask["runner"], &ask["model"], &ask["chosen_runner"]), (&json!("codex"), &json!("gpt-5"), &json!("codex")));
+    // The Ollama model in job.md is never shown as Claude's model.
+    let notes = job(&view, "notes");
+    assert_eq!((&notes["runner"], &notes["model"], &notes["runner_from_job_file"]), (&json!("claude"), &json!(null), &json!(false)));
+    // Chat has nothing chosen, so it shows what it runs on: Ask's choice.
+    let chat = job(&view, "chat");
+    assert_eq!((&chat["runner"], &chat["model"], &chat["chosen_runner"]), (&json!("codex"), &json!("gpt-5"), &json!(null)));
+    assert!(!view["runners"].as_array().unwrap().contains(&json!("none")));
+}
+
+#[tokio::test]
+async fn a_runner_named_in_job_md_wins_for_notes() {
+    let _config = RUNNING_CONFIG.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    use_runner(NotesRunner::Claude);
+    write_daily_note(dir.path(), "runner: ollama\nmodel: gemma4:12b");
+
+    let view = json(get(&router, "/control/models", &local_host(), CONTROL_TOKEN).await).await;
+    let notes = job(&view, "notes");
+    assert_eq!((&notes["runner"], &notes["model"], &notes["runner_from_job_file"]), (&json!("ollama"), &json!("gemma4:12b"), &json!(true)));
+}
+
+#[tokio::test]
+async fn a_bad_model_choice_is_refused_and_nothing_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    for body in [
+        json!({ "job": "ask", "runner": "claude", "model": "-rf" }),
+        json!({ "job": "ask", "runner": "nobody", "model": "sonnet" }),
+        json!({ "job": "speech", "runner": "claude", "model": "sonnet" }),
+        json!({ "job": "ask", "model": "sonnet" }),
+    ] {
+        let response = post(&router, "/control/models", CONTROL_TOKEN, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert!(!dir.path().join("models.toml").exists());
+}
+
+#[tokio::test]
+async fn the_speech_engine_is_stored_for_the_next_start_and_other_settings_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let store = json!({ "settings": { "audioTranscriptionEngine": "whisper-tiny", "port": 3030 }, "other": 1 });
+    std::fs::write(dir.path().join("store.bin"), store.to_string()).unwrap();
+
+    let refused = post(&router, "/control/models/speech", CONTROL_TOKEN, json!({ "engine": "whisper-huge" })).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let saved = post(&router, "/control/models/speech", CONTROL_TOKEN, json!({ "engine": "whisper-large-v3-turbo" })).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+
+    let view = json(get(&router, "/control/models", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(view["speech_engine"], "whisper-large-v3-turbo");
+    assert!(view["speech_engines"].as_array().unwrap().contains(&json!("disabled")));
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("store.bin")).unwrap()).unwrap();
+    assert_eq!(stored["settings"]["port"], 3030);
+    assert_eq!(stored["other"], 1);
 }

@@ -117,6 +117,19 @@ async fn turning_a_plugin_off_saves_it_and_removes_it_now_and_on_brings_it_back(
 }
 
 #[tokio::test]
+async fn the_state_names_the_plugins_that_are_off_so_the_window_hides_their_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let (router, _) = router(dir.path()).await;
+    let off = |state: Value| state["plugins_off"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    assert!(!off(json(send(&router, "GET", "/control/state", CONTROL_TOKEN).await).await).contains(&"notes".to_string()));
+    send(&router, "POST", "/control/plugins/notes/disable", CONTROL_TOKEN).await;
+    assert!(off(json(send(&router, "GET", "/control/state", CONTROL_TOKEN).await).await).contains(&"notes".to_string()));
+    send(&router, "POST", "/control/plugins/notes/enable", CONTROL_TOKEN).await;
+    assert!(!off(json(send(&router, "GET", "/control/state", CONTROL_TOKEN).await).await).contains(&"notes".to_string()));
+}
+
+#[tokio::test]
 async fn the_window_controls_and_unknown_plugins_are_refused_and_nothing_is_saved() {
     let dir = tempfile::tempdir().unwrap();
     let (router, _) = router(dir.path()).await;

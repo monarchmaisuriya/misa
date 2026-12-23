@@ -10,6 +10,7 @@
 //! there is no retry.
 
 use misa_config::NotesRunner;
+use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -67,21 +68,25 @@ fn search_path(path: Option<&OsStr>, home: Option<&Path>) -> OsString {
     std::env::join_paths(folders).unwrap_or_else(|_| path.unwrap_or_default().to_os_string())
 }
 
-/// One child-process run: program, arguments, text for stdin, the file the
-/// prompt is written to when the CLI reads it from a file, and the file the
-/// reply is written to when the CLI writes it to a file.
+/// One child-process run: program, arguments, text for stdin, the owner-only
+/// files written before the run and removed after it (the prompt when the CLI
+/// reads it from a file, and the tool config when Misa's tools are offered),
+/// and the file the reply is written to when the CLI writes it to a file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub stdin: Option<String>,
-    pub prompt_file: Option<(PathBuf, String)>,
+    pub private_files: Vec<(PathBuf, String)>,
     pub reply_file: Option<PathBuf>,
 }
 
 /// The command line for an agent CLI runner. `None` for `ollama` and `none`.
+/// A model flag is added only when `model` is set, so with no model the
+/// command line stays exactly as it was before models could be chosen.
 pub fn invocation(
     runner: NotesRunner,
+    model: Option<&str>,
     prompt: &str,
     programs: &RunnerPrograms,
     work_dir: &Path,
@@ -92,57 +97,77 @@ pub fn invocation(
         // The prompt goes on stdin. `--tools` takes a list, so it comes last
         // with "" (no built-in tools); `--strict-mcp-config` without
         // `--mcp-config` loads no MCP server.
-        NotesRunner::Claude => Some(Invocation {
-            program: programs.claude.clone(),
-            args: args(&[
-                "-p",
-                "--output-format",
-                "text",
-                "--no-session-persistence",
-                "--strict-mcp-config",
-                "--tools",
-                "",
-            ]),
-            stdin: Some(prompt.to_string()),
-            prompt_file: None,
-            reply_file: None,
-        }),
+        NotesRunner::Claude => {
+            let mut list = args(&["-p", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config"]);
+            if let Some(model) = model {
+                list.extend(["--model".to_string(), model.to_string()]);
+            }
+            list.extend(args(&["--tools", ""]));
+            Some(Invocation {
+                program: programs.claude.clone(),
+                args: list,
+                stdin: Some(prompt.to_string()),
+                private_files: Vec::new(),
+                reply_file: None,
+            })
+        }
         // `-` reads the prompt from stdin; `-o` writes only the last message.
+        // Codex's shell can't be turned off, so its commands run under a
+        // permission profile that reads only system files and has no
+        // network: a recorded screen that says "run this" can't reach
+        // `~/.misa`. `--ignore-user-config` keeps the user's own MCP servers
+        // and settings out of Misa's runs; sign-in still comes from CODEX_HOME.
         NotesRunner::Codex => {
             let reply_file = work_dir.join("reply.md");
             let mut list = args(&[
                 "exec",
-                "--sandbox",
-                "read-only",
+                "--ignore-user-config",
                 "--ephemeral",
                 "--skip-git-repo-check",
                 "--color",
                 "never",
+                "-c",
+                "default_permissions=\"misa_runner\"",
+                "-c",
+                "permissions.misa_runner.filesystem={\":minimal\"=\"read\"}",
+                "-c",
+                "web_search=\"disabled\"",
                 "-o",
             ]);
             list.push(reply_file.display().to_string());
+            if let Some(model) = model {
+                list.extend(["-m".to_string(), model.to_string()]);
+            }
             list.push("-".into());
             Some(Invocation {
                 program: programs.codex.clone(),
                 args: list,
                 stdin: Some(prompt.to_string()),
-                prompt_file: None,
+                private_files: Vec::new(),
                 reply_file: Some(reply_file),
             })
         }
         // `run` takes a fixed message as its argument and the prompt as an
-        // attached file (`--file`). The built-in `plan` agent does not edit
-        // files.
+        // attached file (`--file`). It runs as Misa's own agent, defined in
+        // an owner-only `opencode.json`, which denies every tool except
+        // reading the prompt file (and Misa's tools, when given).
         NotesRunner::Opencode => {
             let prompt_file = work_dir.join(PROMPT_FILE_NAME);
-            let mut list = args(&["run", "--agent", "plan", "--archived", "--file"]);
+            let config = opencode_config(&prompt_file, None);
+            let mut list = args(&["run", "--agent", OPENCODE_AGENT_NAME, "--archived", "--file"]);
             list.push(prompt_file.display().to_string());
+            if let Some(model) = model {
+                list.extend(["-m".to_string(), model.to_string()]);
+            }
             list.push(OPENCODE_MESSAGE.into());
             Some(Invocation {
                 program: programs.opencode.clone(),
                 args: list,
                 stdin: None,
-                prompt_file: Some((prompt_file, prompt.to_string())),
+                private_files: vec![
+                    (prompt_file, prompt.to_string()),
+                    (work_dir.join(OPENCODE_CONFIG_FILE_NAME), config.to_string()),
+                ],
                 reply_file: None,
             })
         }
@@ -167,10 +192,128 @@ pub async fn run_runner(
                 .map_err(|_| format!("ollama timed out after {}s", timeout.as_secs()))??
         }
         _ => {
-            let call = invocation(runner, prompt, programs, work_dir).expect("an agent CLI runner");
+            let call = invocation(runner, model, prompt, programs, work_dir).expect("an agent CLI runner");
             run_child(runner.name(), &call, &programs.search_path, work_dir, timeout).await?
         }
     };
+    if reply.trim().is_empty() {
+        return Err(format!("{} returned an empty reply", runner.name()));
+    }
+    Ok(reply)
+}
+
+/// The name agent CLIs know Misa's tool server by; Claude Code names each
+/// tool `mcp__misa__<tool>`.
+pub const MCP_SERVER_NAME: &str = "misa";
+
+/// Misa's tools offered to an agent CLI: the command that serves them over
+/// MCP (`misa mcp --only ...`) and the tool names it serves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpTools {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub names: Vec<String>,
+}
+
+/// The file in the work folder that tells Claude Code where Misa's tools are.
+pub const CLAUDE_MCP_FILE_NAME: &str = "mcp.json";
+/// OpenCode reads `opencode.json` from the folder it runs in.
+pub const OPENCODE_CONFIG_FILE_NAME: &str = "opencode.json";
+/// The agent Misa defines in that file and runs OpenCode as.
+pub const OPENCODE_AGENT_NAME: &str = "misa";
+
+/// OpenCode's config for a Misa run: one agent that denies every action,
+/// then allows reading the prompt file and, when given, each of Misa's
+/// tools (OpenCode names them `<server>_<tool>`). The last matching rule
+/// wins, so the allows must follow the deny.
+fn opencode_config(prompt_file: &Path, tools: Option<(Vec<String>, &[String])>) -> serde_json::Value {
+    let rule = |action: &str, resource: &str, effect: &str| {
+        serde_json::json!({ "action": action, "resource": resource, "effect": effect })
+    };
+    let mut permissions = vec![rule("*", "*", "deny"), rule("read", &prompt_file.display().to_string(), "allow")];
+    let mut config = serde_json::json!({ "$schema": "https://opencode.ai/config.json" });
+    if let Some((command, names)) = tools {
+        permissions.extend(names.iter().map(|n| rule(&format!("{MCP_SERVER_NAME}_{n}"), "*", "allow")));
+        config["mcp"] = serde_json::json!({ "servers": { MCP_SERVER_NAME: { "type": "local", "command": command } } });
+    }
+    config["agents"] = serde_json::json!({ OPENCODE_AGENT_NAME: {
+        "description": "Misa: answers from the prompt and Misa's tools only",
+        "mode": "primary",
+        "permissions": permissions,
+    } });
+    config
+}
+
+/// The command line for an agent CLI that may call Misa's tools. Starts from
+/// [`invocation`], so everything else stays as for notes and Ask:
+/// - Claude Code: `--mcp-config` with an owner-only file, and only Misa's
+///   tools in `--allowedTools`; `--tools ""` still turns off its own tools.
+/// - Codex: the server set with `-c mcp_servers.misa.*`, limited to Misa's
+///   tools and approved without a prompt.
+/// - OpenCode: an owner-only `opencode.json` in the work folder.
+pub fn invocation_with_tools(
+    runner: NotesRunner,
+    model: Option<&str>,
+    prompt: &str,
+    programs: &RunnerPrograms,
+    work_dir: &Path,
+    tools: &McpTools,
+) -> Option<Invocation> {
+    let mut call = invocation(runner, model, prompt, programs, work_dir)?;
+    let command = tools.command.display().to_string();
+    match runner {
+        NotesRunner::Claude => {
+            let file = work_dir.join(CLAUDE_MCP_FILE_NAME);
+            let config = serde_json::json!({ "mcpServers": { MCP_SERVER_NAME: {
+                "type": "stdio", "command": command, "args": tools.args } } });
+            let at = call.args.iter().position(|a| a == "--strict-mcp-config")? + 1;
+            call.args.splice(at..at, ["--mcp-config".to_string(), file.display().to_string()]);
+            let at = call.args.iter().position(|a| a == "--tools")?;
+            let mut allowed = vec!["--allowedTools".to_string()];
+            allowed.extend(tools.names.iter().map(|n| format!("mcp__{MCP_SERVER_NAME}__{n}")));
+            call.args.splice(at..at, allowed);
+            call.private_files.push((file, config.to_string()));
+        }
+        NotesRunner::Codex => {
+            // `-c` values are TOML; a JSON string or array of strings is valid TOML.
+            let key = |k: &str| format!("mcp_servers.{MCP_SERVER_NAME}.{k}");
+            let json = |v: serde_json::Value| v.to_string();
+            let settings = [
+                format!("{}={}", key("command"), json(command.into())),
+                format!("{}={}", key("args"), json(tools.args.clone().into())),
+                format!("{}={}", key("enabled_tools"), json(tools.names.clone().into())),
+                format!("{}=\"auto\"", key("default_tools_approval_mode")),
+            ];
+            let at = call.args.len() - 1; // before the final `-` (prompt on stdin)
+            call.args.splice(at..at, settings.into_iter().flat_map(|s| ["-c".to_string(), s]));
+        }
+        NotesRunner::Opencode => {
+            let mut argv = vec![command];
+            argv.extend(tools.args.iter().cloned());
+            let config = opencode_config(&work_dir.join(PROMPT_FILE_NAME), Some((argv, &tools.names)));
+            let file = work_dir.join(OPENCODE_CONFIG_FILE_NAME);
+            let slot = call.private_files.iter_mut().find(|(path, _)| *path == file)?;
+            slot.1 = config.to_string();
+        }
+        NotesRunner::None | NotesRunner::Ollama => return None,
+    }
+    Some(call)
+}
+
+/// Runs an agent CLI that may call Misa's tools, and returns its reply.
+/// Ollama has no tool server; chat runs its own tool loop for it.
+pub async fn run_runner_with_tools(
+    runner: NotesRunner,
+    model: Option<&str>,
+    prompt: &str,
+    programs: &RunnerPrograms,
+    work_dir: &Path,
+    timeout: Duration,
+    tools: &McpTools,
+) -> Result<String, String> {
+    let call = invocation_with_tools(runner, model, prompt, programs, work_dir, tools)
+        .ok_or_else(|| format!("{} cannot be given Misa's tools as an agent CLI", runner.name()))?;
+    let reply = run_child(runner.name(), &call, &programs.search_path, work_dir, timeout).await?;
     if reply.trim().is_empty() {
         return Err(format!("{} returned an empty reply", runner.name()));
     }
@@ -184,17 +327,35 @@ async fn run_child(
     work_dir: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    let Some((file, text)) = &call.prompt_file else {
-        return spawn_and_wait(name, call, search_path, work_dir, timeout).await;
-    };
-    write_private_file(file, text).map_err(|e| format!("could not write the prompt for {name}: {e}"))?;
-    let result = spawn_and_wait(name, call, search_path, work_dir, timeout).await;
-    // Removed on every outcome; a file that is already gone is fine.
-    match std::fs::remove_file(file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            result.and(Err(format!("could not remove the prompt file for {name}: {e}")))
+    let mut written = Vec::new();
+    let mut result = Ok(String::new());
+    for (file, text) in &call.private_files {
+        if let Err(e) = write_private_file(file, text) {
+            result = Err(format!("could not write {} for {name}: {e}", file_label(file)));
+            break;
         }
-        _ => result,
+        written.push(file);
+    }
+    if result.is_ok() {
+        result = spawn_and_wait(name, call, search_path, work_dir, timeout).await;
+    }
+    // Removed on every outcome; a file that is already gone is fine.
+    for file in written {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                result = result.and(Err(format!("could not remove {} for {name}: {e}", file_label(file))));
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn file_label(file: &Path) -> String {
+    match file.file_name().and_then(|n| n.to_str()) {
+        Some(PROMPT_FILE_NAME) => "the prompt file".into(),
+        Some(other) => other.to_string(),
+        None => file.display().to_string(),
     }
 }
 
@@ -335,6 +496,48 @@ async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String,
         .ok_or_else(|| "ollama's answer has no response field".to_string())
 }
 
+/// `POST /api/chat` with `stream: false`, the conversation and the tools the
+/// model may call; returns the reply's `message`, which holds either text in
+/// `content` or calls in `tool_calls`. Format:
+/// https://docs.ollama.com/capabilities/tool-calling
+pub async fn ollama_chat(port: u16, model: &str, messages: &[Value], tools: &[Value]) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("building the HTTP client: {e}"))?;
+    let sent = Value::Array(messages.to_vec()).to_string();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/chat"))
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "stream": false,
+            "think": false,
+            "truncate": false,
+            "shift": false,
+            "options": { "num_ctx": ollama_context_tokens(&sent) }
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("ollama is not answering on 127.0.0.1:{port}: {e}"))?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("ollama answered {status} with a body that is not JSON: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("ollama answered {status}: {}", body["error"].as_str().unwrap_or("")));
+    }
+    if body["done_reason"] == "length" {
+        return Err("ollama ran out of room before the answer was finished".to_string());
+    }
+    match body.get("message") {
+        Some(message) if message.is_object() => Ok(message.clone()),
+        _ => Err("ollama's answer has no message field".to_string()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -376,7 +579,189 @@ pub(crate) mod tests {
         }
     }
 
+    /// A fake runner that also keeps a copy of each tool config file it finds
+    /// in its work folder, with the file's mode, as `seen-<name>` and
+    /// `mode-<name>`.
+    fn fake_runner_reading_configs(dir: &Path, reply: &str) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{dir}/argv'\n\
+             cat > /dev/null\n\
+             for f in {claude} {opencode}; do [ -f \"$f\" ] && cp \"$f\" \"seen-$f\" && stat -f %Lp \"$f\" > \"mode-$f\"; done\n\
+             printf '%s' '{reply}'\n",
+            dir = dir.display(),
+            claude = CLAUDE_MCP_FILE_NAME,
+            opencode = OPENCODE_CONFIG_FILE_NAME,
+        );
+        write_script(dir, "fake-runner", &script)
+    }
+
+    fn misa_tools() -> McpTools {
+        McpTools {
+            command: PathBuf::from("/Applications/Misa.app/Contents/MacOS/misa"),
+            args: ["mcp", "--only", "search,timeline"].map(String::from).to_vec(),
+            names: ["search", "timeline"].map(String::from).to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_with_tools_gets_only_misa_tools_from_an_owner_only_config_that_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_runner_reading_configs(dir.path(), "answer");
+        let reply = run_runner_with_tools(
+            NotesRunner::Claude, None, "q", &all_fake(&fake), dir.path(), RUNNER_TIMEOUT, &misa_tools(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "answer");
+        let config = dir.path().join(CLAUDE_MCP_FILE_NAME).display().to_string();
+        assert_eq!(
+            recorded_argv(dir.path()),
+            [
+                "-p", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config",
+                "--mcp-config", config.as_str(),
+                "--allowedTools", "mcp__misa__search", "mcp__misa__timeline",
+                "--tools", "",
+            ]
+        );
+        let seen: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("seen-mcp.json")).unwrap()).unwrap();
+        assert_eq!(
+            seen,
+            serde_json::json!({ "mcpServers": { "misa": { "type": "stdio",
+                "command": "/Applications/Misa.app/Contents/MacOS/misa",
+                "args": ["mcp", "--only", "search,timeline"] } } })
+        );
+        assert_eq!(std::fs::read_to_string(dir.path().join("mode-mcp.json")).unwrap().trim(), "600");
+        assert!(!dir.path().join(CLAUDE_MCP_FILE_NAME).exists(), "the config outlived the run");
+    }
+
+    #[tokio::test]
+    async fn codex_with_tools_sets_the_misa_server_limited_and_approved_before_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_runner(dir.path(), "answer");
+        run_runner_with_tools(NotesRunner::Codex, None, "q", &all_fake(&fake), dir.path(), RUNNER_TIMEOUT, &misa_tools())
+            .await
+            .unwrap();
+        let argv = recorded_argv(dir.path());
+        let plain = invocation(NotesRunner::Codex, None, "q", &all_fake(&fake), dir.path()).unwrap().args;
+        assert_eq!(argv[..plain.len() - 1], plain[..plain.len() - 1], "the notes flags changed");
+        assert_eq!(
+            argv[plain.len() - 1..],
+            [
+                "-c", "mcp_servers.misa.command=\"/Applications/Misa.app/Contents/MacOS/misa\"",
+                "-c", "mcp_servers.misa.args=[\"mcp\",\"--only\",\"search,timeline\"]",
+                "-c", "mcp_servers.misa.enabled_tools=[\"search\",\"timeline\"]",
+                "-c", "mcp_servers.misa.default_tools_approval_mode=\"auto\"",
+                "-",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_with_tools_reads_an_owner_only_config_in_its_folder_that_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_runner_reading_configs(dir.path(), "answer");
+        run_runner_with_tools(NotesRunner::Opencode, None, "q", &all_fake(&fake), dir.path(), RUNNER_TIMEOUT, &misa_tools())
+            .await
+            .unwrap();
+        let plain = invocation(NotesRunner::Opencode, None, "q", &all_fake(&fake), dir.path()).unwrap().args;
+        assert_eq!(recorded_argv(dir.path()), plain, "OpenCode's arguments changed");
+        let seen: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("seen-opencode.json")).unwrap()).unwrap();
+        assert_eq!(
+            seen["mcp"]["servers"]["misa"],
+            serde_json::json!({ "type": "local",
+                "command": ["/Applications/Misa.app/Contents/MacOS/misa", "mcp", "--only", "search,timeline"] })
+        );
+        assert_eq!(std::fs::read_to_string(dir.path().join("mode-opencode.json")).unwrap().trim(), "600");
+        assert!(!dir.path().join(OPENCODE_CONFIG_FILE_NAME).exists(), "the config outlived the run");
+        assert!(!dir.path().join(PROMPT_FILE_NAME).exists(), "the prompt outlived the run");
+    }
+
+    /// The `opencode.json` an invocation would write, parsed.
+    fn opencode_config_of(call: &Invocation) -> serde_json::Value {
+        let (_, text) = call
+            .private_files
+            .iter()
+            .find(|(path, _)| path.ends_with(OPENCODE_CONFIG_FILE_NAME))
+            .expect("no opencode.json");
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn opencode_runs_as_misas_agent_that_may_only_read_its_prompt() {
+        let dir = Path::new("/w");
+        let call = invocation(NotesRunner::Opencode, None, "q", &RunnerPrograms::default(), dir).unwrap();
+        let config = opencode_config_of(&call);
+        assert_eq!(
+            config["agents"][OPENCODE_AGENT_NAME]["permissions"],
+            serde_json::json!([
+                { "action": "*", "resource": "*", "effect": "deny" },
+                { "action": "read", "resource": "/w/prompt.md", "effect": "allow" },
+            ])
+        );
+        assert!(config.get("mcp").is_none(), "a notes run has no tool server");
+    }
+
+    #[test]
+    fn opencode_with_tools_allows_only_misas_named_tools_after_the_deny() {
+        let dir = Path::new("/w");
+        let call = invocation_with_tools(NotesRunner::Opencode, None, "q", &RunnerPrograms::default(), dir, &misa_tools())
+            .unwrap();
+        let config = opencode_config_of(&call);
+        assert_eq!(
+            config["agents"][OPENCODE_AGENT_NAME]["permissions"],
+            serde_json::json!([
+                { "action": "*", "resource": "*", "effect": "deny" },
+                { "action": "read", "resource": "/w/prompt.md", "effect": "allow" },
+                { "action": "misa_search", "resource": "*", "effect": "allow" },
+                { "action": "misa_timeline", "resource": "*", "effect": "allow" },
+            ])
+        );
+        let files = call.private_files.iter().filter(|(p, _)| p.ends_with(OPENCODE_CONFIG_FILE_NAME)).count();
+        assert_eq!(files, 1, "two opencode.json writes");
+    }
+
+    #[test]
+    fn codex_never_gets_a_sandbox_flag_that_would_switch_off_the_permission_profile() {
+        let call = invocation(NotesRunner::Codex, None, "q", &RunnerPrograms::default(), Path::new("/w")).unwrap();
+        assert!(!call.args.iter().any(|a| a == "--sandbox" || a.starts_with("sandbox_mode")), "{:?}", call.args);
+        assert!(call.args.iter().any(|a| a == "--ignore-user-config"));
+    }
+
+    #[tokio::test]
+    async fn ollama_and_none_cannot_be_given_tools_as_a_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let programs = all_fake(Path::new("/bin/true"));
+        for runner in [NotesRunner::Ollama, NotesRunner::None] {
+            let err = run_runner_with_tools(runner, Some("m"), "q", &programs, dir.path(), RUNNER_TIMEOUT, &misa_tools())
+                .await
+                .unwrap_err();
+            assert!(err.contains("cannot be given Misa's tools"), "{err}");
+        }
+    }
+
     const TRICKY_PROMPT: &str = "Date: 2026-12-21\nsay \"hi\"; $(touch pwned) `id` > out *";
+
+    #[test]
+    fn a_chosen_model_goes_before_the_last_argument_of_each_cli() {
+        let programs = all_fake(Path::new("/bin/true"));
+        let work = Path::new("/w");
+        let claude = invocation(NotesRunner::Claude, Some("sonnet"), "p", &programs, work).unwrap().args;
+        assert_eq!(
+            claude,
+            ["-p", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config", "--model", "sonnet", "--tools", ""]
+        );
+        let codex = invocation(NotesRunner::Codex, Some("gpt-5"), "p", &programs, work).unwrap().args;
+        assert_eq!(codex[codex.len() - 3..], ["-m", "gpt-5", "-"]);
+        let opencode = invocation(NotesRunner::Opencode, Some("anthropic/sonnet"), "p", &programs, work).unwrap().args;
+        assert_eq!(opencode[opencode.len() - 3..], ["-m", "anthropic/sonnet", OPENCODE_MESSAGE]);
+        // No model: no flag, so the command line is the one the tests below pin.
+        for runner in [NotesRunner::Claude, NotesRunner::Codex, NotesRunner::Opencode] {
+            let args = invocation(runner, None, "p", &programs, work).unwrap().args;
+            assert!(!args.iter().any(|a| a == "-m" || a == "--model"), "{args:?}");
+        }
+    }
 
     #[tokio::test]
     async fn claude_gets_no_tools_and_the_prompt_on_stdin() {
@@ -406,8 +791,10 @@ pub(crate) mod tests {
         assert_eq!(
             recorded_argv(dir.path()),
             [
-                "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--color",
-                "never", "-o", reply_file.as_str(), "-",
+                "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--color",
+                "never", "-c", "default_permissions=\"misa_runner\"",
+                "-c", "permissions.misa_runner.filesystem={\":minimal\"=\"read\"}",
+                "-c", "web_search=\"disabled\"", "-o", reply_file.as_str(), "-",
             ]
         );
         assert_eq!(std::fs::read_to_string(dir.path().join("stdin")).unwrap(), TRICKY_PROMPT);
@@ -439,7 +826,7 @@ pub(crate) mod tests {
         let prompt_file = dir.path().join(PROMPT_FILE_NAME).display().to_string();
         assert_eq!(
             argv,
-            ["run", "--agent", "plan", "--archived", "--file", prompt_file.as_str(), OPENCODE_MESSAGE]
+            ["run", "--agent", OPENCODE_AGENT_NAME, "--archived", "--file", prompt_file.as_str(), OPENCODE_MESSAGE]
         );
         assert_eq!(std::fs::read_to_string(dir.path().join("seen")).unwrap(), TRICKY_PROMPT);
         assert_eq!(std::fs::read_to_string(dir.path().join("seen-mode")).unwrap().trim(), "600");

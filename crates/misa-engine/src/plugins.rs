@@ -6,7 +6,7 @@
 
 use crate::local_api_client::LocalApiClient;
 use crate::mcp_server::{builtin_tool_specs, run_builtin_tool};
-use crate::server::{control_api, search_api, AppState};
+use crate::server::{control_api, models_api, search_api, AppState};
 use anyhow::{anyhow, Context, Result};
 use axum::Router;
 use misa_db::DatabaseManager;
@@ -101,6 +101,22 @@ impl Plugin<EngineShared> for ControlPlugin {
     }
 }
 
+/// The Models page: which runner and model each job uses.
+struct ModelsPlugin {
+    state: Arc<AppState>,
+}
+
+impl Plugin<EngineShared> for ModelsPlugin {
+    fn manifest(&self) -> Manifest {
+        Manifest::built_in("models", "Models")
+    }
+
+    fn register(&self, cx: &mut PluginContext) -> Result<()> {
+        cx.route(models_api().with_state(self.state.clone()));
+        Ok(())
+    }
+}
+
 /// Adds one of `misa mcp`'s built-in tools, run the same way `misa mcp` runs it.
 fn builtin_tool(cx: &mut PluginContext, name: &'static str, data_dir: Option<PathBuf>, port: u16) -> Result<()> {
     let spec = builtin_tool_specs()
@@ -130,10 +146,12 @@ pub fn add_api_plugins(
     note_jobs: Option<NotesJobs>,
 ) {
     let port = state.api_port;
-    let plugins: [Arc<dyn Plugin<EngineShared>>; 3] = [
+    let plugins: [Arc<dyn Plugin<EngineShared>>; 5] = [
         Arc::new(SearchPlugin { state: state.clone(), data_dir: data_dir.clone() }),
         Arc::new(NotesPlugin { data_dir, port, jobs: note_jobs }),
-        Arc::new(ControlPlugin { state }),
+        Arc::new(ControlPlugin { state: state.clone() }),
+        Arc::new(ModelsPlugin { state: state.clone() }),
+        Arc::new(crate::chat::ChatPlugin { state }),
     ];
     for plugin in plugins {
         let id = plugin.manifest().id;

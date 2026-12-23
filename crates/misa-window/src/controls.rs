@@ -1,7 +1,7 @@
 //! What can be pressed, shared by every part of the window.
 
 use crate::theme::Theme;
-use gpui::{div, prelude::*, px, Div, ElementId, Role, SharedString, Stateful, Toggled};
+use gpui::{div, prelude::*, px, Context, Div, ElementId, Role, SharedString, Stateful, Toggled, Window};
 
 /// Everything that can be pressed: named, reachable by keyboard, with a ring
 /// when the keyboard is on it. An element takes one hover colour, so the two
@@ -84,5 +84,15 @@ pub(crate) fn choice(
         item.hover(|style| style.bg(theme.hover))
     } else {
         item.text_color(theme.muted.opacity(0.5))
+    }
+}
+
+/// The small label shown while the pointer rests on a control.
+pub(crate) struct Hint(pub SharedString);
+
+impl Render for Hint {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window);
+        div().px_2().py_1().rounded_md().bg(theme.text).text_color(theme.background).text_xs().child(self.0.clone())
     }
 }

@@ -1,7 +1,7 @@
 //! What the window looks like.
 
 use super::*;
-use crate::controls::{filled, pressable};
+use crate::controls::{filled, pressable, Hint};
 use crate::theme::{icon, Theme, ROW, TOP};
 use gpui::{
     canvas, div, fill, img, point, px, size, uniform_list, AccessibleAction, AnyElement, AnyView, App, ClickEvent,
@@ -33,15 +33,6 @@ fn number(n: usize) -> String {
     let digits = n.to_string();
     let groups: Vec<_> = digits.as_bytes().rchunks(3).rev().map(String::from_utf8_lossy).collect();
     groups.join(",")
-}
-
-struct Hint(SharedString);
-
-impl Render for Hint {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window);
-        div().px_2().py_1().rounded_md().bg(theme.text).text_color(theme.background).text_xs().child(self.0.clone())
-    }
 }
 
 fn icon_button(name: &'static str, picture: &'static str, keys: &'static str, theme: Theme) -> Stateful<Div> {

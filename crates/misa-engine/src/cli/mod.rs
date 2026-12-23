@@ -1069,6 +1069,37 @@ fn load_recording_settings_from_store(
     Ok(Some(settings))
 }
 
+/// The speech engine names `misa record -a` accepts, in the same order.
+pub(crate) fn speech_engine_names() -> Vec<&'static str> {
+    CliAudioTranscriptionEngine::value_variants().iter().map(cli_engine_to_str).collect()
+}
+
+/// The speech engine Misa uses from its next start: the stored one, else the
+/// default for this Mac.
+pub(crate) fn stored_speech_engine(data_dir: &Path) -> anyhow::Result<String> {
+    Ok(load_recording_settings_from_store(data_dir)?.map_or_else(
+        || misa_config::best_engine_for_platform(misa_config::detect_tier()).to_string(),
+        |settings| settings.audio_transcription_engine,
+    ))
+}
+
+/// Stores the speech engine for the next start, the value `-a` writes. Only
+/// the one key changes, under the store's lock.
+pub(crate) fn save_speech_engine(data_dir: &Path, engine: &str) -> Result<(), String> {
+    let names = speech_engine_names();
+    if !names.contains(&engine) {
+        return Err(format!("unknown speech engine; known engines: {}", names.join(", ")));
+    }
+    misa_config::with_lock(data_dir, ".store.bin.lock", || {
+        let mut store = store_file::read_store_for(data_dir).map_err(|e| format!("{e:#}"))?;
+        let Some(settings) = store.get_mut("settings").and_then(|v| v.as_object_mut()) else {
+            return Err("store.bin has no saved settings yet; start Misa once, then try again".into());
+        };
+        settings.insert("audioTranscriptionEngine".into(), serde_json::json!(engine));
+        store_file::write_store_for(data_dir, &store).map_err(|e| format!("{e:#}"))
+    })
+}
+
 fn persist_recording_settings_to_store(
     data_dir: &Path,
     settings: &misa_config::RecordingSettings,
@@ -1238,6 +1269,10 @@ pub struct McpArgs {
     /// Port of the running Misa. Default: `api_port` in config.toml, else 3131.
     #[arg(short = 'p', long)]
     pub port: Option<u16>,
+
+    /// Offer only these tools, comma-separated; any other call is refused.
+    #[arg(long, value_delimiter = ',')]
+    pub only: Option<Vec<String>>,
 }
 
 #[derive(Parser, Clone, Debug)]

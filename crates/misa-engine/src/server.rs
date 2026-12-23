@@ -159,6 +159,14 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
         .route("/control/jobs/:id/:action", post(control::act_on_job))
 }
 
+/// The Models page's routes, added by the models plugin.
+pub(crate) fn models_api() -> Router<Arc<AppState>> {
+    use crate::routes::control;
+    Router::new()
+        .route("/control/models", get(control::list_models).post(control::choose_model))
+        .route("/control/models/speech", post(control::choose_speech_engine))
+}
+
 impl SCServer {
     pub fn new(
         db: Arc<DatabaseManager>,

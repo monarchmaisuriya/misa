@@ -422,12 +422,23 @@ pub const CONFIG_LOCK_FILE_NAME: &str = ".config.toml.lock";
 /// `CONFIG_LOCK_FILE_NAME`, so two saves at once both land. The lock is
 /// advisory: an editor saving config.toml by hand does not take it.
 pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserConfig, String> {
-    let lock_path = data_dir.join(CONFIG_LOCK_FILE_NAME);
+    with_lock(data_dir, CONFIG_LOCK_FILE_NAME, || save_config_change_locked(data_dir, change))
+}
+
+/// Runs `body` while holding an exclusive lock on `<data_dir>/<lock_name>`.
+/// The lock is released when `body` returns.
+pub fn with_lock<T>(
+    data_dir: &Path,
+    lock_name: &str,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let lock_path = data_dir.join(lock_name);
     let lock = open_private(&lock_path, false)
         .map_err(|e| format!("failed to open {}: {}", lock_path.display(), e))?;
     lock.lock().map_err(|e| format!("failed to lock {}: {}", lock_path.display(), e))?;
-    // The lock is released when `lock` is dropped at the end of this call.
-    save_config_change_locked(data_dir, change)
+    let outcome = body();
+    drop(lock);
+    outcome
 }
 
 /// Opens `path` for writing with mode 0600 from the start. `truncate` empties
@@ -548,9 +559,17 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
     let new_text = doc.to_string();
     let config = parse_user_config(&new_text)?;
 
-    // Written and flushed to disk before the rename, and the folder flushed
-    // after it, so a crash leaves either the old file or the new one.
-    let temp = data_dir.join(format!(".{}.tmp", CONFIG_FILE_NAME));
+    write_private_atomically(data_dir, CONFIG_FILE_NAME, &new_text)?;
+    Ok(config)
+}
+
+/// Replaces `<data_dir>/<file_name>` with `text`, mode 0600. The text is
+/// written and flushed to disk before the rename, and the folder flushed
+/// after it, so a crash leaves either the old file or the new one. Callers
+/// hold the file's lock, so no other save uses the temp file meanwhile.
+pub fn write_private_atomically(data_dir: &Path, file_name: &str, new_text: &str) -> Result<(), String> {
+    let path = data_dir.join(file_name);
+    let temp = data_dir.join(format!(".{}.tmp", file_name));
     let write_temp = || -> std::io::Result<()> {
         use std::io::Write;
         // A temp file left by a crash may have any mode, so it is replaced,
@@ -567,8 +586,7 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
     std::fs::rename(&temp, &path).map_err(|e| format!("failed to replace {}: {}", path.display(), e))?;
     std::fs::File::open(data_dir)
         .and_then(|folder| folder.sync_all())
-        .map_err(|e| format!("failed to flush {}: {}", data_dir.display(), e))?;
-    Ok(config)
+        .map_err(|e| format!("failed to flush {}: {}", data_dir.display(), e))
 }
 
 /// The user's own `excluded_apps` list from config.toml, without the
