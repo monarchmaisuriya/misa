@@ -177,16 +177,26 @@ pub fn read_jobs(jobs_dir: &Path) -> Vec<Result<JobFile, (String, String)>> {
         .collect()
 }
 
-/// Writes `jobs/daily-note/job.md` when it does not exist. An existing file
-/// is never changed; set `enabled: false` in it to stop the daily note.
+/// Marks that the default job was written once, so a deleted job stays
+/// deleted. Not a folder, so `read_jobs` never reads it as a job.
+pub const DEFAULT_JOBS_SEEDED_MARKER: &str = ".default-jobs-seeded";
+
+/// Writes `jobs/daily-note/job.md` once. An existing file is never changed;
+/// set `enabled: false` in it to pause the daily note, or delete its folder
+/// to remove it for good. A `job.md` written before the marker existed
+/// counts as seeded.
 pub fn ensure_default_jobs(jobs_dir: &Path) -> std::io::Result<()> {
-    let dir = jobs_dir.join("daily-note");
-    let file = dir.join("job.md");
-    if file.exists() {
+    let marker = jobs_dir.join(DEFAULT_JOBS_SEEDED_MARKER);
+    if marker.exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(file, DAILY_NOTE_JOB)
+    let dir = jobs_dir.join("daily-note");
+    let file = dir.join("job.md");
+    if !file.exists() {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(file, DAILY_NOTE_JOB)?;
+    }
+    std::fs::write(marker, "")
 }
 
 #[cfg(test)]
@@ -271,5 +281,26 @@ mod tests {
         std::fs::write(&file, "edited by the user").unwrap();
         ensure_default_jobs(dir.path()).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited by the user");
+    }
+
+    #[test]
+    fn a_deleted_default_job_stays_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_default_jobs(dir.path()).unwrap();
+        std::fs::remove_dir_all(dir.path().join("daily-note")).unwrap();
+        ensure_default_jobs(dir.path()).unwrap();
+        assert!(!dir.path().join("daily-note").exists(), "the deleted job came back");
+    }
+
+    #[test]
+    fn a_job_from_before_the_seed_marker_counts_as_seeded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("daily-note")).unwrap();
+        std::fs::write(dir.path().join("daily-note/job.md"), "edited by the user").unwrap();
+        ensure_default_jobs(dir.path()).unwrap();
+        std::fs::remove_dir_all(dir.path().join("daily-note")).unwrap();
+        ensure_default_jobs(dir.path()).unwrap();
+        assert!(!dir.path().join("daily-note").exists(), "the deleted job came back");
+        assert!(read_jobs(dir.path()).is_empty(), "the marker was read as a job");
     }
 }

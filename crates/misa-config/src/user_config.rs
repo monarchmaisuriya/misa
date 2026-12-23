@@ -382,10 +382,39 @@ pub enum ConfigChange {
     SearchByMeaning(bool),
 }
 
+/// The file every settings save holds an exclusive lock on, so two saves
+/// never interleave their read and write.
+pub const CONFIG_LOCK_FILE_NAME: &str = ".config.toml.lock";
+
 /// Writes one change into `<data_dir>/config.toml` and returns the new config.
 /// Other keys and the user's comments are kept. The new text is validated
 /// before it replaces the file, so a refused change leaves the file as it was.
+/// The whole read, change and write runs under an exclusive lock on
+/// `CONFIG_LOCK_FILE_NAME`, so two saves at once both land. The lock is
+/// advisory: an editor saving config.toml by hand does not take it.
 pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserConfig, String> {
+    let lock_path = data_dir.join(CONFIG_LOCK_FILE_NAME);
+    let lock = open_private(&lock_path, false)
+        .map_err(|e| format!("failed to open {}: {}", lock_path.display(), e))?;
+    lock.lock().map_err(|e| format!("failed to lock {}: {}", lock_path.display(), e))?;
+    // The lock is released when `lock` is dropped at the end of this call.
+    save_config_change_locked(data_dir, change)
+}
+
+/// Opens `path` for writing with mode 0600 from the start. `truncate` empties
+/// an existing file.
+fn open_private(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(truncate);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<UserConfig, String> {
     let path = data_dir.join(CONFIG_FILE_NAME);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -405,10 +434,29 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
         ConfigChange::MenuBarIconActive(icon) => ("menu_bar_icon_active", toml_edit::value(icon.name())),
         ConfigChange::MenuBarIconInactive(icon) => ("menu_bar_icon_inactive", toml_edit::value(icon.name())),
         ConfigChange::StartAtLogin(on) => ("start_at_login", toml_edit::value(on)),
+        // Changes only `runner`; other keys and an inline `notes = { .. }`
+        // form are kept.
         ConfigChange::NotesRunner(runner) => {
-            let mut notes = doc.get("notes").and_then(|item| item.as_table()).cloned().unwrap_or_default();
-            notes["runner"] = toml_edit::value(runner.name());
-            ("notes", toml_edit::Item::Table(notes))
+            let runner = runner.name();
+            let notes = match doc.get("notes") {
+                None => {
+                    let mut table = toml_edit::Table::new();
+                    table["runner"] = toml_edit::value(runner);
+                    toml_edit::Item::Table(table)
+                }
+                Some(toml_edit::Item::Table(table)) => {
+                    let mut table = table.clone();
+                    table["runner"] = toml_edit::value(runner);
+                    toml_edit::Item::Table(table)
+                }
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => {
+                    let mut table = table.clone();
+                    table.insert("runner", runner.into());
+                    toml_edit::value(table)
+                }
+                Some(other) => return Err(format!("notes must be a table, not {}", other.type_name())),
+            };
+            ("notes", notes)
         }
         ConfigChange::SpokenLanguages(languages) => {
             let names: toml_edit::Array = languages.iter().map(|language| language.to_string()).collect();
@@ -440,15 +488,20 @@ pub fn save_config_change(data_dir: &Path, change: ConfigChange) -> Result<UserC
     let new_text = doc.to_string();
     let config = parse_user_config(&new_text)?;
 
+    // Written and flushed to disk before the rename, and the folder flushed
+    // after it, so a crash leaves either the old file or the new one.
     let temp = data_dir.join(format!(".{}.tmp", CONFIG_FILE_NAME));
-    std::fs::write(&temp, &new_text).map_err(|e| format!("failed to write {}: {}", temp.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to set mode on {}: {}", temp.display(), e))?;
-    }
+    let write_temp = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = open_private(&temp, true)?;
+        file.write_all(new_text.as_bytes())?;
+        file.sync_all()
+    };
+    write_temp().map_err(|e| format!("failed to write {}: {}", temp.display(), e))?;
     std::fs::rename(&temp, &path).map_err(|e| format!("failed to replace {}: {}", path.display(), e))?;
+    std::fs::File::open(data_dir)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|e| format!("failed to flush {}: {}", data_dir.display(), e))?;
     Ok(config)
 }
 
@@ -793,6 +846,66 @@ mod tests {
         let saved = save_config_change(fresh.path(), ConfigChange::NotesRunner(NotesRunner::Claude)).unwrap();
         assert_eq!(load_user_config(fresh.path()).unwrap().notes_runner, NotesRunner::Claude);
         assert_eq!(saved.notes_runner, NotesRunner::Claude);
+    }
+
+    #[test]
+    fn an_inline_notes_table_keeps_its_other_keys_and_its_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "notes = { runner = \"none\", extra = \"kept\" }\n").unwrap();
+        let saved = save_config_change(dir.path(), ConfigChange::NotesRunner(NotesRunner::Ollama)).unwrap();
+        assert_eq!(saved.notes_runner, NotesRunner::Ollama);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("extra = \"kept\""), "extra lost: {text}");
+        assert!(text.starts_with("notes = {"), "inline form lost: {text}");
+        assert!(text.contains("runner = \"ollama\""), "{text}");
+    }
+
+    #[test]
+    fn a_notes_value_that_is_not_a_table_is_refused_and_the_file_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "notes = 1\n").unwrap();
+        let err = save_config_change(dir.path(), ConfigChange::NotesRunner(NotesRunner::Ollama)).unwrap_err();
+        assert!(err.contains("notes must be a table") && err.contains("integer"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "notes = 1\n");
+    }
+
+    #[test]
+    fn a_save_waits_while_another_save_holds_the_settings_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::fs::File::create(dir.path().join(CONFIG_LOCK_FILE_NAME)).unwrap();
+        held.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let data_dir = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            done.send(save_config_change(&data_dir, ConfigChange::StartAtLogin(false))).unwrap();
+        });
+        assert!(
+            finished.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "the save finished while the lock was held"
+        );
+        held.unlock().unwrap();
+        let saved = finished.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert!(!saved.start_at_login);
+    }
+
+    #[test]
+    fn two_saves_at_the_same_instant_both_land() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let saves = [ConfigChange::StartAtLogin(false), ConfigChange::SearchByMeaning(false)].map(|change| {
+                let (start, data_dir) = (start.clone(), dir.path().to_path_buf());
+                std::thread::spawn(move || {
+                    start.wait();
+                    save_config_change(&data_dir, change).unwrap();
+                })
+            });
+            saves.into_iter().for_each(|save| save.join().unwrap());
+            let config = load_user_config(dir.path()).unwrap();
+            assert!(!config.start_at_login && !config.search_by_meaning, "a save was lost");
+        }
     }
 
     #[test]

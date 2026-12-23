@@ -3,8 +3,11 @@
 //! `ollama` is called over its HTTP API on 127.0.0.1 only. `claude`, `codex`
 //! and `opencode` are started as child processes from an argument list, never
 //! through a shell, in an empty work folder, with the flags that keep them
-//! non-interactive and without write tools where the CLI offers that. A run
-//! that takes longer than its timeout is killed; there is no retry.
+//! non-interactive and without write tools where the CLI offers that. The
+//! prompt never goes in the arguments, which any program can read with `ps`:
+//! it goes on stdin, or for `opencode` in an owner-only file that is removed
+//! when the run ends. A run that takes longer than its timeout is killed;
+//! there is no retry.
 
 use misa_config::NotesRunner;
 use std::ffi::{OsStr, OsString};
@@ -15,6 +18,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// How long one runner may take before it is killed.
 pub const RUNNER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// The file in the work folder that carries the prompt to OpenCode, so the
+/// prompt never appears in its arguments, which `ps` shows to any program.
+pub const PROMPT_FILE_NAME: &str = "prompt.md";
+
+/// The only message OpenCode gets as an argument; the prompt is attached.
+/// Neutral, because notes and Ask both use it.
+pub const OPENCODE_MESSAGE: &str = "Follow the instructions in the attached file.";
 
 /// Where each runner is found. Tests point these at fake programs.
 #[derive(Debug, Clone)]
@@ -56,13 +67,15 @@ fn search_path(path: Option<&OsStr>, home: Option<&Path>) -> OsString {
     std::env::join_paths(folders).unwrap_or_else(|_| path.unwrap_or_default().to_os_string())
 }
 
-/// One child-process run: program, arguments, text for stdin, and the file
-/// the reply is written to when the CLI writes it to a file.
+/// One child-process run: program, arguments, text for stdin, the file the
+/// prompt is written to when the CLI reads it from a file, and the file the
+/// reply is written to when the CLI writes it to a file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub stdin: Option<String>,
+    pub prompt_file: Option<(PathBuf, String)>,
     pub reply_file: Option<PathBuf>,
 }
 
@@ -91,6 +104,7 @@ pub fn invocation(
                 "",
             ]),
             stdin: Some(prompt.to_string()),
+            prompt_file: None,
             reply_file: None,
         }),
         // `-` reads the prompt from stdin; `-o` writes only the last message.
@@ -112,18 +126,23 @@ pub fn invocation(
                 program: programs.codex.clone(),
                 args: list,
                 stdin: Some(prompt.to_string()),
+                prompt_file: None,
                 reply_file: Some(reply_file),
             })
         }
-        // `run` takes the message as arguments. The built-in `plan` agent
-        // does not edit files. The prompt starts with "Date:", never "-".
+        // `run` takes a fixed message as its argument and the prompt as an
+        // attached file (`--file`). The built-in `plan` agent does not edit
+        // files.
         NotesRunner::Opencode => {
-            let mut list = args(&["run", "--agent", "plan", "--archived"]);
-            list.push(prompt.to_string());
+            let prompt_file = work_dir.join(PROMPT_FILE_NAME);
+            let mut list = args(&["run", "--agent", "plan", "--archived", "--file"]);
+            list.push(prompt_file.display().to_string());
+            list.push(OPENCODE_MESSAGE.into());
             Some(Invocation {
                 program: programs.opencode.clone(),
                 args: list,
                 stdin: None,
+                prompt_file: Some((prompt_file, prompt.to_string())),
                 reply_file: None,
             })
         }
@@ -159,6 +178,47 @@ pub async fn run_runner(
 }
 
 async fn run_child(
+    name: &str,
+    call: &Invocation,
+    search_path: &OsStr,
+    work_dir: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    let Some((file, text)) = &call.prompt_file else {
+        return spawn_and_wait(name, call, search_path, work_dir, timeout).await;
+    };
+    write_private_file(file, text).map_err(|e| format!("could not write the prompt for {name}: {e}"))?;
+    let result = spawn_and_wait(name, call, search_path, work_dir, timeout).await;
+    // Removed on every outcome; a file that is already gone is fine.
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            result.and(Err(format!("could not remove the prompt file for {name}: {e}")))
+        }
+        _ => result,
+    }
+}
+
+/// Writes `text` to a new file only the owner can read (mode 0600 from the
+/// start, so it is never readable by others, even briefly). A file left by a
+/// run that never finished (Misa killed mid-run) is removed first, so its
+/// mode and text are never reused.
+fn write_private_file(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)?;
+    out.write_all(text.as_bytes())?;
+    out.sync_all()
+}
+
+async fn spawn_and_wait(
     name: &str,
     call: &Invocation,
     search_path: &OsStr,
@@ -353,18 +413,71 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("stdin")).unwrap(), TRICKY_PROMPT);
     }
 
+    /// A fake OpenCode: records its arguments, copies the file after `--file`
+    /// to `seen` with its mode in `seen-mode`, then runs `tail` (a reply, a
+    /// failure, or a hang).
+    fn fake_opencode(dir: &Path, tail: &str) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{dir}/argv'\n\
+             prev=''\nfor a in \"$@\"; do [ \"$prev\" = '--file' ] && \
+             {{ cp \"$a\" '{dir}/seen'; stat -f %Lp \"$a\" > '{dir}/seen-mode'; }}; prev=\"$a\"; done\n{tail}\n",
+            dir = dir.display()
+        );
+        write_script(dir, "fake-opencode", &script)
+    }
+
     #[tokio::test]
-    async fn opencode_gets_the_prompt_as_one_argument_unchanged() {
+    async fn opencode_gets_the_prompt_in_a_private_file_never_as_an_argument() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = fake_runner(dir.path(), "oc note");
+        let fake = fake_opencode(dir.path(), "printf 'oc note'");
+        let reply = run_runner(NotesRunner::Opencode, None, TRICKY_PROMPT, &all_fake(&fake), dir.path(), RUNNER_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(reply, "oc note");
+        let argv = recorded_argv(dir.path());
+        assert!(argv.iter().all(|arg| !arg.contains("Date: 2026-12-21")), "the prompt is in the arguments: {argv:?}");
+        let prompt_file = dir.path().join(PROMPT_FILE_NAME).display().to_string();
+        assert_eq!(
+            argv,
+            ["run", "--agent", "plan", "--archived", "--file", prompt_file.as_str(), OPENCODE_MESSAGE]
+        );
+        assert_eq!(std::fs::read_to_string(dir.path().join("seen")).unwrap(), TRICKY_PROMPT);
+        assert_eq!(std::fs::read_to_string(dir.path().join("seen-mode")).unwrap().trim(), "600");
+        assert!(!dir.path().join(PROMPT_FILE_NAME).exists(), "the prompt file was left behind");
+        assert!(!dir.path().join("pwned").exists(), "a shell ran the prompt");
+    }
+
+    #[tokio::test]
+    async fn the_opencode_prompt_file_is_removed_when_the_run_fails_or_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = fake_opencode(dir.path(), "exit 3");
+        run_runner(NotesRunner::Opencode, None, TRICKY_PROMPT, &all_fake(&failing), dir.path(), RUNNER_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read_to_string(dir.path().join("seen")).unwrap(), TRICKY_PROMPT);
+        assert!(!dir.path().join(PROMPT_FILE_NAME).exists(), "left behind after a failure");
+
+        let hanging = fake_opencode(dir.path(), "exec sleep 30");
+        run_runner(NotesRunner::Opencode, None, TRICKY_PROMPT, &all_fake(&hanging), dir.path(), Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert!(!dir.path().join(PROMPT_FILE_NAME).exists(), "left behind after a timeout");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_file_left_by_a_killed_run_is_replaced_never_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(PROMPT_FILE_NAME);
+        std::fs::write(&stale, "old recorded text from an earlier run").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let fake = fake_opencode(dir.path(), "printf 'oc note'");
         run_runner(NotesRunner::Opencode, None, TRICKY_PROMPT, &all_fake(&fake), dir.path(), RUNNER_TIMEOUT)
             .await
             .unwrap();
-        assert_eq!(
-            recorded_argv(dir.path()),
-            ["run", "--agent", "plan", "--archived", TRICKY_PROMPT]
-        );
-        assert!(!dir.path().join("pwned").exists(), "a shell ran the prompt");
+        assert_eq!(std::fs::read_to_string(dir.path().join("seen")).unwrap(), TRICKY_PROMPT);
+        assert_eq!(std::fs::read_to_string(dir.path().join("seen-mode")).unwrap().trim(), "600");
+        assert!(!stale.exists());
     }
 
     #[tokio::test]
