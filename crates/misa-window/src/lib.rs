@@ -15,6 +15,7 @@ mod search;
 mod sections;
 pub mod shell;
 mod sound;
+mod speech;
 mod text_field;
 mod theme;
 mod window;

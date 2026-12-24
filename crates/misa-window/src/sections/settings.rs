@@ -308,6 +308,33 @@ fn from_file(config: &UserConfig) -> SettingsState {
             quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
             quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
         },
+        voice: recorder::VoiceState { shortcut: config.voice.shortcut.name().into(), spoken_replies: config.voice.spoken_replies },
+    }
+}
+
+/// The shortcut choices. Each sends the whole `[voice]` table with only the
+/// shortcut changed, so the spoken-replies switch keeps its value.
+fn shortcut_picks(values: &SettingsState) -> Control {
+    let v = &values.voice;
+    let picks = misa_config::VoiceShortcut::ALL
+        .iter()
+        .map(|shortcut| {
+            let name = shortcut.name();
+            let mut changed = v.clone();
+            changed.shortcut = name.into();
+            let value = serde_json::to_value(changed).expect("voice settings serialize");
+            pick(format!("voice:shortcut:{name}"), shortcut_label(*shortcut), "voice", value, v.shortcut == name, true)
+        })
+        .collect();
+    Control::Choices(picks)
+}
+
+fn shortcut_label(shortcut: misa_config::VoiceShortcut) -> &'static str {
+    match shortcut {
+        misa_config::VoiceShortcut::CtrlOptionSpace => "Ctrl Option Space",
+        misa_config::VoiceShortcut::CtrlOptionD => "Ctrl Option D",
+        misa_config::VoiceShortcut::CtrlShiftSpace => "Ctrl Shift Space",
+        misa_config::VoiceShortcut::Off => "Off",
     }
 }
 
@@ -591,6 +618,29 @@ fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
                 },
                 Row { label: "Quiet from", hint: None, control: quiet_picks(values, false), kinds: &[] },
                 Row { label: "Quiet until", hint: None, control: quiet_picks(values, true), kinds: &[] },
+            ],
+        ),
+        (
+            "Voice",
+            vec![
+                Row {
+                    label: "Dictation shortcut",
+                    hint: Some("Hold to talk, release to type the words into the app in front. Needs Accessibility.".into()),
+                    control: shortcut_picks(values),
+                    kinds: &["voice"],
+                },
+                Row {
+                    label: "Speak chat replies",
+                    hint: Some("Reads each finished Chat answer aloud.".into()),
+                    control: {
+                        let v = &values.voice;
+                        let mut flipped = v.clone();
+                        flipped.spoken_replies = !v.spoken_replies;
+                        let value = serde_json::to_value(flipped).expect("voice settings serialize");
+                        Control::Switch(pick("voice:spoken_replies".into(), "Speak chat replies", "voice", value, v.spoken_replies, true))
+                    },
+                    kinds: &[],
+                },
             ],
         ),
         (
@@ -966,6 +1016,7 @@ mod tests {
             "apps": {"Slack": {"record": true, "pictures": true, "call_audio": true, "instructions": "Work chat"}},
             "call_summary": true,
             "notifications": {"enabled": true, "quiet_start": "22:00", "quiet_end": "08:00"},
+            "voice": {"shortcut": "ctrl+option+space", "spoken_replies": false},
         })
         .to_string()
     }
@@ -1039,6 +1090,9 @@ mod tests {
             ("notifications:quiet_start:21:00", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"21:00"}}"#),
             ("notifications:quiet_start:off", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"08:00"}}"#),
             ("notifications:quiet_end:07:00", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"07:00","quiet_start":"22:00"}}"#),
+            ("voice:shortcut:ctrl+option+d", r#"{"kind":"voice","value":{"shortcut":"ctrl+option+d","spoken_replies":false}}"#),
+            ("voice:shortcut:off", r#"{"kind":"voice","value":{"shortcut":"off","spoken_replies":false}}"#),
+            ("voice:spoken_replies", r#"{"kind":"voice","value":{"shortcut":"ctrl+option+space","spoken_replies":true}}"#),
         ] {
             // Compared as JSON: key order depends on serde_json features
             // that other crates in the workspace may turn on.

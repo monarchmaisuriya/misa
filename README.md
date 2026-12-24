@@ -84,7 +84,7 @@ macOS asks for these the first time Misa needs them. You can also grant them in 
 | --- | --- |
 | Screen Recording | To take screenshots, and to capture the sound your Mac plays during a call. |
 | Microphone | To record your side of a call. |
-| Accessibility (named "Device Control and Data Access" on macOS 27.2) | To read screen text directly from apps (faster and more exact than reading pixels), and to notice that you are active. |
+| Accessibility (named "Device Control and Data Access" on macOS 27.2) | To read screen text directly from apps (faster and more exact than reading pixels), to notice that you are active, and to press Cmd-V for dictation. |
 | Input Monitoring | To notice keyboard and mouse use. Without it, Misa thinks you are away and stops capturing the screen 60 seconds after it starts. Allowing Accessibility can be enough: Misa may then work without appearing in the Input Monitoring list. |
 
 Stop in the menu stops everything Misa records: screenshots, call audio, clicks, window changes and new calls. The same item then reads Start. Stopping during a call ends that call; if it is still going when you choose Start, Misa detects it again.
@@ -135,6 +135,17 @@ The sidebar footer shows whether Misa is recording, with a Start or Stop button.
 - It works while Misa is not running, except for search, Ask and changing settings.
 - Misa never takes a screenshot of it, so old screens are not recorded again.
 - **Replay has no sound while a call is being recorded**, or while another app uses the microphone, so a replay never ends up in another call's recording. The player shows "Sound off during a call", and the day keeps playing without sound.
+
+## Dictation
+
+Hold Ctrl Option Space (the `[voice] shortcut`), speak, and let go. Misa turns the speech into text with its own speech model, on this Mac, in the transcript language, and types it into the app in front.
+
+- To type, Misa puts the text on the clipboard, presses Cmd-V, and half a second later puts back what the clipboard held, unless something else changed it meanwhile.
+- Pressing Cmd-V needs Accessibility. Without it, the text stays on the clipboard to paste yourself.
+- A press shorter than 0.3 seconds, or one with no words, types nothing. One clip lasts at most 2 minutes.
+- If another app already uses the shortcut, Misa cannot take it: the log says so, and you can pick another in Settings.
+- The mic button in Chat uses the same recorder: click to start, click again to put the words in the message box. It calls `POST /control/voice/start` and `POST /control/voice/stop` with the window's control token.
+- Failures are written to Misa's log; there is no notification for them yet.
 
 ## Commands
 
@@ -214,6 +225,8 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `[notes] call_summary` | `true` | `true` or `false`. About 30 seconds after a call ends, the notes runner writes a summary with action items and decisions to `~/.misa/notes/calls/`. Needs a runner other than `"none"`. Calls that ended in the last 24 hours without a summary are summarized when Misa starts. |
 | `[notifications] enabled` | `true` | `true` or `false`. Misa shows a macOS notification when a call summary is ready. macOS asks once for permission. |
 | `[notifications] quiet_start`, `quiet_end` | `"22:00"`, `"08:00"` | Times as `"HH:MM"`. Notifications wait until quiet hours end, and until a call ends. Equal times mean no quiet hours. |
+| `[voice] shortcut` | `"ctrl+option+space"` | `"ctrl+option+space"`, `"ctrl+option+d"`, `"ctrl+shift+space"`, or `"off"`. Hold it to dictate (see Dictation). |
+| `[voice] spoken_replies` | `false` | `true` or `false`. The window reads each finished Chat answer aloud with the Mac's system voice. |
 | `[apps."Name"]` | none | A rule for one app: `record`, `pictures` and `call_audio` (`true` or `false`, each `true` when left out), and `instructions` (text, at most 500 characters). |
 
 `0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for", "Write calls in" and "Menu bar icon" menus, and the "Start at login" item, write to this file.

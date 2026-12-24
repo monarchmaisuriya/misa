@@ -878,6 +878,9 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     if config.languages.is_empty() {
         misa_engine::live_settings::follow_speech_languages(audio_manager.clone(), live_config_rx.clone());
     }
+    // Hold-to-talk dictation and the chat mic share one recorder.
+    #[cfg(target_os = "macos")]
+    misa_engine::voice::start_service(audio_manager.clone(), tokio::runtime::Handle::current());
 
     // Create shared pipeline metrics (used by recording + health endpoint)
     let vision_metrics = Arc::new(misa_screen::PipelineMetrics::new());

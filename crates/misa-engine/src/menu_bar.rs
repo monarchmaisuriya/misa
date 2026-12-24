@@ -97,6 +97,9 @@ impl MenuTarget {
         );
         let bundle = permission_watch::bundle_to_reopen();
         let config = crate::live_settings::current_config();
+        if let Some(config) = config.as_ref() {
+            crate::voice::sync_shortcut(config.voice.shortcut);
+        }
         let status = TrayStatus::from_state(
             permissions,
             crate::live_settings::recording_paused(),

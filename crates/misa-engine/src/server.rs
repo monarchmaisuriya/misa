@@ -155,6 +155,8 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
         .route("/control/quit", post(control::quit))
         .route("/control/window", post(control::open_window))
         .route("/control/ask", post(control::ask))
+        .route("/control/voice/start", post(control::start_voice))
+        .route("/control/voice/stop", post(control::stop_voice))
         .route("/control/plugins", get(control::list_plugins))
         .route("/control/plugins/:id/:action", post(control::switch_plugin))
         .route("/control/jobs", get(control::list_jobs))

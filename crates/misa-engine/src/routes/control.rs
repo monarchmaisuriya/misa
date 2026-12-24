@@ -39,7 +39,7 @@ pub const CONTROL_ROUTES: &[&str] = &[
 ];
 
 /// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
-pub const SETTING_KINDS: [&str; 18] = [
+pub const SETTING_KINDS: [&str; 19] = [
     "capture_mode",
     "keep_media_days",
     "keep_text_days",
@@ -58,6 +58,7 @@ pub const SETTING_KINDS: [&str; 18] = [
     "app_rule_removed",
     "call_summary",
     "notifications",
+    "voice",
 ];
 
 #[derive(Debug, Serialize)]
@@ -302,6 +303,8 @@ pub struct Settings {
     pub call_summary: bool,
     /// `[notifications]`, with times as "HH:MM", the way `notifications` takes them.
     pub notifications: NotificationsSetting,
+    /// `[voice]`, with the shortcut by its config name.
+    pub voice: VoiceSetting,
     /// The port this server listens on. Read-only: a change in config.toml
     /// takes effect after a restart.
     pub api_port: u16,
@@ -312,6 +315,12 @@ pub struct NotificationsSetting {
     pub enabled: bool,
     pub quiet_start: String,
     pub quiet_end: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VoiceSetting {
+    pub shortcut: &'static str,
+    pub spoken_replies: bool,
 }
 
 /// One app's rule as the window reads it.
@@ -363,6 +372,7 @@ impl Settings {
                 quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
                 quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
             },
+            voice: VoiceSetting { shortcut: config.voice.shortcut.name(), spoken_replies: config.voice.spoken_replies },
             api_port,
         }
     }
@@ -447,6 +457,33 @@ pub async fn set_recording(
         apply_menu_choice(data_dir, choice, controls)
     })
     .await
+}
+
+/// Starts the chat mic. Only one clip records at a time, shared with the
+/// dictation shortcut.
+pub async fn start_voice() -> Response {
+    let Some(dictation) = crate::voice::service() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "dictation is not running in this program");
+    };
+    match tokio::task::spawn_blocking(move || dictation.start(crate::voice::Caller::Chat)).await {
+        Ok(Ok(())) => Json(serde_json::json!({ "listening": true })).into_response(),
+        Ok(Err(e)) if e.is::<crate::voice::AlreadyListening>() => json_error(StatusCode::CONFLICT, "already listening"),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not start listening: {e}")),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("dictation stopped with a crash: {e}")),
+    }
+}
+
+/// Stops the chat mic and returns the text; `null` when nothing was said or
+/// nothing was recording.
+pub async fn stop_voice() -> Response {
+    let Some(dictation) = crate::voice::service() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "dictation is not running in this program");
+    };
+    match tokio::task::spawn_blocking(move || dictation.stop(crate::voice::Caller::Chat)).await {
+        Ok(Ok(text)) => Json(serde_json::json!({ "text": text })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not turn the clip into text: {e}")),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("dictation stopped with a crash: {e}")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -688,6 +725,18 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
                 quiet_end: time("quiet_end")?,
             })
         }
+        "voice" => {
+            let names: Vec<&str> = misa_config::VoiceShortcut::ALL.iter().map(|s| s.name()).collect();
+            let message = || format!("{kind} must be {{\"shortcut\": one of {}, \"spoken_replies\": true or false}}", names.join(", "));
+            ConfigChange::Voice(misa_config::Voice {
+                shortcut: value
+                    .get("shortcut")
+                    .and_then(Value::as_str)
+                    .and_then(misa_config::VoiceShortcut::from_name)
+                    .ok_or_else(message)?,
+                spoken_replies: value.get("spoken_replies").and_then(Value::as_bool).ok_or_else(message)?,
+            })
+        }
         _ => return Err(format!("unknown setting kind {kind}")),
     })
 }
@@ -752,6 +801,14 @@ mod tests {
                     enabled: true,
                     quiet_start: 23 * 60,
                     quiet_end: 7 * 60 + 30,
+                }),
+            ),
+            (
+                "voice",
+                json!({"shortcut": "ctrl+option+d", "spoken_replies": true}),
+                ConfigChange::Voice(misa_config::Voice {
+                    shortcut: misa_config::VoiceShortcut::CtrlOptionD,
+                    spoken_replies: true,
                 }),
             ),
         ];

@@ -71,6 +71,22 @@ pub struct SettingsState {
     pub call_summary: bool,
     #[serde(default)]
     pub notifications: NotificationsState,
+    #[serde(default)]
+    pub voice: VoiceState,
+}
+
+/// `[voice]`, with the shortcut's config name, the way `voice` takes it.
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+pub struct VoiceState {
+    pub shortcut: String,
+    pub spoken_replies: bool,
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        let defaults = misa_config::Voice::default();
+        VoiceState { shortcut: defaults.shortcut.name().into(), spoken_replies: defaults.spoken_replies }
+    }
 }
 
 fn on() -> bool {
@@ -335,6 +351,21 @@ pub async fn retry_chat(data_dir: &Path, id: &str, runner: &str) -> Result<()> {
 
 pub async fn stop_chat(data_dir: &Path, id: &str) -> Result<()> {
     request(data_dir, reqwest::Method::POST, &format!("chats/{id}/stop"), None).await.map(|_| ())
+}
+
+/// Starts the shared dictation recorder for the chat mic.
+pub async fn start_voice(data_dir: &Path) -> Result<()> {
+    request(data_dir, reqwest::Method::POST, "voice/start", None).await.map(|_| ())
+}
+
+/// Stops it; `None` when nothing was said.
+pub async fn stop_voice(data_dir: &Path) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Heard {
+        text: Option<String>,
+    }
+    let body = request(data_dir, reqwest::Method::POST, "voice/stop", None).await?;
+    Ok(serde_json::from_str::<Heard>(&body)?.text)
 }
 
 pub async fn delete_chat(data_dir: &Path, id: &str) -> Result<()> {

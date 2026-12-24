@@ -282,6 +282,8 @@ impl Shell {
                 _ => (None, None, None),
             };
             if let Some(live) = settings {
+                let speak = live.voice.spoken_replies;
+                self.chat.update(cx, |section, _| section.set_speak_replies(speak));
                 self.settings.update(cx, |section, cx| section.heard(live, cx));
             }
             self.timeline.update(cx, |timeline, cx| timeline.set_ask_ready(ask, cx));

@@ -301,6 +301,31 @@ fn heading_level(level: HeadingLevel) -> u8 {
 
 /// Draws a Markdown text as a column of blocks. `id` keeps the element ids
 /// of two texts on one page apart.
+/// The words of `text` without Markdown marks, one block per line, for
+/// reading aloud. Code blocks are left out: read aloud they are noise.
+pub fn spoken(text: &str) -> String {
+    pieces(&blocks(text), false).join("\n")
+}
+
+/// Every piece of text a reader would see, in order.
+fn pieces(blocks: &[Block], with_code: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Paragraph(line) | Block::Heading(_, line) => out.push(line.text.clone()),
+            Block::List { items, .. } => items.iter().for_each(|item| out.extend(pieces(item, with_code))),
+            Block::Code(code) if with_code => out.push(code.clone()),
+            Block::Code(_) | Block::Rule => {}
+            Block::Quote(inside) => out.extend(pieces(inside, with_code)),
+            Block::Table { head, rows, .. } => {
+                out.extend(head.iter().map(|cell| cell.text.clone()));
+                rows.iter().for_each(|row| out.extend(row.iter().map(|cell| cell.text.clone())));
+            }
+        }
+    }
+    out
+}
+
 pub fn markdown(id: impl Into<SharedString>, text: &str, theme: Theme) -> Div {
     let id: SharedString = id.into();
     let mut counter = 0;
@@ -452,21 +477,13 @@ pub(crate) mod tests {
 
     /// Every piece of text a reader would see, in order.
     fn shown(blocks: &[Block]) -> Vec<String> {
-        let mut out = Vec::new();
-        for block in blocks {
-            match block {
-                Block::Paragraph(line) | Block::Heading(_, line) => out.push(line.text.clone()),
-                Block::List { items, .. } => items.iter().for_each(|item| out.extend(shown(item))),
-                Block::Code(code) => out.push(code.clone()),
-                Block::Quote(inside) => out.extend(shown(inside)),
-                Block::Rule => {}
-                Block::Table { head, rows, .. } => {
-                    out.extend(head.iter().map(|cell| cell.text.clone()));
-                    rows.iter().for_each(|row| out.extend(row.iter().map(|cell| cell.text.clone())));
-                }
-            }
-        }
-        out
+        pieces(blocks, true)
+    }
+
+    #[test]
+    fn spoken_text_drops_the_marks_and_the_code() {
+        let text = "## Plan\n\n- **one** item\n- see [the doc](https://example.com)\n\n```\nlet x = 1;\n```\n\nDone.";
+        assert_eq!(spoken(text), "Plan\none item\nsee the doc\nDone.");
     }
 
     pub const LONG_NOTE: &str = "# Thursday\n\n## What you did\n\n- Reviewed the **release plan** for `misa-window` with the team.\n- Fixed the *keychain* prompt so it asks once.\n  - Checked it on a locked Mac.\n  - Wrote [the notes](https://example.com/notes).\n\n## Open\n\n1. Ship the new window.\n2. Fix the junk call lines.\n\n> Remember: the backup is in `~/.misa-backup`.\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n| Call | Length |\n| --- | ---: |\n| Standup | 15 min |\n| Design | 1 h 20 min |\n\n---\n\nDone ~~today~~ tomorrow.";

@@ -239,7 +239,18 @@ How it works:
 - [x] Settings rows, README; full suite; build, install, live check, commit, push
 
 ### Stage 4: voice
-Detailed when the stage starts; first part is a shortcut and paste trial.
+How it works:
+- The recorder owns the microphone and the speech model, so it owns dictation too. One part, `misa-engine/src/voice.rs`, records a clip from the default microphone, turns it into 16 kHz mono, and runs the installed Whisper model on it with the transcript language setting.
+- Shortcut: a global hotkey (Carbon hot keys through the maintained `global-hotkey` crate). Carbon hot keys report press and release, need no extra macOS permission, and keep the key out of the focused app. Hold to talk; release to stop. Clips under 0.3 s are dropped; a clip stops on its own at 120 s.
+- Paste: save every item on the clipboard, put the text there, post Cmd-V, then put the saved items back after 0.5 s, unless something else changed the clipboard meanwhile. Posting keys needs Accessibility, which Misa already has.
+- Chat: a microphone button. The window asks the recorder to start and stop through two new control routes, `POST /control/voice/start` and `POST /control/voice/stop` (returns the text), and puts the text in the composer. Compatible: new routes only.
+- Spoken replies: the window reads a finished chat answer aloud with the macOS system voice (AVSpeechSynthesizer), with Markdown marks removed. Off by default.
+- Settings: `[voice] shortcut` (`ctrl+option+space` default, `ctrl+option+d`, `ctrl+shift+space`, or `off`) and `[voice] spoken_replies` (false). Checked where the config loads; changes apply without a restart.
+
+- [x] Config `[voice]`, its change kind and its control-state fields, with tests first
+- [x] `voice.rs`: shortcut parsing, clip conversion, the dictation steps, clipboard keep-and-restore, with tests first
+- [ ] Hotkey on the menu bar's main thread, following live settings; trial in the installed app
+- [x] Control routes, chat mic button, Settings rows, spoken replies; README
 
 ### Stage 5: selected text and snippets
 Detailed when the stage starts.
@@ -276,6 +287,11 @@ No finding left open.
 - Stage 3: each plugin carries the data folder itself (`data_dir`), because the shared server state has no data folder.
 - Stage 3: `/control/state` now sends `call_summary` and `notifications` (times as "HH:MM"), so the window shows the running values. Compatible: new fields only; the window reads them with defaults.
 - Stage 3: quiet hours are picked from a few common hours plus the current one; "Off" sets the start equal to the end, which the config already reads as no quiet hours.
+- Stage 4: a second start while a clip is open is refused with a typed "already listening" error (409 on the route), not a silent restart. Reason: the shortcut and the chat mic share one recorder, and a silent restart would drop the first caller's words.
+- Stage 4: a clip whose stop never came (2 minutes plus 5 seconds) is replaced by the next start. Reason: a lost key-up event must not lock dictation until Misa restarts.
+- Stage 4: the dictation service is installed once per program, so route tests install a fake microphone and speech model. Reason: the routes then run the real start and stop steps without a microphone.
+- Stage 4: dictation failures are only logged. Reason: the notification queue needs the job queue, which the shortcut thread does not hold; a notice for them is left for later.
+- Stage 4: spoken replies read only an answer seen arriving, never an old chat being opened, and leave out code blocks.
 
 ## Open questions
 

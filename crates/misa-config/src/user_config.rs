@@ -168,6 +168,8 @@ pub struct UserConfig {
     pub call_summary: bool,
     /// `[notifications]`.
     pub notifications: Notifications,
+    /// `[voice]`.
+    pub voice: Voice,
     /// Find moments by meaning as well as by words. The search model is
     /// downloaded once, unless this is off.
     pub search_by_meaning: bool,
@@ -217,6 +219,63 @@ impl Notifications {
         let length = (end + DAY - start) % DAY;
         (since_start < length).then(|| length - since_start)
     }
+}
+
+/// `[voice]`: the hold-to-talk dictation shortcut and whether chat answers
+/// are read aloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Voice {
+    pub shortcut: VoiceShortcut,
+    pub spoken_replies: bool,
+}
+
+/// The keys held down to dictate. `Off` turns dictation off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceShortcut {
+    #[default]
+    CtrlOptionSpace,
+    CtrlOptionD,
+    CtrlShiftSpace,
+    Off,
+}
+
+impl VoiceShortcut {
+    pub const ALL: [VoiceShortcut; 4] =
+        [VoiceShortcut::CtrlOptionSpace, VoiceShortcut::CtrlOptionD, VoiceShortcut::CtrlShiftSpace, VoiceShortcut::Off];
+
+    /// The name stored in config.toml and sent to the window.
+    pub fn name(self) -> &'static str {
+        match self {
+            VoiceShortcut::CtrlOptionSpace => "ctrl+option+space",
+            VoiceShortcut::CtrlOptionD => "ctrl+option+d",
+            VoiceShortcut::CtrlShiftSpace => "ctrl+shift+space",
+            VoiceShortcut::Off => "off",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
+fn parse_voice(value: &toml::Value) -> Result<Voice, String> {
+    let table = value.as_table().ok_or("voice must be a table")?;
+    let mut v = Voice::default();
+    for (key, value) in table {
+        match key.as_str() {
+            "shortcut" => {
+                v.shortcut = value.as_str().and_then(VoiceShortcut::from_name).ok_or_else(|| {
+                    let names: Vec<&str> = VoiceShortcut::ALL.iter().map(|s| s.name()).collect();
+                    format!("voice.shortcut must be one of: {}", names.join(", "))
+                })?
+            }
+            "spoken_replies" => {
+                v.spoken_replies = value.as_bool().ok_or("voice.spoken_replies must be true or false")?
+            }
+            other => return Err(format!("voice: unknown key `{other}`; allowed: shortcut, spoken_replies")),
+        }
+    }
+    Ok(v)
 }
 
 /// Reads "HH:MM" (two digits each, 00:00 to 23:59) as minutes after midnight.
@@ -350,6 +409,7 @@ impl Default for UserConfig {
             notes_runner: NotesRunner::None,
             call_summary: true,
             notifications: Notifications::default(),
+            voice: Voice::default(),
             search_by_meaning: true,
             start_at_login: true,
             menu_bar_icon_active: MenuBarIcon::Misa,
@@ -373,7 +433,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 17] = [
+const KNOWN_KEYS: [&str; 18] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -391,6 +451,7 @@ const KNOWN_KEYS: [&str; 17] = [
     "agent_tools",
     "apps",
     "notifications",
+    "voice",
 ];
 
 /// A plugin id: a lowercase letter, then up to 63 lowercase letters, digits,
@@ -552,6 +613,10 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         config.notifications = parse_notifications(value)?;
     }
 
+    if let Some(value) = table.get("voice") {
+        config.voice = parse_voice(value)?;
+    }
+
     if let Some(value) = table.get("plugins") {
         let plugins = value.as_table().ok_or("plugins must be a table of plugin ids set to true or false")?;
         for (id, on) in plugins {
@@ -650,6 +715,8 @@ pub enum ConfigChange {
     CallSummary(bool),
     /// Replaces the `[notifications]` table.
     Notifications(Notifications),
+    /// Replaces the `[voice]` table.
+    Voice(Voice),
 }
 
 /// The `[notes]` table with one key set; other keys and an inline
@@ -755,6 +822,12 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
             table["quiet_start"] = toml_edit::value(format_time_of_day(n.quiet_start));
             table["quiet_end"] = toml_edit::value(format_time_of_day(n.quiet_end));
             ("notifications", toml_edit::Item::Table(table))
+        }
+        ConfigChange::Voice(v) => {
+            let mut table = toml_edit::Table::new();
+            table["shortcut"] = toml_edit::value(v.shortcut.name());
+            table["spoken_replies"] = toml_edit::value(v.spoken_replies);
+            ("voice", toml_edit::Item::Table(table))
         }
         ConfigChange::SpokenLanguages(languages) => {
             let names: toml_edit::Array = languages.iter().map(|language| language.to_string()).collect();
@@ -1180,6 +1253,37 @@ mod tests {
         assert_eq!(day.quiet_minutes_left(13 * 60), None);
         let none = Notifications { enabled: true, quiet_start: 9 * 60, quiet_end: 9 * 60 };
         assert!((0..24 * 60).all(|m| none.quiet_minutes_left(m).is_none()));
+    }
+
+    #[test]
+    fn voice_defaults_to_the_shortcut_with_spoken_replies_off_and_is_checked() {
+        let v = parse_user_config("").unwrap().voice;
+        assert_eq!(v, Voice { shortcut: VoiceShortcut::CtrlOptionSpace, spoken_replies: false });
+        let v = parse_user_config("[voice]\nshortcut = \"off\"\nspoken_replies = true").unwrap().voice;
+        assert_eq!(v, Voice { shortcut: VoiceShortcut::Off, spoken_replies: true });
+        for name in ["ctrl+option+space", "ctrl+option+d", "ctrl+shift+space", "off"] {
+            let text = format!("[voice]\nshortcut = \"{name}\"");
+            assert_eq!(parse_user_config(&text).unwrap().voice.shortcut.name(), name);
+        }
+        assert_eq!(
+            error_for("[voice]\nshortcut = \"cmd+v\""),
+            "voice.shortcut must be one of: ctrl+option+space, ctrl+option+d, ctrl+shift+space, off"
+        );
+        assert_eq!(error_for("[voice]\nspoken_replies = 1"), "voice.spoken_replies must be true or false");
+        assert_eq!(error_for("[voice]\nvolume = 3"), "voice: unknown key `volume`; allowed: shortcut, spoken_replies");
+        assert_eq!(error_for("voice = 1"), "voice must be a table");
+    }
+
+    #[test]
+    fn saving_voice_replaces_its_table_and_keeps_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE_NAME), "capture_mode = \"continuous\"\n").unwrap();
+        let want = Voice { shortcut: VoiceShortcut::CtrlShiftSpace, spoken_replies: true };
+        let saved = save_config_change(dir.path(), ConfigChange::Voice(want)).unwrap();
+        assert_eq!(saved.voice, want);
+        assert_eq!(load_user_config(dir.path()).unwrap().voice, want);
+        let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(text.contains("capture_mode = \"continuous\""), "{text}");
     }
 
     #[test]

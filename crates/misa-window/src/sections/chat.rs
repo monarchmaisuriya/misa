@@ -60,7 +60,21 @@ pub struct Chat {
     /// Misa's words for the last refused action, until the next one.
     refused: Option<String>,
     sending: bool,
+    listening: Listening,
+    /// `[voice] spoken_replies`: read each finished answer aloud.
+    speak_replies: bool,
+    speaker: Box<dyn crate::speech::Speaker>,
     polling: Task<()>,
+}
+
+/// The chat mic. The two waiting states keep a second click from sending a
+/// second start or stop while the first is still on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listening {
+    Off,
+    Starting,
+    On,
+    Stopping,
 }
 
 /// The line under the composer: where the text goes.
@@ -93,6 +107,9 @@ impl Chat {
             confirm: None,
             refused: None,
             sending: false,
+            listening: Listening::Off,
+            speak_replies: false,
+            speaker: Box::new(crate::speech::MacVoice::default()),
             polling: Task::ready(()),
         }
     }
@@ -109,6 +126,13 @@ impl Chat {
     pub fn set_ready(&mut self, ready: Option<AskState>, cx: &mut Context<Self>) {
         self.ready = ready;
         cx.notify();
+    }
+
+    pub fn set_speak_replies(&mut self, speak: bool) {
+        if self.speak_replies && !speak {
+            self.speaker.stop();
+        }
+        self.speak_replies = speak;
     }
 
     /// Runs `work` away from the window, then `then` with its result.
@@ -160,6 +184,12 @@ impl Chat {
         match read {
             Ok(Some(chat)) => {
                 let answered = self.open.as_ref().is_some_and(|open| open.pending.is_some()) && chat.pending.is_none();
+                if answered && self.speak_replies {
+                    // Only an answer seen arriving is read; opening an old chat reads nothing.
+                    if let Some(last) = chat.messages.last().filter(|said| said.role == "assistant") {
+                        self.speaker.say(&crate::markdown::spoken(&last.text));
+                    }
+                }
                 self.open = Some(chat);
                 if answered {
                     self.read_list(cx);
@@ -225,6 +255,8 @@ impl Chat {
         if text.is_empty() || self.sending {
             return;
         }
+        // A new question makes the last answer's reading moot.
+        self.speaker.stop();
         let Some(runner) = self.cleared_runner(Then::Send, cx) else {
             return;
         };
@@ -363,6 +395,44 @@ impl Chat {
             Err(error) => this.refused = Some(format!("{error:#}")),
         })
         .detach();
+    }
+
+    /// First click starts listening; the second stops and adds the words
+    /// after whatever is already typed.
+    fn mic(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        match self.listening {
+            Listening::Off => {
+                self.listening = Listening::Starting;
+                self.refused = None;
+                self.away(async move { recorder::start_voice(&data_dir).await }, cx, |this, started, _| match started {
+                    Ok(()) => this.listening = Listening::On,
+                    Err(error) => {
+                        this.listening = Listening::Off;
+                        this.refused = Some(error.to_string());
+                    }
+                })
+                .detach();
+            }
+            Listening::On => {
+                self.listening = Listening::Stopping;
+                self.away(async move { recorder::stop_voice(&data_dir).await }, cx, |this, heard, cx| {
+                    this.listening = Listening::Off;
+                    match heard {
+                        Ok(Some(words)) => this.composer.update(cx, |field, cx| {
+                            let typed = field.text().trim_end().to_string();
+                            let joined = if typed.is_empty() { words } else { format!("{typed} {words}") };
+                            field.set_text(&joined, cx);
+                        }),
+                        Ok(None) => {}
+                        Err(error) => this.refused = Some(error.to_string()),
+                    }
+                })
+                .detach();
+            }
+            Listening::Starting | Listening::Stopping => {}
+        }
+        cx.notify();
     }
 
     fn delete(&mut self, id: String, cx: &mut Context<Self>) {
@@ -564,6 +634,30 @@ impl Chat {
             .into_any_element()
     }
 
+    fn mic_button(&self, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (label, color) = match self.listening {
+            Listening::On => ("Stop listening", theme.text),
+            _ => ("Talk", theme.muted),
+        };
+        let button = div()
+            .id("mic")
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(CONTROL)
+            .rounded_md()
+            .border_1()
+            .border_color(if self.listening == Listening::On { theme.text } else { theme.line })
+            .child(icon("mic", color));
+        match self.listening {
+            Listening::Off | Listening::On => button.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.mic(cx))),
+            Listening::Starting | Listening::Stopping => button.opacity(0.4),
+        }
+    }
+
     fn composer(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let runner = self.ready.as_ref().map(|ready| runner_label(&ready.runner));
         let button = if self.answering() {
@@ -603,7 +697,15 @@ impl Chat {
             .border_color(theme.line)
             .bg(theme.panel)
             .child(field)
-            .child(div().flex().items_center().justify_between().gap_3().child(div().flex().children(pill)).child(button));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().flex().children(pill))
+                    .child(div().flex().items_center().gap_2().child(self.mic_button(theme, cx)).child(button)),
+            );
         let mut under = div().flex().flex_col().gap_2().px_1();
         if let Some((service, _)) = self.confirm {
             let agree = action("agree", "Send", None, Look::Primary, true, theme)
@@ -957,6 +1059,70 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 
+    #[derive(Clone, Default)]
+    struct Heard(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::speech::Speaker for Heard {
+        fn say(&mut self, text: &str) {
+            self.0.lock().unwrap().push(text.into());
+        }
+        fn stop(&mut self) {
+            self.0.lock().unwrap().push("<stop>".into());
+        }
+    }
+
+    /// Opens a chat that is answered on its second read, with spoken replies
+    /// on or off, and returns what was said aloud.
+    fn answered_aloud(speak: bool) -> Vec<String> {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer: Answer = Arc::new(move |method, route, body| {
+            if method == "get" && route == "/control/chats/c1" {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    let said = json!([{ "id": "m1", "role": "user", "text": "hi", "at_ms": 1, "tools": [], "error": null }]);
+                    return (200, chat_json("c1", said, json!({ "message_id": "m1", "runner": "ollama", "tools": [] })));
+                }
+                let said = json!([
+                    { "id": "m1", "role": "user", "text": "hi", "at_ms": 1, "tools": [], "error": null },
+                    { "id": "m2", "role": "assistant", "text": "**Hello** there.", "at_ms": 2, "tools": [], "error": null },
+                ]);
+                return (200, chat_json("c1", said, Value::Null));
+            }
+            usual(method, route, body)
+        });
+        let heard = Heard::default();
+        let mut talk = open_with(Some(answer), Some("ollama"));
+        let speaker = heard.clone();
+        talk.window.act(move |this, _, _| {
+            this.speaker = Box::new(speaker);
+            this.speak_replies = speak;
+        });
+        talk.window.act(|this, _, cx| this.open_chat("c1".into(), cx));
+        talk.window.until("the answer", |this| this.open.as_ref().is_some_and(|open| open.pending.is_none()));
+        let said = heard.0.lock().unwrap().clone();
+        said
+    }
+
+    #[test]
+    fn a_finished_answer_is_read_aloud_only_when_spoken_replies_are_on() {
+        assert_eq!(answered_aloud(true), ["Hello there."]);
+        assert_eq!(answered_aloud(false), Vec::<String>::new());
+    }
+
+    #[test]
+    fn opening_an_answered_chat_reads_nothing_aloud() {
+        let heard = Heard::default();
+        let mut talk = open(Some("ollama"));
+        let speaker = heard.clone();
+        talk.window.act(move |this, _, _| {
+            this.speaker = Box::new(speaker);
+            this.speak_replies = true;
+        });
+        talk.window.act(|this, _, cx| this.open_chat("c2".into(), cx));
+        talk.window.until("the open chat", |this| this.open.is_some());
+        assert!(heard.0.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn stop_is_sent_for_the_open_answering_chat() {
         let answer: Answer = Arc::new(|method, route, body| {
@@ -973,6 +1139,53 @@ mod tests {
         let stopped = std::iter::from_fn(|| talk.asked.recv_timeout(Duration::from_secs(5)).ok())
             .find(|(method, _, _)| method == "post");
         assert_eq!(stopped.map(|(_, route, _)| route).as_deref(), Some("/control/chats/c1/stop"));
+    }
+
+    #[test]
+    fn the_mic_listens_then_puts_the_words_after_the_typed_text() {
+        let answer: Answer = Arc::new(|method, route, body| match (method, route) {
+            ("post", "/control/voice/start") => (200, r#"{"listening":true}"#.into()),
+            ("post", "/control/voice/stop") => (200, r#"{"text":"hello misa"}"#.into()),
+            _ => usual(method, route, body),
+        });
+        let mut talk = open_with(Some(answer), Some("ollama"));
+        talk.type_text("note:");
+        talk.window.act(|this, _, cx| this.mic(cx));
+        assert_eq!(talk.sent(), ("post".into(), "/control/voice/start".into(), Value::Null));
+        talk.window.until("listening", |this| this.listening == Listening::On);
+        talk.window.act(|this, _, cx| this.mic(cx));
+        assert_eq!(talk.sent(), ("post".into(), "/control/voice/stop".into(), Value::Null));
+        talk.window.until("the words", |this| this.listening == Listening::Off);
+        assert_eq!(talk.composer_text(), "note: hello misa");
+    }
+
+    #[test]
+    fn silence_leaves_the_composer_alone_and_a_refusal_shows_misas_words() {
+        let answer: Answer = Arc::new(|method, route, body| match (method, route) {
+            ("post", "/control/voice/start") => (409, r#"{"error":"already listening"}"#.into()),
+            _ => usual(method, route, body),
+        });
+        let mut talk = open_with(Some(answer), Some("ollama"));
+        talk.window.act(|this, _, cx| this.mic(cx));
+        talk.skip();
+        talk.window.until("the refusal", |this| this.refused.is_some());
+        assert_eq!(talk.window.act(|this, _, _| (this.refused.clone(), this.listening)), (Some("already listening".into()), Listening::Off));
+
+        let answer: Answer = Arc::new(|method, route, body| match (method, route) {
+            ("post", "/control/voice/start") => (200, r#"{"listening":true}"#.into()),
+            ("post", "/control/voice/stop") => (200, r#"{"text":null}"#.into()),
+            _ => usual(method, route, body),
+        });
+        let mut talk = open_with(Some(answer), Some("ollama"));
+        talk.type_text("kept");
+        talk.window.act(|this, _, cx| this.mic(cx));
+        talk.skip();
+        talk.window.until("listening", |this| this.listening == Listening::On);
+        talk.window.act(|this, _, cx| this.mic(cx));
+        talk.skip();
+        talk.window.until("stopped", |this| this.listening == Listening::Off);
+        assert_eq!(talk.composer_text(), "kept");
+        assert_eq!(talk.window.act(|this, _, _| this.refused.clone()), None);
     }
 
     #[test]

@@ -315,6 +315,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
         continuous_interval_s: 7,
         call_summary: false,
         notifications: misa_config::Notifications { enabled: true, quiet_start: 21 * 60 + 30, quiet_end: 7 * 60 },
+        voice: misa_config::Voice { shortcut: misa_config::VoiceShortcut::Off, spoken_replies: true },
         ..UserConfig::default()
     });
 
@@ -326,6 +327,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
     assert_eq!(settings["api_port"], PORT, "{settings}");
     assert_eq!(settings["call_summary"], false, "{settings}");
     assert_eq!(settings["notifications"], json!({"enabled": true, "quiet_start": "21:30", "quiet_end": "07:00"}), "{settings}");
+    assert_eq!(settings["voice"], json!({"shortcut": "off", "spoken_replies": true}), "{settings}");
     assert!(settings["excluded_apps"].as_array().unwrap().iter().any(|app| app == "1Password"));
 }
 
