@@ -69,8 +69,13 @@ impl Readers {
     pub fn close_before_exit(&self) {
         let readers = self.clone();
         let closing = std::thread::spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            let _ = runtime.block_on(async { tokio::time::timeout(CLOSE_LIMIT, readers.close_all()).await });
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => return eprintln!("could not close the database readers: {error}"),
+            };
+            if runtime.block_on(async { tokio::time::timeout(CLOSE_LIMIT, readers.close_all()).await }).is_err() {
+                eprintln!("the database readers did not close in time");
+            }
         });
         let _ = closing.join();
     }

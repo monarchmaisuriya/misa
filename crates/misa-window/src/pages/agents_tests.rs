@@ -115,7 +115,7 @@ fn remove_runs_for_one_agent_only_after_the_confirm() {
     let folder = tempfile::tempdir().unwrap();
     let misa = misa(folder.path(), "true");
     let mut agents = Agents::default();
-    agents.done(Done::Listed(Outcome::Done { output: LIST.into() }));
+    agents.done(Done::Listed(Outcome::Done { output: format!("increased a limit from 1 to 2 (hard limit: 3)\n{LIST}"), printed: LIST.into() }));
 
     assert!(agents.act(Act::Remove("claude".into())).is_empty(), "the first press only asks");
     assert_eq!(agents.asking_remove.as_deref(), Some("claude"));
@@ -146,14 +146,19 @@ fn the_token_stays_hidden_until_show_and_copy_gives_it_to_the_clipboard() {
     assert!(page.contains("agent-token") && !page.contains("window-token") && page.contains(r#"id="token-hide""#), "{page}");
     assert_eq!(agents.act(Act::CopyToken), [Do::Copy("agent-token".into())]);
 
-    agents.done(Done::Changed("Install".into(), Outcome::Done { output: String::new() }));
+    agents.done(Done::Changed("Install".into(), Outcome::Done { output: String::new(), printed: String::new() }));
     assert_eq!(agents.token.as_deref(), Some("agent-token"), "a change keeps the token shown");
     agents.opened();
     assert_eq!(agents.token, None, "the token stays shown after the page reopens");
     agents.act(Act::ShowToken);
     agents.done(Done::Token(Ok(Some("agent-token".into()))));
     agents.act(Act::HideToken);
-    assert!(!html(agents).contains("agent-token"));
+    assert!(!html(agents.clone()).contains("agent-token"));
+
+    agents.act(Act::ShowToken);
+    agents.done(Done::Token(Ok(Some("agent-token".into()))));
+    agents.left();
+    assert!(!html(agents).contains("agent-token"), "a hidden page holds no token");
 }
 
 #[test]

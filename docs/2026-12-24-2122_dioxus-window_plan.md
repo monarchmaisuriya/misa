@@ -1,7 +1,7 @@
 # Rewrite the Misa window in Dioxus with Rust/UI components and the shadcn look
 
 - Date: 2026-12-24 21:22
-- Status: in progress (part 5 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
+- Status: built (parts 1 to 9); two Part 9 checks stay open, listed under Part 9 in "Changes made"; approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
 - Repos: misa (branch `dioxus-window`, checkout `/Users/monarchmaisuriya/Experiment/misa-dioxus`)   Folders: `crates/misa-window`, `app`, `scripts`, `docs`   Files: see the file table under Parts
 - Subagents: none for the foundation and Chat; one per page for the parts marked so under Parts
 
@@ -250,9 +250,10 @@ Each page is two things: a view component that takes plain data and callbacks, a
 
 ### Hardening of the web view
 
-- Navigation handler: allows only `dioxus://index.html`. Everything else is refused; allowed link schemes are handed to `/usr/bin/open`.
+- Navigation: only `dioxus://index.html` loads. dioxus-desktop 0.7.10 itself opens `http`, `https` and `mailto` navigations in the default browser and refuses them in the web view, before the window's own handler runs; the handler refuses everything else. Links in Markdown are not anchors: they are spans, and a click hands an `https://`, `http://` or `mailto:` address to `/usr/bin/open`.
 - Context menu off and developer tools off in release builds.
 - No remote content: fonts, CSS and icons are bundled. A content security policy tag (`default-src 'none'` plus what Dioxus itself needs) is tried in Part 1; if Dioxus cannot run under it, the navigation handler and the no-remote rule stand alone and that is recorded here.
+- The content security policy has to allow inline script and `eval`, because Dioxus runs on them. So it does not stop injected script; the protection is that text is only ever set as text nodes, which a test enforces.
 - Text is always set as text nodes. `dangerous_inner_html` is never used. A test greps the crate for it.
 - After the end-to-end run, check that no picture file was written under `~/Library/Caches/dev.misa.app.timeline` or `~/Library/WebKit/dev.misa.app.timeline`.
 
@@ -337,7 +338,7 @@ Rust process --(token files)--> recorder
 ## Acceptance criteria
 
 - Given no `--section`, when the window opens, then the Chat page shows and the sidebar lists chats.
-- Given the chat plugin is off, when the window opens, then Timeline shows and no chat rows or New chat show.
+- Given the chat plugin is off, when the window opens, then Timeline shows and no chat rows or New chat show. Limit: this holds from the recorder's first answer on; before it, and while Misa is not running, Chat shows.
 - Given any `--section` name or alias valid today, when the window opens, then that page shows.
 - Given the sidebar, when Settings is pressed, then eight rows open in place and the four daily rows stay.
 - Given each row of the parity table marked `same`, when its control is used, then the same route, file or command is used with the same body as today.
@@ -424,9 +425,9 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 9: review and end-to-end
 
-- [ ] Fresh-reader code review; fixes. Done: no blocking or must-verify finding is open.
-- [ ] Bundle run on a fake data folder: every page clicked, screenshots at 1200 x 800 and 720 x 480, light and dark; cache folders checked. Done: at each size nothing is cut off or overlapping, no control lacks a name in the accessibility tree, and the cache folders hold no picture.
-- [ ] `cargo test --locked --workspace`. Done: passes.
+- [x] Fresh-reader code review; fixes. Done: no blocking or must-verify finding is open.
+- [ ] (Open: done at 1200 x 800 in dark only; see Part 9 under "Changes made".) Bundle run on a fake data folder: every page clicked, screenshots at 1200 x 800 and 720 x 480, light and dark; cache folders checked. Done: at each size nothing is cut off or overlapping, no control lacks a name in the accessibility tree, and the cache folders hold no picture.
+- [x] `cargo test --locked --workspace`. Done: passes.
 
 ## Independent check
 
@@ -594,6 +595,29 @@ Last four pages (AI models, Agents, Plugins and jobs, Maintenance):
 - The Lucide credit now names the `icons` crate; credits for Rust/UI, the shadcn/ui theme, Tailwind CSS and tw-animate-css are added; the generated dependency section is rebuilt.
 - The plugin tests in `misa-engine/tests/outside_plugins_engine_test.rs` build a test plugin with `cargo build --offline`. They fail on a machine whose crate cache lacks the plugin's pinned crates; `cargo fetch --locked --manifest-path crates/misa-wasm/tests/guest/Cargo.toml --target wasm32-wasip2` fills the cache. Not changed here.
 - Checks: `cargo test --locked --workspace --no-fail-fast` passed 2661, failed 0; `sh scripts/check-bundle.sh` passed on a new signed bundle; `cargo tree -p misa-window --workspace` lists no `gpui`.
+
+### Part 9: review and end-to-end
+
+Review by a fresh reader: no blocking finding, 2 must-verify, 14 notes.
+
+- Fixed, each with a test: an answering chat stopped being read after one failed read; a failed delete of an empty chat hid the reason a send was refused; the sidebar's chat list showed nothing while it was read and could take an older read over a newer one; a key-path test built its expected path with the code under test; a shown API token stayed on screen after the reader left the Agents page.
+- Fixed, no new test: Enter on a focused popup button also ran Ask (not checked by hand); a dead branch in the app shell; a failed state read was dropped without a log line; the bundle scripts said "timeline window"; a failed close of the database readers was silent; a picture request could go unanswered.
+- Removed: 23 copied Rust/UI components and the `hooks` folder that nothing used. 12 component files remain in `src/ui`.
+- Left as they are: a test helper in `misa-engine` keeps the literal `Misa::`; a failed draft copy shows under the token; `/usr/bin/open` holds the page for a moment from the footer; Get started reads the speech models once; a Settings add field clears before Misa accepts the value.
+- Not reviewed: the bodies of the copied component files, the parity rows one by one.
+
+Found in the run and fixed, each with a test seen failing first:
+
+- The Agents page listed a row made from a diagnostic line. Cause: the command runner joined the program's error pipe into the text the page read as a list. Fix: the runner keeps printed lines apart, and the list is read from those only.
+- In the selected-text popup, an earlier failure line stayed under the "Send?" question. Fix: the question replaces a failure.
+
+Run of the signed bundle on a fake data folder with a stand-in recorder, dark, 1200 x 800:
+
+- Seen working: Chat (open, send with the cloud question, answer, new chat, delete), Timeline day view, Calls (list and one call), Notes (list and one note), all eight Settings pages, a switch change reaching the recorder, Get started and its Done button, the sidebar collapsed to icons, both popups (text shown, field focused, the cloud question, a failure line), the Agents page with three agents.
+- The cache folders `~/Library/Caches/dev.misa.app.timeline` and `~/Library/WebKit/dev.misa.app.timeline` hold no picture file (by extension and by file signature).
+- The hidden button named "Toggle Sidenav" is the copied sidebar's edge strip; it is out of the tab order.
+- Not checked: light mode and 720 x 480 by eye (both need the screen; render tests cover the light tokens); keyboard shortcuts; typing into fields; sound from a real clip; the file dialog; Export; "Open folder"; a search that finds something in the popup; a paste from the snippets popup; the popup closing when it loses focus.
+- Checks: `cargo test --locked --workspace --no-fail-fast` passed 2666, failed 0, ignored 96; `sh scripts/check-bundle.sh` gave no failing line on a new signed bundle.
 
 ## Open questions
 

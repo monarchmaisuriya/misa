@@ -1,10 +1,10 @@
 #!/bin/bash
-# Builds Misa.app from the release binaries and signs it. The timeline window is
+# Builds Misa.app from the release binaries and signs it. The window is
 # an app of its own inside it, at Contents/Helpers/Misa.app.
 #
 # Usage: app/build-bundle.sh [--binary PATH] [--window-binary PATH] [--out DIR] [--adhoc]
 #   --binary  the misa binary (default: target/release/misa)
-#   --window-binary  the timeline window (default: target/release/misa-timeline)
+#   --window-binary  the window (default: target/release/misa-timeline)
 #   --out     folder that receives Misa.app (default: target/release)
 #   --adhoc   sign without an identity, for CI and tests. macOS treats each
 #             ad-hoc build as a new app, so permissions are asked for again.

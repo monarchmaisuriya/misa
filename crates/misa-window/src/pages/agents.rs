@@ -263,6 +263,13 @@ impl Agents {
         self.reread()
     }
 
+    /// Called when the reader goes to another page: a token left showing is
+    /// taken off the page, which stays loaded while hidden.
+    pub fn left(&mut self) {
+        self.token = None;
+        self.token_note = None;
+    }
+
     fn reread(&mut self) -> Vec<Do> {
         self.list = Some(Run::Running);
         vec![Do::List, Do::ReadTrust, Do::ReadDrafts]
@@ -355,7 +362,7 @@ impl Agents {
         match done {
             Done::Listed(outcome) => {
                 self.skills = match &outcome {
-                    Outcome::Done { output } => output.lines().filter_map(Skill::read).collect(),
+                    Outcome::Done { printed, .. } => printed.lines().filter_map(Skill::read).collect(),
                     _ => Vec::new(),
                 };
                 self.list = Some(Run::Finished(outcome));
@@ -711,6 +718,8 @@ pub fn AgentsPage() -> Element {
         if (shell.nav)().open == Section::Agents {
             let work = agents.write().opened();
             carry_out(work);
+        } else if agents.peek().token.is_some() {
+            agents.write().left();
         }
     });
 

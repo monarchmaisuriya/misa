@@ -358,6 +358,9 @@ impl Shell {
         if *self.reading.peek() == reading {
             return;
         }
+        if reading == Reading::Failed {
+            eprintln!("Misa did not answer; the footer says so until it does");
+        }
         self.refused.set(None);
         let mut nav = *self.nav.peek();
         nav.settle(reading.plugins_off());
@@ -401,8 +404,18 @@ async fn read_state(data_dir: &Path) -> Reading {
     match recorder::state(data_dir).await {
         Ok(Some(state)) => Reading::Running(state),
         Ok(None) => Reading::NotRunning,
-        Err(_) => Reading::Failed,
+        Err(error) => {
+            // The footer has room for one short line; the reason goes to the log.
+            eprintln!("could not read Misa's state: {error:#}");
+            Reading::Failed
+        }
     }
+}
+
+/// What the sidebar shows while the chat list is read: a list already shown
+/// stays, anything else says the chats are being read.
+fn while_reading(shown: &Chats) -> Option<Chats> {
+    (!matches!(shown, Chats::List(_) | Chats::Reading)).then_some(Chats::Reading)
 }
 
 async fn read_chats(data_dir: &Path) -> Chats {
@@ -447,12 +460,26 @@ fn Frame() -> Element {
         matches!(*reading, Reading::Running(_)) && !hidden(Section::Chat, reading.plugins_off())
     });
     let data_dir = start.data_dir.clone();
+    let mut chat_reads = use_signal(|| 0u64);
     use_effect(move || {
         let (ready, _) = (chat_ready(), (shell.chats_changed)());
         let (data_dir, mut chats) = (data_dir.clone(), shell.chats);
+        let this_read = *chat_reads.peek() + 1;
+        chat_reads.set(this_read);
+        if !ready {
+            chats.set(Chats::NotRunning);
+            return;
+        }
+        let meanwhile = while_reading(&chats.peek());
+        if let Some(meanwhile) = meanwhile {
+            chats.set(meanwhile);
+        }
         spawn(async move {
-            let list = if ready { read_chats(&data_dir).await } else { Chats::NotRunning };
-            chats.set(list);
+            let list = read_chats(&data_dir).await;
+            // An older read that answers late must not replace a newer list.
+            if *chat_reads.peek() == this_read {
+                chats.set(list);
+            }
         });
     });
 
@@ -509,7 +536,6 @@ fn Frame() -> Element {
     let setup = (shell.get_started)();
     let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
     let settings_page = crate::pages::settings::SettingsPage::of(open).is_some();
-    let built = settings_page || matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes | Section::Models | Section::Agents | Section::Plugins | Section::Health);
     rsx! {
         Sidebar {
             state,
@@ -585,10 +611,6 @@ fn Frame() -> Element {
                 div { class: if open == Section::Health && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::health::HealthPage {} }
                 if setup {
                     div { class: "flex min-h-0 flex-1 flex-col", crate::pages::get_started::GetStartedPage {} }
-                } else if !built {
-                    div { class: "flex flex-1 items-center justify-center text-sm text-muted-foreground",
-                        "{open.name()} is being rebuilt."
-                    }
                 }
             }
         }
@@ -716,6 +738,15 @@ mod tests {
         assert_eq!(footer_action(&Reading::NotRunning, false), None);
         assert_eq!(footer_action(&running(true, None, &[]), false), Some(FooterAction::Start));
         assert_eq!(footer_action(&running(false, None, &[]), false), Some(FooterAction::Stop));
+    }
+
+    #[test]
+    fn a_shown_chat_list_stays_while_it_is_read_again() {
+        let list = Chats::List(crate::recorder::ChatList { chats: Vec::new(), unreadable: 0 });
+        assert_eq!(while_reading(&list), None);
+        assert_eq!(while_reading(&Chats::Reading), None);
+        assert_eq!(while_reading(&Chats::NotRunning), Some(Chats::Reading));
+        assert_eq!(while_reading(&Chats::Failed("no".into())), Some(Chats::Reading));
     }
 
     #[test]

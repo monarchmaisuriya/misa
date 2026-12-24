@@ -149,7 +149,7 @@ pub enum Run {
 pub fn run_words(name: &str, run: &Run) -> (Option<String>, bool, String) {
     match run {
         Run::Running => (Some(format!("{name} is running.")), false, String::new()),
-        Run::Finished(Outcome::Done { output }) => (None, false, output.clone()),
+        Run::Finished(Outcome::Done { output, .. }) => (None, false, output.clone()),
         Run::Finished(Outcome::Failed { code: Some(code), last_lines }) => {
             (Some(format!("Failed. Ended with exit code {code}.")), true, last_lines.clone())
         }
@@ -232,10 +232,10 @@ mod tests {
         let running = html(Run::Running);
         assert!(running.contains("Doctor is running.") && !running.contains("<pre"), "{running}");
 
-        let done = html(Run::Finished(Outcome::Done { output: "all good\n<b>".into() }));
+        let done = html(Run::Finished(Outcome::Done { output: "all good\n<b>".into(), printed: String::new() }));
         assert!(done.contains("all good") && done.contains("&#60;b&#62;") && !done.contains("Failed."), "{done}");
 
-        let quiet = html(Run::Finished(Outcome::Done { output: String::new() }));
+        let quiet = html(Run::Finished(Outcome::Done { output: String::new(), printed: String::new() }));
         assert!(!quiet.contains("<pre"));
 
         for (outcome, words) in [

@@ -122,9 +122,12 @@ pub struct Talk {
     refused: Option<String>,
     sending: bool,
     listening: Listening,
-    /// False after a read of an answering chat failed, so the page stops
-    /// asking every second until the chat is read again.
+    /// True once the open chat has been read, so it is read again every
+    /// second while it is being answered.
     watching: bool,
+    /// What the last failed read said, so a read that works can take that
+    /// line away and leave any other error showing.
+    read_failed: Option<String>,
 }
 
 impl Talk {
@@ -244,15 +247,20 @@ impl Talk {
                     .map(|said| crate::markdown::spoken(&said.text));
                 self.open = Some(chat);
                 self.watching = true;
+                if self.read_failed.take().is_some_and(|said| self.refused.as_deref() == Some(said.as_str())) {
+                    self.refused = None;
+                }
                 After { list_changed: answered, say, ..After::default() }
             }
             Ok(None) => {
                 self.watching = false;
                 After::default()
             }
+            // One read that fails does not end the reading: the next beat asks again.
             Err(error) => {
-                self.refused = Some(format!("{error:#}"));
-                self.watching = false;
+                let said = format!("{error:#}");
+                self.refused = Some(said.clone());
+                self.read_failed = Some(said);
                 After::default()
             }
         }
@@ -372,7 +380,11 @@ pub async fn run_send(data_dir: &Path, job: SendJob) -> anyhow::Result<SendDone>
     let sent = recorder::send_message(data_dir, &id, &job.text, &job.runner).await;
     let read = recorder::chat(data_dir, &id).await;
     if new && sent.is_err() && matches!(&read, Ok(Some(open)) if open.messages.is_empty()) {
-        recorder::delete_chat(data_dir, &id).await?;
+        // Misa's words about the message are what the reader needs, also
+        // when the empty chat could not be removed: the list shows it then.
+        if let Err(error) = recorder::delete_chat(data_dir, &id).await {
+            eprintln!("could not remove the empty chat: {error:#}");
+        }
         return Ok(SendDone { job, shown: None, sent });
     }
     Ok(SendDone { job, shown: Some((id, read)), sent })
@@ -1059,14 +1071,44 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_read_stops_the_reading_and_says_why() {
+    fn a_failed_read_says_why_and_the_chat_is_read_again() {
         let mut talk = Talk::default();
         talk.got_chat("c1", Ok(Some(chat(answering_json("c1")))), Some("c1"), false);
-        talk.got_chat("c1", Err(anyhow::anyhow!("Misa is not running.")), Some("c1"), false);
-        assert_eq!(talk.watched(), None);
+        talk.got_chat("c1", Err(anyhow::anyhow!("Misa did not answer.")), Some("c1"), false);
+        assert_eq!(talk.watched().as_deref(), Some("c1"), "one slow answer does not end the reading");
         let look = talk.look(None, "");
-        assert_eq!(look.refused.as_deref(), Some("Misa is not running."));
+        assert_eq!(look.refused.as_deref(), Some("Misa did not answer."));
         assert_eq!(look.messages.len(), 1, "what was read stays on the page");
+
+        let after = talk.got_chat("c1", Ok(Some(chat(answered_json("c1", "Done")))), Some("c1"), false);
+        assert!(after.list_changed);
+        assert_eq!(talk.watched(), None);
+        assert_eq!(talk.look(None, "").refused, None, "the read's error goes once a read works");
+    }
+
+    #[test]
+    fn a_working_read_keeps_an_error_that_is_not_about_reading() {
+        let mut talk = Talk::default();
+        talk.got_chat("c1", Ok(Some(chat(answering_json("c1")))), Some("c1"), false);
+        talk.finish_stop(Err(anyhow::anyhow!("Misa is not running.")));
+        talk.got_chat("c1", Ok(Some(chat(answering_json("c1")))), Some("c1"), false);
+        assert_eq!(talk.look(None, "").refused.as_deref(), Some("Misa is not running."));
+    }
+
+    #[tokio::test]
+    async fn a_refused_first_message_shows_misas_words_when_the_empty_chat_cannot_be_removed() {
+        let misa = FakeMisa::running(Arc::new(|method, route, _| match (method, route) {
+            ("delete", _) => (500, r#"{"error":"Could not remove."}"#.to_string()),
+            ("post", route) if route.ends_with("/messages") => (409, r#"{"error":"No."}"#.to_string()),
+            _ => (200, chat_json("c9", json!([]), Value::Null).to_string()),
+        }));
+        let mut talk = Talk::default();
+        let mut composer = "hello".to_string();
+
+        let job = talk.begin_send(&composer, None, Some(&ready("ollama"))).unwrap();
+        let done = run_send(&misa.data_dir(), job).await;
+        talk.finish_send(done, &mut composer, None);
+        assert_eq!(talk.look(Some(&ready("ollama")), &composer).refused.as_deref(), Some("No."));
     }
 
     #[test]

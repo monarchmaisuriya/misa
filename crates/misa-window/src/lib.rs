@@ -9,8 +9,6 @@ mod cli;
 mod day;
 #[cfg(test)]
 mod fake_misa;
-#[allow(dead_code, unused)]
-mod hooks;
 mod local_api;
 mod markdown;
 pub mod open;

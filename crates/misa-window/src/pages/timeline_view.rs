@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use dioxus::desktop::use_asset_handler;
-use dioxus::desktop::wry::http::Response;
+use dioxus::desktop::wry::http::{Response, StatusCode};
 use dioxus::prelude::*;
 use icons::{ChevronLeft, ChevronRight, CircleAlert, Clock, List, Pause, Play, Search};
 use misa_time::Local;
@@ -546,9 +546,12 @@ pub fn TimelinePage() -> Element {
                 .body(image.bytes.as_ref().clone()),
             None => Response::builder().status(404).body(Vec::new()),
         };
-        if let Ok(response) = response {
-            responder.respond(response);
-        }
+        // Every request gets an answer, so the page never waits on one.
+        responder.respond(response.unwrap_or_else(|_| {
+            let mut failed = Response::new(Vec::new());
+            *failed.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            failed
+        }));
     });
 
     let mut act = move |action: Do| {

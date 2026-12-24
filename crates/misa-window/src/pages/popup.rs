@@ -210,6 +210,9 @@ impl Selection {
         }
         if let (Some(service), false) = (search::cloud_service(&ready.runner), self.sending_allowed) {
             self.asking_to_send = Some(service);
+            if matches!(self.shown, Shown::Failed(_)) {
+                self.shown = Shown::Nothing;
+            }
             return Vec::new();
         }
         self.shown = Shown::Working("Asking...");
@@ -410,16 +413,18 @@ fn SelectionView(popup: Selection, on: EventHandler<Act>) -> Element {
             oninput: move |event: FormEvent| on.call(Act::Typed(event.value())),
             onmounted: focus,
         }
-        div { class: "flex gap-2",
+        div { class: "flex gap-2", onkeydown: leave_enter_to_the_button,
             Button { id: "ask", disabled: busy, onclick: move |_| on.call(Act::Ask), "Ask" }
             Button { id: "search", variant: ButtonVariant::Outline, disabled: busy, onclick: move |_| on.call(Act::Search), "Search Misa" }
         }
         if let Some(service) = popup.asking_to_send {
-            Confirm {
-                question: "This sends the selected text, raw and unredacted, to {service}. Send?",
-                yes: "Send",
-                on_yes: move |_| on.call(Act::Send),
-                on_cancel: move |_| on.call(Act::Cancel),
+            div { onkeydown: leave_enter_to_the_button,
+                Confirm {
+                    question: "This sends the selected text, raw and unredacted, to {service}. Send?",
+                    yes: "Send",
+                    on_yes: move |_| on.call(Act::Send),
+                    on_cancel: move |_| on.call(Act::Cancel),
+                }
             }
         }
         div { id: "result", class: "flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto",
@@ -439,6 +444,15 @@ fn SelectionView(popup: Selection, on: EventHandler<Act>) -> Element {
                 },
             }
         }
+    }
+}
+
+/// Enter on a button that holds the cursor presses that button. Without
+/// this the popup's own key handling would take the key and run its
+/// default action in the button's place.
+fn leave_enter_to_the_button(event: KeyboardEvent) {
+    if event.key() == Key::Enter {
+        event.stop_propagation();
     }
 }
 
@@ -469,6 +483,7 @@ fn SnippetsView(popup: Snippets, on: EventHandler<Act>) -> Element {
             Says { "No snippet matches." }
         }
         div { role: "listbox", "aria-label": "Snippets", class: "flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto",
+            onkeydown: leave_enter_to_the_button,
             for (at, snippet) in rows.into_iter().enumerate() {
                 button {
                     key: "{snippet.name}",

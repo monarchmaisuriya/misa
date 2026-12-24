@@ -215,6 +215,17 @@ fn ask_with_a_cloud_runner_asks_first_once_for_each_popup() {
 }
 
 #[test]
+fn the_question_before_sending_replaces_an_earlier_failure() {
+    let misa = misa(Some("milk"), "claude", None);
+    let mut popup = opened(Mode::Selection, &misa);
+    popup.done(Done::Searched(Err("no route".into())));
+    assert!(matches!(selection(&popup).shown, Shown::Failed(_)));
+    act(&mut popup, Act::Ask, &misa);
+    assert!(selection(&popup).asking_to_send.is_some());
+    assert_eq!(selection(&popup).shown, Shown::Nothing, "a failure that is over still shows under the question");
+}
+
+#[test]
 fn ask_says_why_when_misa_would_refuse() {
     let blocked = misa(Some("milk"), "ollama", Some("Ollama isn't running."));
     let mut popup = opened(Mode::Selection, &blocked);

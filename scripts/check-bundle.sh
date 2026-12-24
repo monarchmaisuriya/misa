@@ -37,10 +37,10 @@ result $? "bundle signature verifies"
 window="$app/Contents/Helpers/Misa.app"
 name=$(plutil -extract CFBundleExecutable raw "$window/Contents/Info.plist" 2>/dev/null)
 [ -n "$name" ] && test -x "$window/Contents/MacOS/$name"
-result $? "the timeline window's program is in its own app"
+result $? "the window's program is in its own app"
 icon=$(plutil -extract CFBundleIconFile raw "$window/Contents/Info.plist" 2>/dev/null)
 [ -n "$icon" ] && test -s "$window/Contents/Resources/$icon.icns"
-result $? "the timeline window has its icon"
+result $? "the window has its icon"
 [ "$(plutil -extract CFBundleName raw "$window/Contents/Info.plist" 2>/dev/null)" = "Misa" ]
 result $? "the window is named Misa"
 [ "$(plutil -extract CFBundleDisplayName raw "$window/Contents/Info.plist" 2>/dev/null)" = "Misa" ]
@@ -49,7 +49,7 @@ version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.pli
 [ -n "$version" ] && [ "$(plutil -extract CFBundleShortVersionString raw "$window/Contents/Info.plist" 2>/dev/null)" = "$version" ]
 result $? "both apps carry the same version"
 codesign --verify --strict "$window" 2>/dev/null
-result $? "the timeline window's signature verifies"
+result $? "the window's signature verifies"
 
 "$build" --binary "$tmp/misa" --window-binary "$tmp/absent" --out "$tmp/out3" --adhoc >/dev/null 2>"$tmp/err3"
 [ $? -ne 0 ] && grep -q "no binary at $tmp/absent" "$tmp/err3" && [ ! -e "$tmp/out3/Misa.app" ]

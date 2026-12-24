@@ -503,10 +503,9 @@ mod tests {
             list,
             vec![
                 std::path::PathBuf::from("/Applications/Misa.app/Contents/MacOS/misa"),
-                // The same two functions the recorder starts the window with.
-                misa_core::window_program_in(&misa_core::window_helper_in(std::path::Path::new(
-                    "/Applications/Misa.app/Contents"
-                ))),
+                // Spelled out, so a change to where the recorder starts the
+                // window from shows here as a failure.
+                std::path::PathBuf::from("/Applications/Misa.app/Contents/Helpers/Misa.app/Contents/MacOS/misa-timeline"),
             ]
         );
         let bare = std::path::Path::new("/tmp/target/debug/misa");
