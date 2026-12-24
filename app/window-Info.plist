@@ -5,9 +5,9 @@
     <key>CFBundleIdentifier</key>
     <string>dev.misa.app.timeline</string>
     <key>CFBundleName</key>
-    <string>Misa Timeline</string>
+    <string>Misa</string>
     <key>CFBundleDisplayName</key>
-    <string>Misa Timeline</string>
+    <string>Misa</string>
     <key>CFBundleExecutable</key>
     <string>misa-timeline</string>
     <key>CFBundleIconFile</key>

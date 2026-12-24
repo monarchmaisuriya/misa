@@ -2592,7 +2592,7 @@ mod tests {
     fn an_excluded_app_changed_while_running_reaches_the_capture_gate() {
         use misa_core::window_pattern::{matches_any, WindowPattern};
         let state = EventDrivenCapture::new(EventDrivenCaptureConfig {
-            base_ignored_windows: vec!["Misa Timeline::".to_string()],
+            base_ignored_windows: vec![misa_core::WINDOW_NEVER_RECORDED.to_string()],
             ..EventDrivenCaptureConfig::default()
         });
         let ignored = |config_text: &str| {
@@ -2606,7 +2606,7 @@ mod tests {
         let changed = ignored("excluded_apps = [\"WhatsApp\"]");
         assert!(matches_any(&changed, "whatsapp", "chat"), "added app still captured");
         assert!(!matches_any(&changed, "signal", "chat"), "removed app still skipped");
-        for always in ["1password", "keychain access", "misa timeline"] {
+        for always in ["1password", "keychain access", "misa"] {
             assert!(matches_any(&changed, always, "any window"), "{always} captured");
         }
     }

@@ -9,7 +9,7 @@
 use crate::permission_watch::PermissionState;
 use crate::recorder_permissions::Permission;
 use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, MenuBarIcon, TranscriptLanguage, UserConfig};
-use misa_core::{Language, TIMELINE_APP_NAME};
+use misa_core::{Language, WINDOW_HELPER_APP};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -379,8 +379,9 @@ pub fn apply_menu_choice(
         MenuChoice::OpenTimeline | MenuChoice::OpenNotes => {
             let data_dir = std::path::absolute(data_dir)
                 .map_err(|e| format!("no full path for {}: {}", data_dir.display(), e))?;
-            let section = (choice == MenuChoice::OpenNotes).then_some("notes");
-            controls.open_timeline(&data_dir, section, None)?;
+            // The window opens on Chat unless told otherwise, so each item names its page.
+            let section = if choice == MenuChoice::OpenNotes { "notes" } else { "timeline" };
+            controls.open_timeline(&data_dir, Some(section), None)?;
         }
         MenuChoice::Quit => controls.quit(),
     }
@@ -441,9 +442,9 @@ pub(crate) fn timeline_app(program: &Path) -> Result<PathBuf, String> {
     let app = program
         .ancestors()
         .nth(2)
-        .map(|contents| contents.join("Helpers").join(format!("{TIMELINE_APP_NAME}.app")))
+        .map(misa_core::window_helper_in)
         .filter(|app| app.is_dir());
-    app.ok_or_else(|| format!("{TIMELINE_APP_NAME}.app is missing: it is part of Misa.app, and this is {}", program.display()))
+    app.ok_or_else(|| format!("the window's app (Helpers/{WINDOW_HELPER_APP}) is missing: it is part of Misa.app, and this is {}", program.display()))
 }
 
 /// macOS starts an app bundle's binary with no arguments. Inside a bundle
@@ -840,7 +841,10 @@ mod tests {
         apply_menu_choice(dir.path(), MenuChoice::OpenNotes, &controls).unwrap();
         assert_eq!(
             *controls.timelines.borrow(),
-            vec![(dir.path().to_path_buf(), None), (dir.path().to_path_buf(), Some("notes".to_string()))]
+            vec![
+                (dir.path().to_path_buf(), Some("timeline".to_string())),
+                (dir.path().to_path_buf(), Some("notes".to_string()))
+            ]
         );
         assert!(!dir.path().join("notes").exists(), "opening notes must not create a plain folder");
 
@@ -853,9 +857,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("Misa.app/Contents/MacOS/misa");
         let missing = timeline_app(&program).unwrap_err();
-        assert!(missing.contains("Misa Timeline.app is missing"), "{missing}");
+        assert!(missing.contains("(Helpers/Misa.app) is missing"), "{missing}");
 
-        let app = dir.path().join("Misa.app/Contents/Helpers/Misa Timeline.app");
+        let app = dir.path().join("Misa.app/Contents/Helpers/Misa.app");
         std::fs::create_dir_all(&app).unwrap();
         assert_eq!(timeline_app(&program), Ok(app));
     }

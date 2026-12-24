@@ -31,7 +31,7 @@ Nothing is sent anywhere unless you turn on a cloud notes runner (see [Notes job
    cargo build --release
    ```
 
-   They are `target/release/misa` and `target/release/misa-timeline` (the timeline window).
+   They are `target/release/misa` and `target/release/misa-timeline` (the window).
 
 2. Create the signing identity once (see [Signing identity](#signing-identity) below). macOS ties permissions to the app's signature. A stable signature means you grant permissions once, and they survive rebuilds.
 
@@ -93,20 +93,20 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 `misa doctor` shows which permissions are missing.
 
-## Timeline window
+## The window
 
-"Open Timeline" in the menu opens a window that shows one day: every screen and call in a list, the picture or the call's words beside it, and a strip of the whole day below. Play shows the screens one after another and plays the sound of a call.
+"Open Timeline" in the menu opens Misa's window on the Timeline page; the app in the Dock is named Misa. Opened any other way, the window starts on Chat.
 
-The sidebar shows the four pages you use every day. Cmd+1 to Cmd+4 open them, and Cmd+\\ collapses the sidebar to icons:
+The sidebar lists the four pages you use every day, then Settings, then your saved chats. Cmd+1 to Cmd+4 open the pages, and Cmd+\\ collapses the sidebar to icons:
 
 | Page | What it holds |
 | --- | --- |
-| Timeline | The day, search, and Ask |
-| Chat | Conversations with Misa, saved in `~/.misa/chats/` |
+| Chat | Conversations with Misa, saved in `~/.misa/chats/`. The **+** button at the top of the sidebar starts a new chat, and the **Chats** group lists the saved ones |
+| Timeline | One day: every screen and call in a list, the picture or the call's words beside it, and a strip of the whole day below. Play shows the screens one after another and plays the sound of a call. Search and Ask are here |
 | Calls | Past calls, their words, and export to MP4 |
 | Notes | Daily notes, newest first |
 
-Everything else is under **Settings** at the bottom of the sidebar (Cmd+,). The sidebar then lists the settings pages instead, with **Back** at the top to return to the page you came from. Everything the menu and the `misa` commands do can be done from these pages:
+Everything else is under **Settings** in the sidebar (Cmd+,), which lists the settings pages under it. Everything the menu and the `misa` commands do can be done from these pages:
 
 | Settings page | What it holds |
 | --- | --- |
@@ -119,9 +119,9 @@ Everything else is under **Settings** at the bottom of the sidebar (Cmd+,). The 
 | Plugins and jobs | Turn each plugin on or off, and see background jobs, with Retry or Cancel |
 | Maintenance | Status, timings, doctor, database check, backup, unlock, cleanup and repair |
 
-The sidebar footer shows whether Misa is recording, with a Start or Stop button.
+The sidebar footer shows whether Misa is recording, with a Start or Stop button, or Open Misa when Misa is not running. The window follows the Mac's light or dark appearance.
 
-The first time the window opens it shows **Get started**: the suggested speech model with a Use button, a link to Models, and a Done button. It comes back at each launch until Done is pressed, which writes `~/.misa/setup-done`. It changes nothing about recording.
+The first time the window opens it shows **Get started**: the suggested speech model with a Use button, a link to AI models, and a Done button. It comes back at each launch until Done is pressed, which writes `~/.misa/setup-done`. It changes nothing about recording.
 
 The Maintenance page's **Timings** group shows the average time to read text from a screen, write to the database, take the first picture, and turn speech into text (averaged since Misa started), plus how many audio segments wait to be transcribed. The window reads them from `GET /control/timings`.
 
@@ -137,9 +137,9 @@ The Maintenance page's **Timings** group shows the average time to read text fro
 | Escape | Leave the search |
 | Cmd [, Cmd ], Cmd T | Day before, day after, today |
 | Cmd L | Show or hide the list |
-| Cmd 1 to Cmd 4 | Open Timeline, Chat, Calls or Notes |
+| Cmd 1 to Cmd 4 | Open Chat, Timeline, Calls or Notes |
 | Cmd , | Open Settings |
-| Cmd K | Go to the search box |
+| Cmd K | Open Timeline with the cursor in the search box |
 | Cmd Enter | Ask |
 | Cmd W, Cmd Q | Close the window |
 
@@ -329,7 +329,7 @@ The database, screenshots, audio, notes and saved chats are encrypted with a key
 | `notes/calls/` | Call summaries, one per call, named by the call's start time. Encrypted; the window shows them. |
 | `chats/` | Saved chats from the window. Encrypted. |
 | `skill-drafts/<name>/SKILL.md` | Skill drafts written from a stretch of recording. Encrypted. |
-| `setup-done` | Written when Get started's Done is pressed; the window then opens on the timeline. |
+| `setup-done` | Written when Get started's Done is pressed; the window then opens on its first page. |
 | `agent-reads/` | One file per day of agent reads: time, agent, tool, refused or not, and the first 200 characters of the query. Encrypted. Kept 30 days. |
 | `exports/` | MP4 files from `misa export`. Plain, so other apps can play them. |
 | `tmp/` | Short-lived working files. |

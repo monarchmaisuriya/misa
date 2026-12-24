@@ -10,9 +10,25 @@ pub mod window_pattern;
 pub mod video;
 pub use ffmpeg::{ffmpeg_cmd, ffmpeg_cmd_async, find_ffmpeg_path};
 
-/// The name of the timeline window's app. The recorder leaves its windows out
-/// by this name, so the window must use it too.
-pub const TIMELINE_APP_NAME: &str = "Misa Timeline";
+/// The window's name: its title, and its name in the Dock and the app menu.
+pub const WINDOW_APP_NAME: &str = "Misa";
+
+/// The window's app folder, inside `Contents/Helpers` of the main app.
+pub const WINDOW_HELPER_APP: &str = "Misa.app";
+
+/// The rule that keeps Misa's own windows out of the recording: any app whose
+/// name contains "misa".
+pub const WINDOW_NEVER_RECORDED: &str = "Misa::";
+
+/// The window's app, given the main app's `Contents` folder.
+pub fn window_helper_in(contents: &std::path::Path) -> std::path::PathBuf {
+    contents.join("Helpers").join(WINDOW_HELPER_APP)
+}
+
+/// The window's program, given its app folder.
+pub fn window_program_in(helper_app: &std::path::Path) -> std::path::PathBuf {
+    helper_app.join("Contents").join("MacOS").join(TIMELINE_PROGRAM)
+}
 
 /// The window's bundle identifier, as its Info.plist sets it.
 pub const TIMELINE_BUNDLE_ID: &str = "dev.misa.app.timeline";

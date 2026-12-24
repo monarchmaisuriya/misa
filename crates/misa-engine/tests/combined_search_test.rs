@@ -385,7 +385,7 @@ async fn a_moment_whose_text_changed_or_went_is_not_an_answer_by_meaning() {
 #[tokio::test]
 async fn misa_itself_is_never_an_answer_by_meaning() {
     let f = Fixture::new().await;
-    f.screen("Misa Timeline", "Day", "what to charge", 1).await;
+    f.screen("Misa", "Day", "what to charge", 1).await;
     f.prepare().await;
     let answer = f.ask(&[("q", "pricing")]).await;
     assert_eq!((answer.data.len(), answer.pagination.total), (0, 0));

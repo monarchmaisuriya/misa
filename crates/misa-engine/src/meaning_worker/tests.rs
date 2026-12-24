@@ -108,7 +108,7 @@ async fn a_repeated_text_goes_through_the_model_once() {
 #[tokio::test]
 async fn own_windows_leave_the_waiting_list_without_being_read() {
     let mut s = setup(|_| {}).await;
-    add_screen(&s.db, "Misa Timeline", "an old screen shown again").await;
+    add_screen(&s.db, "Misa", "an old screen shown again").await;
     s.prepare_next(32).await;
     assert_eq!(s.waiting().await, 0);
     assert!(s.seen.lock().unwrap().is_empty());

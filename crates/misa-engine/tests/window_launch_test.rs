@@ -13,10 +13,10 @@ fn the_window_is_started_with_the_key_on_its_input() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
     std::fs::create_dir(&out).unwrap();
-    let app = dir.path().join("Misa Timeline.app");
-    let programs = app.join("Contents").join("MacOS");
-    std::fs::create_dir_all(&programs).unwrap();
-    let program = programs.join(misa_core::TIMELINE_PROGRAM);
+    let app = dir.path().join(misa_core::WINDOW_HELPER_APP);
+    // The path the keychain trusts, so the started program is the trusted one.
+    let program = misa_core::window_program_in(&app);
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\necho $$ $(ps -o pgid= -p $$) > '{0}/group'\ncat > '{0}/input'\ntouch '{0}/done'\n",
         out.display()

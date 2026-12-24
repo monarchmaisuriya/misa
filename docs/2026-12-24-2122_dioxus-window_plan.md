@@ -419,8 +419,8 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 8: name, bundle, docs, removal
 
-- [ ] Three constants replace `TIMELINE_APP_NAME`; the keychain's trusted path, the menu's "Open Timeline" section, bundle script, plist and check script updated. A test asserts that the launch path and the keychain's trusted path are built from the same constant, and that "Open Timeline" sends `timeline`. Done: `sh scripts/check-bundle.sh` passes on a new bundle; `grep -rn "Misa Timeline"` finds nothing outside dated docs.
-- [ ] Delete GPUI files and dependencies; update README and licences (`scripts/gen-dependency-licences.sh`, plus Rust/UI and shadcn credits). Done: `cargo tree -p misa-window --workspace` shows no `gpui`.
+- [x] Three constants replace `TIMELINE_APP_NAME`; the keychain's trusted path, the menu's "Open Timeline" section, bundle script, plist and check script updated. A test asserts that the launch path and the keychain's trusted path are built from the same constant, and that "Open Timeline" sends `timeline`. Done: `sh scripts/check-bundle.sh` passes on a new bundle; `grep -rn "Misa Timeline"` finds nothing outside dated docs.
+- [x] Delete GPUI files and dependencies; update README and licences (`scripts/gen-dependency-licences.sh`, plus Rust/UI and shadcn credits). Done: `cargo tree -p misa-window --workspace` shows no `gpui`.
 
 ### Part 9: review and end-to-end
 
@@ -583,6 +583,17 @@ Last four pages (AI models, Agents, Plugins and jobs, Maintenance):
 - Changed from the old popup: a failure to read the selected text shows its own line ("Could not read the selected text: ..."); snippet rows are disabled while a paste is on its way; while the "Send?" question is open, Ask and Search do nothing.
 - Tests: 16 in `pages/popup_tests.rs`, against a stand-in Misa for both modes. Four deliberate breaks (second paste, cloud question, result limit, request while busy) each failed a test.
 - Not checked yet, for the end-to-end run: the popup ending on focus loss, keys in a live window, the cursor landing in the field.
+
+### Part 8: name, bundle, docs, removal
+
+- `misa-core` holds the three names and two path functions, `window_helper_in` and `window_program_in`. The menu's launch path and the keychain's trusted path both call them, so the two cannot drift apart.
+- `misa-secrets` now depends on `misa-core`. Reason: the keychain code needs the shared path functions, and `misa-core` depends on neither crate.
+- The menu's "Open Timeline" passes the page name `timeline`, because the window now opens on Chat by default.
+- `crates/compat-ttf-parser` and its patch line are removed. Reason: only GPUI's text stack used `ttf-parser`; `cargo tree -i ttf-parser` showed no other user.
+- `scripts/check-recorder-deps.sh` now looks for `dioxus`, `wry` and `tao` in the recorder's dependency tree.
+- The Lucide credit now names the `icons` crate; credits for Rust/UI, the shadcn/ui theme, Tailwind CSS and tw-animate-css are added; the generated dependency section is rebuilt.
+- The plugin tests in `misa-engine/tests/outside_plugins_engine_test.rs` build a test plugin with `cargo build --offline`. They fail on a machine whose crate cache lacks the plugin's pinned crates; `cargo fetch --locked --manifest-path crates/misa-wasm/tests/guest/Cargo.toml --target wasm32-wasip2` fills the cache. Not changed here.
+- Checks: `cargo test --locked --workspace --no-fail-fast` passed 2661, failed 0; `sh scripts/check-bundle.sh` passed on a new signed bundle; `cargo tree -p misa-window --workspace` lists no `gpui`.
 
 ## Open questions
 

@@ -16,6 +16,8 @@ tokio = { version = "1", features = ["full"] }
 chacha20poly1305 = "0.10"
 rand = "0.8"
 misa-time = { path = "../misa-time" }
+# Names where the window's program sits inside the app, for the keychain's trusted list.
+misa-core = { path = "../misa-core" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFData", "CFDictionary", "CFString", "CFNumber"] }

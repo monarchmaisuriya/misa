@@ -2,7 +2,7 @@ use dioxus::desktop::tao::dpi::LogicalSize;
 use dioxus::desktop::tao::event::Event;
 use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
 use dioxus::desktop::{Config, WindowBuilder};
-use misa_core::{TIMELINE_APP_NAME, WINDOW_KEY_FROM_INPUT};
+use misa_core::{WINDOW_APP_NAME, WINDOW_KEY_FROM_INPUT};
 use misa_window::app::{main_window, popup_window, Mode, Section, Start};
 use misa_window::readers::Readers;
 use misa_window::{open, page, reopen_with_key};
@@ -96,7 +96,7 @@ fn window_config(window: WindowBuilder) -> Config {
         .with_custom_head(page::head())
         .with_navigation_handler(open::is_own_page)
         .with_disable_context_menu(true)
-        .with_window(window.with_title(TIMELINE_APP_NAME))
+        .with_window(window.with_title(WINDOW_APP_NAME))
 }
 
 fn main() -> anyhow::Result<()> {

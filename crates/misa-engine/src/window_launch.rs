@@ -3,7 +3,7 @@
 //! window never reads the keychain: on a Mac where "Always Allow" is not
 //! available, only the recorder's start asks for the password.
 
-use misa_core::{TIMELINE_PROGRAM, WINDOW_KEY_FROM_INPUT};
+use misa_core::WINDOW_KEY_FROM_INPUT;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -51,7 +51,7 @@ pub fn start_popup(app: &Path, data_dir: &Path, mode: &str) -> Result<(), String
 }
 
 fn spawn(app: &Path, data_dir: &Path, arguments: &[&str], hand_key: bool) -> Result<(), String> {
-    let program = app.join("Contents").join("MacOS").join(TIMELINE_PROGRAM);
+    let program = misa_core::window_program_in(app);
     let mut command = Command::new(&program);
     command.arg("--data-dir").arg(data_dir).args(arguments);
     if hand_key {

@@ -34,6 +34,7 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
+    #[cfg(test)]
     pub const ALL: [SettingsPage; 4] = [SettingsPage::Recording, SettingsPage::CallsVoice, SettingsPage::NotesMemory, SettingsPage::App];
 
     /// The page a sidebar section shows, if it is one of these four.

@@ -67,5 +67,4 @@ debug-assertions = false
 
 # Maintained stand-ins for unmaintained crates that dependencies still ask for.
 [patch.crates-io]
-ttf-parser = { path = "crates/compat-ttf-parser" }
 humantime = { path = "crates/compat-humantime" }

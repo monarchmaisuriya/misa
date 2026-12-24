@@ -242,7 +242,7 @@ mod mac {
         match outer {
             Some(contents) => vec![
                 contents.join("MacOS/misa"),
-                contents.join("Helpers/Misa Timeline.app/Contents/MacOS/misa-timeline"),
+                misa_core::window_program_in(&misa_core::window_helper_in(&contents)),
             ],
             None => vec![exe.to_path_buf()],
         }
@@ -496,16 +496,17 @@ mod tests {
     #[test]
     fn the_access_list_trusts_both_programs_of_the_outer_app() {
         let exe = std::path::Path::new(
-            "/Applications/Misa.app/Contents/Helpers/Misa Timeline.app/Contents/MacOS/misa-timeline",
+            "/Applications/Misa.app/Contents/Helpers/Misa.app/Contents/MacOS/misa-timeline",
         );
         let list = mac::trusted_programs(exe);
         assert_eq!(
             list,
             vec![
                 std::path::PathBuf::from("/Applications/Misa.app/Contents/MacOS/misa"),
-                std::path::PathBuf::from(
-                    "/Applications/Misa.app/Contents/Helpers/Misa Timeline.app/Contents/MacOS/misa-timeline"
-                ),
+                // The same two functions the recorder starts the window with.
+                misa_core::window_program_in(&misa_core::window_helper_in(std::path::Path::new(
+                    "/Applications/Misa.app/Contents"
+                ))),
             ]
         );
         let bare = std::path::Path::new("/tmp/target/debug/misa");

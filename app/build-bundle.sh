@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds Misa.app from the release binaries and signs it. The timeline window is
-# an app of its own inside it, at Contents/Helpers/Misa Timeline.app.
+# an app of its own inside it, at Contents/Helpers/Misa.app.
 #
 # Usage: app/build-bundle.sh [--binary PATH] [--window-binary PATH] [--out DIR] [--adhoc]
 #   --binary  the misa binary (default: target/release/misa)
@@ -62,7 +62,7 @@ plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
 cp "$root/THIRD_PARTY_LICENSES.md" "$app/Contents/Resources/"
 cp "$root/LICENSE" "$app/Contents/Resources/"
 
-window="$app/Contents/Helpers/Misa Timeline.app"
+window="$app/Contents/Helpers/Misa.app"
 mkdir -p "$window/Contents/MacOS" "$window/Contents/Resources"
 cp "$window_binary" "$window/Contents/MacOS/misa-timeline"
 cp "$here/window-Info.plist" "$window/Contents/Info.plist"

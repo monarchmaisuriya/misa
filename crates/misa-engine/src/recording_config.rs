@@ -265,9 +265,9 @@ impl RecordingConfig {
             pause_extraction_on_input_ms: settings.pause_extraction_on_input_ms,
             encrypt_secrets: false, // desktop app handles keychain via Tauri commands
         };
-        // Misa never records its own timeline window. This is not part of the
+        // Misa never records its own windows. This is not part of the
         // user's list, so config.toml cannot remove it.
-        config.ignored_windows.push(format!("{}::", misa_core::TIMELINE_APP_NAME));
+        config.ignored_windows.push(misa_core::WINDOW_NEVER_RECORDED.to_string());
         config.base_ignored_windows = config.ignored_windows.clone();
         // Password managers are excluded even before config.toml is read.
         config.apply_user_config(misa_config::UserConfig::default(), true);
@@ -410,7 +410,7 @@ mod tests {
     /// The user's ignored windows, then what is always left out.
     fn with_always_ignored(ignored: &[String]) -> Vec<String> {
         let mut all = ignored.to_vec();
-        all.push("Misa Timeline::".to_string());
+        all.push("Misa::".to_string());
         all.extend(misa_config::DEFAULT_EXCLUDED_APPS.iter().map(|a| a.to_string()));
         all
     }
@@ -434,7 +434,7 @@ mod tests {
         // The screen capture gate uses the vision list (lowercased app, window).
         let screen = WindowPattern::parse_list(&vision.ignored_windows);
         let ui_events = WindowPattern::parse_list(&ui.excluded_windows);
-        for app in ["1password", "bitwarden", "keychain access", "keepassxc", "signal", "misa timeline"] {
+        for app in ["1password", "bitwarden", "keychain access", "keepassxc", "signal", "misa"] {
             assert!(matches_any(&screen, app, "any window"), "{app} not excluded");
             assert!(
                 matches_any(&ui_events, app, "") || ui.live_ignored.matches(app, ""),
@@ -442,8 +442,8 @@ mod tests {
             );
         }
         assert!(!matches_any(&screen, "safari", "news"));
-        // A page about the timeline is not the timeline.
-        assert!(!matches_any(&screen, "safari", "misa timeline"));
+        // A page about Misa is not Misa.
+        assert!(!matches_any(&screen, "safari", "misa"));
     }
 
     #[test]

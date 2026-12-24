@@ -15,7 +15,6 @@ use crate::parts::{Confirm, Failed};
 use crate::speech::{MacVoice, Speaker};
 use crate::recorder::{self, AskState, Chat, ChatMessage, ChatPending, ToolUse};
 use crate::search::{cloud_service, runner_label};
-use crate::ui::alert::{Alert, AlertDescription};
 use crate::ui::badge::{Badge, BadgeVariant};
 use crate::ui::bubble::{Bubble, BubbleAlign, BubbleContent, BubbleVariant};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};

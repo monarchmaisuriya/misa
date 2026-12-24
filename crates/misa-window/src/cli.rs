@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn misa_is_found_from_the_window_in_the_app_and_in_a_build_folder() {
         let app = Path::new("/Applications/Misa.app/Contents");
-        let window = app.join("Helpers/Misa Timeline.app/Contents/MacOS/misa-timeline");
+        let window = misa_core::window_program_in(&misa_core::window_helper_in(app));
         assert_eq!(misa_beside(&window), app.join("MacOS/misa"));
         let built = Path::new("/work/target/release/misa-timeline");
         assert_eq!(misa_beside(built), Path::new("/work/target/release/misa"));

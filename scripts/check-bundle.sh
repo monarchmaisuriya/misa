@@ -34,15 +34,17 @@ result $? "the app is shown as Misa"
 codesign --verify --deep --strict "$app" 2>/dev/null
 result $? "bundle signature verifies"
 
-window="$app/Contents/Helpers/Misa Timeline.app"
+window="$app/Contents/Helpers/Misa.app"
 name=$(plutil -extract CFBundleExecutable raw "$window/Contents/Info.plist" 2>/dev/null)
 [ -n "$name" ] && test -x "$window/Contents/MacOS/$name"
 result $? "the timeline window's program is in its own app"
 icon=$(plutil -extract CFBundleIconFile raw "$window/Contents/Info.plist" 2>/dev/null)
 [ -n "$icon" ] && test -s "$window/Contents/Resources/$icon.icns"
 result $? "the timeline window has its icon"
-[ "$(plutil -extract CFBundleName raw "$window/Contents/Info.plist" 2>/dev/null)" = "Misa Timeline" ]
-result $? "the window is named as the recorder's exclusion expects"
+[ "$(plutil -extract CFBundleName raw "$window/Contents/Info.plist" 2>/dev/null)" = "Misa" ]
+result $? "the window is named Misa"
+[ "$(plutil -extract CFBundleDisplayName raw "$window/Contents/Info.plist" 2>/dev/null)" = "Misa" ]
+result $? "the window is shown as Misa in the Dock"
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist" 2>/dev/null)
 [ -n "$version" ] && [ "$(plutil -extract CFBundleShortVersionString raw "$window/Contents/Info.plist" 2>/dev/null)" = "$version" ]
 result $? "both apps carry the same version"
