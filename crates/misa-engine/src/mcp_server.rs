@@ -2,9 +2,9 @@
 //!
 //! One JSON-RPC 2.0 message per line in each direction. It offers exactly
 //! three read-only tools: `search` and `timeline` (through the local API, the
-//! same path as `misa search`) and `get_note` (reads a Markdown file under
-//! `<data dir>/notes/`, which works without misa running). No tool writes,
-//! deletes or runs anything.
+//! same path as `misa search`) and `get_note`, which the running Misa answers.
+//! Notes are encrypted and only Misa holds the data key, so this program
+//! never reads the keychain. No tool writes, deletes or runs anything.
 
 use crate::local_api_client::{LocalApiClient, MomentFilter, MAX_RESULT_LIMIT};
 use anyhow::{bail, Context, Result};
@@ -26,15 +26,14 @@ const INVALID_PARAMS: i64 = -32602;
 
 pub struct McpServer {
     api: LocalApiClient,
-    notes_dir: PathBuf,
     /// When set, the only tool names this server lists and runs. Chat turns
     /// use it, so an agent CLI reaches Misa's own tools and nothing else.
     only: Option<Vec<String>>,
 }
 
 impl McpServer {
-    pub fn new(api: LocalApiClient, notes_dir: PathBuf) -> Self {
-        Self { api, notes_dir, only: None }
+    pub fn new(api: LocalApiClient) -> Self {
+        Self { api, only: None }
     }
 
     /// Lists and runs only `names`; any other call is refused.
@@ -99,10 +98,12 @@ impl McpServer {
         if !self.current_tools().await.iter().any(|tool| tool.get("name").and_then(Value::as_str) == Some(name)) {
             return Err((INVALID_PARAMS, format!("unknown tool: {name}")));
         }
-        let outcome = match run_builtin_tool(&self.api, &self.notes_dir, name, &args).await {
-            Some(outcome) => outcome,
-            // Every other tool belongs to a plugin, which Misa runs.
-            None => match self.api.call_tool(name, &args).await {
+        let outcome = match name {
+            "search" => search_tool(&self.api, &args).await,
+            "timeline" => timeline_tool(&self.api, &args).await,
+            // get_note and every plugin tool run in Misa, which holds the
+            // data key that encrypted notes need.
+            _ => match self.api.call_tool(name, &args).await {
                 Ok(Ok(Value::String(text))) => Ok(text),
                 Ok(Ok(value)) => Ok(value.to_string()),
                 Ok(Err(message)) => Err(anyhow::anyhow!(message)),
@@ -120,8 +121,8 @@ impl McpServer {
     }
 
     /// The tools of Misa's plugins that are on. When Misa is not running, or
-    /// its answer cannot be read, the three built-in tools, so `get_note`
-    /// still works.
+    /// its answer cannot be read, the three built-in tools, whose calls then
+    /// say that Misa could not be reached.
     async fn list_tools(&self) -> Value {
         json!({ "tools": self.current_tools().await })
     }

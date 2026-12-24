@@ -26,8 +26,12 @@ fn at(rfc3339: &str) -> DateTime<Utc> {
     rfc3339.parse().unwrap()
 }
 
-/// Two screen moments and one call transcript on 2026-12-20 (UTC).
 async fn fixture_router() -> Router {
+    router_for(fixture_db().await).await
+}
+
+/// Two screen moments and one call transcript on 2026-12-20 (UTC).
+async fn fixture_db() -> Arc<DatabaseManager> {
     let db = Arc::new(
         DatabaseManager::new("sqlite::memory:", Default::default())
             .await
@@ -78,10 +82,16 @@ async fn fixture_router() -> Router {
     )
     .await
     .unwrap();
-    router_for(db).await
+    db
 }
 
 async fn router_for(db: Arc<DatabaseManager>) -> Router {
+    router_reading(db, None).await
+}
+
+/// A router whose agent tools read their notes from `data_dir`, as the
+/// running recorder's do.
+async fn router_reading(db: Arc<DatabaseManager>, data_dir: Option<&Path>) -> Router {
     let audio_manager = Arc::new(
         AudioManagerBuilder::new()
             .is_disabled(true)
@@ -90,9 +100,9 @@ async fn router_for(db: Arc<DatabaseManager>) -> Router {
             .await
             .unwrap(),
     );
-    SCServer::new(db, PORT, false, false, audio_manager, TOKEN.to_string())
-        .create_router()
-        .await
+    let mut server = SCServer::new(db, PORT, false, false, audio_manager, TOKEN.to_string());
+    server.data_dir = data_dir.map(Path::to_path_buf);
+    server.create_router().await
 }
 
 /// Hands the client's request to the router instead of a socket.
@@ -350,10 +360,7 @@ async fn an_answer_with_everything_mentions_nothing_left_out() {
 #[tokio::test]
 async fn mcp_tells_the_agent_what_an_answer_leaves_out() {
     let dir = data_dir_with_token(TOKEN);
-    let server = McpServer::new(
-        client_for(dir.path(), call_then_busy_screen().await),
-        dir.path().join("notes"),
-    );
+    let server = McpServer::new(client_for(dir.path(), call_then_busy_screen().await));
     let day = json!({ "since": "2026-12-20T00:00:00Z", "until": "2026-12-21T00:00:00Z", "limit": 50 });
     let replies = mcp_session(&server, &[call(1, "timeline", day)]).await;
     let (answer, failed) = tool_text(&replies[0]);
@@ -506,7 +513,8 @@ async fn mcp_server_with_notes() -> (McpServer, tempfile::TempDir) {
     std::fs::create_dir_all(notes.join("meetings")).unwrap();
     std::fs::write(notes.join("daily/2026-12-20.md"), "# 2026-12-20\nDeploy failed twice.\n").unwrap();
     std::fs::write(notes.join("meetings/standup.md"), "# Standup\n").unwrap();
-    let server = McpServer::new(fixture_client(dir.path()).await, notes);
+    let router = router_reading(fixture_db().await, Some(dir.path())).await;
+    let server = McpServer::new(client_for(dir.path(), router));
     (server, dir)
 }
 
@@ -589,4 +597,19 @@ async fn mcp_rejects_unknown_methods_and_tools_and_reports_tool_errors() {
     assert_eq!(replies[0]["error"]["code"], -32601);
     assert_eq!(replies[1]["error"]["code"], -32602);
     assert_eq!(tool_text(&replies[2]), ("limit must be 1 to 200, not 500", true));
+}
+
+/// `misa mcp` holds no data key, so a note must come from the running
+/// recorder, which can open it. Here only the recorder's folder has the note.
+#[tokio::test]
+async fn mcp_get_note_is_answered_by_the_running_misa() {
+    let recorder = data_dir_with_token(TOKEN);
+    std::fs::create_dir_all(recorder.path().join("notes/daily")).unwrap();
+    std::fs::write(recorder.path().join("notes/daily/2026-12-20.md"), "# From the recorder\n").unwrap();
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    let router = router_reading(db, Some(recorder.path())).await;
+    let agent = data_dir_with_token(TOKEN);
+    let server = McpServer::new(client_for(agent.path(), router));
+    let replies = mcp_session(&server, &[call(1, "get_note", json!({ "note": "2026-12-20" }))]).await;
+    assert_eq!(tool_text(&replies[0]), ("# From the recorder\n", false));
 }

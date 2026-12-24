@@ -114,7 +114,7 @@ async fn mcp_tool_names(router: Router) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("token"), TOKEN).unwrap();
     let api = LocalApiClient::with_transport(dir.path().to_path_buf(), PORT, Box::new(RouterTransport(router)));
-    let server = McpServer::new(api, dir.path().join("notes"));
+    let server = McpServer::new(api);
     let reply = server.handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string()).await.unwrap();
     tool_names(&reply["result"]["tools"])
 }
@@ -133,7 +133,7 @@ async fn misa_mcp_refuses_a_tool_whose_plugin_is_off_even_when_called_by_name() 
     std::fs::create_dir_all(dir.path().join("notes/daily")).unwrap();
     std::fs::write(dir.path().join("notes/daily/2026-12-20.md"), "a note").unwrap();
     let api = LocalApiClient::with_transport(dir.path().to_path_buf(), PORT, Box::new(RouterTransport(router)));
-    let server = McpServer::new(api, dir.path().join("notes"));
+    let server = McpServer::new(api);
 
     let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "get_note", "arguments": { "note": "2026-12-20" } } });
     let reply = server.handle_line(&call.to_string()).await.unwrap();
@@ -152,7 +152,7 @@ async fn misa_mcp_with_an_allow_list_lists_and_runs_only_those_tools() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("token"), TOKEN).unwrap();
     let api = LocalApiClient::with_transport(dir.path().to_path_buf(), PORT, Box::new(RouterTransport(router)));
-    let server = McpServer::new(api, dir.path().join("notes")).only(vec!["search".into(), "get_note".into()]);
+    let server = McpServer::new(api).only(vec!["search".into(), "get_note".into()]);
 
     let list = server.handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string()).await.unwrap();
     assert_eq!(tool_names(&list["result"]["tools"]), ["search", "get_note"]);

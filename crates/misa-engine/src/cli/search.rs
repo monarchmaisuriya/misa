@@ -38,8 +38,7 @@ pub async fn handle_timeline_command(args: &TimelineArgs) -> Result<()> {
 pub async fn handle_mcp_command(args: &McpArgs) -> Result<()> {
     let data_dir = data_dir_or_default(&args.data_dir);
     let port = resolve_api_port(&data_dir, args.port)?;
-    let notes_dir = data_dir.join("notes");
-    let mut server = McpServer::new(LocalApiClient::over_http(data_dir, port)?, notes_dir);
+    let mut server = McpServer::new(LocalApiClient::over_http(data_dir, port)?);
     if let Some(names) = &args.only {
         server = server.only(names.clone());
     }

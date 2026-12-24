@@ -172,7 +172,7 @@ async fn misa_mcp_runs_an_outside_plugins_tool_through_misa() {
         PORT,
         Box::new(RouterTransport(router)),
     );
-    let server = misa_engine::mcp_server::McpServer::new(api, dir.path().join("notes"));
+    let server = misa_engine::mcp_server::McpServer::new(api);
     let call = |name: &str| {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": {} } })
             .to_string()

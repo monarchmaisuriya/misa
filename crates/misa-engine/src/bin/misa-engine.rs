@@ -347,20 +347,10 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             return Ok(());
         }
         // Stdout carries only MCP messages, so no logging is set up here.
+        // It never reads the data key: every tool, get_note included, is
+        // answered by the running Misa, so agent sessions cause no keychain
+        // prompt.
         Command::Mcp(ref args) => {
-            // Notes are encrypted, and get_note reads them from disk. Without
-            // the key, search and timeline still work over the local API and
-            // get_note reports that the note cannot be opened.
-            #[cfg(target_os = "macos")]
-            if let Err(e) = misa_engine::data_unlock::unlock_for_reading(
-                &args
-                    .data_dir
-                    .as_ref()
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(paths::default_misa_data_dir),
-            ) {
-                eprintln!("misa mcp: notes cannot be read: {e:#}");
-            }
             handle_mcp_command(args).await?;
             return Ok(());
         }
