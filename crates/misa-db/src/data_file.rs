@@ -33,6 +33,33 @@ pub(crate) fn data_key() -> Option<&'static DataKey> {
     DATA_KEY.get()
 }
 
+/// Writes this program's data key to `out`, so a Misa program this one starts
+/// gets the key through a pipe instead of asking the keychain again. Returns
+/// false, writing nothing, when this program has no key.
+pub fn hand_data_key_to(out: &mut impl Write) -> std::io::Result<bool> {
+    write_key(data_key(), out)
+}
+
+fn write_key(key: Option<&DataKey>, out: &mut impl Write) -> std::io::Result<bool> {
+    let Some(key) = key else { return Ok(false) };
+    out.write_all(key)?;
+    out.flush()?;
+    Ok(true)
+}
+
+/// Reads a key written by [`hand_data_key_to`]: exactly 32 bytes, then the
+/// end of the input. Anything shorter or longer is refused, so a truncated
+/// or mixed-up stream never becomes a wrong key.
+pub fn read_handed_data_key(input: &mut impl Read) -> std::io::Result<DataKey> {
+    let mut key = [0u8; 32];
+    input.read_exact(&mut key)?;
+    let mut extra = [0u8; 1];
+    if input.read(&mut extra)? != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "more than a data key was sent"));
+    }
+    Ok(key)
+}
+
 const PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 /// True when `path` is an unencrypted SQLite file. A missing or empty file
@@ -215,6 +242,28 @@ fn aes_256_cbc_decrypt(key: &DataKey, iv: &[u8; 16], input: &[u8], output: &mut 
 mod tests {
     use super::*;
     use sqlx::Connection;
+
+    #[test]
+    fn a_handed_key_arrives_whole() {
+        let key: DataKey = std::array::from_fn(|i| i as u8);
+        let mut pipe = Vec::new();
+        assert!(write_key(Some(&key), &mut pipe).unwrap());
+        assert_eq!(read_handed_data_key(&mut pipe.as_slice()).unwrap(), key);
+    }
+
+    #[test]
+    fn no_key_means_nothing_is_handed() {
+        let mut pipe = Vec::new();
+        assert!(!write_key(None, &mut pipe).unwrap());
+        assert!(pipe.is_empty());
+    }
+
+    #[test]
+    fn a_short_or_long_handed_key_is_refused() {
+        assert!(read_handed_data_key(&mut [7u8; 31].as_slice()).is_err());
+        assert!(read_handed_data_key(&mut [7u8; 33].as_slice()).is_err());
+        assert!(read_handed_data_key(&mut [0u8; 0].as_slice()).is_err());
+    }
 
     #[tokio::test]
     async fn a_keyed_database_has_no_plain_header_and_opens_only_with_its_key() {

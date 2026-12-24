@@ -1,44 +1,86 @@
 use gpui::{point, prelude::*, px, size, App, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions};
-use misa_core::TIMELINE_APP_NAME;
+use misa_core::{TIMELINE_APP_NAME, WINDOW_KEY_FROM_INPUT};
 use misa_window::shell::{Section, Shell};
-use misa_window::{fonts, keys, microphone_in_use, Icons, Quit, Speakers, Timeline};
+use misa_window::{fonts, keys, microphone_in_use, reopen_with_key, Icons, Quit, Speakers, Timeline};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// `misa-timeline [--data-dir <folder>] [--section <name>]`, in either order.
-fn arguments() -> anyhow::Result<(PathBuf, Option<Section>)> {
-    const USAGE: &str = "usage: misa-timeline [--data-dir <folder>] [--section <name>]";
-    let (mut data_dir, mut section) = (None, None);
+/// What the window was started with.
+struct Arguments {
+    data_dir: PathBuf,
+    section: Option<(String, Section)>,
+    /// The recorder that started this window writes the data key to its input.
+    key_from_input: bool,
+}
+
+/// `misa-timeline [--data-dir <folder>] [--section <name>] [--key-from-input]`, in any order.
+fn arguments() -> anyhow::Result<Arguments> {
+    const USAGE: &str = "usage: misa-timeline [--data-dir <folder>] [--section <name>] [--key-from-input]";
+    let (mut data_dir, mut section, mut key_from_input) = (None, None, false);
     let mut arguments = std::env::args_os().skip(1);
     while let Some(name) = arguments.next() {
+        if name == WINDOW_KEY_FROM_INPUT && !key_from_input {
+            key_from_input = true;
+            continue;
+        }
         let Some(value) = arguments.next() else { anyhow::bail!(USAGE) };
         if name == "--data-dir" && data_dir.is_none() {
             data_dir = Some(PathBuf::from(value));
         } else if name == "--section" && section.is_none() {
-            let value = value.to_string_lossy();
+            let value = value.to_string_lossy().into_owned();
             let Some(found) = Section::from_argument(&value) else { anyhow::bail!("no section named {value:?}; {USAGE}") };
-            section = Some(found);
+            section = Some((value, found));
         } else {
             anyhow::bail!(USAGE);
         }
     }
-    Ok((data_dir.unwrap_or_else(misa_core::paths::default_misa_data_dir), section))
+    let data_dir = data_dir.unwrap_or_else(misa_core::paths::default_misa_data_dir);
+    Ok(Arguments { data_dir, section, key_from_input })
 }
 
-/// The window only reads: it uses the data key if one exists and never makes one.
-fn unlock_data(data_dir: &std::path::Path) -> anyhow::Result<()> {
+/// How this window got the data key.
+enum Unlocked {
+    /// The key is set; open the window.
+    Ready,
+    /// The running Misa is starting a window with the key; this one quits.
+    Reopening,
+}
+
+/// Gets the data key without asking the keychain whenever Misa is running:
+/// from the recorder that started this window, or by asking the running
+/// Misa to start the window again with the key. Only when Misa isn't
+/// running does the window read the keychain itself. It never makes a key.
+fn unlock_data(arguments: &Arguments, runtime: &tokio::runtime::Runtime) -> anyhow::Result<Unlocked> {
+    if arguments.key_from_input {
+        let key = misa_db::read_handed_data_key(&mut std::io::stdin().lock())?;
+        return set_key(key, &arguments.data_dir).map(|()| Unlocked::Ready);
+    }
+    let section = arguments.section.as_ref().map(|(name, _)| name.as_str());
+    match runtime.block_on(reopen_with_key(&arguments.data_dir, section, std::process::id())) {
+        Ok(()) => return Ok(Unlocked::Reopening),
+        Err(error) => eprintln!("reading the data key from the keychain: {error:#}"),
+    }
     let keychain = misa_secrets::data_key::LoginKeychain::for_this_app()?;
     if let Some(key) = misa_secrets::data_key::load(&keychain)? {
-        anyhow::ensure!(misa_db::set_data_key(key), "a different data key was already in use");
-        misa_db::sealed::set_work_dir(data_dir.join("tmp"));
+        set_key(key, &arguments.data_dir)?;
     }
+    Ok(Unlocked::Ready)
+}
+
+fn set_key(key: misa_db::DataKey, data_dir: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::ensure!(misa_db::set_data_key(key), "a different data key was already in use");
+    misa_db::sealed::set_work_dir(data_dir.join("tmp"));
     Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
-    let (data_dir, section) = arguments()?;
-    unlock_data(&data_dir)?;
+    let arguments = arguments()?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    if let Unlocked::Reopening = unlock_data(&arguments, &runtime)? {
+        return Ok(());
+    }
+    let Arguments { data_dir, section, .. } = arguments;
+    let section = section.map(|(_, section)| section);
     let background = runtime.handle().clone();
     gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
         cx.bind_keys(keys());

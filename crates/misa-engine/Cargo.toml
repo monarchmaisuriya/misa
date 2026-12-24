@@ -169,7 +169,7 @@ cidre = { git = "https://github.com/yury/cidre.git", rev = "8481f3f0dc7dd39bb5be
 tracing-oslog = { workspace = true }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSTimer", "NSURL", "NSData", "NSDate", "NSGeometry", "NSObject", "NSError"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSMenuItemBadge", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSControl", "NSView", "NSWindow", "NSPanel", "NSSavePanel", "NSOpenPanel"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "libc", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSMenuItemBadge", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSControl", "NSView", "NSWindow", "NSPanel", "NSSavePanel", "NSOpenPanel"] }
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "LAError", "block2"] }
 block2 = "0.6"

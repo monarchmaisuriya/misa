@@ -10,7 +10,7 @@ use crate::permission_watch::PermissionState;
 use crate::recorder_permissions::Permission;
 use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, MenuBarIcon, TranscriptLanguage, UserConfig};
 use misa_core::{Language, TIMELINE_APP_NAME};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,7 +338,9 @@ pub trait RecorderControls {
     fn apply_config(&self, config: UserConfig);
     /// Opens the window on the recordings in `data_dir`, on `section` when given
     /// (a name the window takes after `--section`, such as "notes").
-    fn open_timeline(&self, data_dir: &Path, section: Option<&str>) -> Result<(), String>;
+    /// `replacing` is the process id of a window that asked to be started
+    /// again with the data key, and quits once it has asked.
+    fn open_timeline(&self, data_dir: &Path, section: Option<&str>, replacing: Option<i32>) -> Result<(), String>;
     /// Lets the user pick an image file; None when they cancel.
     fn pick_image(&self) -> Option<PathBuf>;
     fn quit(&self);
@@ -378,7 +380,7 @@ pub fn apply_menu_choice(
             let data_dir = std::path::absolute(data_dir)
                 .map_err(|e| format!("no full path for {}: {}", data_dir.display(), e))?;
             let section = (choice == MenuChoice::OpenNotes).then_some("notes");
-            controls.open_timeline(&data_dir, section)?;
+            controls.open_timeline(&data_dir, section, None)?;
         }
         MenuChoice::Quit => controls.quit(),
     }
@@ -444,19 +446,6 @@ fn timeline_app(program: &Path) -> Result<PathBuf, String> {
     app.ok_or_else(|| format!("{TIMELINE_APP_NAME}.app is missing: it is part of Misa.app, and this is {}", program.display()))
 }
 
-/// Runs macOS's `open`, which brings an app that is already open to the front.
-fn run_open(arguments: &[&OsStr]) -> Result<(), String> {
-    let status = std::process::Command::new("/usr/bin/open")
-        .args(arguments)
-        .status()
-        .map_err(|e| format!("failed to run open: {}", e))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("open {:?} failed: {}", arguments, status))
-    }
-}
-
 /// macOS starts an app bundle's binary with no arguments. Inside a bundle
 /// that means "record with the menu-bar icon"; anywhere else the arguments
 /// are left alone, so a bare `misa` in a terminal still prints help.
@@ -492,17 +481,12 @@ impl RecorderControls for LiveRecorder {
         crate::live_settings::publish_config(config);
     }
 
-    fn open_timeline(&self, data_dir: &Path, section: Option<&str>) -> Result<(), String> {
+    fn open_timeline(&self, data_dir: &Path, section: Option<&str>, replacing: Option<i32>) -> Result<(), String> {
         // The command in a terminal can be a link to the program in the app.
         let program = std::env::current_exe()
             .and_then(|program| program.canonicalize())
             .map_err(|e| format!("failed to find this program: {}", e))?;
-        let app = timeline_app(&program)?;
-        let mut arguments = vec![app.as_os_str(), "--args".as_ref(), "--data-dir".as_ref(), data_dir.as_os_str()];
-        if let Some(section) = section {
-            arguments.extend([std::ffi::OsStr::new("--section"), std::ffi::OsStr::new(section)]);
-        }
-        run_open(&arguments)
+        crate::window_launch::open(&timeline_app(&program)?, data_dir, section, replacing)
     }
 
     fn pick_image(&self) -> Option<PathBuf> {
@@ -553,7 +537,7 @@ mod tests {
         fn apply_config(&self, config: UserConfig) {
             self.applied.borrow_mut().push(config);
         }
-        fn open_timeline(&self, data_dir: &Path, section: Option<&str>) -> Result<(), String> {
+        fn open_timeline(&self, data_dir: &Path, section: Option<&str>, _replacing: Option<i32>) -> Result<(), String> {
             self.timelines.borrow_mut().push((data_dir.to_path_buf(), section.map(str::to_string)));
             Ok(())
         }

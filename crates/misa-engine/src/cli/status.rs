@@ -4,6 +4,28 @@ use sqlx::Row;
 use std::path::PathBuf;
 use tokio::net::TcpStream;
 
+fn unlock(base_dir: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    return crate::data_unlock::unlock_for_reading(base_dir);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = base_dir;
+        Ok(())
+    }
+}
+
+async fn read_facts_here(db_path: &std::path::Path) -> Result<crate::data_facts::DataFacts, &'static str> {
+    let db = misa_db::DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
+        .await
+        .map_err(|_| "error reading db")?;
+    let facts = match db.pool.acquire().await {
+        Ok(mut conn) => crate::data_facts::read(&mut conn).await.map_err(|_| "error reading db"),
+        Err(_) => Err("error reading db"),
+    };
+    db.close().await;
+    facts
+}
+
 pub async fn handle_status_command(
     json: bool,
     data_dir: &Option<String>,
@@ -21,40 +43,18 @@ pub async fn handle_status_command(
         .await
         .is_ok();
 
-    // Get DB stats
-    let (frame_count, audio_count, last_timestamp) = if db_path.exists() {
-        match misa_db::DatabaseManager::new(&db_path.to_string_lossy(), Default::default())
-            .await
-        {
-            Ok(db) => {
-                let frames: i64 = sqlx::query("SELECT COUNT(*) as cnt FROM frames")
-                    .fetch_one(&db.pool)
-                    .await
-                    .map(|row| row.get::<i64, _>("cnt"))
-                    .unwrap_or(0);
-
-                let audio: i64 = sqlx::query("SELECT COUNT(*) as cnt FROM audio_transcriptions")
-                    .fetch_one(&db.pool)
-                    .await
-                    .map(|row| row.get::<i64, _>("cnt"))
-                    .unwrap_or(0);
-
-                let last: String =
-                    sqlx::query("SELECT timestamp FROM frames ORDER BY timestamp DESC LIMIT 1")
-                        .fetch_optional(&db.pool)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|row| row.get::<String, _>("timestamp"))
-                        .unwrap_or_else(|| "never".to_string());
-
-                db.close().await;
-                (frames, audio, last)
-            }
-            Err(_) => (0, 0, "error reading db".to_string()),
+    // Ask the running Misa first: reading the database here needs the
+    // data key, and reading the key asks for the login password.
+    let facts = match crate::data_facts::from_misa_or_unlock(&base_dir, port, || unlock(&base_dir)).await {
+        crate::data_facts::Source::Misa(facts) => Ok(facts),
+        crate::data_facts::Source::Here(unlocked) => {
+            unlocked?;
+            if db_path.exists() { read_facts_here(&db_path).await } else { Err("no data") }
         }
-    } else {
-        (0, 0, "no data".to_string())
+    };
+    let (frame_count, audio_count, last_timestamp) = match facts {
+        Ok(facts) => (facts.frames, facts.audio_transcriptions, facts.last_frame.unwrap_or_else(|| "never".to_string())),
+        Err(reason) => (0, 0, reason.to_string()),
     };
 
     // Get data dir size

@@ -29,7 +29,7 @@ struct NoControls;
 impl RecorderControls for NoControls {
     fn set_paused(&self, _paused: bool) {}
     fn apply_config(&self, _config: UserConfig) {}
-    fn open_timeline(&self, _data_dir: &Path, _section: Option<&str>) -> Result<(), String> {
+    fn open_timeline(&self, _data_dir: &Path, _section: Option<&str>, _replacing: Option<i32>) -> Result<(), String> {
         Ok(())
     }
     fn pick_image(&self) -> Option<PathBuf> {

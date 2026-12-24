@@ -19,6 +19,7 @@ mod theme;
 mod window;
 mod window_prefs;
 
+pub use recorder::reopen_with_key;
 pub use sound::{microphone_in_use, Sound, Speakers};
 pub use theme::{Icons, WINDOW_BUTTONS_LEFT, WINDOW_BUTTONS_TOP, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 pub use window::{keys, MicrophoneCheck, Quit, Timeline};

@@ -211,10 +211,13 @@ pub async fn gather_doctor_facts(
     port: u16,
     probe: &impl PermissionProbe,
     key_read_error: Option<String>,
+    from_misa: Option<crate::data_facts::DataFacts>,
 ) -> DoctorFacts {
     let db_path = data_dir.join("db.sqlite");
     let db_exists = db_path.exists();
-    let (last_frame, last_audio) = if db_exists {
+    let (last_frame, last_audio) = if let Some(facts) = &from_misa {
+        (Ok(facts.last_frame.clone()), Ok(facts.last_audio.clone()))
+    } else if db_exists {
         (
             latest_timestamp(&db_path, "frames").await,
             latest_timestamp(&db_path, "audio_chunks").await,
@@ -240,9 +243,9 @@ pub async fn gather_doctor_facts(
         .is_ok(),
         ffmpeg_found: misa_core::find_ffmpeg_path().is_some(),
         notes_runner: misa_config::load_user_config(data_dir).map(|c| c.notes_runner),
-        search_by_meaning: search_by_meaning(data_dir, &db_path).await,
+        search_by_meaning: search_by_meaning(data_dir, &db_path, from_misa.as_ref().map(|f| f.meaning_pending)).await,
         encryption: Encryption {
-            key_present: misa_db::has_data_key(),
+            key_present: from_misa.as_ref().map_or_else(misa_db::has_data_key, |f| f.key_present),
             key_read_error,
             database_encrypted: (std::fs::metadata(&db_path).is_ok_and(|m| m.len() > 0))
                 .then(|| !misa_db::is_plain_database(&db_path)),
@@ -252,13 +255,16 @@ pub async fn gather_doctor_facts(
     }
 }
 
-async fn search_by_meaning(data_dir: &Path, db_path: &Path) -> Result<SearchByMeaning, String> {
+async fn search_by_meaning(data_dir: &Path, db_path: &Path, waiting_in_misa: Option<i64>) -> Result<SearchByMeaning, String> {
     if !misa_config::load_user_config(data_dir)?.search_by_meaning {
         return Ok(SearchByMeaning::Off);
     }
     let model_dir = misa_meaning::default_model_dir().map_err(|e| e.to_string())?;
     if !misa_meaning::ModelFiles::in_dir(model_dir).are_present() {
         return Ok(SearchByMeaning::ModelNotDownloaded);
+    }
+    if let Some(waiting) = waiting_in_misa {
+        return Ok(SearchByMeaning::Ready { waiting });
     }
     if !db_path.exists() {
         return Ok(SearchByMeaning::Ready { waiting: 0 });
@@ -541,7 +547,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let probe = FakePermissions(vec![Permission::Accessibility]);
-        let facts = gather_doctor_facts(dir.path(), port, &probe, None).await;
+        let facts = gather_doctor_facts(dir.path(), port, &probe, None, None).await;
 
         assert_eq!(facts.last_frame, Ok(Some("2026-12-21 11:00:00".to_string())));
         assert_eq!(facts.last_audio, Ok(None));
@@ -555,7 +561,26 @@ mod tests {
         assert!(facts.permissions.contains(&(Permission::ScreenRecording, PermissionStatus::Granted)));
 
         drop(listener);
-        let facts = gather_doctor_facts(dir.path(), port, &probe, None).await;
+        let facts = gather_doctor_facts(dir.path(), port, &probe, None, None).await;
         assert!(!facts.port_listening);
+    }
+
+    #[tokio::test]
+    async fn facts_from_the_running_misa_are_used_without_opening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let from_misa = crate::data_facts::DataFacts {
+            key_present: true,
+            frames: 7,
+            audio_transcriptions: 2,
+            last_frame: Some("2026-12-24 09:00:00".to_string()),
+            last_audio: Some("2026-12-24 08:30:00".to_string()),
+            meaning_pending: 0,
+        };
+        let probe = FakePermissions(vec![]);
+        let facts = gather_doctor_facts(dir.path(), 1, &probe, None, Some(from_misa)).await;
+
+        assert_eq!(facts.last_frame, Ok(Some("2026-12-24 09:00:00".to_string())));
+        assert_eq!(facts.last_audio, Ok(Some("2026-12-24 08:30:00".to_string())));
+        assert!(facts.encryption.key_present);
     }
 }

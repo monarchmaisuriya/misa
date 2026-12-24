@@ -17,6 +17,7 @@ pub mod hot_frame_cache;
 pub mod daily_records;
 pub mod data_folder;
 #[cfg(target_os = "macos")]
+pub mod data_facts;
 pub mod data_unlock;
 #[cfg(target_os = "macos")]
 pub mod seal_old_files;
@@ -52,6 +53,7 @@ pub mod shared_meaning_model;
 pub mod sleep_monitor;
 pub mod snapshot_compaction;
 pub mod tray_menu;
+pub mod window_launch;
 pub mod ui_recorder;
 // Exposed publicly so the commercial `misa-sdk` (misa/sdk repo)
 // can wrap `start_ffmpeg_process` / `write_frame_to_ffmpeg` /

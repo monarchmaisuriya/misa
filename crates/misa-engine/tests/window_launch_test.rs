@@ -1,0 +1,39 @@
+//! The recorder starts the window itself and hands it the data key over a
+//! pipe, so the window never reads the keychain. Its own test program,
+//! because the key is set once per process.
+
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+#[test]
+fn the_window_is_started_with_the_key_on_its_input() {
+    let key: misa_db::DataKey = std::array::from_fn(|i| (i * 7) as u8);
+    assert!(misa_db::set_data_key(key));
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let app = dir.path().join("Misa Timeline.app");
+    let programs = app.join("Contents").join("MacOS");
+    std::fs::create_dir_all(&programs).unwrap();
+    let program = programs.join(misa_core::TIMELINE_PROGRAM);
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\ncat > '{0}/input'\ntouch '{0}/done'\n",
+        out.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let data_dir = dir.path().join("data");
+    misa_engine::window_launch::start(&app, &data_dir, Some("notes")).unwrap();
+
+    let started = Instant::now();
+    while !out.join("done").exists() {
+        assert!(started.elapsed() < Duration::from_secs(10), "the window program never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let args = std::fs::read_to_string(out.join("args")).unwrap();
+    let expected = format!("--data-dir\n{}\n--section\nnotes\n{}\n", data_dir.display(), misa_core::WINDOW_KEY_FROM_INPUT);
+    assert_eq!(args, expected);
+    assert_eq!(std::fs::read(out.join("input")).unwrap(), key.to_vec());
+}

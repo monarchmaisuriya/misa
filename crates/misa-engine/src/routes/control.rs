@@ -25,10 +25,12 @@ use std::time::Duration;
 /// Every path the control token opens. The agent token opens none of them.
 pub const CONTROL_ROUTES: &[&str] = &[
     "/control/state",
+    "/control/data-facts",
     "/control/recording",
     "/control/settings",
     "/control/menu-icon-image",
     "/control/quit",
+    "/control/window",
     "/control/ask",
     "/control/models",
     "/control/models/speech",
@@ -316,6 +318,14 @@ impl Settings {
     }
 }
 
+/// The database facts `misa status` and `misa doctor` show, read with the key
+/// this process holds, so those commands never read the keychain while Misa runs.
+pub async fn data_facts(State(state): State<Arc<AppState>>) -> Result<Json<crate::data_facts::DataFacts>, (StatusCode, String)> {
+    let failed = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let mut conn = state.db.pool.acquire().await.map_err(|e| failed(e.into()))?;
+    crate::data_facts::read(&mut conn).await.map(Json).map_err(failed)
+}
+
 pub async fn control_state(State(state): State<Arc<AppState>>) -> Json<ControlState> {
     let snapshot = live_settings::menu_snapshot();
     Json(ControlState {
@@ -420,6 +430,36 @@ pub async fn use_menu_icon_image(
     };
     act(&state, kind, move |data_dir, controls| {
         use_icon_image(data_dir, icon_state, &request.source_path, controls)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct WindowRequest {
+    /// The section to open on, as the window takes it after `--section`.
+    pub section: Option<String>,
+    /// The process id of the window asking: it quits once it has asked, so
+    /// it does not count as an open window.
+    pub replacing: Option<i32>,
+}
+
+/// Opens the window as the menu does, with the data key handed to it. A
+/// window opened from Finder or the Dock asks for this instead of reading
+/// the keychain. The key itself never goes over this route.
+pub async fn open_window(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<WindowRequest>,
+) -> Response {
+    if let Some(section) = &request.section {
+        let plain = !section.is_empty() && section.len() <= 32 && section.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        if !plain {
+            return json_error(StatusCode::BAD_REQUEST, "a section is lowercase letters and hyphens");
+        }
+    }
+    act(&state, "window", move |data_dir, controls| {
+        let data_dir = std::path::absolute(data_dir)
+            .map_err(|e| format!("no full path for {}: {}", data_dir.display(), e))?;
+        controls.open_timeline(&data_dir, request.section.as_deref(), request.replacing)
     })
     .await
 }

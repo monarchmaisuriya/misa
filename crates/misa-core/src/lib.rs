@@ -14,6 +14,16 @@ pub use ffmpeg::{ffmpeg_cmd, ffmpeg_cmd_async, find_ffmpeg_path};
 /// by this name, so the window must use it too.
 pub const TIMELINE_APP_NAME: &str = "Misa Timeline";
 
+/// The window's bundle identifier, as its Info.plist sets it.
+pub const TIMELINE_BUNDLE_ID: &str = "dev.misa.app.timeline";
+
+/// The window's program inside its app, as its Info.plist names it.
+pub const TIMELINE_PROGRAM: &str = "misa-timeline";
+
+/// Tells the window that the recorder that started it writes the data key to
+/// its input, so the window never reads the keychain.
+pub const WINDOW_KEY_FROM_INPUT: &str = "--key-from-input";
+
 mod language;
 #[cfg(feature = "security")]
 pub mod pii_removal;

@@ -117,6 +117,7 @@ struct FakeControls {
     paused: Mutex<Option<bool>>,
     applied: Mutex<Vec<UserConfig>>,
     quit: Mutex<bool>,
+    windows: Mutex<Vec<(PathBuf, Option<String>, Option<i32>)>>,
 }
 
 impl RecorderControls for FakeControls {
@@ -126,7 +127,8 @@ impl RecorderControls for FakeControls {
     fn apply_config(&self, config: UserConfig) {
         self.applied.lock().unwrap().push(config);
     }
-    fn open_timeline(&self, _data_dir: &Path, _section: Option<&str>) -> Result<(), String> {
+    fn open_timeline(&self, data_dir: &Path, section: Option<&str>, replacing: Option<i32>) -> Result<(), String> {
+        self.windows.lock().unwrap().push((data_dir.to_path_buf(), section.map(str::to_string), replacing));
         Ok(())
     }
     fn pick_image(&self) -> Option<PathBuf> {
@@ -283,6 +285,24 @@ async fn quit_asks_the_recorder_to_stop_like_the_menu() {
     let response = post(&router, "/control/quit", CONTROL_TOKEN, json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(*controls.quit.lock().unwrap());
+}
+
+#[tokio::test]
+async fn a_window_opened_directly_is_started_again_by_the_recorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let controls = Arc::new(FakeControls::default());
+    let router = router_with_controls(dir.path(), controls.clone()).await;
+
+    let refused = post(&router, "/control/window", AGENT_TOKEN, json!({ "replacing": 41 })).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let bad = post(&router, "/control/window", CONTROL_TOKEN, json!({ "section": "../notes" })).await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert!(controls.windows.lock().unwrap().is_empty());
+
+    let response = post(&router, "/control/window", CONTROL_TOKEN, json!({ "section": "notes", "replacing": 41 })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let windows = controls.windows.lock().unwrap();
+    assert_eq!(*windows, vec![(dir.path().to_path_buf(), Some("notes".to_string()), Some(41))]);
 }
 
 #[tokio::test]
@@ -621,4 +641,19 @@ async fn the_speech_engine_is_stored_for_the_next_start_and_other_settings_are_k
     let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("store.bin")).unwrap()).unwrap();
     assert_eq!(stored["settings"]["port"], 3030);
     assert_eq!(stored["other"], 1);
+}
+
+#[tokio::test]
+async fn data_facts_come_from_the_running_misa_and_only_with_the_control_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let programs = fake_claude(dir.path());
+    let db = memory_db_with_screens(3, "facts").await;
+    let router = router_with_parts(dir.path(), Arc::new(FakeControls::default()), db, programs).await;
+    let refused = get(&router, "/control/data-facts", &local_host(), AGENT_TOKEN).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let response = get(&router, "/control/data-facts", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let facts: misa_engine::data_facts::DataFacts = serde_json::from_value(json(response).await).unwrap();
+    assert_eq!((facts.frames, facts.audio_transcriptions, facts.last_audio.as_deref()), (3, 0, None));
+    assert!(facts.last_frame.as_deref().is_some_and(|t| t.starts_with("2026-12-20")), "{facts:?}");
 }

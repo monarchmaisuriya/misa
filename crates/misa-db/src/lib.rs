@@ -13,7 +13,7 @@ mod video_db;
 pub mod write_queue;
 
 pub use data_file::{
-    connect_options, has_data_key, is_plain_database, key_opens_database, set_data_key, with_data_key, write_plain_image, DataKey,
+    connect_options, hand_data_key_to, has_data_key, is_plain_database, read_handed_data_key, key_opens_database, set_data_key, with_data_key, write_plain_image, DataKey,
 };
 pub use encrypt_in_place::{
     decrypt_database, encrypt_plain_database, wait_while_encrypting, DatabaseDecryption, DatabaseEncryption,

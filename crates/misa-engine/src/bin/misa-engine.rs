@@ -333,8 +333,6 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         } => {
             let local_data_dir = get_base_dir(data_dir)?;
             let _log_guard = Some(setup_logging(&local_data_dir, false)?);
-            #[cfg(target_os = "macos")]
-            misa_engine::data_unlock::unlock_for_reading(&local_data_dir)?;
             handle_status_command(json, data_dir, port).await?;
             return Ok(());
         }
@@ -406,16 +404,6 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             return Ok(());
         }
         Command::Doctor { ref data_dir, port } => {
-            // A keychain that cannot be read is a doctor finding, not a reason
-            // to skip every other check.
-            #[cfg(target_os = "macos")]
-            let key_read_error = misa_engine::data_unlock::unlock_for_reading(&paths::data_dir_from(
-                data_dir.as_deref(),
-            )?)
-            .err()
-            .map(|e| format!("{e:#}"));
-            #[cfg(not(target_os = "macos"))]
-            let key_read_error = None;
             // Not get_base_dir: the doctor reports on the folder and must not
             // create it.
             let local_data_dir = data_dir
@@ -427,6 +415,22 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                 None => misa_engine::local_api_client::resolve_api_port(&local_data_dir, None)
                     .unwrap_or(misa_config::DEFAULT_API_PORT),
             };
+            // While Misa runs it reads the database facts with the key it
+            // holds, so the doctor doesn't read the keychain and ask for the
+            // login password. A keychain that cannot be read is a doctor
+            // finding, not a reason to skip every other check.
+            let key_dir = paths::data_dir_from(data_dir.as_deref())?;
+            let unlock = || -> anyhow::Result<()> {
+                #[cfg(target_os = "macos")]
+                return misa_engine::data_unlock::unlock_for_reading(&key_dir);
+                #[cfg(not(target_os = "macos"))]
+                Ok(())
+            };
+            let (from_misa, key_read_error) =
+                match misa_engine::data_facts::from_misa_or_unlock(&local_data_dir, port, unlock).await {
+                    misa_engine::data_facts::Source::Misa(facts) => (Some(facts), None),
+                    misa_engine::data_facts::Source::Here(unlocked) => (None, unlocked.err().map(|e| format!("{e:#}"))),
+                };
             eprintln!("misa doctor ({})", local_data_dir.display());
             eprintln!("=================");
             let facts = misa_engine::cli::doctor::gather_doctor_facts(
@@ -434,6 +438,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
                 port,
                 &misa_engine::recorder_permissions::SystemPermissions,
                 key_read_error,
+                from_misa,
             )
             .await;
             let (lines, facts_ok) = misa_engine::cli::doctor::render_doctor(&facts);

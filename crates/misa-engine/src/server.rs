@@ -148,10 +148,12 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
     use crate::routes::control;
     Router::new()
         .route("/control/state", get(control::control_state))
+        .route("/control/data-facts", get(control::data_facts))
         .route("/control/recording", post(control::set_recording))
         .route("/control/settings", post(control::change_setting))
         .route("/control/menu-icon-image", post(control::use_menu_icon_image))
         .route("/control/quit", post(control::quit))
+        .route("/control/window", post(control::open_window))
         .route("/control/ask", post(control::ask))
         .route("/control/plugins", get(control::list_plugins))
         .route("/control/plugins/:id/:action", post(control::switch_plugin))

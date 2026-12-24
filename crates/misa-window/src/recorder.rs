@@ -143,6 +143,13 @@ pub async fn set_recording(data_dir: &Path, on: bool) -> Result<()> {
     change(data_dir, "recording", serde_json::json!({ "on": on })).await
 }
 
+/// Asks the running Misa to start this window again with the data key
+/// handed to it, so this window never reads the keychain. `replacing` is
+/// this window's process id: it quits once Misa has taken the request.
+pub async fn reopen_with_key(data_dir: &Path, section: Option<&str>, replacing: u32) -> Result<()> {
+    change(data_dir, "window", serde_json::json!({ "section": section, "replacing": replacing })).await
+}
+
 /// Sends one change to `/control/<route>`. Misa's own words come back as the
 /// error when it refuses.
 pub async fn change(data_dir: &Path, route: &str, body: serde_json::Value) -> Result<()> {
@@ -414,6 +421,39 @@ mod tests {
             assert!(request.contains("authorization: Bearer control\r\n"), "{request}");
             assert!(request.ends_with(body), "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn reopening_asks_misa_with_this_window_s_process_id() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let misa = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(dir.path().join("control-token"), "control\n").unwrap();
+        let port = misa.local_addr().unwrap().port();
+        std::fs::write(dir.path().join("config.toml"), format!("api_port = {port}\n")).unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = misa.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"}") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            write!(stream, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        reopen_with_key(dir.path(), Some("notes"), 41).await.unwrap();
+        let request = served.join().unwrap();
+        assert!(request.starts_with("POST /control/window "), "{request}");
+        assert!(request.contains("authorization: Bearer control\r\n"), "{request}");
+        let body: serde_json::Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, serde_json::json!({ "section": "notes", "replacing": 41 }));
+    }
+
+    #[tokio::test]
+    async fn reopening_without_misa_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(reopen_with_key(dir.path(), None, 41).await.unwrap_err().to_string(), "Misa isn't running");
     }
 
     #[tokio::test]
