@@ -1,7 +1,7 @@
 # Misa feature program: voice, call summaries, agent trust, memory, per-app rules, selected text, and more
 
 - Date: 2026-12-24 15:21
-- Status: in progress (stages 5 and 6 shipping together; stage 7 next); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
+- Status: done (stages 1 to 7 shipped; guide mode left out; the notification and hotkey trials in the installed app not run); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
 - Repos: misa   Folders: crates/misa-engine, crates/misa-config, crates/misa-window, crates/misa-jobs, crates/misa-audio, docs
 - Files: listed per stage under Parts
 - Subagents: none
@@ -309,7 +309,7 @@ What each item does, and what is left out:
 - [x] Speech-to-text timing and the Health Timings group (tests first)
 - [x] Get started page (tests first)
 - [x] Draft skill from a time range (tests first)
-- [ ] README; full suite; build, install, live check, commit, push
+- [x] README; full suite; build, install, live check, commit, push
 
 ## Independent check
 
