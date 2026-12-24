@@ -2,14 +2,14 @@
 //! which answers through the chat runner with Misa's own search, timeline and
 //! note tools, and keeps the chat in ~/.misa/chats.
 
-use crate::controls::{filled, pressable};
+use crate::controls::{action, chip, failed_line, filled, icon_button, notice, Look, Tone};
 use crate::recorder::{self, AskState, Chat as Open, ChatList, ChatMessage, ToolUse};
 use crate::search::cloud_service;
-use crate::sections::{models::runner_label, page, says};
+use crate::sections::{list_pane, list_row, models::runner_label, page, says};
 use crate::text_field::TextField;
-use crate::theme::{icon, Theme, LIST_MIN, MAIN_MIN};
+use crate::theme::{icon, Theme, Type, BUBBLE, CONTROL, MAIN_MIN, READING};
 use gpui::{
-    actions, div, hsla, prelude::*, px, AnyElement, Context, Div, Entity, FontWeight, KeyBinding, Role, Stateful, Task, Window,
+    actions, div, prelude::*, px, AnyElement, Context, Div, Entity, KeyBinding, Role, Stateful, Task, Window,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -392,9 +392,6 @@ impl Chat {
     }
 }
 
-/// A refused action, in Misa's words.
-const REFUSED: fn() -> gpui::Hsla = || hsla(0., 0.72, 0.5, 1.);
-
 /// What a tool looked up, as a small chip.
 fn tool_chip(index: usize, tool: &ToolUse, theme: Theme) -> Stateful<Div> {
     let (glyph, verb) = match tool.name.as_str() {
@@ -403,23 +400,7 @@ fn tool_chip(index: usize, tool: &ToolUse, theme: Theme) -> Stateful<Div> {
         "get_note" => ("notebook-pen", "Read note"),
         _ => ("wrench", "Used"),
     };
-    let line = format!("{verb}: {}", tool.summary);
-    div()
-        .id(("tool", index))
-        .flex()
-        .items_center()
-        .gap_1()
-        .max_w_full()
-        .h(px(24.))
-        .px_2()
-        .rounded_full()
-        .border_1()
-        .border_color(theme.line)
-        .text_size(px(12.))
-        .text_color(theme.muted)
-        .aria_label(line.clone())
-        .child(icon(glyph, theme.muted).size_3())
-        .child(div().truncate().child(line))
+    chip(("tool", index), Some(glyph), format!("{verb}: {}", tool.summary), theme)
 }
 
 fn chips(tools: &[ToolUse], theme: Theme) -> Div {
@@ -436,11 +417,11 @@ fn message(index: usize, said: &ChatMessage, theme: Theme) -> Stateful<Div> {
     if said.role == "user" {
         let bubble = div()
             .id(("said", index))
-            .max_w(px(560.))
+            .max_w(BUBBLE)
             .px_3()
             .py_2()
             .rounded_lg()
-            .bg(theme.open)
+            .bg(theme.hover)
             .child(said.text.clone());
         return div()
             .id(("asked", index))
@@ -449,14 +430,7 @@ fn message(index: usize, said: &ChatMessage, theme: Theme) -> Stateful<Div> {
             .items_end()
             .gap_1()
             .child(bubble)
-            .children(said.error.clone().map(|error| {
-                div()
-                    .id(("unanswered", index))
-                    .role(Role::Alert)
-                    .text_size(px(12.))
-                    .text_color(REFUSED())
-                    .child(format!("Not answered: {error}"))
-            }));
+            .children(said.error.clone().map(|error| failed_line(("unanswered", index), format!("Not answered: {error}"), theme)));
     }
     div()
         .id(("answer", index))
@@ -467,6 +441,7 @@ fn message(index: usize, said: &ChatMessage, theme: Theme) -> Stateful<Div> {
             div()
                 .flex_1()
                 .min_w_0()
+                .max_w(READING)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -484,30 +459,21 @@ impl Chat {
             Listed::Live(live) => live.clone(),
         };
         let open = self.open.as_ref().map(|open| open.id.clone());
-        let mut rows = div().flex().flex_col().gap_1().px_2();
+        let mut rows = div().flex().flex_col().gap_0p5();
         if live.chats.is_empty() {
             rows = rows.child(div().px_2().text_color(theme.muted).child("No chats yet."));
         }
         for (index, chat) in live.chats.iter().enumerate() {
             let picked = open.as_deref() == Some(chat.id.as_str());
             let id = chat.id.clone();
-            let row = pressable(("chat", index), chat.title.clone(), theme)
+            let row = list_row(("chat", index), chat.title.clone(), picked, theme)
                 .flex_1()
-                .min_w_0()
-                .gap_2()
-                .h(px(32.))
-                .px_2()
-                .when(picked, |row| row.bg(theme.open))
                 .child(icon("message-square", theme.muted))
                 .child(div().flex_1().min_w_0().truncate().child(chat.title.clone()))
-                .when(chat.answering, |row| row.child(div().text_size(px(12.)).text_color(theme.muted).child("Answering")))
+                .when(chat.answering, |row| row.child(div().flex_none().small().text_color(theme.muted).child("Answering")))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_chat(id.clone(), cx)));
             let id = chat.id.clone();
-            let delete = pressable(("delete", index), format!("Delete chat {}", chat.title), theme)
-                .flex_none()
-                .justify_center()
-                .size(px(28.))
-                .child(icon("trash", theme.muted))
+            let delete = icon_button(("delete", index), format!("Delete chat {}", chat.title), "trash", true, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx)));
             rows = rows.child(div().flex().items_center().gap_1().child(row).child(delete));
         }
@@ -516,7 +482,7 @@ impl Chat {
                 1 => "1 chat file couldn't be read.".to_string(),
                 n => format!("{n} chat files couldn't be read."),
             };
-            rows = rows.child(div().px_2().pt_2().text_size(px(12.)).text_color(theme.muted).child(line));
+            rows = rows.child(div().pt_2().child(notice("unreadable", line, Tone::Error, theme)));
         }
         rows.into_any_element()
     }
@@ -524,14 +490,9 @@ impl Chat {
     fn conversation(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(open) = self.open.as_ref().filter(|open| !open.messages.is_empty() || open.pending.is_some()) else {
             let examples = EXAMPLES.iter().enumerate().map(|(index, &example)| {
-                pressable(("example", index), example, theme)
-                    .min_h(px(32.))
+                action(("example", index), example, None, Look::Secondary, true, theme)
+                    .flex_shrink_1()
                     .max_w_full()
-                    .py_1()
-                    .px_3()
-                    .border_1()
-                    .border_color(theme.line)
-                    .child(div().min_w_0().text_center().child(example))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.composer.update(cx, |field, cx| field.set_text(example, cx));
                     }))
@@ -545,7 +506,7 @@ impl Chat {
                 .gap_4()
                 .px_6()
                 .child(icon("message-square", theme.muted).size_6())
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Ask Misa about your day"))
+                .child(div().heading().child("Ask Misa about your day"))
                 .child(
                     div()
                         .text_center()
@@ -568,16 +529,7 @@ impl Chat {
         if can_retry(open) {
             column = column.child(
                 div().flex().justify_end().child(
-                    pressable("retry", "Ask again", theme)
-                        .h(px(28.))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .border_1()
-                        .border_color(theme.line)
-                        .child(icon("refresh-cw", theme.muted))
-                        .child("Ask again")
+                    action("retry", "Ask again", Some("refresh-cw"), Look::Secondary, true, theme)
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                 ),
             );
@@ -606,18 +558,16 @@ impl Chat {
 
     fn composer(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let runner = self.ready.as_ref().map(|ready| runner_label(&ready.runner));
-        let action = if self.answering() {
-            pressable("stop", "Stop answering", theme)
+        let button = if self.answering() {
+            filled("stop", "Stop answering", theme)
                 .flex_none()
                 .justify_center()
-                .size(px(32.))
-                .border_1()
-                .border_color(theme.line)
-                .child(icon("square", theme.text))
+                .size(CONTROL)
+                .child(icon("square", theme.background))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
             let can_send = !self.sending && !self.composer.read(cx).text().trim().is_empty();
-            let send = filled("send", "Send", theme).flex_none().justify_center().size(px(32.)).child(icon("send-horizontal", theme.background));
+            let send = filled("send", "Send", theme).flex_none().justify_center().size(CONTROL).child(icon("send-horizontal", theme.background));
             if can_send {
                 send.on_click(cx.listener(|this, _, _, cx| this.send(cx)))
             } else {
@@ -642,50 +592,45 @@ impl Chat {
             .border_color(theme.line)
             .bg(theme.panel)
             .child(field)
-            .children(runner.map(|runner| div().flex_none().text_size(px(12.)).text_color(theme.muted).child(runner)))
-            .child(action);
+            .children(runner.map(|runner| div().flex_none().pb_1p5().small().text_color(theme.muted).child(runner)))
+            .child(button);
         let mut under = div().flex().flex_col().gap_2().px_1();
         if let Some((service, _)) = self.confirm {
+            let agree = action("agree", "Send", None, Look::Primary, true, theme)
+                .aria_label(format!("Send to {service}"))
+                .on_click(cx.listener(|this, _, _, cx| this.agree_and_send(cx)));
+            let cancel = action("cancel", "Cancel", None, Look::Secondary, true, theme).on_click(cx.listener(|this, _, _, cx| {
+                this.confirm = None;
+                cx.notify();
+            }));
             under = under.child(
                 div()
                     .id("confirm")
                     .role(Role::Alert)
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
-                    .child(div().flex_1().child(confirm_text(service)))
-                    .child(
-                        filled("agree", format!("Send to {service}"), theme)
-                            .h(px(28.))
-                            .px_3()
-                            .child("Send")
-                            .on_click(cx.listener(|this, _, _, cx| this.agree_and_send(cx))),
-                    )
-                    .child(
-                        pressable("cancel", "Cancel", theme)
-                            .h(px(28.))
-                            .px_3()
-                            .border_1()
-                            .border_color(theme.line)
-                            .child("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm = None;
-                                cx.notify();
-                            })),
-                    ),
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.line)
+                    .bg(theme.panel)
+                    .child(div().min_w_0().child(confirm_text(service)))
+                    .child(div().flex().justify_end().gap_2().child(cancel).child(agree)),
             );
         }
         if let Some(error) = &self.refused {
-            under = under.child(
-                div().id("refused").role(Role::Alert).aria_label(error.clone()).text_color(REFUSED()).child(error.clone()),
-            );
+            under = under.child(failed_line("refused", error.clone(), theme));
         }
         let line = match &self.ready {
-            None => STOPPED.to_string(),
-            Some(AskState { blocked: Some(reason), .. }) => reason.clone(),
-            Some(AskState { runner, .. }) => goes_to(runner),
+            None => Some(STOPPED.to_string()),
+            Some(AskState { blocked: Some(reason), .. }) => Some(reason.clone()),
+            // While the question about sending is open, it already says where the text goes.
+            Some(AskState { .. }) if self.confirm.is_some() => None,
+            Some(AskState { runner, .. }) => Some(goes_to(runner)),
         };
-        under = under.child(div().text_size(px(12.)).text_color(theme.muted).child(line));
+        under = under.children(line.map(|line| div().small().text_color(theme.muted).child(line)));
         div().flex_none().flex().flex_col().gap_2().px_6().pb_4().child(row).child(under)
     }
 }
@@ -693,24 +638,9 @@ impl Chat {
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
-        let new_chat = filled("new-chat", "New chat", theme)
-            .h(px(28.))
-            .px_3()
-            .gap_2()
-            .child(icon("plus", theme.background))
-            .child("New chat")
+        let new_chat = action("new-chat", "New chat", Some("plus"), Look::Primary, true, theme)
             .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx)));
-        let list = div()
-            .id("chats")
-            .flex_shrink_1()
-            .w(px(240.))
-            .min_w(LIST_MIN)
-            .h_full()
-            .overflow_y_scroll()
-            .border_r_1()
-            .border_color(theme.line)
-            .pb_4()
-            .child(self.list(theme, cx));
+        let list = list_pane("chats", theme).child(self.list(theme, cx));
         let talk = div()
             .flex_1()
             .min_w(MAIN_MIN)

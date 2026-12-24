@@ -1,6 +1,7 @@
 //! Colours, sizes and icons.
 
-use gpui::{px, rgb, svg, AssetSource, Hsla, Pixels, Result, SharedString, Styled, Svg, Window, WindowAppearance};
+use crate::fonts::MONO;
+use gpui::{px, rgb, svg, AssetSource, FontWeight, Hsla, Pixels, Result, SharedString, Styled, Svg, Window, WindowAppearance};
 use std::borrow::Cow;
 
 /// The height of the bar at the top of the window, level with the window buttons.
@@ -24,6 +25,51 @@ pub const LIST_MIN: Pixels = px(200.);
 pub const MAIN_MIN: Pixels = px(260.);
 /// The height of one row in a list.
 pub const ROW: Pixels = px(32.);
+/// The height of every button, field and choice.
+pub const CONTROL: Pixels = px(28.);
+/// The height of a small chip, such as a tool Misa used.
+pub const CHIP: Pixels = px(24.);
+/// The width of a list beside a main pane, when the window has room.
+pub const LIST: Pixels = px(240.);
+/// The width of the label column in a page of settings.
+pub const LABEL: Pixels = px(200.);
+/// The widest a line of text to read gets.
+pub const READING: Pixels = px(640.);
+/// The widest a bubble of speech in a chat or call gets.
+pub const BUBBLE: Pixels = px(520.);
+/// The size of text everywhere, unless one of `Type`'s styles says otherwise.
+pub const BODY_SIZE: Pixels = px(13.);
+
+/// The window's few text styles. Pages use these instead of picking sizes
+/// and weights, so the same kind of text looks the same on every page.
+pub trait Type: Styled + Sized {
+    /// The text every window starts from.
+    fn body(self) -> Self {
+        self.font_family(crate::fonts::BODY).text_size(BODY_SIZE)
+    }
+    /// A page's name, at the top.
+    fn title(self) -> Self {
+        self.text_size(px(18.)).font_weight(FontWeight::SEMIBOLD)
+    }
+    /// The name of what a pane shows: a call, a note's first heading.
+    fn heading(self) -> Self {
+        self.text_size(px(15.)).font_weight(FontWeight::SEMIBOLD)
+    }
+    /// The name of a row or setting.
+    fn label(self) -> Self {
+        self.font_weight(FontWeight::MEDIUM)
+    }
+    /// Help, times and other second-place text.
+    fn small(self) -> Self {
+        self.text_size(px(12.))
+    }
+    /// Text that is typed or read as code: a model name, a path, a token.
+    fn code(self) -> Self {
+        self.font_family(MONO).text_size(px(12.))
+    }
+}
+
+impl<T: Styled> Type for T {}
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -38,8 +84,10 @@ pub struct Theme {
     pub open: Hsla,
     /// The thin line around a surface.
     pub line: Hsla,
-    /// Around what the keyboard is on: the only colour in the window.
+    /// Around what the keyboard is on.
     pub focus: Hsla,
+    /// Something that failed or was refused.
+    pub danger: Hsla,
 }
 
 impl Theme {
@@ -52,6 +100,7 @@ impl Theme {
         open: rgb(0xebebeb).into(),
         line: rgb(0xebebeb).into(),
         focus: rgb(0x0070f7).into(),
+        danger: rgb(0xcb2a2f).into(),
     };
     pub const DARK: fn() -> Self = || Self {
         background: rgb(0x0a0a0a).into(),
@@ -62,6 +111,7 @@ impl Theme {
         open: rgb(0x1f1f1f).into(),
         line: rgb(0x2e2e2e).into(),
         focus: rgb(0x50a8ff).into(),
+        danger: rgb(0xff6166).into(),
     };
 
     pub fn of(window: &Window) -> Self {
@@ -94,7 +144,7 @@ macro_rules! icons {
         }
     };
 }
-icons!("back", "forward", "search", "list", "play", "pause", "bot", "chevron-down", "chevron-right", "circle-x", "clock", "cpu", "heart-pulse", "info", "list-checks", "message-square", "notebook-pen", "panel-left", "phone", "plus", "puzzle", "refresh-cw", "send-horizontal", "settings", "square", "trash", "wrench", "x");
+icons!("back", "forward", "search", "list", "play", "pause", "bot", "chevron-down", "chevron-right", "circle-x", "clock", "cpu", "heart-pulse", "info", "list-checks", "minus", "message-square", "notebook-pen", "panel-left", "phone", "plus", "puzzle", "refresh-cw", "send-horizontal", "settings", "square", "trash", "wrench", "x");
 
 pub fn icon(name: &'static str, color: Hsla) -> Svg {
     svg().path(name).size_4().flex_none().text_color(color)
@@ -120,6 +170,44 @@ pub mod tests {
         a.max(b) / a.min(b)
     }
 
+    /// Pages build with the sizes, text styles and parts in `theme.rs`,
+    /// `controls.rs` and `sections.rs`. A page that picks its own size,
+    /// weight, corner or colour drifts from the others, so this fails.
+    #[test]
+    fn pages_use_the_shared_sizes_and_styles() {
+        let pages = [
+            ("shell.rs", include_str!("shell.rs")),
+            ("search.rs", include_str!("search.rs")),
+            ("window/draw.rs", include_str!("window/draw.rs")),
+            ("sections/agents.rs", include_str!("sections/agents.rs")),
+            ("sections/calls.rs", include_str!("sections/calls.rs")),
+            ("sections/chat.rs", include_str!("sections/chat.rs")),
+            ("sections/health.rs", include_str!("sections/health.rs")),
+            ("sections/models.rs", include_str!("sections/models.rs")),
+            ("sections/notes.rs", include_str!("sections/notes.rs")),
+            ("sections/plugins.rs", include_str!("sections/plugins.rs")),
+            ("sections/settings.rs", include_str!("sections/settings.rs")),
+        ];
+        let banned = [
+            "text_size(", "text_xs(", "text_sm(", "text_base(", "text_lg(", "text_xl(", "font_weight(",
+            "font_family(MONO)", "rounded_sm(", "rounded_xl(", "hsla(", "rgb(",
+            ".h(px(", ".w(px(", ".size(px(", "max_w(px(", "min_h(px(", ".h_8(",
+        ];
+        let mut found = Vec::new();
+        for (name, text) in pages {
+            let shipped = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            for (number, line) in shipped.lines().enumerate() {
+                let code = line.split("//").next().unwrap();
+                for word in banned {
+                    if code.contains(word) {
+                        found.push(format!("{name}:{}: {word}", number + 1));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "pages pick their own styles:\n{}", found.join("\n"));
+    }
+
     #[test]
     fn text_stays_readable_on_every_surface() {
         for theme in [Theme::LIGHT(), Theme::DARK()] {
@@ -127,6 +215,7 @@ pub mod tests {
                 assert!(contrast(theme.text, back) >= 7.0);
                 assert!(contrast(theme.muted, back) >= 4.5, "{}", contrast(theme.muted, back));
                 assert!(contrast(theme.focus, back) >= 3.0, "{}", contrast(theme.focus, back));
+                assert!(contrast(theme.danger, back) >= 4.5, "{}", contrast(theme.danger, back));
             }
         }
     }

@@ -2,13 +2,12 @@
 //! change goes to the running Misa, which saves it the way the menu does, so
 //! the menu and the window cannot disagree.
 
-use crate::controls::{button, choice, choices, pressable, switch};
-use crate::fonts::MONO;
+use crate::controls::{action, choice, choices, failed_line, field_box, icon_button, notice, switch, Look, Tone};
 use crate::recorder::{self, SettingsState};
-use crate::sections::{page, says};
+use crate::sections::{group, page, says, setting_row};
 use crate::text_field::TextField;
-use crate::theme::Theme;
-use gpui::{div, hsla, prelude::*, px, AnyElement, Context, Div, Entity, FontWeight, PathPromptOptions, Role, SharedString, Task, Window};
+use crate::theme::{Theme, Type, CONTROL};
+use gpui::{div, prelude::*, AnyElement, Context, Div, Entity, PathPromptOptions, Role, SharedString, Task, Window};
 use misa_config::{text_covers_media, CaptureMode, KeepDays, MenuBarIcon, NotesRunner, UserConfig};
 use misa_core::Language;
 use serde_json::{json, Value};
@@ -500,9 +499,6 @@ fn picks(control: Control) -> Vec<Pick> {
     }
 }
 
-/// A refused change, in Misa's words.
-const REFUSED: fn() -> gpui::Hsla = || hsla(0., 0.72, 0.5, 1.);
-
 impl Settings {
     fn pressing(&self, pick: &Pick, element: gpui::Stateful<Div>, live: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         if live && pick.allowed {
@@ -538,14 +534,10 @@ impl Settings {
                 self.pressing(pick, element, live, cx).into_any_element()
             }
             Control::Stepper { seconds, less, more } => {
-                let step = |pick: &Pick, sign: &'static str, cx: &mut Context<Self>| {
-                    let element = pressable(SharedString::from(pick.id.clone()), pick.label.clone(), theme)
-                        .size(px(26.))
-                        .justify_center()
+                let step = |pick: &Pick, glyph: &'static str, cx: &mut Context<Self>| {
+                    let element = icon_button(SharedString::from(pick.id.clone()), pick.label.clone(), glyph, live && pick.allowed, theme)
                         .border_1()
-                        .border_color(theme.line)
-                        .when(!(live && pick.allowed), |element| element.text_color(theme.muted.opacity(0.5)))
-                        .child(sign);
+                        .border_color(theme.line);
                     self.pressing(pick, element, live, cx)
                 };
                 div()
@@ -558,9 +550,9 @@ impl Settings {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(step(less, "-", cx))
-                    .child(div().w(px(40.)).text_center().font_family(MONO).child(format!("{seconds} s")))
-                    .child(step(more, "+", cx))
+                    .child(step(less, "minus", cx))
+                    .child(div().min_w_10().text_center().code().child(format!("{seconds} s")))
+                    .child(step(more, "plus", cx))
                     .into_any_element()
             }
             Control::List { items, add } => {
@@ -575,24 +567,21 @@ impl Settings {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .h(px(28.))
-                        .px_2()
+                        .h(CONTROL)
+                        .pl_2()
                         .rounded_md()
                         .bg(theme.panel)
                         .child(div().min_w_0().truncate().child(name.clone()))
                         .child(match remove {
                             Some(pick) => {
-                                let element = pressable(SharedString::from(pick.id.clone()), format!("Remove {name}"), theme)
-                                    .px_2()
-                                    .h(px(22.))
-                                    .text_color(theme.muted)
-                                    .child("Remove");
+                                let element = icon_button(SharedString::from(pick.id.clone()), format!("Remove {name}"), "trash", live && pick.allowed, theme);
                                 self.pressing(pick, element, live, cx).into_any_element()
                             }
-                            None => div().id(("built-in", position)).text_color(theme.muted).child("Built in").into_any_element(),
+                            None => div().id(("built-in", position)).flex_none().pr_2().small().text_color(theme.muted).child("Built in").into_any_element(),
                         })
                 });
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -604,31 +593,21 @@ impl Settings {
                                 .items_center()
                                 .gap_2()
                                 .pt_1()
-                                .child(div().flex_1().min_w_0().h(px(28.)).px_2().rounded_md().border_1().border_color(theme.line).child(field))
+                                .child(field_box(theme).flex_1().min_w_0().child(field))
                                 .child(
-                                    pressable(id, name, theme)
-                                        .h(px(28.))
-                                        .px_3()
-                                        .border_1()
-                                        .border_color(theme.line)
-                                        .child("Add")
+                                    action(id, "Add", Some("plus"), Look::Secondary, true, theme)
+                                        .aria_label(name)
                                         .on_click(cx.listener(move |this, _, window, cx| this.add(add, window, cx))),
                                 ),
                         )
                     })
                     .into_any_element()
             }
-            Control::Port(port) => div().font_family(MONO).child(port.to_string()).into_any_element(),
+            Control::Port(port) => div().code().child(port.to_string()).into_any_element(),
             Control::Quit => {
-                let quit = button("quit", "Quit Misa", theme)
-                    .h(px(28.))
-                    .px_3()
-                    .border_1()
-                    .border_color(theme.line)
-                    .when(!live, |quit| quit.text_color(theme.muted.opacity(0.5)))
-                    .child("Quit Misa");
+                let quit = action("quit", "Quit Misa", None, Look::Secondary, live, theme);
                 if live {
-                    quit.hover(|style| style.bg(theme.hover)).on_click(cx.listener(|this, _, _, cx| this.quit(cx))).into_any_element()
+                    quit.on_click(cx.listener(|this, _, _, cx| this.quit(cx))).into_any_element()
                 } else {
                     quit.into_any_element()
                 }
@@ -646,57 +625,20 @@ impl Render for Settings {
             Shown::Live(values) => (values.clone(), true),
             Shown::FromFile(values) => (values.clone(), false),
         };
-        let groups = layout(&values).into_iter().enumerate().map(|(group, (title, rows))| {
+        let groups = layout(&values).into_iter().enumerate().map(|(index, (title, rows))| {
             let rows = rows.into_iter().map(|row| {
                 let refused: Vec<_> = row.kinds.iter().filter_map(|kind| self.refused.get(kind).cloned()).collect();
-                div()
+                let control = div()
+                    .w_full()
                     .flex()
-                    .gap_6()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(theme.line)
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(200.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(row.label))
-                            .children(row.hint.map(|hint| div().text_size(px(12.)).text_color(theme.muted).child(hint))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(self.control(&row.control, live, theme, cx))
-                            .children(refused.into_iter().map(|error| {
-                                div()
-                                    .id(SharedString::from(format!("refused:{}", row.label)))
-                                    .role(Role::Alert)
-                                    .aria_label(error.clone())
-                                    .text_color(REFUSED())
-                                    .child(error)
-                            })),
-                    )
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(self.control(&row.control, live, theme, cx))
+                    .children(refused.into_iter().map(|error| failed_line(SharedString::from(format!("refused:{}", row.label)), error, theme)));
+                setting_row(row.label, row.hint.map(SharedString::from), control, theme)
             });
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id(("group", group))
-                        .role(Role::Heading)
-                        .aria_level(2)
-                        .pb_2()
-                        .text_color(theme.muted)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .children(rows)
+            div().flex().flex_col().child(group(("group", index), title, theme)).children(rows)
         });
         let body = div()
             .id("settings")
@@ -708,11 +650,7 @@ impl Render for Settings {
             .px_6()
             .pb_8()
             .when(!live, |body| {
-                body.child(
-                    div()
-                        .mx(px(-24.))
-                        .child(says("Misa isn't running. These are the settings in config.toml; open Misa to change them.", theme)),
-                )
+                body.child(notice("from-file", "Misa isn't running. These are the settings in config.toml; open Misa to change them.", Tone::Info, theme))
             })
             .children(groups);
         page("Settings", "settings", None::<Div>, body, theme)

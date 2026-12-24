@@ -1,6 +1,5 @@
 use misa_core::paths;
 use serde_json::json;
-use sqlx::Row;
 use std::path::PathBuf;
 use tokio::net::TcpStream;
 

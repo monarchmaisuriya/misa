@@ -3,12 +3,11 @@
 //! token is never read here.
 
 use crate::cli::{self, Outcome};
-use crate::controls::{filled, pressable};
-use crate::fonts::MONO;
+use crate::controls::{action, Look};
 use crate::sections::health::{run_view, Run};
-use crate::sections::{page, says};
-use crate::theme::Theme;
-use gpui::{div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, Role, SharedString, Task, Window};
+use crate::sections::{models::runner_label, page, says};
+use crate::theme::{Theme, Type};
+use gpui::{div, prelude::*, ClipboardItem, Context, Div, Role, SharedString, Task, Window};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
@@ -182,18 +181,14 @@ impl Agents {
                             .flex()
                             .flex_col()
                             .min_w_0()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(skill.agent.clone()))
-                            .child(div().text_color(theme.muted).child(format!("{}: {}", capitalised(&skill.state), skill.path))),
+                            .child(div().label().child(runner_label(&skill.agent)))
+                            .child(div().small().text_color(theme.muted).child(format!("{}: {}", capitalised(&skill.state), shortened(&skill.path)))),
                     )
                     .when(skill.installed() && !removing, |row| {
                         let id = SharedString::from(format!("remove-{agent}"));
                         row.child(
-                            pressable(id, format!("Remove from {agent}"), theme)
-                                .px_3()
-                                .h(px(28.))
-                                .border_1()
-                                .border_color(theme.line)
-                                .child("Remove")
+                            action(id, "Remove", Some("trash"), Look::Secondary, true, theme)
+                                .aria_label(format!("Remove from {}", runner_label(&agent)))
                                 .on_click(cx.listener(move |this, _, _, cx| this.remove(agent.clone(), cx))),
                         )
                     }),
@@ -202,7 +197,7 @@ impl Agents {
     }
 
     fn confirm(&self, agent: &str, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let question = format!("Remove the Misa skill from {agent}?");
+        let question = format!("Remove the Misa skill from {}?", runner_label(agent));
         let agent = agent.to_string();
         div()
             .child(
@@ -214,8 +209,11 @@ impl Agents {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .p_3()
+                    .px_3()
+                    .py_2()
                     .rounded_md()
+                    .border_1()
+                    .border_color(theme.line)
                     .bg(theme.panel)
                     .child(div().flex_1().min_w_0().child(question))
                     .child(
@@ -224,17 +222,11 @@ impl Agents {
                             .flex()
                             .gap_2()
                             .child(
-                                pressable("confirm-cancel", "Cancel", theme)
-                                    .px_3()
-                                    .h(px(28.))
-                                    .child("Cancel")
+                                action("confirm-cancel", "Cancel", None, Look::Secondary, true, theme)
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             )
                             .child(
-                                filled("confirm-go", "Remove", theme)
-                                    .px_3()
-                                    .h(px(28.))
-                                    .child("Remove")
+                                action("confirm-go", "Remove", None, Look::Primary, true, theme)
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove(agent.clone(), cx))),
                             ),
                     ),
@@ -247,16 +239,14 @@ impl Agents {
             Some(token) => token.clone(),
             None => "••••••••••••••••".to_string(),
         };
-        let button = |id: &'static str, name: &'static str| {
-            pressable(id, name, theme).px_3().h(px(28.)).border_1().border_color(theme.line).child(name)
-        };
+        let button = |id: &'static str, name: &'static str| action(id, name, None, Look::Secondary, true, theme);
         div()
             .flex()
             .flex_col()
             .gap_2()
             .py_3()
-            .child(div().font_weight(FontWeight::MEDIUM).child("API token"))
-            .child(div().text_color(theme.muted).child("Agents send this to Misa's local API. Anyone who has it can search your recordings."))
+            .child(div().label().child("API token"))
+            .child(div().small().text_color(theme.muted).child("Agents send this to Misa's local API. Anyone who has it can search your recordings."))
             .child(
                 div()
                     .flex()
@@ -267,11 +257,12 @@ impl Agents {
                             .id("token")
                             .flex_1()
                             .min_w_0()
-                            .p_2()
+                            .px_2()
+                            .py_1p5()
                             .rounded_md()
                             .bg(theme.panel)
-                            .font_family(MONO)
-                            .text_size(px(12.))
+                            .code()
+                            .truncate()
                             .child(value),
                     )
                     .when(!shown, |row| {
@@ -282,7 +273,15 @@ impl Agents {
                             .child(button("token-hide", "Hide").on_click(cx.listener(|this, _, _, cx| this.hide_token(cx))))
                     }),
             )
-            .when_some(self.token_note.clone(), |row, note| row.child(div().text_color(theme.muted).child(note)))
+            .when_some(self.token_note.clone(), |row, note| row.child(div().small().text_color(theme.muted).child(note)))
+    }
+}
+
+/// A path with the home folder written as ~, so the part that differs stays visible.
+fn shortened(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path.starts_with(&home) && path[home.len()..].starts_with('/') => format!("~{}", &path[home.len()..]),
+        _ => path.to_string(),
     }
 }
 
@@ -296,10 +295,7 @@ impl Render for Agents {
         let theme = Theme::of(window);
         let installing = matches!(&self.change, Some((what, Run::Running)) if what == "Install");
         let action = (!installing).then(|| {
-            filled("install", "Install in every agent", theme)
-                .px_3()
-                .h(px(28.))
-                .child("Install in every agent")
+            action("install", "Install in every agent", Some("plus"), Look::Primary, true, theme)
                 .on_click(cx.listener(|this, _, _, cx| this.install(cx)))
         });
         let skills: Vec<Div> = self.skills.iter().map(|skill| self.skill_row(skill, theme, cx)).collect();

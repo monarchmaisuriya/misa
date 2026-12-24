@@ -18,7 +18,7 @@ fn the_window_is_started_with_the_key_on_its_input() {
     std::fs::create_dir_all(&programs).unwrap();
     let program = programs.join(misa_core::TIMELINE_PROGRAM);
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\ncat > '{0}/input'\ntouch '{0}/done'\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\necho $$ $(ps -o pgid= -p $$) > '{0}/group'\ncat > '{0}/input'\ntouch '{0}/done'\n",
         out.display()
     );
     std::fs::write(&program, script).unwrap();
@@ -36,4 +36,9 @@ fn the_window_is_started_with_the_key_on_its_input() {
     let expected = format!("--data-dir\n{}\n--section\nnotes\n{}\n", data_dir.display(), misa_core::WINDOW_KEY_FROM_INPUT);
     assert_eq!(args, expected);
     assert_eq!(std::fs::read(out.join("input")).unwrap(), key.to_vec());
+    // The window leads its own process group, so Ctrl-C aimed at Misa's terminal doesn't reach it.
+    let group = std::fs::read_to_string(out.join("group")).unwrap();
+    let ids: Vec<&str> = group.split_whitespace().collect();
+    assert_eq!(ids.len(), 2, "{group:?}");
+    assert_eq!(ids[0], ids[1], "the window shares a process group with Misa");
 }

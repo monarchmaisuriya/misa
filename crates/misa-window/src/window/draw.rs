@@ -1,11 +1,11 @@
 //! What the window looks like.
 
 use super::*;
-use crate::controls::{filled, pressable, Hint};
-use crate::theme::{icon, Theme, LIST_MIN, MAIN_MIN, ROW, TOP};
+use crate::controls::{action, filled, pressable, Hint, Look};
+use crate::theme::{icon, Theme, Type, BUBBLE, CONTROL, LIST_MIN, MAIN_MIN, READING, ROW, TOP};
 use gpui::{
     canvas, div, fill, img, point, px, size, uniform_list, AccessibleAction, AnyElement, AnyView, App, ClickEvent,
-    CursorStyle, Div, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseMoveEvent, ObjectFit, Render, Role,
+    CursorStyle, Div, Focusable, Hsla, ImageSource, MouseButton, MouseMoveEvent, ObjectFit, Render, Role,
     SharedString, Stateful,
 };
 use misa_db::CallSide;
@@ -16,6 +16,13 @@ const RESULT: Pixels = px(56.);
 const STRIP: Pixels = px(32.);
 /// Digits differ in width, so a time has a column of its own.
 const TIME: Pixels = px(40.);
+/// The same for a time with seconds, under the screen.
+const TIME_WITH_SECONDS: Pixels = px(64.);
+const SEARCH: Pixels = px(232.);
+/// The line under the screen that says when and where.
+const CAPTION: Pixels = px(40.);
+/// An app's name in a moment row, so its window title still shows.
+const PLACE: Pixels = px(120.);
 
 fn clock(time: DateTime<Utc>) -> String {
     time.with_timezone(&Local).format("%H:%M").to_string()
@@ -90,7 +97,7 @@ impl Timeline {
                     .role(Role::Heading)
                     .aria_label(date_in_words(self.day.date))
                     .px_1()
-                    .font_weight(FontWeight::MEDIUM)
+                    .label()
                     .whitespace_nowrap()
                     .child(date_in_words(self.day.date)),
             )
@@ -107,8 +114,8 @@ impl Timeline {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .w(px(232.))
-                    .h_8()
+                    .w(SEARCH)
+                    .h(CONTROL)
                     .px_2()
                     .rounded_md()
                     .border_1()
@@ -124,7 +131,7 @@ impl Timeline {
                     .child(icon("search", theme.muted))
                     .child(self.question.clone())
                     .when(self.question.read(cx).text().is_empty(), |field| {
-                        field.child(div().flex_none().text_xs().text_color(theme.muted).child("⌘F"))
+                        field.child(div().flex_none().small().text_color(theme.muted).child("⌘F"))
                     })
                     .when(!self.question.read(cx).text().trim().is_empty(), |field| {
                         let offer = ask_offer(self.ask_ready.as_ref());
@@ -133,7 +140,7 @@ impl Timeline {
                             .h_6()
                             .px_1p5()
                             .gap_1()
-                            .text_xs()
+                            .small()
                             .child("Ask")
                             .child(div().text_color(theme.muted).child("⌘↵"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -237,15 +244,15 @@ impl Timeline {
                 CallSide::Computer => "Computer",
             };
             let turn = last.replace(side) != Some(side);
-            let words = div().max_w(px(480.)).child(line.text.clone());
+            let words = div().max_w(BUBBLE).child(line.text.clone());
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .when(turn, |line| line.pt_2().child(div().text_xs().text_color(theme.muted).child(side)))
+                .when(turn, |line| line.pt_2().child(div().small().text_color(theme.muted).child(side)))
                 // Like a chat: this side of the call on the right, the other on the left.
                 .map(|area| match line.side {
-                    CallSide::Microphone => area.items_end().child(words.px_3().py_1p5().rounded_xl().bg(theme.hover)),
+                    CallSide::Microphone => area.items_end().child(words.px_3().py_1p5().rounded_lg().bg(theme.hover)),
                     CallSide::Computer => area.items_start().child(words),
                 })
         });
@@ -268,15 +275,14 @@ impl Timeline {
                     .flex_none()
                     .gap_2()
                     .w_full()
-                    .max_w(px(640.))
+                    .max_w(READING)
                     .children(lines)
                     .children(instead.map(|line| div().text_center().text_color(theme.muted).child(line))),
             )
     }
 
     fn link(&self, text: impl Into<SharedString>, theme: Theme) -> Stateful<Div> {
-        let text = text.into();
-        filled("go", text.clone(), theme).h_8().px_3().font_weight(FontWeight::MEDIUM).child(text)
+        action("go", text, None, Look::Primary, true, theme)
     }
 
     /// One line: when, where.
@@ -296,13 +302,13 @@ impl Timeline {
             .items_center()
             .justify_center()
             .gap_2()
-            .h(px(40.))
+            .h(CAPTION)
             .px_4()
             .when_some(words, |line, (time, place, title)| {
                 line.role(Role::Status)
                     .aria_label(format!("{time} {place} {title}"))
-                    .child(div().flex_none().w(px(64.)).whitespace_nowrap().text_right().text_color(theme.muted).child(time))
-                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(place))
+                    .child(div().flex_none().w(TIME_WITH_SECONDS).whitespace_nowrap().text_right().text_color(theme.muted).child(time))
+                    .child(div().flex_none().label().child(place))
                     .when(!title.is_empty(), |line| {
                         line.child(div().min_w_0().truncate().text_color(theme.muted).child(title))
                     })
@@ -320,7 +326,7 @@ impl Timeline {
             .mx_3()
             .mb_3()
             .p_2()
-            .rounded_xl()
+            .rounded_lg()
             .border_1()
             .border_color(theme.line)
             .bg(theme.panel)
@@ -339,14 +345,14 @@ impl Timeline {
                         .aria_label(line)
                         .flex_none()
                         .whitespace_nowrap()
-                        .text_xs()
+                        .small()
                         .text_color(theme.muted)
                         .child(line),
                 )
             })
             .child(
                 pressable("speed", format!("Speed {}", self.speed()), theme)
-                    .h_8()
+                    .h(CONTROL)
                     .w_10()
                     .justify_center()
                     .text_color(theme.muted)
@@ -437,7 +443,7 @@ impl Timeline {
             .mr_3()
             .mb_3()
             .p_2()
-            .rounded_xl()
+            .rounded_lg()
             .border_1()
             .border_color(theme.line)
             .bg(theme.panel);
@@ -446,7 +452,7 @@ impl Timeline {
             self.side == Side::Results
                 && self.asked == Asked::Idle
                 && !self.question.read(cx).text().trim().is_empty(),
-            |column| column.child(quiet(ask_offer(self.ask_ready.as_ref()).line.into()).text_xs()),
+            |column| column.child(quiet(ask_offer(self.ask_ready.as_ref()).line.into()).small()),
         );
         Some(match self.side {
             Side::Closed => return None,
@@ -456,7 +462,7 @@ impl Timeline {
                 matches!(self.asked, Asked::Answered { .. }),
                 |column| match &self.search {
                     Search::Answered(answer) if !answer.found.is_empty() => column
-                        .child(quiet("Sources".into()).text_xs())
+                        .child(quiet("Sources".into()).small())
                         .child(self.results(answer.found.len(), theme, cx)),
                     _ => column,
                 },
@@ -470,7 +476,7 @@ impl Timeline {
                 }
                 Search::Answered(answer) => column
                     .child(self.results(answer.found.len(), theme, cx))
-                    .when_some(answer.note.clone(), |column, note| column.child(quiet(note.into()).text_xs())),
+                    .when_some(answer.note.clone(), |column, note| column.child(quiet(note.into()).small())),
             },
         })
     }
@@ -499,7 +505,7 @@ impl Timeline {
             .gap_1()
             .px_2()
             .py_2()
-            .when_some(heading, |reply, question| reply.child(div().text_xs().text_color(theme.muted).child(question)))
+            .when_some(heading, |reply, question| reply.child(div().small().text_color(theme.muted).child(question)))
             .child(div().text_color(if self.asked == Asked::Waiting { theme.muted } else { theme.text }).child(says))
             .when(matches!(self.asked, Asked::Confirm(_)), |reply| {
                 reply.child(
@@ -507,7 +513,7 @@ impl Timeline {
                         .self_start()
                         .h_6()
                         .px_2()
-                        .text_xs()
+                        .small()
                         .child("Cancel")
                         .on_click(press(cx, |this, _, cx| this.cancel_ask(cx))),
                 )
@@ -523,9 +529,9 @@ impl Timeline {
             .flex_none()
             .h(ROW)
             // With the border, the same inset as the rows.
-            .px(px(6.))
+            .px_1p5()
             .gap_2()
-            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(if choosing { "Show".into() } else { name }))
+            .child(div().min_w_0().truncate().label().child(if choosing { "Show".into() } else { name }))
             .child(div().flex_1())
             .children(count.map(|count| div().flex_none().text_color(theme.muted).child(count)))
             .on_click(press(cx, |this, _, cx| {
@@ -568,7 +574,7 @@ impl Timeline {
                         .gap_2()
                         .h(ROW)
                         .child(div().flex_none().w(TIME).whitespace_nowrap().text_color(theme.muted).child(clock(moment.at)))
-                        .child(div().flex_none().max_w(px(120.)).truncate().child(place))
+                        .child(div().flex_none().max_w(PLACE).truncate().child(place))
                         .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(title))
                         .on_click(press(cx, move |this, window, cx| {
                             this.stop(cx);
@@ -596,7 +602,7 @@ impl Timeline {
                 .tab_index(0)
                 .border_2()
                 .border_color(theme.background.opacity(0.))
-                .px(px(6.))
+                .px_1p5()
                 .focus_visible(|style| style.border_color(theme.focus))
                 .flex()
                 .flex_none()
@@ -682,8 +688,7 @@ impl Render for Timeline {
             .size_full()
             .bg(theme.background)
             .text_color(theme.text)
-            .font_family(crate::fonts::BODY)
-            .text_size(px(13.))
+            .body()
             .child(self.top(theme, window, cx))
             .child(
                 div()

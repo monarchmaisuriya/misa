@@ -2,16 +2,15 @@
 //! open one beside it.
 
 use crate::controls::{pressable, button, Hint};
-use crate::fonts::BODY;
 use crate::recorder::RecorderState;
 use crate::sections::{agents::Agents, calls::Calls, health::Health, models::Models, notes::Notes, settings::Settings};
 use crate::sections::chat::Chat;
 use crate::sections::plugins::Plugins;
-use crate::theme::{icon, Theme, ROW, TOP, WINDOW_BUTTONS_END_POINTS};
+use crate::theme::{icon, Theme, Type, ROW, TOP, WINDOW_BUTTONS_END_POINTS};
 use crate::window_prefs::WindowPrefs;
 use crate::window::{Close, NextControl, PreviousControl, Timeline};
 use gpui::{
-    div, prelude::*, px, Action, AnyView, Context, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton, Pixels,
+    div, prelude::*, px, Action, AnyView, Context, Entity, FocusHandle, KeyBinding, MouseButton, Pixels,
     Role, SharedString, Task, Window,
 };
 use std::path::PathBuf;
@@ -446,7 +445,7 @@ impl Shell {
                                 cx.new(|_| Hint(format!("{name}  {keys}").into())).into()
                             })
                         })
-                        .when(open, |row| row.bg(theme.open).font_weight(FontWeight::MEDIUM))
+                        .when(open, |row| row.bg(theme.open).label())
                         .when(!open, |row| row.text_color(theme.muted))
                         .child(icon(section.icon(), if open { theme.text } else { theme.muted }))
                         .when(!collapsed, |row| row.child(name))
@@ -479,7 +478,7 @@ impl Shell {
                 row.child(
                     div()
                         .flex_none()
-                        .size(px(7.))
+                        .size_2()
                         .rounded_full()
                         .border_1()
                         .border_color(if recording { theme.text } else { theme.muted })
@@ -548,8 +547,7 @@ impl Render for Shell {
             .size_full()
             .bg(theme.background)
             .text_color(theme.text)
-            .font_family(BODY)
-            .text_size(px(13.))
+            .body()
             .child(self.sidebar(theme, cx))
             .child(div().flex_1().min_w_0().h_full().child(self.section()))
     }

@@ -2,11 +2,10 @@
 //! one, and an export of it to a video through `misa export`.
 
 use crate::cli::{self, Outcome};
-use crate::controls::{button, filled, pressable};
-use crate::fonts::MONO;
-use crate::sections::{date_in_words, page, says};
-use crate::theme::{Theme, LIST_MIN, MAIN_MIN, ROW};
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, Role, Task, Window};
+use crate::controls::{action, failed_line, Look};
+use crate::sections::{capitalised as app_label, date_in_words, list_heading, list_pane, list_row, page, says};
+use crate::theme::{Theme, Type, BUBBLE, MAIN_MIN};
+use gpui::{div, prelude::*, AnyElement, Context, ElementId, Role, Task, Window};
 use misa_db::{CallLine, CallSide, DayReader, RecordedCall};
 use misa_time::{DateTime, Local, Utc};
 use std::future::Future;
@@ -202,20 +201,10 @@ impl Calls {
             Some((running, Export::Running)) => {
                 let label = if *running == id { "Exporting…" } else { "Export" };
                 let why = if *running == id { "Exporting this call" } else { "Another call is exporting" };
-                button("export", why, theme)
-                    .h_8()
-                    .px_3()
-                    .bg(theme.open)
-                    .text_color(theme.muted)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(label)
-                    .into_any_element()
+                action("export", label, None, Look::Primary, false, theme).aria_label(why).into_any_element()
             }
-            _ => filled("export", "Export to video", theme)
-                .h_8()
-                .px_3()
-                .font_weight(FontWeight::MEDIUM)
-                .child("Export")
+            _ => action("export", "Export", None, Look::Primary, true, theme)
+                .aria_label("Export to video")
                 .on_click(cx.listener(|this, _, _, cx| this.export(cx)))
                 .into_any_element(),
         };
@@ -230,64 +219,39 @@ impl Calls {
             if day != Some(date) {
                 day = Some(date);
                 rows.push(
-                    div()
+                    list_heading(date_in_words(date), theme)
                         .id(("day", position))
                         .role(Role::Heading)
                         .aria_level(2)
                         .flex_none()
-                        .pt_4()
-                        .pb_1()
-                        .px_2()
-                        .text_color(theme.muted)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(date_in_words(date))
                         .into_any_element(),
                 );
             }
             let open = self.open == Some(position);
             let (time, length) = (clock(call.start), length(call));
-            let title = call.title.clone().unwrap_or_default();
+            let (app, title) = (app_label(&call.app), call.title.clone().unwrap_or_default());
             rows.push(
-                pressable(("call", position), format!("{time} {} {title} {length}", call.app), theme)
+                list_row(("call", position), format!("{time} {app} {title} {length}"), open, theme)
                     .aria_selected(open)
-                    .flex_none()
-                    .gap_3()
-                    .h(ROW)
-                    .px_2()
-                    .when(open, |row| row.bg(theme.open))
-                    .child(div().flex_none().font_family(MONO).text_size(px(12.)).text_color(theme.muted).child(time))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(call.app.clone()))
+                    .child(div().flex_none().code().text_color(theme.muted).child(time))
+                    .child(div().min_w_0().truncate().label().child(app))
                     .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(title))
-                    .child(div().flex_none().font_family(MONO).text_size(px(12.)).text_color(theme.muted).child(length))
+                    .child(div().flex_none().code().text_color(theme.muted).child(length))
                     .on_click(cx.listener(move |this, _, _, cx| this.open(position, cx)))
                     .into_any_element(),
             );
         }
         if self.more {
             rows.push(
-                pressable("older", "Show older calls", theme)
-                    .flex_none()
-                    .h(ROW)
+                list_row("older", "Show older calls", false, theme)
                     .mt_2()
-                    .px_2()
                     .text_color(theme.muted)
                     .child("Show older calls")
                     .on_click(cx.listener(|this, _, _, cx| this.show_older(cx)))
                     .into_any_element(),
             );
         }
-        div()
-            .id("calls")
-            .role(Role::List)
-            .flex()
-            .flex_col()
-            .flex_shrink_1()
-            .w(px(360.))
-            .min_w(LIST_MIN)
-            .px_4()
-            .pb_4()
-            .overflow_y_scroll()
-            .children(rows)
+        list_pane("calls", theme).role(Role::List).children(rows)
     }
 
     fn open_call_view(&self, theme: Theme) -> impl IntoElement {
@@ -305,14 +269,14 @@ impl Calls {
             Transcript::Lines(lines) => lines
                 .iter()
                 .map(|line| {
-                    let words = div().max_w(px(520.)).child(line.text.clone());
+                    let words = div().max_w(BUBBLE).child(line.text.clone());
                     // Like a chat: this side of the call on the right, the other on the left.
                     match line.side {
                         CallSide::Microphone => div()
                             .flex()
                             .flex_col()
                             .items_end()
-                            .child(words.px_3().py_1p5().rounded_xl().bg(theme.hover)),
+                            .child(words.px_3().py_1p5().rounded_lg().bg(theme.hover)),
                         CallSide::Computer => div().flex().flex_col().items_start().child(words),
                     }
                     .into_any_element()
@@ -326,8 +290,8 @@ impl Calls {
             .flex_1()
             .min_w(MAIN_MIN)
             .gap_4()
-            .pr_6()
-            .pb_6()
+            .px_6()
+            .py_4()
             .overflow_y_scroll()
             .child(
                 div()
@@ -339,13 +303,12 @@ impl Calls {
                             .id("call-title")
                             .role(Role::Heading)
                             .aria_level(2)
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(call.title.clone().unwrap_or_else(|| call.app.clone())),
+                            .heading()
+                            .child(call.title.clone().unwrap_or_else(|| app_label(&call.app))),
                     )
                     .child(div().text_color(theme.muted).child(format!(
                         "{} · {} – {ends} · {}",
-                        call.app,
+                        app_label(&call.app),
                         clock(call.start),
                         length(call)
                     ))),
@@ -369,21 +332,14 @@ impl Calls {
                     Outcome::Done { output } => (String::new(), output),
                 };
                 status
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Failed"))
-                            .child(div().text_color(theme.muted).child(format!("{why} Press Export to try again."))),
-                    )
+                    .child(failed_line(ElementId::Name("export-failed".into()), format!("Failed. {why} Press Export to try again."), theme))
                     .when(!last_lines.is_empty(), |status| {
                         status.child(
                             div()
                                 .p_3()
                                 .rounded_md()
                                 .bg(theme.panel)
-                                .font_family(MONO)
-                                .text_size(px(12.))
+                                .code()
                                 .children(last_lines.lines().map(|line| div().child(line.to_string()))),
                         )
                     })
@@ -423,7 +379,6 @@ impl Render for Calls {
             Listed::Ready if self.calls.is_empty() => says(empty, theme).into_any_element(),
             Listed::Ready => div()
                 .flex()
-                .gap_4()
                 .size_full()
                 .child(self.list(theme, cx))
                 .child(self.open_call_view(theme))
@@ -437,6 +392,8 @@ impl Render for Calls {
 mod tests {
     use super::*;
     use crate::sections::harness::Shown;
+    use crate::theme::LIST_MIN;
+    use gpui::px;
     use misa_db::DatabaseManager;
     use std::os::unix::fs::PermissionsExt;
 
@@ -524,15 +481,16 @@ mod tests {
                 .unwrap();
             db.pool.close().await;
         });
-        // The list, the 16 px gap, and the main pane at its narrowest.
-        let width = LIST_MIN + px(16.) + MAIN_MIN;
+        // The list and the main pane, both at their narrowest.
+        let width = LIST_MIN + MAIN_MIN;
         let (path, handle) = (recorded.folder.path().to_path_buf(), recorded.runtime.handle().clone());
         let misa = recorded.misa("exit 0");
         let mut shown = Shown::sized(gpui::size(width, px(480.)), move |_, cx| Calls::new(&path, handle, misa, cx));
         shown.until("the calls", |this| matches!(this.listed, Listed::Ready) && this.calls.len() == 3);
         let image = shown.picture();
-        assert!(uneven_rows(&image, width, px(16.), LIST_MIN - px(12.)) > 0, "the list drew no rows");
-        assert_eq!(uneven_rows(&image, width, LIST_MIN - px(12.), LIST_MIN), 0, "a row ran into the list's edge");
+        // The list pads its rows by 8 px and ends in a 1 px line.
+        assert!(uneven_rows(&image, width, px(8.), LIST_MIN - px(8.)) > 0, "the list drew no rows");
+        assert_eq!(uneven_rows(&image, width, LIST_MIN - px(8.), LIST_MIN - px(1.)), 0, "a row ran into the list's edge");
     }
 
     fn said(this: &Calls) -> Vec<String> {

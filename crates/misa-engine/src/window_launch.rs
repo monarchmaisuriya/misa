@@ -11,10 +11,26 @@ use std::process::{Command, Stdio};
 /// process id of a window that asked to be started again with the key; it
 /// is about to quit, so it does not count as open.
 pub fn open(app: &Path, data_dir: &Path, section: Option<&str>, replacing: Option<i32>) -> Result<(), String> {
-    if bring_open_window_forward(replacing) {
-        return Ok(());
+    // A window started without a key would ask to be started again, and so on.
+    // Refusing lets the asking window read the keychain itself instead.
+    if replacing.is_some() && !misa_db::has_data_key() {
+        return Err("Misa holds no data key to hand to the window".to_string());
+    }
+    if another_window_is_open(replacing) {
+        return bring_forward(app);
     }
     start(app, data_dir, section)
+}
+
+/// Brings the open window to the front through Launch Services, as the Dock
+/// does. A menu-bar app is usually not the active app, and macOS may ignore
+/// an inactive app's request to activate another.
+fn bring_forward(app: &Path) -> Result<(), String> {
+    let status = Command::new("/usr/bin/open")
+        .arg(app)
+        .status()
+        .map_err(|e| format!("failed to run open: {}", e))?;
+    if status.success() { Ok(()) } else { Err(format!("open {} failed: {}", app.display(), status)) }
 }
 
 /// Starts the window in `app` on `data_dir`, handing it this program's data
@@ -31,6 +47,8 @@ pub fn start(app: &Path, data_dir: &Path, section: Option<&str>) -> Result<(), S
     if hand_key {
         command.arg(WINDOW_KEY_FROM_INPUT);
     }
+    // Its own process group, so Ctrl-C in the terminal running Misa doesn't also close the window.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut window = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -46,20 +64,17 @@ pub fn start(app: &Path, data_dir: &Path, section: Option<&str>) -> Result<(), S
 }
 
 #[cfg(target_os = "macos")]
-fn bring_open_window_forward(replacing: Option<i32>) -> bool {
-    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+fn another_window_is_open(replacing: Option<i32>) -> bool {
+    use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::NSString;
     objc2::rc::autoreleasepool(|_| {
         let bundle_id = NSString::from_str(misa_core::TIMELINE_BUNDLE_ID);
         let windows = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id);
-        let open = windows
-            .iter()
-            .find(|window| !window.isTerminated() && Some(window.processIdentifier()) != replacing);
-        open.is_some_and(|window| window.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows))
+        windows.iter().any(|window| !window.isTerminated() && Some(window.processIdentifier()) != replacing)
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn bring_open_window_forward(_replacing: Option<i32>) -> bool {
+fn another_window_is_open(_replacing: Option<i32>) -> bool {
     false
 }

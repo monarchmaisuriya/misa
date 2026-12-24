@@ -3,13 +3,12 @@
 //! fixed. Each change goes to the running Misa, which saves it in
 //! models.toml or store.bin.
 
-use crate::controls::{choice, choices, filled};
-use crate::fonts::MONO;
+use crate::controls::{action, choice, choices, failed_line, field_box, Look};
 use crate::recorder::{self, JobModels, ModelsState};
-use crate::sections::{page, says};
+use crate::sections::{group as group_heading, page, says, setting_row};
 use crate::text_field::TextField;
-use crate::theme::Theme;
-use gpui::{div, hsla, prelude::*, px, AnyElement, Context, Div, Entity, FontWeight, Role, SharedString, Task, Window};
+use crate::theme::{Theme, Type};
+use gpui::{div, prelude::*, AnyElement, Context, Div, Entity, SharedString, Task, Window};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -164,10 +163,7 @@ fn job_label(job: &str) -> &'static str {
 pub(crate) fn runner_label(runner: &str) -> String {
     match runner {
         "opencode" => "OpenCode".into(),
-        other => {
-            let mut letters = other.chars();
-            letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-        }
+        other => crate::sections::capitalised(other),
     }
 }
 
@@ -220,9 +216,6 @@ fn picks(live: &ModelsState) -> Vec<Pick> {
     picks
 }
 
-/// A refused change, in Misa's words.
-const REFUSED: fn() -> gpui::Hsla = || hsla(0., 0.72, 0.5, 1.);
-
 impl Models {
     fn choices_for(&self, live: &ModelsState, prefix: &str, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let items: Vec<_> = picks(live)
@@ -238,28 +231,9 @@ impl Models {
     }
 
     fn model_field(&self, job: &'static str, index: usize, can_save: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let field = div()
-            .flex_1()
-            .min_w_0()
-            .h(px(28.))
-            .px_2()
-            .flex()
-            .items_center()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.line)
-            .font_family(MONO)
-            .child(self.fields[index].clone());
-        let save = filled(SharedString::from(format!("{job}:model:save")), "Save model", theme)
-            .flex_none()
-            .h(px(28.))
-            .px_3()
-            .child("Save");
-        let save = if can_save {
-            save.on_click(cx.listener(move |this, _, _, cx| this.save_model(job, cx)))
-        } else {
-            save.opacity(0.4)
-        };
+        let field = field_box(theme).flex_1().min_w_0().child(self.fields[index].clone());
+        let save = action(SharedString::from(format!("{job}:model:save")), "Save", None, Look::Primary, can_save, theme).aria_label("Save model");
+        let save = if can_save { save.on_click(cx.listener(move |this, _, _, cx| this.save_model(job, cx))) } else { save };
         let mut line = div().flex().items_center().gap_2().child(field).child(save);
         if !can_save {
             line = div()
@@ -267,7 +241,7 @@ impl Models {
                 .flex_col()
                 .gap_1()
                 .child(line)
-                .child(div().text_size(px(12.)).text_color(theme.muted).child("Choose a runner first; a model belongs to one runner."));
+                .child(div().small().text_color(theme.muted).child("Choose a runner first; a model belongs to one runner."));
         }
         line.into_any_element()
     }
@@ -275,47 +249,17 @@ impl Models {
 
 /// A label with its hint on the left, the control and any refusal on the right.
 fn row(label: &'static str, hint: Option<String>, control: AnyElement, refused: Option<String>, theme: Theme) -> Div {
-    div()
+    let control = div()
         .flex()
-        .gap_6()
-        .py_3()
-        .border_t_1()
-        .border_color(theme.line)
-        .child(
-            div()
-                .flex_none()
-                .w(px(200.))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                .children(hint.map(|hint| div().text_size(px(12.)).text_color(theme.muted).child(hint))),
-        )
-        .child(div().flex_1().min_w_0().flex().flex_col().gap_2().child(control).children(refused.map(|error| {
-            div()
-                .id(SharedString::from(format!("refused:{label}")))
-                .role(Role::Alert)
-                .aria_label(error.clone())
-                .text_color(REFUSED())
-                .child(error)
-        })))
+        .flex_col()
+        .gap_2()
+        .child(control)
+        .children(refused.map(|error| failed_line(SharedString::from(format!("refused:{label}")), error, theme)));
+    setting_row(label, hint.map(SharedString::from), control, theme)
 }
 
 fn group(index: usize, title: &'static str, rows: Vec<Div>, theme: Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .id(("group", index))
-                .role(Role::Heading)
-                .aria_level(2)
-                .pb_2()
-                .text_color(theme.muted)
-                .font_weight(FontWeight::MEDIUM)
-                .child(title),
-        )
-        .children(rows)
+    div().flex().flex_col().child(group_heading(("group", index), title, theme)).children(rows)
 }
 
 impl Render for Models {
@@ -351,7 +295,7 @@ impl Render for Models {
         let meaning = row(
             "Search by meaning",
             Some("Fixed: another model would need every moment indexed again.".into()),
-            div().id("meaning-model").font_family(MONO).text_color(theme.muted).child(live.meaning_model.clone()).into_any_element(),
+            div().id("meaning-model").code().text_color(theme.muted).child(live.meaning_model.clone()).into_any_element(),
             None,
             theme,
         );

@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// What the window was started with.
 struct Arguments {
     data_dir: PathBuf,
-    section: Option<(String, Section)>,
+    section: Option<Section>,
     /// The recorder that started this window writes the data key to its input.
     key_from_input: bool,
 }
@@ -29,7 +29,7 @@ fn arguments() -> anyhow::Result<Arguments> {
         } else if name == "--section" && section.is_none() {
             let value = value.to_string_lossy().into_owned();
             let Some(found) = Section::from_argument(&value) else { anyhow::bail!("no section named {value:?}; {USAGE}") };
-            section = Some((value, found));
+            section = Some(found);
         } else {
             anyhow::bail!(USAGE);
         }
@@ -39,32 +39,35 @@ fn arguments() -> anyhow::Result<Arguments> {
 }
 
 /// How this window got the data key.
+#[derive(Debug, PartialEq)]
 enum Unlocked {
-    /// The key is set; open the window.
-    Ready,
+    /// Open the window with this key.
+    Key(misa_db::DataKey),
+    /// No key exists yet; open the window without one.
+    NoKey,
     /// The running Misa is starting a window with the key; this one quits.
     Reopening,
 }
 
 /// Gets the data key without asking the keychain whenever Misa is running:
-/// from the recorder that started this window, or by asking the running
-/// Misa to start the window again with the key. Only when Misa isn't
-/// running does the window read the keychain itself. It never makes a key.
-fn unlock_data(arguments: &Arguments, runtime: &tokio::runtime::Runtime) -> anyhow::Result<Unlocked> {
+/// from the recorder that started this window (`input`), or by asking the
+/// running Misa to start the window again with the key (`reopen`, given the
+/// section's lowercase name). Only when Misa doesn't answer does the window
+/// read the `keychain` itself. It never makes a key.
+fn unlock_data(
+    arguments: &Arguments,
+    input: &mut impl std::io::Read,
+    reopen: impl FnOnce(Option<String>) -> anyhow::Result<()>,
+    keychain: impl FnOnce() -> anyhow::Result<Option<misa_db::DataKey>>,
+) -> anyhow::Result<Unlocked> {
     if arguments.key_from_input {
-        let key = misa_db::read_handed_data_key(&mut std::io::stdin().lock())?;
-        return set_key(key, &arguments.data_dir).map(|()| Unlocked::Ready);
+        return Ok(Unlocked::Key(misa_db::read_handed_data_key(input)?));
     }
-    let section = arguments.section.as_ref().map(|(name, _)| name.as_str());
-    match runtime.block_on(reopen_with_key(&arguments.data_dir, section, std::process::id())) {
+    match reopen(arguments.section.map(|section| section.name().to_ascii_lowercase())) {
         Ok(()) => return Ok(Unlocked::Reopening),
         Err(error) => eprintln!("reading the data key from the keychain: {error:#}"),
     }
-    let keychain = misa_secrets::data_key::LoginKeychain::for_this_app()?;
-    if let Some(key) = misa_secrets::data_key::load(&keychain)? {
-        set_key(key, &arguments.data_dir)?;
-    }
-    Ok(Unlocked::Ready)
+    Ok(keychain()?.map_or(Unlocked::NoKey, Unlocked::Key))
 }
 
 fn set_key(key: misa_db::DataKey, data_dir: &std::path::Path) -> anyhow::Result<()> {
@@ -76,11 +79,18 @@ fn set_key(key: misa_db::DataKey, data_dir: &std::path::Path) -> anyhow::Result<
 fn main() -> anyhow::Result<()> {
     let arguments = arguments()?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    if let Unlocked::Reopening = unlock_data(&arguments, &runtime)? {
-        return Ok(());
+    let unlocked = unlock_data(
+        &arguments,
+        &mut std::io::stdin().lock(),
+        |section| runtime.block_on(reopen_with_key(&arguments.data_dir, section.as_deref(), std::process::id())),
+        || Ok(misa_secrets::data_key::load(&misa_secrets::data_key::LoginKeychain::for_this_app()?)?),
+    )?;
+    match unlocked {
+        Unlocked::Reopening => return Ok(()),
+        Unlocked::Key(key) => set_key(key, &arguments.data_dir)?,
+        Unlocked::NoKey => {}
     }
     let Arguments { data_dir, section, .. } = arguments;
-    let section = section.map(|(_, section)| section);
     let background = runtime.handle().clone();
     gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
         cx.bind_keys(keys());
@@ -131,4 +141,58 @@ fn main() -> anyhow::Result<()> {
         .detach();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn arguments(key_from_input: bool) -> Arguments {
+        Arguments { data_dir: PathBuf::from("/data"), section: Some(Section::Notes), key_from_input }
+    }
+
+    #[test]
+    fn a_window_started_by_misa_takes_the_key_from_its_input_only() {
+        let key: misa_db::DataKey = [9; 32];
+        let unlocked = unlock_data(
+            &arguments(true),
+            &mut &key[..],
+            |_| panic!("a window that was handed the key asked to be started again"),
+            || panic!("a window that was handed the key read the keychain"),
+        );
+        assert_eq!(unlocked.unwrap(), Unlocked::Key(key));
+    }
+
+    #[test]
+    fn a_window_opened_directly_asks_misa_first_with_the_lowercase_section() {
+        let asked = Cell::new(None);
+        let unlocked = unlock_data(
+            &arguments(false),
+            &mut &[][..],
+            |section| {
+                asked.set(Some(section));
+                Ok(())
+            },
+            || panic!("the keychain was read while Misa answered"),
+        );
+        assert_eq!(unlocked.unwrap(), Unlocked::Reopening);
+        assert_eq!(asked.take(), Some(Some("notes".to_string())));
+    }
+
+    #[test]
+    fn without_misa_the_window_reads_the_keychain() {
+        let read = Cell::new(false);
+        let unlocked = unlock_data(
+            &arguments(false),
+            &mut &[][..],
+            |_| anyhow::bail!("Misa isn't running"),
+            || {
+                read.set(true);
+                Ok(None)
+            },
+        );
+        assert_eq!(unlocked.unwrap(), Unlocked::NoKey);
+        assert!(read.get());
+    }
 }

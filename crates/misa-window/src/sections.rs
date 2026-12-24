@@ -10,8 +10,9 @@ pub mod plugins;
 pub mod settings;
 
 use crate::fonts::BODY;
-use crate::theme::{icon, Theme, TOP};
-use gpui::{div, prelude::*, px, Div, FontWeight, Role, Stateful};
+use crate::controls::pressable;
+use crate::theme::{icon, Theme, Type, BODY_SIZE, LABEL, LIST, LIST_MIN, ROW, TOP};
+use gpui::{div, prelude::*, Div, ElementId, Role, SharedString, Stateful};
 use misa_time::{Local, NaiveDate};
 
 /// A section: its icon and title with at most one action beside it, a
@@ -28,7 +29,7 @@ pub(crate) fn page(
         .bg(theme.background)
         .text_color(theme.text)
         .font_family(BODY)
-        .text_size(px(13.))
+        .text_size(BODY_SIZE)
         .flex()
         .flex_col()
         .child(
@@ -48,7 +49,7 @@ pub(crate) fn page(
                         .items_center()
                         .gap_2()
                         .child(icon(glyph, theme.muted))
-                        .child(div().id("section-title").role(Role::Heading).text_lg().font_weight(FontWeight::SEMIBOLD).child(title)),
+                        .child(div().id("section-title").role(Role::Heading).title().child(title)),
                 )
                 .children(action),
         )
@@ -59,6 +60,66 @@ pub(crate) fn page(
 pub(crate) fn says(line: impl Into<gpui::SharedString>, theme: Theme) -> Stateful<Div> {
     let line = line.into();
     div().id("status").px_6().role(Role::Status).aria_label(line.clone()).text_color(theme.muted).child(line)
+}
+
+/// The heading over a group of rows in a page of settings.
+pub(crate) fn group(id: impl Into<ElementId>, title: impl Into<SharedString>, theme: Theme) -> Stateful<Div> {
+    div().id(id).role(Role::Heading).aria_level(2).pb_2().label().text_color(theme.muted).child(title.into())
+}
+
+/// One row in a page of settings: the name and help on the left, at a fixed
+/// width so every page lines up, and the control filling the rest.
+pub(crate) fn setting_row(label: impl Into<SharedString>, hint: Option<SharedString>, control: impl IntoElement, theme: Theme) -> Div {
+    div()
+        .flex()
+        .gap_6()
+        .py_3()
+        .border_t_1()
+        .border_color(theme.line)
+        .child(
+            div()
+                .flex_none()
+                .w(LABEL)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().label().child(label.into()))
+                .children(hint.map(|hint| div().small().text_color(theme.muted).child(hint))),
+        )
+        .child(div().flex_1().min_w_0().flex().flex_col().items_start().gap_2().child(control))
+}
+
+/// The scrolling list beside a main pane.
+pub(crate) fn list_pane(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_1()
+        .w(LIST)
+        .min_w(LIST_MIN)
+        .h_full()
+        .overflow_y_scroll()
+        .border_r_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_2()
+}
+
+/// One row of a `list_pane`, opened when pressed.
+pub(crate) fn list_row(id: impl Into<ElementId>, name: impl Into<SharedString>, open: bool, theme: Theme) -> Stateful<Div> {
+    pressable(id, name, theme).flex_none().gap_2().h(ROW).px_2().min_w_0().when(open, |row| row.bg(theme.open).label())
+}
+
+/// The heading over a run of rows in a `list_pane`, such as a day.
+pub(crate) fn list_heading(text: impl Into<SharedString>, theme: Theme) -> Div {
+    div().px_2().pt_3().pb_1().small().label().text_color(theme.muted).child(text.into())
+}
+
+/// `text` with its first letter capitalised: "zoom" shows as "Zoom".
+pub(crate) fn capitalised(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 pub(crate) fn date_in_words(date: NaiveDate) -> String {

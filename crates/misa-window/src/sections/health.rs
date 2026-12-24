@@ -3,11 +3,10 @@
 //! thing, and Misa's own guards stay in place: the window never passes `--force`.
 
 use crate::cli::{self, Outcome};
-use crate::controls::{filled, pressable};
-use crate::fonts::MONO;
-use crate::sections::{page, says};
-use crate::theme::Theme;
-use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Role, Task, Window};
+use crate::controls::{action, failed_line, notice, Look, Tone};
+use crate::sections::{group, page};
+use crate::theme::{Theme, Type};
+use gpui::{div, prelude::*, AnyElement, Context, Div, Role, Task, Window};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -218,14 +217,9 @@ impl Health {
     fn row(&self, command: Command, theme: Theme, cx: &mut Context<Self>) -> Div {
         let running = matches!(self.runs.get(&command), Some(Run::Running));
         let action = if running {
-            div().text_color(theme.muted).child("Running…").into_any_element()
+            div().small().text_color(theme.muted).child("Running…").into_any_element()
         } else {
-            pressable(command.id(), command.name(), theme)
-                .px_3()
-                .h(px(28.))
-                .border_1()
-                .border_color(theme.line)
-                .child(command.name())
+            action(command.id(), command.name(), None, Look::Secondary, true, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.press(command, cx)))
                 .into_any_element()
         };
@@ -248,8 +242,8 @@ impl Health {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(command.name()))
-                            .child(div().text_color(theme.muted).child(command.what())),
+                            .child(div().label().child(command.name()))
+                            .child(div().small().text_color(theme.muted).child(command.what())),
                     )
                     .child(div().flex_none().child(action)),
             )
@@ -267,8 +261,11 @@ impl Health {
             .items_center()
             .justify_between()
             .gap_4()
-            .p_3()
+            .px_3()
+            .py_2()
             .rounded_md()
+            .border_1()
+            .border_color(theme.line)
             .bg(theme.panel)
             .child(div().flex_1().min_w_0().child(question))
             .child(
@@ -277,17 +274,11 @@ impl Health {
                     .flex()
                     .gap_2()
                     .child(
-                        pressable("confirm-cancel", "Cancel", theme)
-                            .px_3()
-                            .h(px(28.))
-                            .child("Cancel")
+                        action("confirm-cancel", "Cancel", None, Look::Secondary, true, theme)
                             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
                     .child(
-                        filled("confirm-go", command.name(), theme)
-                            .px_3()
-                            .h(px(28.))
-                            .child(command.name())
+                        action("confirm-go", command.name(), None, Look::Primary, true, theme)
                             .on_click(cx.listener(move |this, _, _, cx| this.press(command, cx))),
                     ),
             )
@@ -318,12 +309,11 @@ pub(crate) fn run_view(id: &'static str, name: &str, run: &Run, theme: Theme) ->
             .p_3()
             .rounded_md()
             .bg(theme.panel)
-            .font_family(MONO)
-            .text_size(px(12.))
+            .code()
             .children(text.lines().map(|line| div().child(line.to_string())))
     };
     let element = match run {
-        Run::Running => status.text_color(theme.muted).child(format!("{name} is running.")),
+        Run::Running => status.small().text_color(theme.muted).child(format!("{name} is running.")),
         Run::Finished(Outcome::Done { output }) => status.when(!output.is_empty(), |status| status.child(lines(output))),
         Run::Finished(outcome) => {
             let (why, last_lines) = match outcome {
@@ -333,13 +323,7 @@ pub(crate) fn run_view(id: &'static str, name: &str, run: &Run, theme: Theme) ->
                 Outcome::Done { output } => (String::new(), output),
             };
             status
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Failed"))
-                        .child(div().text_color(theme.muted).child(why)),
-                )
+                .child(failed_line(gpui::ElementId::Name(format!("{id}-failed").into()), format!("Failed. {why}"), theme))
                 .when(!last_lines.is_empty(), |status| status.child(lines(last_lines)))
         }
     };
@@ -360,7 +344,7 @@ impl Render for Health {
             .filter(|command| self.offered(*command))
             .map(|command| self.row(command, theme, cx))
             .collect();
-        let heading = |text: &'static str| div().pt_4().text_color(theme.muted).text_size(px(12.)).child(text);
+        let heading = |text: &'static str| div().pt_6().child(group("repair-heading", text, theme));
         let body = div()
             .id("health")
             .size_full()
@@ -372,7 +356,7 @@ impl Render for Health {
             .children(checks)
             .child(heading("Repair"))
             .children(repairs)
-            .when_some(note, |body, note| body.child(div().pt_3().child(says(note, theme))));
+            .when_some(note, |body, note| body.child(div().pt_3().child(notice("repairs-note", note, Tone::Info, theme))));
         page("Health", "heart-pulse", None::<Div>, body, theme)
     }
 }

@@ -2,13 +2,12 @@
 //! then the newest background jobs with Cancel and Retry. Each change goes
 //! to the running Misa, which saves a plugin choice in config.toml.
 
-use crate::controls::{button, choice, choices, switch};
-use crate::fonts::MONO;
+use crate::controls::{action, choice, choices, failed_line, switch, Look};
 use crate::recorder::{self, Job, Plugin};
-use crate::sections::{page, says};
+use crate::sections::{group, page, says};
 use crate::shell::Section;
-use crate::theme::{icon, Theme};
-use gpui::{div, hsla, prelude::*, px, AnyElement, Context, Div, FontWeight, Role, SharedString, Task, Window};
+use crate::theme::{Theme, Type};
+use gpui::{div, prelude::*, AnyElement, Context, Div, SharedString, Task, Window};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -219,14 +218,26 @@ fn section_of(plugin: &str) -> Option<Section> {
     Section::ALL.into_iter().find(|section| section.plugin() == Some(plugin))
 }
 
-/// How long ago, in words.
+/// How long ago, in words; after a week, the date itself.
 fn ago(then_ms: i64, now_ms: i64) -> String {
     let seconds = (now_ms - then_ms).max(0) / 1000;
     match seconds {
         0..60 => "just now".into(),
         60..3600 => format!("{} min ago", seconds / 60),
         3600..86_400 => format!("{} h ago", seconds / 3600),
-        _ => format!("{} days ago", seconds / 86_400),
+        86_400..604_800 => format!("{} days ago", seconds / 86_400),
+        _ => misa_time::DateTime::<misa_time::Utc>::from_timestamp_millis(then_ms)
+            .map(|then| then.with_timezone(&misa_time::Local).format("%-d %b %Y").to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// A job's kind in words.
+fn job_name(kind: &str) -> String {
+    match kind {
+        "notes.daily" => "Daily note".into(),
+        CHAT_TURN_KIND => "Chat answer".into(),
+        other => capitalised(&other.replace(['.', '-', '_'], " ")),
     }
 }
 
@@ -234,21 +245,12 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
 }
 
-/// A refused change, in Misa's words.
-const REFUSED: fn() -> gpui::Hsla = || hsla(0., 0.72, 0.5, 1.);
-
-fn refusal(row: &str, error: String) -> AnyElement {
-    div()
-        .id(SharedString::from(format!("refused:{row}")))
-        .role(Role::Alert)
-        .aria_label(error.clone())
-        .text_color(REFUSED())
-        .child(error)
-        .into_any_element()
+fn refusal(row: &str, error: String, theme: Theme) -> AnyElement {
+    failed_line(SharedString::from(format!("refused:{row}")), error, theme).into_any_element()
 }
 
 fn muted(line: impl Into<SharedString>, theme: Theme) -> Div {
-    div().text_size(px(12.)).text_color(theme.muted).child(line.into())
+    div().small().text_color(theme.muted).child(line.into())
 }
 
 impl Plugins {
@@ -266,14 +268,14 @@ impl Plugins {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(plugin.name.clone()))
+                    .child(div().label().child(plugin.name.clone()))
                     .child(muted(format!("{kind} · v{}", plugin.version), theme)),
             )
             .child(
                 div()
                     .id(SharedString::from(format!("state:{}", plugin.id)))
-                    .text_size(px(12.))
-                    .text_color(if plugin.state == "failed" { REFUSED() } else { theme.muted })
+                    .small()
+                    .text_color(if plugin.state == "failed" { theme.danger } else { theme.muted })
                     .child(state_words(plugin)),
             );
         if !plugin.requires.is_empty() {
@@ -290,10 +292,13 @@ impl Plugins {
         }
         let row_key = format!("plugin:{}", plugin.id);
         if let Some(error) = self.refused.get(&row_key) {
-            about = about.child(refusal(&row_key, error.clone()));
+            about = about.child(refusal(&row_key, error.clone(), theme));
         }
         let control = if plugin.id == CONTROL_PLUGIN {
-            muted("Always on in the window", theme).into_any_element()
+            // Shown on and locked: the window's own controls can't be turned off from the window.
+            switch(SharedString::from(format!("locked:{}", plugin.id)), format!("{} on, always", plugin.name), true, theme)
+                .opacity(0.4)
+                .into_any_element()
         } else {
             let key = Action::Switch { id: plugin.id.clone(), on: !on }.key();
             switch(SharedString::from(key.clone()), format!("{} on", plugin.name), on, theme)
@@ -315,7 +320,7 @@ impl Plugins {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().font_family(MONO).child(job.kind.clone()))
+                    .child(div().label().child(job_name(&job.kind)))
                     .child(muted(format!("#{}", job.id), theme)),
             )
             .child(muted(
@@ -323,11 +328,11 @@ impl Plugins {
                 theme,
             ));
         if let Some(error) = &job.last_error {
-            about = about.child(div().text_size(px(12.)).text_color(REFUSED()).child(error.clone()));
+            about = about.child(failed_line(SharedString::from(format!("job-error:{}", job.id)), error.clone(), theme));
         }
         let row_key = format!("job:{}", job.id);
         if let Some(error) = self.refused.get(&row_key) {
-            about = about.child(refusal(&row_key, error.clone()));
+            about = about.child(refusal(&row_key, error.clone(), theme));
         }
         let mut line = div().flex().items_start().gap_6().py_3().border_t_1().border_color(theme.line).child(about);
         let Shown::Live { plugins, jobs } = &self.shown else { return line };
@@ -336,17 +341,8 @@ impl Plugins {
             let key = Action::Job { id: job.id, act }.key();
             let (glyph, label) = if act == "retry" { ("refresh-cw", "Retry") } else { ("x", "Cancel") };
             line = line.child(
-                button(SharedString::from(key.clone()), format!("{label} job {}", job.id), theme)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h(px(26.))
-                    .px_2()
-                    .border_1()
-                    .border_color(theme.line)
-                    .rounded_md()
-                    .child(icon(glyph, theme.muted))
-                    .child(label)
+                action(SharedString::from(key.clone()), label, Some(glyph), Look::Secondary, true, theme)
+                    .aria_label(format!("{label} job {}", job.id))
                     .on_click(cx.listener(move |this, _, _, cx| this.press(&key, cx))),
             );
         }
@@ -357,24 +353,6 @@ impl Plugins {
 fn capitalised(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-}
-
-fn heading(index: usize, glyph: &'static str, title: &'static str, theme: Theme) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .pb_2()
-        .child(icon(glyph, theme.muted))
-        .child(
-            div()
-                .id(("plugins-group", index))
-                .role(Role::Heading)
-                .aria_level(2)
-                .text_color(theme.muted)
-                .font_weight(FontWeight::MEDIUM)
-                .child(title),
-        )
 }
 
 impl Render for Plugins {
@@ -403,7 +381,7 @@ impl Render for Plugins {
                 None => "No background jobs yet.".to_string(),
                 Some(state) => format!("No {state} jobs."),
             };
-            div().py_3().border_t_1().border_color(theme.line).text_color(theme.muted).child(line)
+            div().py_3().border_t_1().border_color(theme.line).small().text_color(theme.muted).child(line)
         });
         let body = div()
             .id("plugins")
@@ -414,12 +392,12 @@ impl Render for Plugins {
             .gap_8()
             .px_6()
             .pb_8()
-            .child(div().flex().flex_col().child(heading(0, "puzzle", "Plugins", theme)).children(plugin_rows))
+            .child(div().flex().flex_col().children(plugin_rows))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(heading(1, "list-checks", "Background jobs", theme))
+                    .child(group("jobs-heading", "Background jobs", theme))
                     .child(div().pb_2().child(choices("Show jobs", filters)))
                     .children(job_rows)
                     .children(no_jobs),
@@ -649,5 +627,9 @@ mod tests {
         assert_eq!(ago(0, 5 * 60_000), "5 min ago");
         assert_eq!(ago(0, 3 * 3_600_000), "3 h ago");
         assert_eq!(ago(0, 2 * 86_400_000), "2 days ago");
+        let year_2025 = 1_750_000_000_000;
+        assert!(ago(year_2025, year_2025 + 30 * 86_400_000).ends_with("2025"), "an old job shows its date, not thousands of days");
+        assert_eq!(job_name("notes.daily"), "Daily note");
+        assert_eq!(job_name("crash.test"), "Crash test");
     }
 }

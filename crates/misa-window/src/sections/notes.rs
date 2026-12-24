@@ -1,10 +1,10 @@
 //! Notes: what the notes runner wrote about each day, read from
 //! `<data dir>/notes/<job>/<YYYY-MM-DD>.md`.
 
-use crate::controls::{filled, pressable};
-use crate::sections::{date_in_words, page, says};
-use crate::theme::{Theme, LIST_MIN, MAIN_MIN, ROW};
-use gpui::{div, prelude::*, px, relative, AnyElement, Context, FontWeight, Role, Window};
+use crate::controls::{action, Look};
+use crate::sections::{capitalised, date_in_words, list_pane, list_row, page, says};
+use crate::theme::{Theme, Type, MAIN_MIN, READING};
+use gpui::{div, prelude::*, relative, AnyElement, Context, Role, Window};
 use misa_time::NaiveDate;
 use std::path::{Path, PathBuf};
 
@@ -93,30 +93,15 @@ impl Notes {
     }
 
     fn list_rows(&self, notes: &[Note], theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("notes")
+        list_pane("notes", theme)
             .role(Role::List)
-            .flex()
-            .flex_col()
-            .flex_shrink_1()
-            .w(px(240.))
-            .min_w(LIST_MIN)
-            .gap_0p5()
-            .px_4()
-            .pb_4()
-            .overflow_y_scroll()
             .children(notes.iter().enumerate().map(|(position, note)| {
                 let open = position == self.open;
-                let day = date_in_words(note.date);
-                pressable(("note", position), format!("{day}, {}", note.job), theme)
+                let (day, job) = (date_in_words(note.date), capitalised(&note.job));
+                list_row(("note", position), format!("{day}, {job}"), open, theme)
                     .aria_selected(open)
-                    .flex_none()
-                    .gap_2()
-                    .h(ROW)
-                    .px_2()
-                    .when(open, |row| row.bg(theme.open))
-                    .child(div().flex_none().when(open, |day| day.font_weight(FontWeight::MEDIUM)).child(day))
-                    .child(div().flex_1().min_w_0().truncate().text_right().text_color(theme.muted).child(note.job.clone()))
+                    .child(div().flex_none().child(day))
+                    .child(div().flex_1().min_w_0().truncate().text_right().text_color(theme.muted).child(job))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show(position);
                         cx.notify();
@@ -135,22 +120,35 @@ impl Notes {
             .role(Role::Document)
             .flex_1()
             .min_w(MAIN_MIN)
-            .pr_6()
-            .pb_6()
+            .px_6()
+            .py_4()
             .overflow_y_scroll()
-            .child(div().flex().flex_col().max_w(px(680.)).line_height(relative(1.5)).children(lines))
+            .child(div().flex().flex_col().max_w(READING).line_height(relative(1.5)).children(lines))
     }
 }
 
-/// A heading (`#` to `######`) set in its own size; any other line as it is.
+/// A heading (`#` to `######`) set in its own size, a `- ` or `* ` line as a
+/// bulleted item, and any other line as it is.
 fn line_of_note(line: &str, theme: Theme) -> AnyElement {
     let level = line.chars().take_while(|&c| c == '#').count();
     let heading = (1..=6).contains(&level).then(|| line[level..].strip_prefix(' ')).flatten();
+    let item = line.trim_start().strip_prefix("- ").or_else(|| line.trim_start().strip_prefix("* "));
     match (heading, level) {
-        (Some(words), 1) => div().id("heading").role(Role::Heading).aria_level(1).mt_4().mb_1().text_lg().font_weight(FontWeight::SEMIBOLD).child(words.to_string()),
-        (Some(words), 2) => div().id("heading").role(Role::Heading).aria_level(2).mt_4().mb_1().text_base().font_weight(FontWeight::SEMIBOLD).child(words.to_string()),
-        (Some(words), level) => div().id("heading").role(Role::Heading).aria_level(level).mt_2().font_weight(FontWeight::SEMIBOLD).child(words.to_string()),
+        (Some(words), 1) => div().id("heading").role(Role::Heading).aria_level(1).mt_4().mb_1().title().child(words.to_string()),
+        (Some(words), 2) => div().id("heading").role(Role::Heading).aria_level(2).mt_4().mb_1().heading().child(words.to_string()),
+        (Some(words), level) => div().id("heading").role(Role::Heading).aria_level(level).mt_2().label().child(words.to_string()),
         (None, _) if line.trim().is_empty() => return div().h_2().into_any_element(),
+        (None, _) if item.is_some() => {
+            let words = item.unwrap_or_default().to_string();
+            return div()
+                .flex()
+                .gap_2()
+                .pl_1()
+                .text_color(theme.text)
+                .child(div().flex_none().text_color(theme.muted).child("•"))
+                .child(div().flex_1().min_w_0().child(words))
+                .into_any_element();
+        }
         (None, _) => return div().text_color(theme.text).child(line.to_string()).into_any_element(),
     }
     .into_any_element()
@@ -161,11 +159,7 @@ impl Render for Notes {
         let theme = Theme::of(window);
         let folder = self.folder.clone();
         let open_folder = self.folder_can_open().then(|| {
-            filled("open-folder", "Open folder", theme)
-                .h_8()
-                .px_3()
-                .font_weight(FontWeight::MEDIUM)
-                .child("Open folder")
+            action("open-folder", "Open folder", None, Look::Primary, true, theme)
                 .on_click(move |_, _, cx| cx.open_with_system(&folder))
         });
         let body = match &self.notes {
@@ -186,6 +180,8 @@ impl Render for Notes {
 mod tests {
     use super::*;
     use crate::sections::harness::Shown;
+    use crate::theme::LIST_MIN;
+    use gpui::px;
 
     fn write(folder: &Path, name: &str, text: &str) {
         let file = folder.join("notes").join(name);
@@ -228,8 +224,9 @@ mod tests {
         let width = LIST_MIN + MAIN_MIN;
         let mut shown = Shown::sized(gpui::size(width, px(480.)), move |_, _| Notes::new(&path));
         let image = shown.picture();
-        assert!(uneven_rows(&image, width, px(16.), LIST_MIN - px(12.)) > 0, "the list drew no rows");
-        assert_eq!(uneven_rows(&image, width, LIST_MIN - px(12.), LIST_MIN), 0, "a row ran into the list's edge");
+        // The list pads its rows by 8 px and ends in a 1 px line.
+        assert!(uneven_rows(&image, width, px(8.), LIST_MIN - px(8.)) > 0, "the list drew no rows");
+        assert_eq!(uneven_rows(&image, width, LIST_MIN - px(8.), LIST_MIN - px(1.)), 0, "a row ran into the list's edge");
     }
 
     #[test]
