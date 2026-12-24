@@ -8,7 +8,7 @@ use gpui::{
     div, prelude::*, relative, AnyElement, Div, ElementId, Role, FontStyle, FontWeight, HighlightStyle, InteractiveText,
     SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
 };
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::fonts::MONO;
 use crate::theme::{Theme, Type};
@@ -58,7 +58,8 @@ pub enum Block {
     Code(String),
     Quote(Vec<Block>),
     Rule,
-    Table { head: Vec<Inline>, rows: Vec<Vec<Inline>> },
+    /// `align` holds each column's alignment from the `---:` row.
+    Table { align: Vec<Alignment>, head: Vec<Inline>, rows: Vec<Vec<Inline>> },
 }
 
 /// Reads Markdown into blocks. Raw HTML is kept as text, because notes and
@@ -77,7 +78,7 @@ enum Open {
     Quote(Vec<Block>),
     List { start: Option<u64>, items: Vec<Vec<Block>> },
     Item(Vec<Block>),
-    Table { head: Vec<Inline>, rows: Vec<Vec<Inline>>, in_head: bool },
+    Table { align: Vec<Alignment>, head: Vec<Inline>, rows: Vec<Vec<Inline>>, in_head: bool },
     Row(Vec<Inline>),
 }
 
@@ -138,9 +139,9 @@ impl Reader {
                 self.close_line();
                 self.open.push(Open::Item(Vec::new()));
             }
-            Tag::Table(_) => {
+            Tag::Table(align) => {
                 self.close_line();
-                self.open.push(Open::Table { head: Vec::new(), rows: Vec::new(), in_head: false });
+                self.open.push(Open::Table { align, head: Vec::new(), rows: Vec::new(), in_head: false });
             }
             Tag::TableHead => {
                 if let Some(Open::Table { in_head, .. }) = self.open.last_mut() {
@@ -198,7 +199,7 @@ impl Reader {
             }
             TagEnd::TableHead | TagEnd::TableRow => {
                 if let Some(Open::Row(cells)) = self.open.pop() {
-                    if let Some(Open::Table { head, rows, in_head }) = self.open.last_mut() {
+                    if let Some(Open::Table { head, rows, in_head, .. }) = self.open.last_mut() {
                         if *in_head {
                             *head = cells;
                             *in_head = false;
@@ -209,8 +210,8 @@ impl Reader {
                 }
             }
             TagEnd::Table => {
-                if let Some(Open::Table { head, rows, .. }) = self.open.pop() {
-                    self.place(Block::Table { head, rows });
+                if let Some(Open::Table { align, head, rows, .. }) = self.open.pop() {
+                    self.place(Block::Table { align, head, rows });
                 }
             }
             TagEnd::Emphasis => self.look.emphasis = false,
@@ -278,8 +279,8 @@ impl Reader {
                 Open::Quote(inside) => Block::Quote(inside),
                 Open::List { start, items } => Block::List { start, items },
                 Open::Item(inside) => Block::List { start: None, items: vec![inside] },
-                Open::Table { head, rows, .. } => Block::Table { head, rows },
-                Open::Row(cells) => Block::Table { head: cells, rows: Vec::new() },
+                Open::Table { align, head, rows, .. } => Block::Table { align, head, rows },
+                Open::Row(cells) => Block::Table { align: Vec::new(), head: cells, rows: Vec::new() },
             };
             self.place(block);
         }
@@ -357,7 +358,7 @@ fn draw(id: &SharedString, block: &Block, theme: Theme, counter: &mut usize) -> 
             .child(column(id, inside, theme, counter))
             .into_any_element(),
         Block::Rule => div().h_px().bg(theme.line).into_any_element(),
-        Block::Table { head, rows } => {
+        Block::Table { align, head, rows } => {
             let width = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
             let row = |cells: &[Inline], strong: bool, counter: &mut usize| {
                 div()
@@ -369,6 +370,11 @@ fn draw(id: &SharedString, block: &Block, theme: Theme, counter: &mut usize) -> 
                     .children((0..width).map(|at| {
                         let cell = div().flex_1().min_w_0().text_color(if strong { theme.muted } else { theme.text });
                         let cell = if strong { cell.label() } else { cell };
+                        let cell = match align.get(at) {
+                            Some(Alignment::Right) => cell.text_right(),
+                            Some(Alignment::Center) => cell.text_center(),
+                            _ => cell,
+                        };
                         match cells.get(at) {
                             Some(line) => cell.child(words(id, line, theme, counter)),
                             None => cell,
@@ -454,7 +460,7 @@ pub(crate) mod tests {
                 Block::Code(code) => out.push(code.clone()),
                 Block::Quote(inside) => out.extend(shown(inside)),
                 Block::Rule => {}
-                Block::Table { head, rows } => {
+                Block::Table { head, rows, .. } => {
                     out.extend(head.iter().map(|cell| cell.text.clone()));
                     rows.iter().for_each(|row| out.extend(row.iter().map(|cell| cell.text.clone())));
                 }
@@ -490,7 +496,11 @@ pub(crate) mod tests {
         assert!(read.iter().any(|block| matches!(block, Block::List { start: Some(1), items } if items.len() == 2)));
         assert!(read.iter().any(|block| matches!(block, Block::Quote(_))));
         assert!(read.iter().any(|block| matches!(block, Block::Code(code) if code.starts_with("fn main()") && !code.ends_with('\n'))));
-        assert!(read.iter().any(|block| matches!(block, Block::Table { head, rows } if head.len() == 2 && rows.len() == 2)));
+        assert!(read.iter().any(|block| matches!(
+            block,
+            Block::Table { align, head, rows }
+                if head.len() == 2 && rows.len() == 2 && *align == [Alignment::None, Alignment::Right]
+        )));
         assert!(read.iter().any(|block| matches!(block, Block::Rule)));
     }
 

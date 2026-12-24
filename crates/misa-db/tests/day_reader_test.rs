@@ -121,14 +121,15 @@ async fn clips_recorded_together_are_one_part_of_a_call() {
         [DayMomentKind::Call { clips: vec![mine, theirs] }, DayMomentKind::Call { clips: vec![next] }]
     );
 
-    let line = |side, text: &str| CallLine { side, text: text.into() };
+    // Each line's time is its clip's start plus its second in the clip.
+    let line = |side, second, text: &str| CallLine { side, at: at(second), text: text.into() };
     assert_eq!(
         reader.call_lines(&[mine, theirs]).await.unwrap(),
         [
-            line(CallSide::Microphone, "first"),
-            line(CallSide::Computer, "second"),
-            line(CallSide::Microphone, "third"),
-            line(CallSide::Computer, "fourth"),
+            line(CallSide::Microphone, 2, "first"),
+            line(CallSide::Computer, 5, "second"),
+            line(CallSide::Microphone, 6, "third"),
+            line(CallSide::Computer, 10, "fourth"),
         ]
     );
     // The other file is gone, so only one can be played.

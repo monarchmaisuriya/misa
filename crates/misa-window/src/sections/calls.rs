@@ -269,7 +269,7 @@ impl Calls {
             Transcript::Lines(lines) => turns(lines)
                 .into_iter()
                 .enumerate()
-                .map(|(index, (side, words))| {
+                .map(|(index, (side, at, words))| {
                     let who = match side {
                         CallSide::Microphone => "You",
                         CallSide::Computer => "Them",
@@ -278,7 +278,17 @@ impl Calls {
                         .id(("turn", index))
                         .flex()
                         .gap_4()
-                        .child(div().flex_none().w_12().label().text_color(theme.muted).child(who))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w_12()
+                                .flex()
+                                .flex_col()
+                                .label()
+                                .text_color(theme.muted)
+                                .child(who)
+                                .child(clock(at)),
+                        )
                         .child(div().flex_1().min_w_0().text_color(theme.text).child(words))
                         .into_any_element()
                 })
@@ -363,20 +373,21 @@ impl Calls {
 }
 
 /// Joins the lines one side said in a row into one turn, so a sentence the
-/// transcriber cut into pieces reads as one paragraph.
-fn turns(lines: &[CallLine]) -> Vec<(CallSide, String)> {
-    let mut turns: Vec<(CallSide, String)> = Vec::new();
+/// transcriber cut into pieces reads as one paragraph. A turn's time is when
+/// its first line was said.
+fn turns(lines: &[CallLine]) -> Vec<(CallSide, DateTime<Utc>, String)> {
+    let mut turns: Vec<(CallSide, DateTime<Utc>, String)> = Vec::new();
     for line in lines {
         let words = line.text.trim();
         if words.is_empty() {
             continue;
         }
         match turns.last_mut() {
-            Some((side, text)) if *side == line.side => {
+            Some((side, _, text)) if *side == line.side => {
                 text.push(' ');
                 text.push_str(words);
             }
-            _ => turns.push((line.side, words.to_string())),
+            _ => turns.push((line.side, line.at, words.to_string())),
         }
     }
     turns
@@ -539,21 +550,22 @@ mod tests {
 
     #[test]
     fn lines_one_side_said_in_a_row_read_as_one_turn() {
-        let line = |side, text: &str| CallLine { side, text: text.into() };
+        let second = |s: i64| DateTime::<Utc>::from_timestamp_millis(1_767_600_000_000 + s * 1000).unwrap();
+        let line = |side, s, text: &str| CallLine { side, at: second(s), text: text.into() };
         let lines = [
-            line(CallSide::Microphone, "I"),
-            line(CallSide::Microphone, " will "),
-            line(CallSide::Microphone, "give you an update."),
-            line(CallSide::Computer, "Thanks."),
-            line(CallSide::Computer, "   "),
-            line(CallSide::Microphone, "Done."),
+            line(CallSide::Microphone, 0, "I"),
+            line(CallSide::Microphone, 1, " will "),
+            line(CallSide::Microphone, 2, "give you an update."),
+            line(CallSide::Computer, 70, "   "),
+            line(CallSide::Computer, 71, "Thanks."),
+            line(CallSide::Microphone, 90, "Done."),
         ];
         assert_eq!(
             turns(&lines),
             vec![
-                (CallSide::Microphone, "I will give you an update.".to_string()),
-                (CallSide::Computer, "Thanks.".into()),
-                (CallSide::Microphone, "Done.".into()),
+                (CallSide::Microphone, second(0), "I will give you an update.".to_string()),
+                (CallSide::Computer, second(71), "Thanks.".into()),
+                (CallSide::Microphone, second(90), "Done.".into()),
             ]
         );
         assert!(turns(&[]).is_empty());

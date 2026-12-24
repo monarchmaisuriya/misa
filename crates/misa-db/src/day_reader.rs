@@ -58,6 +58,8 @@ pub enum CallSide {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallLine {
     pub side: CallSide,
+    /// When the line was said: the clip's start plus the line's second in it.
+    pub at: DateTime<Utc>,
     pub text: String,
 }
 
@@ -213,14 +215,12 @@ impl DayReader {
                 let start: DateTime<Utc> = row.try_get("timestamp")?;
                 let second: f64 = row.try_get("second")?;
                 let side = if row.try_get("is_input_device")? { CallSide::Microphone } else { CallSide::Computer };
-                lines.push((
-                    start.timestamp_millis() as f64 / 1000.0 + second,
-                    CallLine { side, text: row.try_get("transcription")? },
-                ));
+                let at = start + misa_time::Duration::milliseconds((second * 1000.0).round() as i64);
+                lines.push(CallLine { side, at, text: row.try_get("transcription")? });
             }
         }
-        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(lines.into_iter().map(|(_, line)| line).collect())
+        lines.sort_by_key(|line| line.at);
+        Ok(lines)
     }
 
     /// Up to `limit` calls, newest first; only those older than `older_than` when given.

@@ -1,5 +1,7 @@
 use crate::core::engine::AudioTranscriptionEngine;
-use crate::transcription::whisper::batch::process_with_whisper;
+use crate::transcription::whisper::batch::{
+    process_with_whisper, process_with_whisper_timed, TimedText,
+};
 use crate::transcription::whisper::model::{
     create_whisper_context_parameters, download_whisper_model, get_cached_whisper_model_path,
 };
@@ -184,6 +186,36 @@ impl TranscriptionSession {
         self.transcribe(audio)
             .await
             .map(TranscriptionOutput::plain)
+    }
+
+    /// Transcribe audio samples into timed pieces of text, with vocabulary
+    /// replacements applied to each piece.
+    pub async fn transcribe_timed(
+        &mut self,
+        audio: &[f32],
+        pieces: &[std::ops::Range<usize>],
+    ) -> Result<Vec<TimedText>> {
+        match self {
+            Self::Disabled => Ok(Vec::new()),
+            Self::Whisper {
+                state,
+                languages,
+                vocabulary,
+                ..
+            } => {
+                let mut parts =
+                    process_with_whisper_timed(audio, pieces, languages.get(), state, vocabulary)
+                        .await?;
+                for part in &mut parts {
+                    for entry in vocabulary.iter() {
+                        if let Some(ref replacement) = entry.replacement {
+                            part.text = part.text.replace(&entry.word, replacement);
+                        }
+                    }
+                }
+                Ok(parts)
+            }
+        }
     }
 
     /// Transcribe audio samples and apply vocabulary post-processing.

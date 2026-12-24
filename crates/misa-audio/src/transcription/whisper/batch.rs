@@ -26,6 +26,27 @@ fn loudest_second_rms(audio: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// One stretch of text and where it was heard, in seconds from the start of
+/// the audio given to whisper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedText {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// Joins timed texts into one transcript, with a space where whisper left none.
+pub fn join_timed(parts: &[TimedText]) -> String {
+    let mut transcript = String::new();
+    for part in parts {
+        if !transcript.is_empty() && !part.text.starts_with(char::is_whitespace) {
+            transcript.push(' ');
+        }
+        transcript.push_str(&part.text);
+    }
+    transcript
+}
+
 /// Processes audio data using the Whisper model to generate transcriptions.
 ///
 /// # Returns
@@ -36,6 +57,24 @@ pub async fn process_with_whisper(
     whisper_state: &mut WhisperState,
     vocabulary: &[VocabularyEntry],
 ) -> Result<String> {
+    Ok(join_timed(
+        &process_with_whisper_timed(audio, &[], languages, whisper_state, vocabulary).await?,
+    ))
+}
+
+/// Like [`process_with_whisper`], but keeps each whisper segment with its time,
+/// so a caller can tell which part of the audio each piece of text came from.
+///
+/// `pieces` tile `audio` where each piece may hold its own language, such as
+/// one speaker's turn; the language may change only at their edges or at a
+/// pause inside one. Empty means the whole audio is one piece.
+pub async fn process_with_whisper_timed(
+    audio: &[f32],
+    pieces: &[Range<usize>],
+    languages: Vec<Language>,
+    whisper_state: &mut WhisperState,
+    vocabulary: &[VocabularyEntry],
+) -> Result<Vec<TimedText>> {
     // Pre-check: if audio energy is too low, skip transcription entirely.
     // Whisper hallucinates on silence/near-silence (e.g. "Thank you.", "So, let's go.")
     // and its internal no_speech_prob is unreliable (reports 0.0 on pure silence).
@@ -45,28 +84,53 @@ pub async fn process_with_whisper(
             "loudest second has RMS {:.6}, below threshold {:.6}, skipping whisper",
             rms, MIN_RMS_ENERGY
         );
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
 
-    let mut transcript = String::new();
-    for (language, range) in language_runs(audio, &languages, whisper_state)? {
-        let text = transcribe_in_language(&audio[range], language, whisper_state, vocabulary)?;
-        if !transcript.is_empty() && !text.starts_with(char::is_whitespace) {
-            transcript.push(' ');
+    let mut parts = Vec::new();
+    for (language, range) in language_runs(audio, pieces, &languages, whisper_state)? {
+        let offset = range.start as f64 / SAMPLES_PER_SECOND as f64;
+        for mut part in transcribe_in_language(&audio[range], language, whisper_state, vocabulary)? {
+            part.start += offset;
+            part.end += offset;
+            parts.push(part);
         }
-        transcript.push_str(&text);
     }
-    Ok(transcript)
+    Ok(parts)
+}
+
+/// Whether whisper's text is a decoding loop rather than speech: one character
+/// written over and over ("IIIIIIIII"), or one word five or more times in a row.
+/// Whisper's own loop check only runs on outputs longer than 32 tokens, so
+/// short loops pass it.
+fn is_repetition_loop(text: &str) -> bool {
+    let mut run = 0;
+    let mut previous = None;
+    for c in text.chars().filter(|c| c.is_alphanumeric()) {
+        run = if Some(c) == previous { run + 1 } else { 1 };
+        previous = Some(c);
+        if run >= 6 && !c.is_ascii_digit() {
+            return true;
+        }
+    }
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.windows(5).any(|w| w.iter().all(|x| x == &w[0]))
 }
 
 /// The language of each stretch of `audio`, in order and without gaps.
 ///
 /// Whisper takes one language per run and writes everything in it. With two or
-/// more `languages` named, each short part gets its own. With none named the
-/// audio keeps one language: over all of whisper's languages, a few seconds of
-/// speech are too little to tell and come out as Russian or Urdu.
+/// more `languages` named, each short part gets its own; parts end at the edges
+/// of `pieces` and at pauses inside them. With none named the audio keeps one
+/// language: over all of whisper's languages, a few seconds of speech are too
+/// little to tell and come out as Russian or Urdu.
 fn language_runs(
     audio: &[f32],
+    pieces: &[Range<usize>],
     languages: &[Language],
     whisper_state: &mut WhisperState,
 ) -> Result<Vec<(Option<&'static str>, Range<usize>)>> {
@@ -74,8 +138,14 @@ fn language_runs(
     let Some(main_language) = main.filter(|_| languages.len() > 1) else {
         return Ok(vec![(main, 0..audio.len())]);
     };
+    let whole = [0..audio.len()];
+    let pieces = if pieces.is_empty() { &whole[..] } else { pieces };
     let mut parts = Vec::new();
-    for range in split_at_pauses(audio) {
+    for range in pieces.iter().flat_map(|piece| {
+        split_at_pauses(&audio[piece.clone()])
+            .into_iter()
+            .map(move |r| piece.start + r.start..piece.start + r.end)
+    }) {
         let part = &audio[range.clone()];
         let language = if loudest_second_rms(part) < MIN_RMS_ENERGY {
             None
@@ -112,7 +182,7 @@ fn transcribe_in_language(
     language: Option<&str>,
     whisper_state: &mut WhisperState,
     vocabulary: &[VocabularyEntry],
-) -> Result<String> {
+) -> Result<Vec<TimedText>> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
 
     let audio = at_least_one_second(audio);
@@ -162,17 +232,25 @@ fn transcribe_in_language(
 
     let num_segments = whisper_state.full_n_segments();
 
-    let mut transcript = String::new();
-
+    let mut parts = Vec::new();
     for i in 0..num_segments {
         if let Some(segment) = whisper_state.get_segment(i) {
             if let Ok(text) = segment.to_str() {
-                transcript.push_str(text);
+                if is_repetition_loop(text) {
+                    debug!("dropped a whisper segment that repeats itself");
+                    continue;
+                }
+                parts.push(TimedText {
+                    // whisper counts in hundredths of a second
+                    start: segment.start_timestamp() as f64 / 100.0,
+                    end: segment.end_timestamp() as f64 / 100.0,
+                    text: text.to_string(),
+                });
             }
         }
     }
 
-    Ok(transcript)
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -184,6 +262,29 @@ mod tests {
         let mut clip = vec![0.0_f32; 30 * SAMPLES_PER_SECOND];
         clip[10 * SAMPLES_PER_SECOND..12 * SAMPLES_PER_SECOND].fill(0.05);
         assert!(loudest_second_rms(&clip) >= MIN_RMS_ENERGY);
+    }
+
+    #[test]
+    fn a_decoding_loop_is_not_speech() {
+        assert!(is_repetition_loop(" IIIIIIIII"));
+        assert!(is_repetition_loop(" the the the the the"));
+        assert!(is_repetition_loop(" Okay. Okay. Okay. Okay. Okay."));
+    }
+
+    #[test]
+    fn ordinary_speech_is_not_a_loop() {
+        assert!(!is_repetition_loop(" I will send you the report by tomorrow."));
+        assert!(!is_repetition_loop(" no, no, no, wait"));
+        assert!(!is_repetition_loop(" call me at 1000000"));
+        assert!(!is_repetition_loop(" आपने बजट देख लिया"));
+        assert!(!is_repetition_loop(" Zzz, hmm."));
+    }
+
+    #[test]
+    fn joined_text_gets_a_space_only_where_whisper_left_none() {
+        let part = |text: &str| TimedText { start: 0.0, end: 1.0, text: text.into() };
+        assert_eq!(join_timed(&[part(" Hello"), part("there"), part(" again")]), " Hello there again");
+        assert_eq!(join_timed(&[]), "");
     }
 
     #[test]
