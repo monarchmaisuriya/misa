@@ -1,19 +1,25 @@
 //! Reads the pictures of screens, from a file or out of a video.
 
 use anyhow::{ensure, Context, Result};
-use gpui::RenderImage;
-use image::{Frame, RgbaImage};
+use image::ImageFormat;
 use misa_db::{DayReader, PicturePlace};
-use smallvec::smallvec;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
 /// One run of the video tool reads at most this many pictures in a row.
 const MOST_IN_A_ROW: u32 = 12;
 
-#[derive(Clone)]
+/// A picture as the page asks for it: the bytes of an image file and its type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    pub mime: &'static str,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Picture {
-    Ready(Arc<RenderImage>),
+    Ready(Image),
     NotKept,
     DeletedByAge,
     Unreadable,
@@ -60,7 +66,7 @@ pub async fn read_pictures(reader: &DayReader, ids: &[i64]) -> Vec<(i64, Picture
     pictures
 }
 
-fn ready(read: Result<Arc<RenderImage>>) -> Picture {
+fn ready(read: Result<Image>) -> Picture {
     match read {
         Ok(image) => Picture::Ready(image),
         Err(error) => {
@@ -70,18 +76,24 @@ fn ready(read: Result<Arc<RenderImage>>) -> Picture {
     }
 }
 
-fn read_file(path: &Path) -> Result<Arc<RenderImage>> {
+/// The kinds of picture file the page shows as they are.
+const SHOWN_AS_IS: [ImageFormat; 3] = [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP];
+
+fn read_file(path: &Path) -> Result<Image> {
     let bytes = misa_db::sealed::read_data_file(path)?;
-    let mut image = image::load_from_memory(&bytes)?.into_rgba8();
-    // The window draws blue first.
-    for pixel in image.pixels_mut() {
-        pixel.0.swap(0, 2);
+    let format = image::guess_format(&bytes)?;
+    if SHOWN_AS_IS.contains(&format) {
+        // Reading the size proves the file starts as a picture of that kind.
+        image::ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions()?;
+        return Ok(Image { mime: format.to_mime_type(), bytes: Arc::new(bytes) });
     }
-    Ok(for_window(image))
+    let mut png = Cursor::new(Vec::new());
+    image::load_from_memory_with_format(&bytes, format)?.write_to(&mut png, ImageFormat::Png)?;
+    Ok(Image { mime: "image/png", bytes: Arc::new(png.into_inner()) })
 }
 
-fn for_window(blue_first: RgbaImage) -> Arc<RenderImage> {
-    Arc::new(RenderImage::new(smallvec![Frame::new(blue_first)]))
+fn bitmap(bytes: Vec<u8>) -> Image {
+    Image { mime: "image/bmp", bytes: Arc::new(bytes) }
 }
 
 /// The file descriptor ffmpeg reads a decrypted video from.
@@ -93,7 +105,7 @@ async fn read_from_video(
     first: u32,
     pictures_per_second: f64,
     count: u32,
-) -> Result<Vec<Arc<RenderImage>>> {
+) -> Result<Vec<Image>> {
     ensure!(pictures_per_second > 0.0, "the video has no picture rate");
     let ffmpeg = misa_core::find_ffmpeg_path().context("ffmpeg was not found")?;
     // Half a picture early, so rounding cannot skip the first one.
@@ -108,18 +120,19 @@ async fn read_from_video(
     input.attach(command.as_std_mut(), TOOL_INPUT_FD);
     let output = command
         .args(["-frames:v", &count.to_string(), "-fps_mode", "passthrough", "-an"])
-        .args(["-c:v", "bmp", "-pix_fmt", "bgra", "-f", "image2pipe", "-"])
+        .args(["-c:v", "bmp", "-pix_fmt", "bgr24", "-f", "image2pipe", "-"])
         .kill_on_drop(true)
         .output()
         .await?;
     ensure!(output.status.success(), "ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr));
     let images = split_bitmaps(&output.stdout)?;
     ensure!(!images.is_empty(), "ffmpeg found no picture at position {first}");
-    Ok(images.into_iter().map(for_window).collect())
+    Ok(images.into_iter().map(bitmap).collect())
 }
 
-/// Reads bitmaps written one after another, blue first, from the bottom row up.
-fn split_bitmaps(mut bytes: &[u8]) -> Result<Vec<RgbaImage>> {
+/// Splits bitmaps written one after another into one file each. The page
+/// draws a bitmap as it is, so the pixels are not changed.
+fn split_bitmaps(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut images = Vec::new();
     while !bytes.is_empty() {
         let number = |at: usize| -> Result<u32> {
@@ -127,16 +140,16 @@ fn split_bitmaps(mut bytes: &[u8]) -> Result<Vec<RgbaImage>> {
             Ok(u32::from_le_bytes(four.try_into()?))
         };
         let (size, start) = (number(2)? as usize, number(10)? as usize);
-        let (width, height) = (number(18)?, number(22)?);
-        ensure!(bytes[..2] == *b"BM" && bytes.get(28) == Some(&32), "not a 32-bit bitmap");
+        let (width, height) = (number(18)? as usize, number(22)? as usize);
+        ensure!(bytes[..2] == *b"BM" && bytes.get(28) == Some(&24), "not a 24-bit bitmap");
         // Pixels start after the 54-byte header and end before the next
         // bitmap, so each bitmap moves the reader forward.
         ensure!(start >= 54 && size > start, "a bitmap holds no pixels");
-        let row = width as usize * 4;
+        // Each row is filled up to a multiple of four bytes.
+        let row = (width * 3).div_ceil(4) * 4;
         let pixels = bytes.get(start..size).context("a bitmap is cut off")?;
-        ensure!(row > 0 && pixels.len() == row * height as usize, "a bitmap has the wrong size");
-        let upright = pixels.chunks_exact(row).rev().flatten().copied().collect();
-        images.push(RgbaImage::from_raw(width, height, upright).context("a bitmap has the wrong size")?);
+        ensure!(row > 0 && pixels.len() == row * height, "a bitmap has the wrong size");
+        images.push(bytes[..size].to_vec());
         bytes = &bytes[size..];
     }
     Ok(images)
@@ -174,8 +187,10 @@ mod tests {
         (20 + ix * 5) as u8
     }
 
-    fn first_byte(image: &RenderImage) -> i32 {
-        image.as_bytes(0).unwrap()[0].into()
+    /// The blue of the first pixel a bitmap stores.
+    fn first_byte(image: &Image) -> i32 {
+        assert_eq!(image.mime, "image/bmp");
+        image.bytes[54].into()
     }
 
     #[tokio::test]
@@ -226,7 +241,7 @@ mod tests {
         let png = folder.path().join("plain.png");
         image::RgbImage::from_pixel(8, 4, image::Rgb([grey(3); 3])).save(&png).unwrap();
         let picture = read_file(&seal_copy(&png, "picture.png")).unwrap();
-        assert_eq!(first_byte(&picture), i32::from(grey(3)));
+        assert_eq!((picture.mime, &*picture.bytes), ("image/png", &std::fs::read(&png).unwrap()));
 
         let video = folder.path().join("plain.mp4");
         packed_video(&video, 6, "1");
@@ -272,23 +287,25 @@ mod tests {
     }
 
     #[test]
-    fn bitmaps_in_a_row_are_read_upright() {
-        // A red row over a blue one, in the layout the video tool writes.
+    fn bitmaps_in_a_row_are_split_into_one_file_each() {
+        // One pixel wide and two high: each row is three bytes and one to fill.
         let one = |top: [u8; 4], below: [u8; 4]| {
             let mut bytes = vec![0u8; 54];
             bytes[..2].copy_from_slice(b"BM");
             for (at, number) in [(2, 62u32), (10, 54), (18, 1), (22, 2)] {
                 bytes[at..at + 4].copy_from_slice(&number.to_le_bytes());
             }
-            bytes[28] = 32;
+            bytes[28] = 24;
             [bytes, below.to_vec(), top.to_vec()].concat()
         };
-        let (red, blue) = ([0, 0, 255, 255], [255, 0, 0, 255]);
+        let (red, blue) = ([0, 0, 255, 0], [255, 0, 0, 0]);
         let both = [one(red, blue), one(blue, red)].concat();
         let read = split_bitmaps(&both).unwrap();
-        assert_eq!(read[0].as_raw()[..], [red, blue].concat());
-        assert_eq!(read[1].as_raw()[..], [blue, red].concat());
+        assert_eq!(read, [one(red, blue), one(blue, red)]);
         assert!(split_bitmaps(&both[..both.len() - 1]).is_err());
+        let mut alpha = one(red, blue);
+        alpha[28] = 32;
+        assert!(split_bitmaps(&alpha).is_err());
     }
 
     #[test]
@@ -297,7 +314,7 @@ mod tests {
         let mut bytes = vec![0u8; 54];
         bytes[..2].copy_from_slice(b"BM");
         bytes[18..22].copy_from_slice(&1u32.to_le_bytes());
-        bytes[28] = 32;
+        bytes[28] = 24;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || sender.send(split_bitmaps(&bytes).is_err()));
         let finished = receiver.recv_timeout(std::time::Duration::from_millis(50));
@@ -305,10 +322,21 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_file_is_drawn_blue_first() {
+    fn a_picture_file_is_served_as_it_is_or_as_png() {
         let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("p.png");
-        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])).save(&path).unwrap();
-        assert_eq!(read_file(&path).unwrap().as_bytes(0).unwrap()[..4], [3, 2, 1, 255]);
+        let jpeg = folder.path().join("p.jpg");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])).save(&jpeg).unwrap();
+        let read = read_file(&jpeg).unwrap();
+        assert_eq!((read.mime, &*read.bytes), ("image/jpeg", &std::fs::read(&jpeg).unwrap()));
+
+        let other = folder.path().join("p.bmp");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])).save(&other).unwrap();
+        let read = read_file(&other).unwrap();
+        assert_eq!(read.mime, "image/png");
+        assert_eq!(image::load_from_memory(&read.bytes).unwrap().into_rgb8().get_pixel(0, 0).0, [1, 2, 3]);
+
+        let cut = folder.path().join("cut.png");
+        std::fs::write(&cut, &b"\x89PNG\r\n\x1a\n"[..]).unwrap();
+        assert!(read_file(&cut).is_err());
     }
 }

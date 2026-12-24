@@ -1,7 +1,7 @@
 # Rewrite the Misa window in Dioxus with Rust/UI components and the shadcn look
 
 - Date: 2026-12-24 21:22
-- Status: in progress (part 4 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
+- Status: in progress (part 5 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
 - Repos: misa (branch `dioxus-window`, checkout `/Users/monarchmaisuriya/Experiment/misa-dioxus`)   Folders: `crates/misa-window`, `app`, `scripts`, `docs`   Files: see the file table under Parts
 - Subagents: none for the foundation and Chat; one per page for the parts marked so under Parts
 
@@ -404,9 +404,9 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 ### Part 5: Timeline
 
 - [x] One store of open database readers (`src/readers.rs`), each closed before exit. Done in Part 4, because Calls opens a reader: a test shows every listed reader is closed.
-- [ ] Sound trial in the Dioxus process. Done: a clip plays and pauses.
-- [ ] Windowed moments list. Done: only visible rows plus 10 each side are in the page.
-- [ ] Page: every row of Today section 3.1, with `day.rs` unchanged. Done: tests for play timing (500 ms, speed, calls), search, Ask, filter, picture states; the 5,000-moment measurement is written under Changes made.
+- [ ] Sound trial in the Dioxus process. Done: a clip plays and pauses. (Open: moved to the Part 9 run, because the test day's clips are not real sound.)
+- [x] Windowed moments list. Done: only visible rows plus 10 each side are in the page.
+- [x] Page: every row of Today section 3.1, with `day.rs` unchanged. Done: tests for play timing (500 ms, speed, calls), search, Ask, filter, picture states; the 5,000-moment measurement is written under Changes made.
 
 ### Part 6: Settings pages (one subagent per page allowed)
 
@@ -519,6 +519,33 @@ VERIFY: ran `cargo test -p misa-window --lib pages::` with six rules broken one 
 VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 118 passed)
 VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
 VERIFY: ran the window as a scratch app bundle on a fake data folder, dark mode, 1200 x 800: PASS after one fix (Get started covers the open page and its speech line now has padding; Calls shows "No calls yet")
+
+### Part 5: Timeline
+
+Files: `src/pages/timeline.rs` (rules), `src/pages/timeline_view.rs` (page), `src/pages/timeline_tests.rs`, `src/pictures.rs`, `src/picture.rs`, `src/app.rs`, `src/lib.rs`, `src/pages.rs`, the compiled CSS and its hash.
+
+Decisions:
+
+- Pictures are served from memory at `/pictures/<moment id>`: as stored when the file is JPEG, PNG or WebP, re-encoded to PNG for other formats, and a video frame as a 24-bit BMP. Reason: the web view shows these without a second copy on disk.
+- Scrubbing the strip opens the nearest moment and playing continues, as in the old window.
+- Strip marks are made again when the filter changes. Reason: a test showed stale marks after a filter change.
+- Rows of the moments list are plain buttons. Reason: a list-item role on a button removed its press action for assistive tools.
+- Strip marks sit 6 points inside the track, and the pointer maths subtracts the same 6 points. Reason: the open mark hung over the end of the track at 100%.
+- The day-before and day-after buttons are hidden when nothing was ever recorded.
+- An empty day with no earlier day shows "Moments show here as Misa records them."
+- An empty day shows no side panel, and the Moments button does not look pressed. Reason: the panel was an empty column.
+- cmd-k opens the Timeline and puts the cursor in its search field; cmd-f does the same on the Timeline page.
+- Leaving the Timeline page pauses playing. The side panel lies over the page below 1024 points of width.
+- A refresh that fails keeps the day already shown.
+
+Measurement with 5,000 moments in one day: the day read took 41.58 ms, one step was worked out in 721 µs (95th percentile), at most 37 rows were in the page, and the strip held at most 401 marks.
+
+Not checked in this part: sound from a real clip, keyboard shortcuts in the live window, search and Ask against a running Misa, light mode, and the 720 x 480 overlay panel. They are in the Part 9 run.
+
+VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 173 passed, 1 ignored)
+VERIFY: ran `cargo test -p misa-window --lib pages::timeline` with four rules broken one at a time (play speed in the timing, waiting for a picture being read, no side panel on an empty day, the ask before a cloud service, each alone): PASS (every run failed, exit 101)
+VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
+VERIFY: ran the window as a scratch app bundle on a fake recorded day, dark mode, 1200 x 800: PASS (empty today leads to the recorded day; a picture, "No picture was kept for this moment." and "This picture could not be read." each show; Play steps through the day and stops at the end; speed changes to 2x; the filter panel lists six groups with counts)
 
 ## Open questions
 

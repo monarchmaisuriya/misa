@@ -508,7 +508,7 @@ fn Frame() -> Element {
     // Get started covers the open page until setup is done or a page is opened.
     let setup = (shell.get_started)();
     let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
-    let built = matches!(open, Section::Chat | Section::Calls | Section::Notes);
+    let built = matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes);
     rsx! {
         Sidebar {
             state,
@@ -571,6 +571,7 @@ fn Frame() -> Element {
                     }
                 }
                 // Kept too, so a running export finishes and the open call stays open.
+                div { class: shown(Section::Timeline), crate::pages::timeline_view::TimelinePage {} }
                 div { class: shown(Section::Calls), crate::pages::calls::CallsPage {} }
                 if !notes_hidden {
                     div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }

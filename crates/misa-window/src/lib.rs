@@ -16,6 +16,8 @@ mod markdown;
 pub mod open;
 pub mod page;
 mod pages;
+mod picture;
+mod pictures;
 #[allow(dead_code)]
 mod parts;
 pub mod readers;

@@ -4,3 +4,5 @@ pub mod chat;
 pub mod calls;
 pub mod notes;
 pub mod get_started;
+pub mod timeline;
+pub mod timeline_view;
