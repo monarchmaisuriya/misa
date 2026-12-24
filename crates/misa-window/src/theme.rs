@@ -177,6 +177,7 @@ pub mod tests {
     fn pages_use_the_shared_sizes_and_styles() {
         let pages = [
             ("shell.rs", include_str!("shell.rs")),
+            ("popup.rs", include_str!("popup.rs")),
             ("search.rs", include_str!("search.rs")),
             ("window/draw.rs", include_str!("window/draw.rs")),
             ("sections/agents.rs", include_str!("sections/agents.rs")),

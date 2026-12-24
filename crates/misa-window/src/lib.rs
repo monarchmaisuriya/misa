@@ -10,6 +10,7 @@ pub mod fonts;
 mod local_api;
 mod markdown;
 mod picture;
+pub mod popup;
 mod recorder;
 mod search;
 mod sections;

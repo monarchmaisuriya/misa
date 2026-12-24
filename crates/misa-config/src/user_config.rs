@@ -166,10 +166,15 @@ pub struct UserConfig {
     /// `[notes] call_summary`: write a summary note when a call ends. Runs
     /// only when `notes_runner` is set.
     pub call_summary: bool,
+    /// `[notes] memory`: write a memory note (people, projects, decisions)
+    /// for each day. Runs only when `notes_runner` is set.
+    pub memory_notes: bool,
     /// `[notifications]`.
     pub notifications: Notifications,
     /// `[voice]`.
     pub voice: Voice,
+    /// `[shortcuts]`.
+    pub shortcuts: Shortcuts,
     /// Find moments by meaning as well as by words. The search model is
     /// downloaded once, unless this is off.
     pub search_by_meaning: bool,
@@ -227,6 +232,34 @@ impl Notifications {
 pub struct Voice {
     pub shortcut: VoiceShortcut,
     pub spoken_replies: bool,
+}
+
+/// `[shortcuts]`: whether Ctrl+Option+S opens the selected-text popup and
+/// Ctrl+Option+V opens the snippet picker. Both are on by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortcuts {
+    pub selection_popup: bool,
+    pub snippet_picker: bool,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Shortcuts { selection_popup: true, snippet_picker: true }
+    }
+}
+
+fn parse_shortcuts(value: &toml::Value) -> Result<Shortcuts, String> {
+    let table = value.as_table().ok_or("shortcuts must be a table")?;
+    let mut s = Shortcuts::default();
+    for (key, value) in table {
+        let flag = match key.as_str() {
+            "selection_popup" => &mut s.selection_popup,
+            "snippet_picker" => &mut s.snippet_picker,
+            other => return Err(format!("shortcuts: unknown key `{other}`; allowed: selection_popup, snippet_picker")),
+        };
+        *flag = value.as_bool().ok_or_else(|| format!("shortcuts.{key} must be true or false"))?;
+    }
+    Ok(s)
 }
 
 /// The keys held down to dictate. `Off` turns dictation off.
@@ -408,8 +441,10 @@ impl Default for UserConfig {
             spoken_languages: Vec::new(),
             notes_runner: NotesRunner::None,
             call_summary: true,
+            memory_notes: true,
             notifications: Notifications::default(),
             voice: Voice::default(),
+            shortcuts: Shortcuts::default(),
             search_by_meaning: true,
             start_at_login: true,
             menu_bar_icon_active: MenuBarIcon::Misa,
@@ -433,7 +468,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 18] = [
+const KNOWN_KEYS: [&str; 19] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -452,6 +487,7 @@ const KNOWN_KEYS: [&str; 18] = [
     "apps",
     "notifications",
     "voice",
+    "shortcuts",
 ];
 
 /// A plugin id: a lowercase letter, then up to 63 lowercase letters, digits,
@@ -607,6 +643,9 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         if let Some(on) = value.as_table().and_then(|t| t.get("call_summary")) {
             config.call_summary = on.as_bool().ok_or("notes.call_summary must be true or false")?;
         }
+        if let Some(on) = value.as_table().and_then(|t| t.get("memory")) {
+            config.memory_notes = on.as_bool().ok_or("notes.memory must be true or false")?;
+        }
     }
 
     if let Some(value) = table.get("notifications") {
@@ -615,6 +654,9 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
 
     if let Some(value) = table.get("voice") {
         config.voice = parse_voice(value)?;
+    }
+    if let Some(value) = table.get("shortcuts") {
+        config.shortcuts = parse_shortcuts(value)?;
     }
 
     if let Some(value) = table.get("plugins") {
@@ -713,10 +755,14 @@ pub enum ConfigChange {
     AppRuleRemoved(String),
     /// Sets `[notes] call_summary`; other notes keys are kept.
     CallSummary(bool),
+    /// Sets `[notes] memory`; other notes keys are kept.
+    MemoryNotes(bool),
     /// Replaces the `[notifications]` table.
     Notifications(Notifications),
     /// Replaces the `[voice]` table.
     Voice(Voice),
+    /// Replaces the `[shortcuts]` table.
+    Shortcuts(Shortcuts),
 }
 
 /// The `[notes]` table with one key set; other keys and an inline
@@ -816,6 +862,7 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
         // form are kept.
         ConfigChange::NotesRunner(runner) => ("notes", with_notes_key(&doc, "runner", runner.name().into())?),
         ConfigChange::CallSummary(on) => ("notes", with_notes_key(&doc, "call_summary", on.into())?),
+        ConfigChange::MemoryNotes(on) => ("notes", with_notes_key(&doc, "memory", on.into())?),
         ConfigChange::Notifications(n) => {
             let mut table = toml_edit::Table::new();
             table["enabled"] = toml_edit::value(n.enabled);
@@ -828,6 +875,12 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
             table["shortcut"] = toml_edit::value(v.shortcut.name());
             table["spoken_replies"] = toml_edit::value(v.spoken_replies);
             ("voice", toml_edit::Item::Table(table))
+        }
+        ConfigChange::Shortcuts(v) => {
+            let mut table = toml_edit::Table::new();
+            table["selection_popup"] = toml_edit::value(v.selection_popup);
+            table["snippet_picker"] = toml_edit::value(v.snippet_picker);
+            ("shortcuts", toml_edit::Item::Table(table))
         }
         ConfigChange::SpokenLanguages(languages) => {
             let names: toml_edit::Array = languages.iter().map(|language| language.to_string()).collect();
@@ -1214,6 +1267,20 @@ mod tests {
     }
 
     #[test]
+    fn memory_notes_default_on_and_are_checked() {
+        assert!(parse_user_config("").unwrap().memory_notes);
+        assert!(!parse_user_config("[notes]\nmemory = false").unwrap().memory_notes);
+        assert!(parse_user_config("[notes]\nmemory = \"no\"").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE_NAME), "[notes]\nrunner = \"ollama\"\n").unwrap();
+        save_config_change(dir.path(), ConfigChange::MemoryNotes(false)).unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        let config = parse_user_config(&saved).unwrap();
+        assert!(!config.memory_notes);
+        assert_eq!(config.notes_runner, NotesRunner::Ollama);
+    }
+
+    #[test]
     fn call_summary_defaults_on_and_is_checked() {
         assert!(parse_user_config("").unwrap().call_summary);
         let config = parse_user_config("[notes]\nrunner = \"ollama\"\ncall_summary = false").unwrap();
@@ -1272,6 +1339,33 @@ mod tests {
         assert_eq!(error_for("[voice]\nspoken_replies = 1"), "voice.spoken_replies must be true or false");
         assert_eq!(error_for("[voice]\nvolume = 3"), "voice: unknown key `volume`; allowed: shortcut, spoken_replies");
         assert_eq!(error_for("voice = 1"), "voice must be a table");
+    }
+
+    #[test]
+    fn shortcuts_default_on_and_are_checked() {
+        let s = parse_user_config("").unwrap().shortcuts;
+        assert_eq!(s, Shortcuts { selection_popup: true, snippet_picker: true });
+        let s = parse_user_config("[shortcuts]\nselection_popup = false\nsnippet_picker = false").unwrap().shortcuts;
+        assert_eq!(s, Shortcuts { selection_popup: false, snippet_picker: false });
+        assert_eq!(error_for("[shortcuts]\nselection_popup = \"on\""), "shortcuts.selection_popup must be true or false");
+        assert_eq!(error_for("[shortcuts]\nsnippet_picker = 1"), "shortcuts.snippet_picker must be true or false");
+        assert_eq!(
+            error_for("[shortcuts]\nsearch = true"),
+            "shortcuts: unknown key `search`; allowed: selection_popup, snippet_picker"
+        );
+        assert_eq!(error_for("shortcuts = 1"), "shortcuts must be a table");
+    }
+
+    #[test]
+    fn saving_shortcuts_replaces_its_table_and_keeps_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE_NAME), "capture_mode = \"continuous\"\n").unwrap();
+        let want = Shortcuts { selection_popup: false, snippet_picker: true };
+        let saved = save_config_change(dir.path(), ConfigChange::Shortcuts(want)).unwrap();
+        assert_eq!(saved.shortcuts, want);
+        assert_eq!(load_user_config(dir.path()).unwrap().shortcuts, want);
+        let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(text.contains("capture_mode = \"continuous\""), "{text}");
     }
 
     #[test]

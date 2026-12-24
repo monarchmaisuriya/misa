@@ -437,7 +437,7 @@ fn copy_icon_image(data_dir: &Path, state: IconState, source: &Path) -> Result<P
 }
 
 /// The timeline window's app, packed inside the app that holds `program`.
-fn timeline_app(program: &Path) -> Result<PathBuf, String> {
+pub(crate) fn timeline_app(program: &Path) -> Result<PathBuf, String> {
     let app = program
         .ancestors()
         .nth(2)

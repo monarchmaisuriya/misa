@@ -173,6 +173,13 @@ impl crate::local_api_client::ApiTransport for InProcess {
     }
 }
 
+/// The day's records for memory notes, read through the local API under
+/// their own name, so the agent-read log shows them.
+fn memory_records(data_dir: Option<&std::path::Path>, port: u16) -> Option<Arc<dyn misa_jobs::RecordSource>> {
+    let api = LocalApiClient::over_http(data_dir?.to_path_buf(), port).ok()?.named(crate::agent_reads::MISA_MEMORY);
+    Some(Arc::new(crate::daily_records::DailyRecords(api)))
+}
+
 /// Adds the plugins that serve the local API. An error names the plugin
 /// that could not be added; the others are still added.
 pub fn add_api_plugins(
@@ -182,10 +189,15 @@ pub fn add_api_plugins(
     note_jobs: Option<NotesJobs>,
 ) {
     let port = state.api_port;
-    let plugins: [Arc<dyn Plugin<EngineShared>>; 7] = [
+    let plugins: [Arc<dyn Plugin<EngineShared>>; 8] = [
         Arc::new(SearchPlugin { state: state.clone(), data_dir: data_dir.clone() }),
         Arc::new(crate::call_summary::CallSummaryPlugin { state: state.clone(), data_dir: data_dir.clone() }),
         Arc::new(crate::notifications::NotificationsPlugin { state: state.clone(), data_dir: data_dir.clone() }),
+        Arc::new(crate::memory_notes::MemoryNotesPlugin {
+            state: state.clone(),
+            data_dir: data_dir.clone(),
+            records: memory_records(data_dir.as_deref(), port),
+        }),
         Arc::new(NotesPlugin { data_dir, port, jobs: note_jobs }),
         Arc::new(ControlPlugin { state: state.clone() }),
         Arc::new(ModelsPlugin { state: state.clone() }),

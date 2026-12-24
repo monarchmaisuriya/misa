@@ -99,6 +99,7 @@ impl MenuTarget {
         let config = crate::live_settings::current_config();
         if let Some(config) = config.as_ref() {
             crate::voice::sync_shortcut(config.voice.shortcut);
+            crate::popups::sync(&config.shortcuts);
         }
         let status = TrayStatus::from_state(
             permissions,
@@ -333,6 +334,7 @@ pub fn run(data_dir: PathBuf) {
         Err(e) => tracing::warn!("menu bar: login item left as it is, config.toml cannot be read: {}", e),
     }
 
+    crate::popups::start(data_dir.clone());
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     let target = MenuTarget::new(mtm, data_dir, status_item);
     target.refresh();

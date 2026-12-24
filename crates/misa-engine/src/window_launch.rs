@@ -37,13 +37,23 @@ fn bring_forward(app: &Path) -> Result<(), String> {
 /// key over a pipe. Without a key the window is started as before and finds
 /// its own.
 pub fn start(app: &Path, data_dir: &Path, section: Option<&str>) -> Result<(), String> {
-    let program = app.join("Contents").join("MacOS").join(TIMELINE_PROGRAM);
-    let hand_key = misa_db::has_data_key();
-    let mut command = Command::new(&program);
-    command.arg("--data-dir").arg(data_dir);
-    if let Some(section) = section {
-        command.arg("--section").arg(section);
+    match section {
+        Some(section) => spawn(app, data_dir, &["--section", section], misa_db::has_data_key()),
+        None => spawn(app, data_dir, &[], misa_db::has_data_key()),
     }
+}
+
+/// Starts a small popup window (`selection` or `snippets`) beside any open
+/// main window. A popup reads and writes only through the running Misa's
+/// local API, so it is never handed the data key.
+pub fn start_popup(app: &Path, data_dir: &Path, mode: &str) -> Result<(), String> {
+    spawn(app, data_dir, &["--popup", mode], false)
+}
+
+fn spawn(app: &Path, data_dir: &Path, arguments: &[&str], hand_key: bool) -> Result<(), String> {
+    let program = app.join("Contents").join("MacOS").join(TIMELINE_PROGRAM);
+    let mut command = Command::new(&program);
+    command.arg("--data-dir").arg(data_dir).args(arguments);
     if hand_key {
         command.arg(WINDOW_KEY_FROM_INPUT);
     }

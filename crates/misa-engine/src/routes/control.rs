@@ -39,7 +39,7 @@ pub const CONTROL_ROUTES: &[&str] = &[
 ];
 
 /// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
-pub const SETTING_KINDS: [&str; 19] = [
+pub const SETTING_KINDS: [&str; 21] = [
     "capture_mode",
     "keep_media_days",
     "keep_text_days",
@@ -57,8 +57,10 @@ pub const SETTING_KINDS: [&str; 19] = [
     "app_rule",
     "app_rule_removed",
     "call_summary",
+    "memory_notes",
     "notifications",
     "voice",
+    "shortcuts",
 ];
 
 #[derive(Debug, Serialize)]
@@ -203,6 +205,116 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// `GET /control/selection`: the text selected when the selected-text
+/// shortcut was pressed, handed out once; `null` when none is held.
+pub async fn take_selection() -> Response {
+    Json(serde_json::json!({ "text": crate::selection::take() })).into_response()
+}
+
+fn data_dir_of(state: &AppState) -> Option<PathBuf> {
+    state.recorder_control.as_ref().map(|control| control.data_dir.clone())
+}
+
+/// `GET /control/snippets`: the saved snippets.
+pub async fn list_snippets(State(state): State<Arc<AppState>>) -> Response {
+    let Some(dir) = data_dir_of(&state) else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program keeps no snippets");
+    };
+    match tokio::task::spawn_blocking(move || crate::snippets::load(&dir)).await {
+        Ok(Ok(snippets)) => Json(serde_json::json!({ "snippets": snippets })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not read the snippets: {e}")),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("reading the snippets stopped: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SnippetsRequest {
+    pub snippets: Vec<crate::snippets::Snippet>,
+}
+
+/// `PUT /control/snippets`: replaces the whole list after checking it.
+pub async fn replace_snippets(State(state): State<Arc<AppState>>, Json(request): Json<SnippetsRequest>) -> Response {
+    let Some(dir) = data_dir_of(&state) else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program keeps no snippets");
+    };
+    if let Err(e) = crate::snippets::check(&request.snippets) {
+        return json_error(StatusCode::BAD_REQUEST, &e);
+    }
+    let snippets = request.snippets;
+    match tokio::task::spawn_blocking(move || crate::snippets::save(&dir, &snippets).map(|_| snippets)).await {
+        Ok(Ok(snippets)) => Json(serde_json::json!({ "snippets": snippets })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("saving the snippets stopped: {e}")),
+    }
+}
+
+/// `GET /control/goals`: the owner's goals, empty when none were saved.
+pub async fn read_goals(State(state): State<Arc<AppState>>) -> Response {
+    let Some(dir) = data_dir_of(&state) else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program keeps no goals");
+    };
+    match tokio::task::spawn_blocking(move || crate::goals::load(&dir)).await {
+        Ok(Ok(text)) => Json(serde_json::json!({ "text": text })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not read the goals: {e}")),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("reading the goals stopped: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GoalsRequest {
+    pub text: String,
+}
+
+/// `PUT /control/goals`: replaces the goals after checking their length.
+pub async fn replace_goals(State(state): State<Arc<AppState>>, Json(request): Json<GoalsRequest>) -> Response {
+    let Some(dir) = data_dir_of(&state) else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program keeps no goals");
+    };
+    if let Err(e) = crate::goals::check(&request.text) {
+        return json_error(StatusCode::BAD_REQUEST, &e);
+    }
+    let text = request.text;
+    match tokio::task::spawn_blocking(move || crate::goals::save(&dir, &text).map(|_| text)).await {
+        Ok(Ok(text)) => Json(serde_json::json!({ "text": text })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("saving the goals stopped: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasteSnippetRequest {
+    pub name: String,
+}
+
+/// How long the picker gets to close, so the app it covered is in front again.
+const PASTE_AFTER: Duration = Duration::from_millis(400);
+
+/// `POST /control/snippets/paste`: pastes the named snippet into the app in
+/// front, after the picker that asked has closed.
+pub async fn paste_snippet(State(state): State<Arc<AppState>>, Json(request): Json<PasteSnippetRequest>) -> Response {
+    let Some(dir) = data_dir_of(&state) else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program keeps no snippets");
+    };
+    let snippets = match tokio::task::spawn_blocking(move || crate::snippets::load(&dir)).await {
+        Ok(Ok(snippets)) => snippets,
+        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not read the snippets: {e}")),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("reading the snippets stopped: {e}")),
+    };
+    let Some(snippet) = snippets.into_iter().find(|snippet| snippet.name == request.name) else {
+        return json_error(StatusCode::NOT_FOUND, "no snippet has that name");
+    };
+    let Some(paster) = crate::snippets::paster() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program cannot paste");
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(PASTE_AFTER);
+        if let Err(e) = paster(&snippet.text) {
+            tracing::warn!("snippets: {e}");
+        }
+    });
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "pasting": true }))).into_response()
+}
+
 #[derive(Deserialize)]
 pub struct ModelChoiceRequest {
     pub job: String,
@@ -301,10 +413,14 @@ pub struct Settings {
     pub apps: std::collections::BTreeMap<String, AppRuleSetting>,
     /// `[notes] call_summary`.
     pub call_summary: bool,
+    /// `[notes] memory`.
+    pub memory_notes: bool,
     /// `[notifications]`, with times as "HH:MM", the way `notifications` takes them.
     pub notifications: NotificationsSetting,
     /// `[voice]`, with the shortcut by its config name.
     pub voice: VoiceSetting,
+    /// `[shortcuts]`: which of the selected-text and snippet shortcuts are on.
+    pub shortcuts: ShortcutsSetting,
     /// The port this server listens on. Read-only: a change in config.toml
     /// takes effect after a restart.
     pub api_port: u16,
@@ -315,6 +431,12 @@ pub struct NotificationsSetting {
     pub enabled: bool,
     pub quiet_start: String,
     pub quiet_end: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShortcutsSetting {
+    pub selection_popup: bool,
+    pub snippet_picker: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -367,12 +489,17 @@ impl Settings {
                 })
                 .collect(),
             call_summary: config.call_summary,
+            memory_notes: config.memory_notes,
             notifications: NotificationsSetting {
                 enabled: config.notifications.enabled,
                 quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
                 quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
             },
             voice: VoiceSetting { shortcut: config.voice.shortcut.name(), spoken_replies: config.voice.spoken_replies },
+            shortcuts: ShortcutsSetting {
+                selection_popup: config.shortcuts.selection_popup,
+                snippet_picker: config.shortcuts.snippet_picker,
+            },
             api_port,
         }
     }
@@ -714,6 +841,7 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
         }
         "app_rule_removed" => ConfigChange::AppRuleRemoved(text()?.to_string()),
         "call_summary" => ConfigChange::CallSummary(flag()?),
+        "memory_notes" => ConfigChange::MemoryNotes(flag()?),
         "notifications" => {
             let message = || format!("{kind} must be {{\"enabled\": true or false, \"quiet_start\", \"quiet_end\": \"HH:MM\"}}");
             let time = |key: &str| {
@@ -735,6 +863,13 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
                     .and_then(misa_config::VoiceShortcut::from_name)
                     .ok_or_else(message)?,
                 spoken_replies: value.get("spoken_replies").and_then(Value::as_bool).ok_or_else(message)?,
+            })
+        }
+        "shortcuts" => {
+            let message = || format!("{kind} must be {{\"selection_popup\": true or false, \"snippet_picker\": true or false}}");
+            ConfigChange::Shortcuts(misa_config::Shortcuts {
+                selection_popup: value.get("selection_popup").and_then(Value::as_bool).ok_or_else(message)?,
+                snippet_picker: value.get("snippet_picker").and_then(Value::as_bool).ok_or_else(message)?,
             })
         }
         _ => return Err(format!("unknown setting kind {kind}")),
@@ -794,6 +929,7 @@ mod tests {
             ),
             ("app_rule_removed", json!("Slack"), ConfigChange::AppRuleRemoved("Slack".into())),
             ("call_summary", json!(false), ConfigChange::CallSummary(false)),
+            ("memory_notes", json!(false), ConfigChange::MemoryNotes(false)),
             (
                 "notifications",
                 json!({"enabled": true, "quiet_start": "23:00", "quiet_end": "07:30"}),
@@ -810,6 +946,11 @@ mod tests {
                     shortcut: misa_config::VoiceShortcut::CtrlOptionD,
                     spoken_replies: true,
                 }),
+            ),
+            (
+                "shortcuts",
+                json!({"selection_popup": false, "snippet_picker": true}),
+                ConfigChange::Shortcuts(misa_config::Shortcuts { selection_popup: false, snippet_picker: true }),
             ),
         ];
         let kinds: Vec<&str> = cases.iter().map(|(kind, _, _)| *kind).collect();

@@ -3,7 +3,7 @@
 //! the menu and the window cannot disagree.
 
 use crate::controls::{action, choice, choices, failed_line, field_box, icon_button, notice, switch, Look, Tone};
-use crate::recorder::{self, AppRuleState, SettingsState};
+use crate::recorder::{self, AppRuleState, SettingsState, Snippet};
 use crate::sections::{group, page, says, setting_row};
 use crate::text_field::TextField;
 use crate::theme::{Theme, Type, CONTROL};
@@ -38,6 +38,13 @@ pub struct Settings {
     new_rule_app: Entity<TextField>,
     /// Each app rule's instructions while being edited, by app name.
     instruction_fields: HashMap<String, Entity<TextField>>,
+    /// The saved snippets, read from the running Misa.
+    snippets: Option<Vec<Snippet>>,
+    snippet_name: Entity<TextField>,
+    snippet_text: Entity<TextField>,
+    /// The goals as Misa last gave them, and the field they are edited in.
+    goals_saved: Option<String>,
+    goals: Entity<TextField>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +78,10 @@ enum Control {
     Icon { picks: Vec<Pick>, own_image: bool, state: &'static str, kind: &'static str },
     /// Each app's three switches, its remove, and its saved instructions.
     AppRules(Vec<AppRuleRow>),
+    /// The saved snippets, then fields to add or change one.
+    Snippets,
+    /// The goals field and its Save button.
+    Goals,
     Port(u16),
     Quit,
 }
@@ -108,13 +119,18 @@ impl Settings {
             new_app: cx.new(|cx| TextField::new("Add an app by name", cx)),
             new_rule_app: cx.new(|cx| TextField::new("Add an app by name", cx)),
             instruction_fields: HashMap::new(),
+            snippets: None,
+            snippet_name: cx.new(|cx| TextField::new("Snippet name", cx)),
+            snippet_text: cx.new(|cx| TextField::multiline("Text to paste", cx)),
+            goals_saved: None,
+            goals: cx.new(|cx| TextField::multiline("What you are working toward", cx)),
         }
     }
 
     /// Called each time the section opens, and after each accepted change.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.data_dir.clone();
-        self.away(async move { recorder::settings(&data_dir).await }, cx, |this, read, _| {
+        self.away(async move { recorder::settings(&data_dir).await }, cx, |this, read, cx| {
             this.shown = match read {
                 Ok(Some(live)) => Shown::Live(live),
                 Ok(None) => match misa_config::load_user_config(&this.data_dir) {
@@ -126,8 +142,93 @@ impl Settings {
             if !matches!(this.shown, Shown::Failed(_)) {
                 this.refused.clear();
             }
+            if this.live().is_some() {
+                this.read_snippets(cx);
+                this.read_goals(cx);
+            } else {
+                this.snippets = None;
+                this.goals_saved = None;
+            }
         })
         .detach();
+    }
+
+    fn read_snippets(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        self.away(async move { recorder::snippets(&data_dir).await }, cx, |this, read, _| match read {
+            Ok(list) => this.snippets = list,
+            Err(error) => {
+                this.refused.insert("snippets", error.to_string());
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the goals. The field only takes them while it still shows the
+    /// last saved goals, so a reload never wipes goals being typed.
+    fn read_goals(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        self.away(async move { recorder::goals(&data_dir).await }, cx, |this, read, cx| match read {
+            Ok(Some(text)) => {
+                let shown = this.goals.read(cx).text().to_string();
+                if shown == this.goals_saved.clone().unwrap_or_default() {
+                    this.goals.update(cx, |field, cx| field.set_text(&text, cx));
+                }
+                this.goals_saved = Some(text);
+            }
+            Ok(None) => this.goals_saved = None,
+            Err(error) => {
+                this.refused.insert("goals", error.to_string());
+            }
+        })
+        .detach();
+    }
+
+    /// Sends the goals as typed, whole, when they differ from the saved ones.
+    fn save_goals(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.goals_saved.as_ref() else { return };
+        let text = self.goals.read(cx).text().to_string();
+        if &text == saved {
+            return;
+        }
+        let data_dir = self.data_dir.clone();
+        self.send("goals", async move { recorder::set_goals(&data_dir, &text).await }, cx);
+    }
+
+    /// Puts a saved snippet in the fields so it can be changed.
+    fn edit_snippet(&mut self, name: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snippet) = self.snippets.iter().flatten().find(|snippet| snippet.name == name).cloned() else { return };
+        self.snippet_name.update(cx, |field, cx| field.set_text(&snippet.name, cx));
+        self.snippet_text.update(cx, |field, cx| field.set_text(&snippet.text, cx));
+    }
+
+    /// Saves the typed snippet: a saved name is changed in place, a new one is
+    /// added at the end. Misa keeps the whole list, so the whole list is sent.
+    fn save_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut list) = self.snippets.clone() else { return };
+        let name = self.snippet_name.read(cx).text().trim().to_string();
+        let text = self.snippet_text.read(cx).text().to_string();
+        if name.is_empty() || text.trim().is_empty() {
+            return;
+        }
+        match list.iter_mut().find(|snippet| snippet.name == name) {
+            Some(saved) => saved.text = text,
+            None => list.push(Snippet { name, text }),
+        }
+        self.snippet_name.update(cx, |field, cx| field.clear(window, cx));
+        self.snippet_text.update(cx, |field, cx| field.clear(window, cx));
+        self.write_snippets(list, cx);
+    }
+
+    fn remove_snippet(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(mut list) = self.snippets.clone() else { return };
+        list.retain(|snippet| snippet.name != name);
+        self.write_snippets(list, cx);
+    }
+
+    fn write_snippets(&mut self, list: Vec<Snippet>, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        self.send("snippets", async move { recorder::set_snippets(&data_dir, &list).await }, cx);
     }
 
     /// Runs `work` away from the window, then `then` with its result.
@@ -303,12 +404,17 @@ fn from_file(config: &UserConfig) -> SettingsState {
             })
             .collect(),
         call_summary: config.call_summary,
+        memory_notes: config.memory_notes,
         notifications: recorder::NotificationsState {
             enabled: config.notifications.enabled,
             quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
             quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
         },
         voice: recorder::VoiceState { shortcut: config.voice.shortcut.name().into(), spoken_replies: config.voice.spoken_replies },
+        shortcuts: recorder::ShortcutsState {
+            selection_popup: config.shortcuts.selection_popup,
+            snippet_picker: config.shortcuts.snippet_picker,
+        },
     }
 }
 
@@ -644,6 +750,46 @@ fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
+            "Selected text and snippets",
+            vec![
+                Row {
+                    label: "Selected text popup",
+                    hint: Some("Control Option S: search Misa for the selected text, ask about it or summarize it.".into()),
+                    control: shortcut_switch(values, "shortcuts:selection_popup", "Selected text popup", |s| &mut s.selection_popup),
+                    kinds: &["shortcuts"],
+                },
+                Row {
+                    label: "Snippet picker",
+                    hint: Some("Control Option V: pick a saved snippet and paste it into the app in front.".into()),
+                    control: shortcut_switch(values, "shortcuts:snippet_picker", "Snippet picker", |s| &mut s.snippet_picker),
+                    kinds: &[],
+                },
+                Row {
+                    label: "Snippets",
+                    hint: Some("Pick one to change it. Saving a name that exists replaces its text.".into()),
+                    control: Control::Snippets,
+                    kinds: &["snippets"],
+                },
+            ],
+        ),
+        (
+            "Memory and goals",
+            vec![
+                Row {
+                    label: "Memory notes",
+                    hint: Some("Each night, people, projects and decisions from the day, each with a quote from the records.".into()),
+                    control: flag("memory_notes", "Memory notes", values.memory_notes),
+                    kinds: &["memory_notes"],
+                },
+                Row {
+                    label: "Goals",
+                    hint: Some("Chat keeps these in mind on every turn. Up to 4,000 characters.".into()),
+                    control: Control::Goals,
+                    kinds: &["goals"],
+                },
+            ],
+        ),
+        (
             "Privacy",
             vec![
                 Row {
@@ -689,6 +835,16 @@ fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
     ]
 }
 
+/// A switch that sends the whole `[shortcuts]` table with one value flipped,
+/// so the other shortcut keeps its value.
+fn shortcut_switch(values: &SettingsState, id: &str, label: &str, field: fn(&mut recorder::ShortcutsState) -> &mut bool) -> Control {
+    let mut flipped = values.shortcuts;
+    let on = *field(&mut flipped);
+    *field(&mut flipped) = !on;
+    let value = serde_json::to_value(flipped).expect("shortcuts settings serialize");
+    Control::Switch(pick(id.into(), label, "shortcuts", value, on, true))
+}
+
 fn picks(control: Control) -> Vec<Pick> {
     match control {
         Control::Choices(picks) | Control::Icon { picks, .. } => picks,
@@ -696,7 +852,7 @@ fn picks(control: Control) -> Vec<Pick> {
         Control::Stepper { less, more, .. } => vec![less, more],
         Control::List { items, .. } => items.into_iter().filter_map(|(_, remove)| remove).collect(),
         Control::AppRules(rules) => rules.into_iter().flat_map(|rule| rule.switches.into_iter().chain([rule.remove])).collect(),
-        Control::Port(_) | Control::Quit => vec![],
+        Control::Snippets | Control::Goals | Control::Port(_) | Control::Quit => vec![],
     }
 }
 
@@ -878,6 +1034,8 @@ impl Settings {
                     })
                     .into_any_element()
             }
+            Control::Snippets => self.snippet_editor(live, theme, cx),
+            Control::Goals => self.goals_editor(live, theme, cx),
             Control::Port(port) => div().code().child(port.to_string()).into_any_element(),
             Control::Quit => {
                 let quit = action("quit", "Quit Misa", None, Look::Secondary, live, theme);
@@ -888,6 +1046,91 @@ impl Settings {
                 }
             }
         }
+    }
+}
+
+impl Settings {
+    fn goals_editor(&self, live: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(saved) = self.goals_saved.as_ref().filter(|_| live) else {
+            let words = if live { "Reading goals" } else { "Open Misa to see and change your goals." };
+            return div().small().text_color(theme.muted).child(words).into_any_element();
+        };
+        let changed = self.goals.read(cx).text() != saved.as_str();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(field_box(theme).child(self.goals.clone()))
+            .child(
+                div().flex().justify_end().child(
+                    action("save-goals", "Save goals", Some("list-checks"), Look::Secondary, changed, theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_goals(cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn snippet_editor(&self, live: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(list) = self.snippets.as_ref().filter(|_| live) else {
+            let words = if live { "Reading snippets" } else { "Open Misa to see and change snippets." };
+            return div().small().text_color(theme.muted).child(words).into_any_element();
+        };
+        let rows = list.iter().enumerate().map(|(position, snippet)| {
+            let (editing, removing) = (snippet.name.clone(), snippet.name.clone());
+            let preview: String = snippet.text.lines().next().unwrap_or_default().chars().take(80).collect();
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_h(CONTROL)
+                .pl_2()
+                .rounded_md()
+                .bg(theme.panel)
+                .child(
+                    div()
+                        .id(("snippet", position))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .py_1()
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .aria_label(format!("Change {}", snippet.name))
+                        .on_click(cx.listener(move |this, _, window, cx| this.edit_snippet(&editing, window, cx)))
+                        .child(div().truncate().label().child(snippet.name.clone()))
+                        .child(div().truncate().small().text_color(theme.muted).child(preview)),
+                )
+                .child(
+                    icon_button(SharedString::from(format!("remove-snippet:{}", snippet.name)), format!("Remove {}", snippet.name), "trash", true, theme)
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_snippet(&removing, cx))),
+                )
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(list.is_empty(), |list| list.child(div().small().text_color(theme.muted).child("No snippets yet")))
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_1()
+                    .child(field_box(theme).child(self.snippet_name.clone()))
+                    .child(field_box(theme).child(self.snippet_text.clone()))
+                    .child(
+                        div().flex().justify_end().child(
+                            action("save-snippet", "Save snippet", Some("plus"), Look::Secondary, true, theme)
+                                .on_click(cx.listener(|this, _, window, cx| this.save_snippet(window, cx))),
+                        ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -975,7 +1218,15 @@ mod tests {
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).unwrap();
                 let body = String::from_utf8(body).unwrap();
-                let (status, reply) = if let Some(route) = head.strip_prefix("post ") {
+                let (status, reply) = if let Some(route) = head.strip_prefix("put ") {
+                    let route = route.split_whitespace().next().unwrap().to_string();
+                    let _ = sent.send(format!("PUT {route} {body}"));
+                    ("200 OK", body.clone())
+                } else if head.starts_with("get /control/goals ") {
+                    ("200 OK", r#"{"text":"Ship the billing page"}"#.to_string())
+                } else if head.starts_with("get /control/snippets ") {
+                    ("200 OK", r#"{"snippets":[{"name":"Address","text":"1 Main St"},{"name":"Sign-off","text":"Thanks"}]}"#.to_string())
+                } else if let Some(route) = head.strip_prefix("post ") {
                     let route = route.split_whitespace().next().unwrap().to_string();
                     let refused = refuse.is_some_and(|word| body.contains(word));
                     let _ = sent.send(format!("{route} {body}"));
@@ -1015,8 +1266,10 @@ mod tests {
             "api_port": port,
             "apps": {"Slack": {"record": true, "pictures": true, "call_audio": true, "instructions": "Work chat"}},
             "call_summary": true,
+            "memory_notes": true,
             "notifications": {"enabled": true, "quiet_start": "22:00", "quiet_end": "08:00"},
             "voice": {"shortcut": "ctrl+option+space", "spoken_replies": false},
+            "shortcuts": {"selection_popup": true, "snippet_picker": true},
         })
         .to_string()
     }
@@ -1086,6 +1339,7 @@ mod tests {
             ("search_by_meaning", r#"{"kind":"search_by_meaning","value":false}"#),
             ("excluded_apps_removed:Notes App", r#"{"kind":"excluded_apps_removed","value":"Notes App"}"#),
             ("call_summary", r#"{"kind":"call_summary","value":false}"#),
+            ("memory_notes", r#"{"kind":"memory_notes","value":false}"#),
             ("notifications", r#"{"kind":"notifications","value":{"enabled":false,"quiet_end":"08:00","quiet_start":"22:00"}}"#),
             ("notifications:quiet_start:21:00", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"21:00"}}"#),
             ("notifications:quiet_start:off", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"08:00"}}"#),
@@ -1093,6 +1347,8 @@ mod tests {
             ("voice:shortcut:ctrl+option+d", r#"{"kind":"voice","value":{"shortcut":"ctrl+option+d","spoken_replies":false}}"#),
             ("voice:shortcut:off", r#"{"kind":"voice","value":{"shortcut":"off","spoken_replies":false}}"#),
             ("voice:spoken_replies", r#"{"kind":"voice","value":{"shortcut":"ctrl+option+space","spoken_replies":true}}"#),
+            ("shortcuts:selection_popup", r#"{"kind":"shortcuts","value":{"selection_popup":false,"snippet_picker":true}}"#),
+            ("shortcuts:snippet_picker", r#"{"kind":"shortcuts","value":{"selection_popup":true,"snippet_picker":false}}"#),
         ] {
             // Compared as JSON: key order depends on serde_json features
             // that other crates in the workspace may turn on.
@@ -1121,6 +1377,65 @@ mod tests {
             });
             assert_eq!(open.asked.recv_timeout(Duration::from_secs(5)).unwrap(), format!("/control/settings {sent}"), "adding an {add}");
         }
+    }
+
+    /// The snippet list a PUT carried.
+    fn sent_snippets(asked: &str) -> Value {
+        let body = asked.strip_prefix("PUT /control/snippets ").unwrap_or_else(|| panic!("asked {asked}"));
+        serde_json::from_str::<Value>(body).unwrap()["snippets"].clone()
+    }
+
+    #[test]
+    fn snippets_are_saved_by_name_and_removed_as_a_whole_list() {
+        let mut open = open_sized(None, true, gpui::size(gpui::px(980.), gpui::px(4200.)));
+        open.window.until("the snippets", |this| this.snippets.is_some());
+        open.window.draw("settings-snippets");
+        // A new name is added at the end.
+        open.window.act(|this, window, cx| {
+            this.snippet_name.update(cx, |field, cx| field.replace_text_in_range(None, "Zoom", window, cx));
+            this.snippet_text.update(cx, |field, cx| field.replace_text_in_range(None, "link", window, cx));
+            this.save_snippet(window, cx);
+        });
+        let added = sent_snippets(&open.asked.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(
+            added,
+            json!([{"name":"Address","text":"1 Main St"},{"name":"Sign-off","text":"Thanks"},{"name":"Zoom","text":"link"}])
+        );
+        // A saved name is replaced in place, not added twice.
+        open.window.act(|this, window, cx| {
+            this.edit_snippet("Address", window, cx);
+            this.snippet_text.update(cx, |field, cx| field.set_text("2 Side St", cx));
+            this.save_snippet(window, cx);
+        });
+        let replaced = sent_snippets(&open.asked.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(replaced, json!([{"name":"Address","text":"2 Side St"},{"name":"Sign-off","text":"Thanks"}]));
+        // An empty name or text sends nothing.
+        open.window.act(|this, window, cx| {
+            this.snippet_name.update(cx, |field, cx| field.set_text("", cx));
+            this.save_snippet(window, cx);
+        });
+        assert!(open.asked.recv_timeout(Duration::from_millis(300)).is_err());
+        open.window.act(|this, _, cx| this.remove_snippet("Sign-off", cx));
+        let removed = sent_snippets(&open.asked.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(removed, json!([{"name":"Address","text":"1 Main St"}]));
+    }
+
+    #[test]
+    fn goals_are_shown_as_saved_and_sent_whole_only_when_changed() {
+        let mut open = open_sized(None, true, gpui::size(gpui::px(980.), gpui::px(4200.)));
+        open.window.until("the goals", |this| this.goals_saved.is_some());
+        open.window.draw("settings-goals");
+        open.window.act(|this, _, cx| assert_eq!(this.goals.read(cx).text(), "Ship the billing page"));
+        // Unchanged goals send nothing.
+        open.window.act(|this, _, cx| this.save_goals(cx));
+        assert!(open.asked.recv_timeout(Duration::from_millis(300)).is_err());
+        open.window.act(|this, _, cx| {
+            this.goals.update(cx, |field, cx| field.set_text("Ship billing\nHire a designer", cx));
+            this.save_goals(cx);
+        });
+        let asked = open.asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let body = asked.strip_prefix("PUT /control/goals ").unwrap_or_else(|| panic!("asked {asked}"));
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"text": "Ship billing\nHire a designer"}));
     }
 
     fn sent_body(asked: &str) -> Value {

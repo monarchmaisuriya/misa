@@ -781,7 +781,7 @@ async fn note_tool_use(data_dir: &Path, turn: &TurnPayload, used: ToolUse) {
 }
 
 /// The instructions every turn starts with.
-pub fn system_prompt(tools: &[String], app_instructions: &[(String, String)]) -> String {
+pub fn system_prompt(tools: &[String], app_instructions: &[(String, String)], goals: &str) -> String {
     let mut prompt = format!(
         "You are Misa, the assistant for this Mac's own recording of on-screen text and calls.\n\
          Tools: {}. Use them to look things up before answering about what the user saw, heard or did.\n\
@@ -793,6 +793,10 @@ pub fn system_prompt(tools: &[String], app_instructions: &[(String, String)]) ->
     );
     for (app, instructions) in app_instructions {
         prompt.push_str(&format!("\nWhen records come from {app}: {instructions}"));
+    }
+    let goals = goals.trim();
+    if !goals.is_empty() {
+        prompt.push_str(&format!("\nThe user's goals, in their own words; keep them in mind when it helps:\n{goals}"));
     }
     prompt
 }
@@ -825,7 +829,8 @@ async fn answer_turn(
     let app_instructions = crate::live_settings::current_config()
         .map(|c| c.app_instructions())
         .unwrap_or_default();
-    let system = system_prompt(&names, &app_instructions);
+    let goals = crate::goals::load(&env.data_dir).map_err(|e| format!("Could not read your goals: {e}"))?;
+    let system = system_prompt(&names, &app_instructions, &goals);
     let history = history(chat, &turn.message_id);
     if runner == NotesRunner::Ollama {
         let model = model.ok_or("Set a model in the daily note job")?;

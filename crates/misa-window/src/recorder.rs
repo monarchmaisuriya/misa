@@ -73,6 +73,24 @@ pub struct SettingsState {
     pub notifications: NotificationsState,
     #[serde(default)]
     pub voice: VoiceState,
+    #[serde(default)]
+    pub shortcuts: ShortcutsState,
+    #[serde(default = "on")]
+    pub memory_notes: bool,
+}
+
+/// `[shortcuts]`, the way `shortcuts` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct ShortcutsState {
+    pub selection_popup: bool,
+    pub snippet_picker: bool,
+}
+
+impl Default for ShortcutsState {
+    fn default() -> Self {
+        let defaults = misa_config::Shortcuts::default();
+        ShortcutsState { selection_popup: defaults.selection_popup, snippet_picker: defaults.snippet_picker }
+    }
 }
 
 /// `[voice]`, with the shortcut's config name, the way `voice` takes it.
@@ -233,6 +251,59 @@ pub async fn set_recording(data_dir: &Path, on: bool) -> Result<()> {
 /// this window's process id: it quits once Misa has taken the request.
 pub async fn reopen_with_key(data_dir: &Path, section: Option<&str>, replacing: u32) -> Result<()> {
     change(data_dir, "window", serde_json::json!({ "section": section, "replacing": replacing })).await
+}
+
+/// One saved snippet: a name to pick it by and the text it pastes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct Snippet {
+    pub name: String,
+    pub text: String,
+}
+
+/// The text selected when the selected-text shortcut was pressed. Misa hands
+/// it out once. `Ok(None)` when Misa is not running or holds none.
+pub async fn take_selection(data_dir: &Path) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Held {
+        text: Option<String>,
+    }
+    Ok(read::<Held>(data_dir, "selection").await?.and_then(|held| held.text))
+}
+
+/// The saved snippets; `Ok(None)` when Misa is not running.
+pub async fn snippets(data_dir: &Path) -> Result<Option<Vec<Snippet>>> {
+    #[derive(Deserialize)]
+    struct List {
+        snippets: Vec<Snippet>,
+    }
+    Ok(read::<List>(data_dir, "snippets").await?.map(|list| list.snippets))
+}
+
+/// Replaces every saved snippet. Misa checks the list and keeps the old one
+/// when it refuses.
+pub async fn set_snippets(data_dir: &Path, snippets: &[Snippet]) -> Result<()> {
+    request(data_dir, reqwest::Method::PUT, "snippets", Some(serde_json::json!({ "snippets": snippets }))).await.map(|_| ())
+}
+
+/// The user's goals as saved, or `None` when Misa is not running.
+pub async fn goals(data_dir: &Path) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Goals {
+        text: String,
+    }
+    Ok(read::<Goals>(data_dir, "goals").await?.map(|goals| goals.text))
+}
+
+/// Replaces the goals. Misa refuses goals over its length limit and keeps
+/// the old ones.
+pub async fn set_goals(data_dir: &Path, text: &str) -> Result<()> {
+    request(data_dir, reqwest::Method::PUT, "goals", Some(serde_json::json!({ "text": text }))).await.map(|_| ())
+}
+
+/// Asks Misa to paste the named snippet into the app in front, once this
+/// popup has closed.
+pub async fn paste_snippet(data_dir: &Path, name: &str) -> Result<()> {
+    change(data_dir, "snippets/paste", serde_json::json!({ "name": name })).await
 }
 
 /// Sends one change to `/control/<route>`. Misa's own words come back as the

@@ -147,6 +147,23 @@ Hold Ctrl Option Space (the `[voice] shortcut`), speak, and let go. Misa turns t
 - The mic button in Chat uses the same recorder: click to start, click again to put the words in the message box. It calls `POST /control/voice/start` and `POST /control/voice/stop` with the window's control token.
 - Failures are written to Misa's log; there is no notification for them yet.
 
+## Selected text and snippets
+
+Select text in any app and press Ctrl Option S. Misa copies the selection (Cmd-C, then puts your clipboard back) and opens a small popup with three actions:
+
+- **Search** lists the 5 moments that best match the start of the text.
+- **Ask** sends your question with the text (at most its first 4,000 characters) to the notes runner, the same way Chat does. Leave the question empty to get a short summary. A cloud runner asks for a yes first, once per popup.
+- The popup closes on Escape or when another app comes forward.
+
+Press Ctrl Option V to pick a saved snippet: type to filter, use the arrow keys and Enter, or click. Misa pastes it into the app in front with the same clipboard steps as dictation.
+
+- Add, change and remove snippets in Settings, under "Selected text and snippets". At most 200 snippets; names up to 60 characters, text up to 10,000.
+- Snippets live in `~/.misa/snippets.json`, encrypted like notes.
+- The selection stays only in Misa's memory, for at most 60 seconds, and is handed to the popup once.
+- Copying the selection and pasting both need Accessibility.
+- The popup reads and writes only through Misa's local API with the control token: `GET /control/selection`, `GET` and `PUT /control/snippets`, `POST /control/snippets/paste`.
+- Known limit: while the popup is open, the menu's "Open Misa" may bring the popup forward instead of the main window. Close the popup first.
+
 ## Commands
 
 The binary inside the app is `/Applications/Misa.app/Contents/MacOS/misa`. The examples below call it `misa`.
@@ -203,6 +220,20 @@ Misa can write a daily note from what it saw that day. This is **off by default*
 - A note is written from every word of your calls and a short preview of each window, listed at most once every 5 minutes. After 200,000 characters the rest of the day is left out.
 - A note missed while the Mac was off or asleep is written later, for its own date, for up to the last 7 days (a missed day with nothing recorded is skipped). Days when the job was disabled, or notes were off, are not made up. A failed note is tried up to 3 times, 30 minutes apart. A note you delete is not written again. The menu shows "Last note failed: <job>" until a later note is written. "Open notes folder" in the menu opens `~/.misa/notes`.
 
+### Memory notes
+
+Once a day Misa writes a memory note: the people, projects and decisions from that day's records, each with a short quote. It is on by default and needs a notes runner other than `"none"`. The window's Notes page lists it under Memory.
+
+- The note is `~/.misa/notes/memory/<date>.md` (encrypted). It covers a day that has ended: each hour Misa checks the last 3 days and writes any that have no memory note yet.
+- Misa keeps an item only when its quote appears word for word in the day's records (line breaks and extra spaces aside, letter case counts). The note says how many items were left out for this reason.
+- Each field is cut at a limit: 80 characters for a name, 400 for a note and 400 for a quote. An item over a limit is left out.
+- The records come through the local API, so the agent-read log lists them under the reader `misa-memory`.
+- Turn it off with `memory = false` under `[notes]`, or with the Memory notes switch in Settings.
+
+## Goals
+
+Goals are a short text, up to 4,000 characters, that Chat keeps in mind on every turn. Edit them in Settings under Memory and goals. They are saved in `~/.misa/goals.md` (encrypted), and read and replaced through `GET` and `PUT /control/goals`.
+
 ## Configuration
 
 Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If a value is invalid or a key is unknown (a typo), `misa record` stops and names the key.
@@ -222,11 +253,14 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `menu_bar_icon_active` | `"misa"` | `"misa"`, `"misa-dimmed"`, `"eye"`, `"eye-closed"`, `"circle-filled"`, `"circle-empty"`, or the full path of an image file |
 | `menu_bar_icon_inactive` | `"misa-dimmed"` | The same as `menu_bar_icon_active` |
 | `[notes] runner` | `"none"` | `"none"`, `"ollama"`, `"claude"`, `"codex"`, `"opencode"` |
+| `[notes] memory` | `true` | `true` or `false`. A nightly memory note from the day's records. See Memory notes. |
 | `[notes] call_summary` | `true` | `true` or `false`. About 30 seconds after a call ends, the notes runner writes a summary with action items and decisions to `~/.misa/notes/calls/`. Needs a runner other than `"none"`. Calls that ended in the last 24 hours without a summary are summarized when Misa starts. |
 | `[notifications] enabled` | `true` | `true` or `false`. Misa shows a macOS notification when a call summary is ready. macOS asks once for permission. |
 | `[notifications] quiet_start`, `quiet_end` | `"22:00"`, `"08:00"` | Times as `"HH:MM"`. Notifications wait until quiet hours end, and until a call ends. Equal times mean no quiet hours. |
 | `[voice] shortcut` | `"ctrl+option+space"` | `"ctrl+option+space"`, `"ctrl+option+d"`, `"ctrl+shift+space"`, or `"off"`. Hold it to dictate (see Dictation). |
 | `[voice] spoken_replies` | `false` | `true` or `false`. The window reads each finished Chat answer aloud with the Mac's system voice. |
+| `[shortcuts] selection_popup` | `true` | `true` or `false`. Ctrl Option S opens the selected-text popup (see Selected text and snippets). |
+| `[shortcuts] snippet_picker` | `true` | `true` or `false`. Ctrl Option V opens the snippet picker. |
 | `[apps."Name"]` | none | A rule for one app: `record`, `pictures` and `call_audio` (`true` or `false`, each `true` when left out), and `instructions` (text, at most 500 characters). |
 
 `0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for", "Write calls in" and "Menu bar icon" menus, and the "Start at login" item, write to this file.

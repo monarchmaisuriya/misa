@@ -314,9 +314,17 @@ async fn opening_a_chat_whose_job_is_queued_keeps_the_wait() {
 }
 
 #[test]
+fn goals_reach_the_chat_prompt_only_when_set() {
+    let plain = system_prompt(&[], &[], " \n ");
+    assert!(!plain.contains("goals"), "{plain}");
+    let with = system_prompt(&[], &[], "Ship billing by Friday\n");
+    assert!(with.ends_with("keep them in mind when it helps:\nShip billing by Friday"), "{with}");
+}
+
+#[test]
 fn app_instructions_reach_the_chat_prompt() {
-    let plain = system_prompt(&["search".to_string()], &[]);
+    let plain = system_prompt(&["search".to_string()], &[], "");
     assert!(!plain.contains("When records come from"));
-    let with = system_prompt(&["search".to_string()], &[("Slack".to_string(), "Work chat; names are coworkers".to_string())]);
+    let with = system_prompt(&["search".to_string()], &[("Slack".to_string(), "Work chat; names are coworkers".to_string())], "");
     assert!(with.contains("When records come from Slack: Work chat; names are coworkers"), "{with}");
 }

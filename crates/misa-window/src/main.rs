@@ -1,5 +1,6 @@
 use gpui::{point, prelude::*, px, size, App, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions};
 use misa_core::{TIMELINE_APP_NAME, WINDOW_KEY_FROM_INPUT};
+use misa_window::popup::{self, Mode, Popup};
 use misa_window::shell::{Section, Shell};
 use misa_window::{fonts, keys, microphone_in_use, reopen_with_key, Icons, Quit, Speakers, Timeline};
 use std::path::PathBuf;
@@ -9,14 +10,17 @@ use std::sync::Arc;
 struct Arguments {
     data_dir: PathBuf,
     section: Option<Section>,
+    /// A popup instead of the main window. It needs no data key.
+    popup: Option<Mode>,
     /// The recorder that started this window writes the data key to its input.
     key_from_input: bool,
 }
 
-/// `misa-timeline [--data-dir <folder>] [--section <name>] [--key-from-input]`, in any order.
+/// `misa-timeline [--data-dir <folder>] [--section <name> | --popup <mode>] [--key-from-input]`, in any order.
 fn arguments() -> anyhow::Result<Arguments> {
-    const USAGE: &str = "usage: misa-timeline [--data-dir <folder>] [--section <name>] [--key-from-input]";
-    let (mut data_dir, mut section, mut key_from_input) = (None, None, false);
+    const USAGE: &str =
+        "usage: misa-timeline [--data-dir <folder>] [--section <name> | --popup <selection|snippets>] [--key-from-input]";
+    let (mut data_dir, mut section, mut popup, mut key_from_input) = (None, None, None, false);
     let mut arguments = std::env::args_os().skip(1);
     while let Some(name) = arguments.next() {
         if name == WINDOW_KEY_FROM_INPUT && !key_from_input {
@@ -30,12 +34,19 @@ fn arguments() -> anyhow::Result<Arguments> {
             let value = value.to_string_lossy().into_owned();
             let Some(found) = Section::from_argument(&value) else { anyhow::bail!("no section named {value:?}; {USAGE}") };
             section = Some(found);
+        } else if name == "--popup" && popup.is_none() {
+            let value = value.to_string_lossy().into_owned();
+            let Some(found) = Mode::from_argument(&value) else { anyhow::bail!("no popup named {value:?}; {USAGE}") };
+            popup = Some(found);
         } else {
             anyhow::bail!(USAGE);
         }
     }
+    if section.is_some() && popup.is_some() {
+        anyhow::bail!(USAGE);
+    }
     let data_dir = data_dir.unwrap_or_else(misa_core::paths::default_misa_data_dir);
-    Ok(Arguments { data_dir, section, key_from_input })
+    Ok(Arguments { data_dir, section, popup, key_from_input })
 }
 
 /// How this window got the data key.
@@ -79,6 +90,10 @@ fn set_key(key: misa_db::DataKey, data_dir: &std::path::Path) -> anyhow::Result<
 fn main() -> anyhow::Result<()> {
     let arguments = arguments()?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    if let Some(mode) = arguments.popup {
+        open_popup(mode, arguments.data_dir, runtime.handle().clone());
+        return Ok(());
+    }
     let unlocked = unlock_data(
         &arguments,
         &mut std::io::stdin().lock(),
@@ -143,13 +158,41 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Opens a popup: a small window in front of the app the reader is in,
+/// that quits once it closes or loses focus.
+fn open_popup(mode: Mode, data_dir: PathBuf, background: tokio::runtime::Handle) {
+    gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
+        cx.bind_keys(keys());
+        cx.bind_keys(popup::keys());
+        if let Err(error) = fonts::register(cx) {
+            eprintln!("could not load the window's fonts, using the system font: {error:#}");
+        }
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(560.), px(420.)), cx))),
+            titlebar: Some(TitlebarOptions { title: Some(TIMELINE_APP_NAME.into()), ..Default::default() }),
+            is_resizable: false,
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |window, cx| cx.new(|cx| Popup::new(mode, data_dir, background, window, cx)));
+        cx.spawn(async move |cx| match opening.await {
+            Ok(_) => cx.update(|cx| cx.activate(true)),
+            Err(error) => {
+                eprintln!("could not open the popup: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
 
     fn arguments(key_from_input: bool) -> Arguments {
-        Arguments { data_dir: PathBuf::from("/data"), section: Some(Section::Notes), key_from_input }
+        Arguments { data_dir: PathBuf::from("/data"), section: Some(Section::Notes), popup: None, key_from_input }
     }
 
     #[test]

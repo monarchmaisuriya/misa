@@ -1,7 +1,7 @@
 # Misa feature program: voice, call summaries, agent trust, memory, per-app rules, selected text, and more
 
 - Date: 2026-12-24 15:21
-- Status: in progress (stage 4 of 7); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
+- Status: in progress (stages 5 and 6 shipping together; stage 7 next); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
 - Repos: misa   Folders: crates/misa-engine, crates/misa-config, crates/misa-window, crates/misa-jobs, crates/misa-audio, docs
 - Files: listed per stage under Parts
 - Subagents: none
@@ -253,13 +253,63 @@ How it works:
 - [x] Control routes, chat mic button, Settings rows, spoken replies; README
 
 ### Stage 5: selected text and snippets
-Detailed when the stage starts.
+
+What is true today: one global-shortcut manager lives in `crates/misa-engine/src/voice.rs`, and one thread reads the shortcut library's single event channel. A second reader on that channel would take events meant for the first, so every shortcut must go through one reader. The window program always unlocks the data key at start (`crates/misa-window/src/main.rs`), and its chat and search calls go through the recorder's routes (`crates/misa-window/src/recorder.rs`, `search.rs`).
+
+Design:
+- `shortcuts.rs` (new, engine) owns the one shortcut manager and the one event thread. Each feature registers a slot (dictation, selected text, snippets) with its key and its handler. `voice.rs` moves onto it with no change in behavior.
+- Config `[shortcuts] selection_popup = true` (Ctrl+Option+S) and `snippet_picker = true` (Ctrl+Option+V). Off by setting `false`. Validated at load, like every other key.
+- Selected text: the press saves the clipboard, presses Cmd-C, waits up to 300 ms for the clipboard to change, reads the text, and puts the old clipboard back. The text stays in the recorder's memory only, for 60 seconds. `GET /control/selection` hands it out once. The recorder then starts the popup with `open -n` on the window app and `--popup selection`, so macOS brings the popup to the front. The text never goes in an argument or a file.
+- Snippets: stored in `~/.misa/snippets.json`, encrypted like notes. `GET` and `PUT /control/snippets` read and replace the whole list. The list is checked: names 1 to 60 characters and unique, text 1 to 10,000 characters, at most 200 snippets. `POST /control/snippets/paste {name}` waits 400 ms for the popup to close and focus to return, then pastes with the dictation code (clipboard, Cmd-V, clipboard restored).
+- The window program with `--popup <mode>` skips the data key (it reads nothing on disk) and opens a small floating window. It closes on Escape, when another app comes forward, or after a paste.
+  - Selected text: a preview of the text, a question box, and Search, Ask and Summarize. Search lists the top 5 moments. Ask and Summarize start a chat (it also shows in Chat) and show the answer as Markdown. A cloud runner needs the same yes as in Chat.
+  - Snippets: a filter box and the list. Arrow keys and Enter, or a click, paste.
+- Settings: two switches for the shortcuts, and a Snippets group to add, edit and remove snippets.
+
+- [x] `shortcuts.rs` with `voice.rs` moved onto it; config `[shortcuts]`, with tests first
+- [x] Selection copy and hand-out, snippets store and routes, with tests first
+- [x] Popup window (both modes), Settings rows and Snippets group, with tests first
+- [x] README; full suite; build, install, live check; commit; push
 
 ### Stage 6: memory and goals
-Detailed when the stage starts.
+How it works:
+- **Memory notes.** A built-in plugin `memory-notes` (so the Plugins page can turn it off) writes one sealed note per day to `notes/memory/YYYY-MM-DD.md`. The Notes page lists it as "Memory" with no window change, because it lists `notes/<job>/<day>.md`.
+  - When: on start and then every hour, each of the last 3 days before today with no memory note is queued as a durable job (`memory-notes`, payload `{day}`, dedupe key `memory-notes:<day>`).
+  - Input: the same day text the daily note uses (`DailyRecords::text_for_day`, cut to `MAX_RECORD_CHARS`), read through the local API under its own reader name so the agent-read log shows it.
+  - The notes runner and the Notes model are used, like call summaries; no runner means the job skips.
+  - The runner must answer with a JSON list of `{kind, name, note, quote}`, kind one of person, project, decision.
+  - **Quote check:** a quote is kept only when it appears word for word in the day text after spaces are collapsed on both sides; case and punctuation must match. Items with an unknown kind, an empty name, an empty quote, or over-long fields are dropped. The note ends with how many items were dropped. A reply with no JSON list is a retry, not a note.
+  - A day with nothing kept still gets a short note, so it is not asked again.
+  - Setting `[notes] memory = true` (default on, like call summaries).
+- **Goals.** One sealed file, `goals.md`, at most 4,000 characters (it goes into every chat turn).
+  - Routes `GET` and `PUT /control/goals` (`{"text"}`), behind the control token.
+  - Chat's instructions gain a "The user's goals" block when the file has text.
+  - Settings gets a group "Memory and goals": a Memory notes switch and a Goals box with Save.
+
+- [x] Memory: prompt, reply parsing and quote check (tests first)
+- [x] Memory plugin: owed days, handler, config key (tests first)
+- [x] Goals: store, routes, chat prompt (tests first)
+- [x] Settings group, README; full suite; build, install, live check, commit, push
 
 ### Stage 7: other items
-Detailed when the stage starts.
+What each item does, and what is left out:
+
+- **Models on this Mac.** `GET /control/models` gains three fields; old windows ignore them (compatible):
+  - `speech_on_mac`: the Whisper engines whose model file is already in the download cache (`get_cached_whisper_model_path`).
+  - `suggested_speech`: the engine `best_engine_for_platform(detect_tier())` picks for this Mac's memory and cores, the same rule a fresh install uses.
+  - `ollama_models`: names from Ollama's `GET /api/tags` on 127.0.0.1:11434, with a 2 s limit; empty when Ollama does not answer.
+  - The Models page marks speech choices "on this Mac" and "suggested", and offers Ollama's model names as choices for a job whose runner is ollama.
+- **Faster speech.** The smaller Whisper engines (`whisper-tiny`, `whisper-tiny-quantized`) are already choices; the labels above make them findable. No new engine.
+- **Timings on Health.** `/health` already reports text reading and database write times. The audio step gains `avg_transcription_ms` (optional field, compatible). The Health page gets a Timings group: text reading, database write, first picture, speech to text, and segments waiting.
+- **First-run setup.** The window opens on a Get started page until `~/.misa/setup-done` exists: the suggested speech model with a Use button, a link to Models for the notes and chat runner, and a Done button that writes the marker. It changes no recording behavior.
+- **A recorded task becomes a draft skill.** `POST /control/skill-draft {"name","from","to"}` queues a job: the chat runner reads the moments in that time range (logged as reader `misa-skill-draft`) and writes `~/.misa/skill-drafts/<name>/SKILL.md`, sealed. The window lists drafts and copies one to the clipboard on request. Nothing is installed into any agent.
+- **Left out: guide mode** (chat drawing a ring around on-screen text). It needs live text positions from the current screen and a new overlay window, which is the largest and least tested piece; it is first in the agreed cut order.
+
+- [ ] Models on this Mac and the suggestion (tests first)
+- [ ] Speech-to-text timing and the Health Timings group (tests first)
+- [ ] Get started page (tests first)
+- [ ] Draft skill from a time range (tests first)
+- [ ] README; full suite; build, install, live check, commit, push
 
 ## Independent check
 
@@ -296,3 +346,12 @@ No finding left open.
 ## Open questions
 
 None.
+- Stage 5: the popup gets no data key. It reads and writes only through the running Misa's local API, so it never needs one. This replaces the design line that said it skips the key while the main window gets one.
+- Stage 5: Ask and Summarize in the popup reuse `POST /control/ask`, the route the window's Ask already uses, instead of starting a Chat. Reason: one route already gives an answer with sources and the cloud yes; a chat would add a stored conversation nobody asked for.
+- Stage 5: `voice.rs` now registers through `shortcuts.rs`; the dictation tests pass unchanged. The clipboard code moved into `clipboard.rs`, so its log lines now start with `clipboard:`.
+- Stage 5: snippet saves send the whole list (`PUT /control/snippets`). Saving a name that exists replaces its text in place; an empty name or text sends nothing.
+- Stage 5: known limit. The popup runs as the same app as the main window (one bundle id), so while it is open, the menu's "Open Misa" may bring the popup forward. The popup closes when it loses focus, which keeps the window short-lived.
+- Stages 5 and 6 ship as one build and one commit. Reason: stage 6 needed new routes, settings and config keys in the same files stage 5 changed (`routes/control.rs`, `server.rs`, `misa-config/src/user_config.rs`, `sections/settings.rs`), so the two could not be committed apart without splitting lines by hand.
+- Stage 6: the memory job reads records through the local API under the reader name `misa-memory`, so its reads show in the agent-read log like every other reader.
+- Stage 6: a reply with no JSON list is retried (up to the job's retries); a list whose items all fail the quote check is not an error and writes a note that says nothing was kept.
+- Stage 6: the window's goals field only takes Misa's goals while it still shows the last saved ones, so a reload after another setting changes never wipes goals being typed.

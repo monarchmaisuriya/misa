@@ -316,6 +316,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
         call_summary: false,
         notifications: misa_config::Notifications { enabled: true, quiet_start: 21 * 60 + 30, quiet_end: 7 * 60 },
         voice: misa_config::Voice { shortcut: misa_config::VoiceShortcut::Off, spoken_replies: true },
+        shortcuts: misa_config::Shortcuts { selection_popup: false, snippet_picker: true },
         ..UserConfig::default()
     });
 
@@ -328,6 +329,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
     assert_eq!(settings["call_summary"], false, "{settings}");
     assert_eq!(settings["notifications"], json!({"enabled": true, "quiet_start": "21:30", "quiet_end": "07:00"}), "{settings}");
     assert_eq!(settings["voice"], json!({"shortcut": "off", "spoken_replies": true}), "{settings}");
+    assert_eq!(settings["shortcuts"], json!({"selection_popup": false, "snippet_picker": true}), "{settings}");
     assert!(settings["excluded_apps"].as_array().unwrap().iter().any(|app| app == "1Password"));
 }
 
@@ -662,4 +664,84 @@ async fn data_facts_come_from_the_running_misa_and_only_with_the_control_token()
     let facts: misa_engine::data_facts::DataFacts = serde_json::from_value(json(response).await).unwrap();
     assert_eq!((facts.frames, facts.audio_transcriptions, facts.last_audio.as_deref()), (3, 0, None));
     assert!(facts.last_frame.as_deref().is_some_and(|t| t.starts_with("2026-12-20")), "{facts:?}");
+}
+
+async fn put(router: &Router, uri: &str, token: &str, body: serde_json::Value) -> Response {
+    let request = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header("Host", local_host())
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_held_selection_is_handed_out_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    misa_engine::selection::hold("picked words".into());
+    let first = get(&router, "/control/selection", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(json(first).await, serde_json::json!({"text": "picked words"}));
+    let second = get(&router, "/control/selection", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(json(second).await, serde_json::json!({"text": null}));
+    let agent = get(&router, "/control/selection", &local_host(), AGENT_TOKEN).await;
+    assert_eq!(agent.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn snippets_are_replaced_whole_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let empty = get(&router, "/control/snippets", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(json(empty).await, serde_json::json!({"snippets": []}));
+
+    let list = serde_json::json!({"snippets": [{"name": "Sign-off", "text": "Thanks"}]});
+    let saved = put(&router, "/control/snippets", CONTROL_TOKEN, list.clone()).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(json(saved).await, list);
+    let read = get(&router, "/control/snippets", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(json(read).await, list);
+
+    let twins = serde_json::json!({"snippets": [{"name": "a", "text": "x"}, {"name": "A", "text": "y"}]});
+    let refused = put(&router, "/control/snippets", CONTROL_TOKEN, twins).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let still = get(&router, "/control/snippets", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(json(still).await, list);
+}
+
+#[tokio::test]
+async fn pasting_needs_a_known_snippet_and_a_program_that_can_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let list = serde_json::json!({"snippets": [{"name": "Sign-off", "text": "Thanks"}]});
+    assert_eq!(put(&router, "/control/snippets", CONTROL_TOKEN, list).await.status(), StatusCode::OK);
+    let unknown = post(&router, "/control/snippets/paste", CONTROL_TOKEN, serde_json::json!({"name": "Nope"})).await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    // Tests never install a paster, so no key is ever pressed here.
+    let known = post(&router, "/control/snippets/paste", CONTROL_TOKEN, serde_json::json!({"name": "Sign-off"})).await;
+    assert_eq!(known.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn goals_are_saved_whole_and_too_long_goals_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let empty = get(&router, "/control/goals", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(json(empty).await, serde_json::json!({"text": ""}));
+
+    let goals = serde_json::json!({"text": "Ship the billing page"});
+    let saved = put(&router, "/control/goals", CONTROL_TOKEN, goals.clone()).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let read = get(&router, "/control/goals", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(json(read).await, goals);
+
+    let too_long = serde_json::json!({"text": "x".repeat(misa_engine::goals::LONGEST + 1)});
+    let refused = put(&router, "/control/goals", CONTROL_TOKEN, too_long).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let still = get(&router, "/control/goals", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(json(still).await, goals);
 }

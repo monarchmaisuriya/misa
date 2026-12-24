@@ -32,6 +32,7 @@ pub const CHAT: &str = "chat";
 pub const MISA_CLI: &str = "misa-cli";
 pub const MISA_WINDOW: &str = "misa-window";
 pub const MISA_NOTES: &str = "misa-notes";
+pub const MISA_MEMORY: &str = "misa-memory";
 
 static INTERNAL_SECRET: OnceLock<String> = OnceLock::new();
 static APPEND: Mutex<()> = Mutex::new(());

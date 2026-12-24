@@ -177,32 +177,21 @@ pub use macos::{hotkey_for, start_service, sync_shortcut};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::cell::RefCell;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
 
     use anyhow::{anyhow, bail, Context, Result};
-    use cidre::cg;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+    use global_hotkey::HotKeyState;
     use misa_audio::audio_manager::AudioManager;
     use misa_config::VoiceShortcut;
-    use objc2::rc::Retained;
-    use objc2::runtime::ProtocolObject;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
-    use objc2_foundation::{NSArray, NSData, NSString};
     use tracing::{info, warn};
 
-    use super::{should_restore_clipboard, Caller, Clip, Dictation, Microphone, Recording, Speech, LONGEST_CLIP};
+    use crate::shortcuts::{Slot, Synced};
 
-    /// The macOS key code for V (Cmd-V pastes).
-    const KEY_V: cg::KeyCode = 9;
-    /// How long the pasted text stays on the clipboard before the old items return.
-    const RESTORE_AFTER: Duration = Duration::from_millis(500);
+    use super::{Caller, Clip, Dictation, Microphone, Recording, Speech, LONGEST_CLIP};
 
     pub fn hotkey_for(shortcut: VoiceShortcut) -> Option<HotKey> {
         match shortcut {
@@ -212,9 +201,6 @@ mod macos {
             VoiceShortcut::Off => None,
         }
     }
-
-    /// The id of the registered shortcut; 0 when none is registered.
-    static SHORTCUT_ID: AtomicU32 = AtomicU32::new(0);
 
     /// Starts dictation once per process: the recorder shared by the shortcut
     /// and the chat mic, and the thread that answers shortcut presses.
@@ -226,90 +212,38 @@ mod macos {
         if !super::install(dictation.clone()) {
             return;
         }
-        let spawned = thread::Builder::new()
-            .name("misa-dictation-shortcut".into())
-            .spawn(move || answer_shortcut(dictation));
-        if let Err(e) = spawned {
-            warn!("dictation: could not start the shortcut thread: {e}");
-        }
+        crate::shortcuts::on(Slot::Dictation, "misa-dictation-shortcut", move |state| answer_shortcut(&dictation, state));
     }
 
-    fn answer_shortcut(dictation: Arc<Dictation>) {
-        let events = GlobalHotKeyEvent::receiver();
-        while let Ok(event) = events.recv() {
-            if event.id() != SHORTCUT_ID.load(Ordering::SeqCst) {
-                continue;
+    fn answer_shortcut(dictation: &Dictation, state: HotKeyState) {
+        match state {
+            HotKeyState::Pressed => {
+                if let Err(e) = dictation.start(Caller::Shortcut) {
+                    warn!("dictation: could not start listening: {e}");
+                }
             }
-            match event.state() {
-                HotKeyState::Pressed => {
-                    if let Err(e) = dictation.start(Caller::Shortcut) {
-                        warn!("dictation: could not start listening: {e}");
+            HotKeyState::Released => match dictation.stop(Caller::Shortcut) {
+                Ok(Some(text)) => {
+                    if let Err(e) = crate::clipboard::paste_into_front_app(&text) {
+                        warn!("dictation: {e}");
                     }
                 }
-                HotKeyState::Released => match dictation.stop(Caller::Shortcut) {
-                    Ok(Some(text)) => {
-                        if let Err(e) = paste_into_front_app(&text) {
-                            warn!("dictation: {e}");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => warn!("dictation: could not turn the clip into text: {e}"),
-                },
-            }
+                Ok(None) => {}
+                Err(e) => warn!("dictation: could not turn the clip into text: {e}"),
+            },
         }
     }
 
-    struct Registered {
-        manager: Option<GlobalHotKeyManager>,
-        shortcut: Option<VoiceShortcut>,
-        hotkey: Option<HotKey>,
-    }
-
-    thread_local! {
-        static REGISTERED: RefCell<Registered> = const {
-            RefCell::new(Registered { manager: None, shortcut: None, hotkey: None })
-        };
-    }
-
-    /// Registers the configured shortcut. Call on the main thread (Carbon hot
-    /// keys need its event loop); it only re-registers when the setting changes.
+    /// Registers the configured shortcut. Call on the main thread; it only
+    /// re-registers when the setting changes.
     pub fn sync_shortcut(shortcut: VoiceShortcut) {
-        REGISTERED.with(|cell| {
-            let mut registered = cell.borrow_mut();
-            if registered.shortcut == Some(shortcut) {
-                return;
-            }
-            registered.shortcut = Some(shortcut);
-            if registered.manager.is_none() {
-                match GlobalHotKeyManager::new() {
-                    Ok(manager) => registered.manager = Some(manager),
-                    Err(e) => {
-                        warn!("dictation: the shortcut could not be set up: {e}");
-                        return;
-                    }
-                }
-            }
-            let Registered { manager, hotkey, .. } = &mut *registered;
-            let Some(manager) = manager.as_ref() else { return };
-            if let Some(old) = hotkey.take() {
-                SHORTCUT_ID.store(0, Ordering::SeqCst);
-                if let Err(e) = manager.unregister(old) {
-                    warn!("dictation: could not release the old shortcut: {e}");
-                }
-            }
-            let Some(new) = hotkey_for(shortcut) else {
-                info!("dictation: shortcut off");
-                return;
-            };
-            match manager.register(new) {
-                Ok(()) => {
-                    SHORTCUT_ID.store(new.id(), Ordering::SeqCst);
-                    *hotkey = Some(new);
-                    info!("dictation: shortcut {}", shortcut.name());
-                }
-                Err(e) => warn!("dictation: {} is taken by another app: {e}", shortcut.name()),
-            }
-        });
+        match crate::shortcuts::sync(Slot::Dictation, hotkey_for(shortcut)) {
+            Synced::Unchanged => {}
+            Synced::Off => info!("dictation: shortcut off"),
+            Synced::Registered => info!("dictation: shortcut {}", shortcut.name()),
+            Synced::Taken(e) => warn!("dictation: {} is taken by another app: {e}", shortcut.name()),
+            Synced::SetupFailed(e) => warn!("dictation: the shortcut could not be set up: {e}"),
+        }
     }
 
     /// The Mac's default input device.
@@ -443,70 +377,6 @@ mod macos {
                 session.transcribe(&samples).await
             })
         }
-    }
-
-    /// Puts the text on the clipboard, presses Cmd-V in the app in front, then
-    /// puts the old clipboard back unless something else wrote to it meanwhile.
-    fn paste_into_front_app(text: &str) -> Result<()> {
-        let board = NSPasteboard::generalPasteboard();
-        let saved = saved_items(&board);
-        board.clearContents();
-        let string_type = unsafe { NSPasteboardTypeString };
-        if !board.setString_forType(&NSString::from_str(text), string_type) {
-            bail!("could not put the dictated text on the clipboard");
-        }
-        let ours = board.changeCount();
-        if !cg::event::access::post_preflight() {
-            bail!("Misa may not press keys (Accessibility is off); the dictated text is on the clipboard");
-        }
-        press_cmd_v()?;
-        thread::sleep(RESTORE_AFTER);
-        if should_restore_clipboard(ours, board.changeCount()) && !saved.is_empty() {
-            restore_items(&board, saved);
-        }
-        Ok(())
-    }
-
-    type SavedItem = Vec<(Retained<NSString>, Retained<NSData>)>;
-
-    fn saved_items(board: &NSPasteboard) -> Vec<SavedItem> {
-        let Some(items) = board.pasteboardItems() else { return Vec::new() };
-        items
-            .iter()
-            .map(|item| {
-                item.types()
-                    .iter()
-                    .filter_map(|kind| item.dataForType(&kind).map(|data| (kind.clone(), data)))
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn restore_items(board: &NSPasteboard, saved: Vec<SavedItem>) {
-        let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = saved
-            .into_iter()
-            .map(|entries| {
-                let item = NSPasteboardItem::new();
-                for (kind, data) in entries {
-                    item.setData_forType(&data, &kind);
-                }
-                ProtocolObject::from_retained(item)
-            })
-            .collect();
-        board.clearContents();
-        if !board.writeObjects(&NSArray::from_retained_slice(&items)) {
-            warn!("dictation: the old clipboard could not be put back");
-        }
-    }
-
-    fn press_cmd_v() -> Result<()> {
-        for key_down in [true, false] {
-            let mut event = cg::Event::keyboard(None, KEY_V, key_down)
-                .ok_or_else(|| anyhow!("could not make the Cmd-V key event"))?;
-            event.set_flags(cg::EventFlags::CMD);
-            event.post(cg::EventTapLocation::Hid);
-        }
-        Ok(())
     }
 }
 
