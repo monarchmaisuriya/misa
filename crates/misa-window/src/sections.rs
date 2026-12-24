@@ -74,7 +74,7 @@ pub(crate) mod harness {
     //! Opens one section in a window without a screen.
 
     use crate::theme::{tests::DARK, Icons};
-    use gpui::{px, size, AppContext, Context, HeadlessAppContext, Render, Window, WindowHandle};
+    use gpui::{px, size, AppContext, Context, HeadlessAppContext, Pixels, Render, Size, Window, WindowHandle};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -85,12 +85,16 @@ pub(crate) mod harness {
 
     impl<V: Render + 'static> Shown<V> {
         pub fn new(build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static) -> Self {
+            Self::sized(size(px(980.), px(700.)), build)
+        }
+
+        pub fn sized(area: Size<Pixels>, build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static) -> Self {
             let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
             let mut cx =
                 HeadlessAppContext::with_platform(text, Arc::new(Icons), gpui_platform::current_headless_renderer);
             cx.allow_parking();
             cx.update(|cx| crate::fonts::register(cx).unwrap());
-            let window = cx.open_window(size(px(980.), px(700.)), move |window, cx| cx.new(|cx| build(window, cx))).unwrap();
+            let window = cx.open_window(area, move |window, cx| cx.new(|cx| build(window, cx))).unwrap();
             Self { cx, window }
         }
 
@@ -115,6 +119,18 @@ pub(crate) mod harness {
             }
         }
 
+        /// Draws in the light look and returns what the window shows.
+        pub fn picture(&mut self) -> image::RgbaImage {
+            DARK.set(false);
+            self.cx
+                .update_window(self.window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+            self.cx.capture_screenshot(self.window.into()).unwrap()
+        }
+
         /// Draws in both looks, and keeps the pictures when `MISA_WINDOW_SHOTS` names a folder.
         pub fn draw(&mut self, name: &str) {
             for (dark, look) in [(false, "light"), (true, "dark")] {
@@ -132,6 +148,21 @@ pub(crate) mod harness {
             }
             DARK.set(false);
         }
+    }
+
+    /// Counts the rows of pixels that are not one flat colour between `from` and `to`,
+    /// measured from the window's left edge in a window `width` wide. The background, a
+    /// row highlight or a line that spans the band keeps a row flat; a glyph or a
+    /// control edge makes it uneven.
+    pub fn uneven_rows(image: &image::RgbaImage, width: Pixels, from: Pixels, to: Pixels) -> usize {
+        let scale = image.width() as f32 / f32::from(width);
+        let (from, to) = ((f32::from(from) * scale) as u32, (f32::from(to) * scale) as u32);
+        (0..image.height())
+            .filter(|&y| {
+                let first = image.get_pixel(from, y);
+                (from..to).any(|x| image.get_pixel(x, y) != first)
+            })
+            .count()
     }
 
     /// A temporary Misa folder, and a runtime for the work a section sends away.

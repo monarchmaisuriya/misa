@@ -5,7 +5,7 @@ use crate::cli::{self, Outcome};
 use crate::controls::{button, filled, pressable};
 use crate::fonts::MONO;
 use crate::sections::{date_in_words, page, says};
-use crate::theme::{Theme, ROW};
+use crate::theme::{Theme, LIST_MIN, MAIN_MIN, ROW};
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, Role, Task, Window};
 use misa_db::{CallLine, CallSide, DayReader, RecordedCall};
 use misa_time::{DateTime, Local, Utc};
@@ -256,7 +256,7 @@ impl Calls {
                     .px_2()
                     .when(open, |row| row.bg(theme.open))
                     .child(div().flex_none().font_family(MONO).text_size(px(12.)).text_color(theme.muted).child(time))
-                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(call.app.clone()))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(call.app.clone()))
                     .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(title))
                     .child(div().flex_none().font_family(MONO).text_size(px(12.)).text_color(theme.muted).child(length))
                     .on_click(cx.listener(move |this, _, _, cx| this.open(position, cx)))
@@ -281,8 +281,9 @@ impl Calls {
             .role(Role::List)
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_shrink_1()
             .w(px(360.))
+            .min_w(LIST_MIN)
             .px_4()
             .pb_4()
             .overflow_y_scroll()
@@ -323,7 +324,7 @@ impl Calls {
             .flex()
             .flex_col()
             .flex_1()
-            .min_w_0()
+            .min_w(MAIN_MIN)
             .gap_4()
             .pr_6()
             .pb_6()
@@ -503,6 +504,35 @@ mod tests {
             shown.until("the calls", |this| matches!(this.listed, Listed::Ready) && matches!(this.transcript, Transcript::Lines(_)));
             shown
         }
+    }
+
+    /// At its narrowest the list is `LIST_MIN` wide. A long app name must end in "..."
+    /// inside the list's padding, not run on and get cut off at the list's edge.
+    #[test]
+    fn a_long_app_name_stays_inside_the_narrowest_list() {
+        use crate::sections::harness::uneven_rows;
+        let recorded = Recorded::new();
+        let database = recorded.folder.path().join("db.sqlite");
+        recorded.runtime.block_on(async {
+            let db = DatabaseManager::new(database.to_str().unwrap(), Default::default()).await.unwrap();
+            sqlx::query("INSERT INTO meetings (meeting_start, meeting_end, meeting_app) VALUES (?1, ?2, ?3)")
+                .bind("2026-12-23T08:00:00.000Z")
+                .bind("2026-12-23T09:05:00+00:00")
+                .bind("Microsoft Teams (work or school)")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            db.pool.close().await;
+        });
+        // The list, the 16 px gap, and the main pane at its narrowest.
+        let width = LIST_MIN + px(16.) + MAIN_MIN;
+        let (path, handle) = (recorded.folder.path().to_path_buf(), recorded.runtime.handle().clone());
+        let misa = recorded.misa("exit 0");
+        let mut shown = Shown::sized(gpui::size(width, px(480.)), move |_, cx| Calls::new(&path, handle, misa, cx));
+        shown.until("the calls", |this| matches!(this.listed, Listed::Ready) && this.calls.len() == 3);
+        let image = shown.picture();
+        assert!(uneven_rows(&image, width, px(16.), LIST_MIN - px(12.)) > 0, "the list drew no rows");
+        assert_eq!(uneven_rows(&image, width, LIST_MIN - px(12.), LIST_MIN), 0, "a row ran into the list's edge");
     }
 
     fn said(this: &Calls) -> Vec<String> {

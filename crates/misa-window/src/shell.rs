@@ -7,7 +7,7 @@ use crate::recorder::RecorderState;
 use crate::sections::{agents::Agents, calls::Calls, health::Health, models::Models, notes::Notes, settings::Settings};
 use crate::sections::chat::Chat;
 use crate::sections::plugins::Plugins;
-use crate::theme::{icon, Theme, ROW, TOP};
+use crate::theme::{icon, Theme, ROW, TOP, WINDOW_BUTTONS_END_POINTS};
 use crate::window_prefs::WindowPrefs;
 use crate::window::{Close, NextControl, PreviousControl, Timeline};
 use gpui::{
@@ -19,8 +19,11 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 
 const SIDEBAR: Pixels = px(240.);
-/// The sidebar when collapsed: icons only.
-const SIDEBAR_COLLAPSED: Pixels = px(56.);
+/// The sidebar when collapsed: icons only. It is as wide as the window
+/// buttons plus a gap, so no section's top bar can start under them.
+const SIDEBAR_COLLAPSED: Pixels = px(WINDOW_BUTTONS_END_POINTS + 12.);
+/// The sidebar's open and collapse button.
+const TOGGLE: Pixels = px(32.);
 /// How often the footer asks Misa whether it is recording.
 const STATE_CHECK: Duration = Duration::from_secs(2);
 
@@ -385,9 +388,19 @@ impl Shell {
         cx.notify();
     }
 
+    fn toggle(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let toggle_name = if self.collapsed { "Open sidebar" } else { "Collapse sidebar" };
+        pressable("toggle-sidebar", toggle_name, theme)
+            .aria_keyshortcuts("⌘\\")
+            .size(TOGGLE)
+            .justify_center()
+            .child(icon("panel-left", theme.muted))
+            .tooltip(move |_, cx| -> AnyView { cx.new(|_| Hint(format!("{toggle_name}  ⌘\\").into())).into() })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+    }
+
     fn sidebar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.collapsed;
-        let toggle_name = if collapsed { "Open sidebar" } else { "Collapse sidebar" };
         div()
             .flex()
             .flex_col()
@@ -397,6 +410,10 @@ impl Shell {
             .bg(theme.panel)
             .border_r_1()
             .border_color(theme.line)
+            // The top bar is only a handle to move the window. Open, it also
+            // holds the toggle at its right end, clear of the window buttons.
+            // Collapsed, the rail is too narrow for both, so the toggle moves
+            // to its own row below the bar.
             .child(
                 div()
                     .flex()
@@ -409,16 +426,11 @@ impl Shell {
                         2 => window.titlebar_double_click(),
                         _ => window.start_window_move(),
                     })
-                    .child(
-                        pressable("toggle-sidebar", toggle_name, theme)
-                            .aria_keyshortcuts("⌘\\")
-                            .size_8()
-                            .justify_center()
-                            .child(icon("panel-left", theme.muted))
-                            .tooltip(move |_, cx| -> AnyView { cx.new(|_| Hint(format!("{toggle_name}  ⌘\\").into())).into() })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                    ),
+                    .when(!collapsed, |bar| bar.child(self.toggle(theme, cx))),
             )
+            .when(collapsed, |rail| {
+                rail.child(div().flex().flex_none().justify_center().h(ROW).mb_0p5().child(self.toggle(theme, cx)))
+            })
             .child(div().id("sections").flex().flex_col().gap_0p5().px_2().role(Role::List).children(
                 Section::ALL.iter().zip(SHORTCUT_NAMES).filter(|(&section, _)| !self.hidden(section)).map(|(&section, keys)| {
                     let open = section == self.open;
@@ -589,17 +601,17 @@ mod tests {
 
     impl Shown {
         fn new() -> Self {
-            Self::in_folder(tempfile::tempdir().unwrap())
+            Self::in_folder(tempfile::tempdir().unwrap(), size(px(1200.), px(800.)))
         }
 
         /// Opens the window again over the same data folder, as a relaunch would.
         fn reopen(self) -> Self {
             let Self { cx, window: _, _folder, _runtime } = self;
             drop(cx);
-            Self::in_folder(_folder)
+            Self::in_folder(_folder, size(px(1200.), px(800.)))
         }
 
-        fn in_folder(folder: tempfile::TempDir) -> Self {
+        fn in_folder(folder: tempfile::TempDir, area: gpui::Size<Pixels>) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
             let mut cx = HeadlessAppContext::with_platform(text, Arc::new(Icons), gpui_platform::current_headless_renderer);
@@ -612,12 +624,35 @@ mod tests {
             let (state_dir, state_handle) = (path.clone(), handle.clone());
             let check: MicrophoneCheck = Arc::new(|| Ok(false));
             let window = cx
-                .open_window(size(px(1200.), px(800.)), move |window, cx| {
+                .open_window(area, move |window, cx| {
                     let timeline = cx.new(|cx| Timeline::new(path, handle, Box::new(Silent), check, window, cx));
                     cx.new(|cx| Shell::new(timeline, state_dir, state_handle, cx))
                 })
                 .unwrap();
             Self { cx, window, _folder: folder, _runtime: runtime }
+        }
+
+        /// Draws the window once its section has settled, and returns what it shows.
+        /// Draws until two pictures in a row match, so a section that loads in the
+        /// background is pictured after it settles, not halfway.
+        fn picture(&mut self, section: Section) -> image::RgbaImage {
+            let mut last = None;
+            for _ in 0..400 {
+                std::thread::sleep(Duration::from_millis(50));
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(self.window.into(), |_, window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    })
+                    .unwrap();
+                let image = self.cx.capture_screenshot(self.window.into()).unwrap();
+                if last.as_ref() == Some(&image) {
+                    return image;
+                }
+                last = Some(image);
+            }
+            panic!("{} never settled", section.name());
         }
 
         fn open(&mut self) -> Section {
@@ -924,8 +959,87 @@ mod tests {
         let mut shown = Shown::new();
         shown.press("cmd-\\");
         for (row, &section) in Section::ALL.iter().enumerate().rev() {
-            shown.click(point(SIDEBAR_COLLAPSED / 2., TOP + (ROW + px(2.)) * row as f32 + ROW / 2.));
+            shown.click(point(SIDEBAR_COLLAPSED / 2., collapsed_rows_top() + (ROW + px(2.)) * row as f32 + ROW / 2.));
             assert_eq!(shown.open(), section, "after clicking icon {row}");
+        }
+    }
+
+    /// Collapsed, the section rows start below the toggle's own row.
+    fn collapsed_rows_top() -> Pixels {
+        TOP + ROW + px(2.)
+    }
+
+    #[test]
+    fn nothing_in_the_sidebar_or_a_top_bar_starts_under_the_window_buttons() {
+        // Open, the toggle sits at the right end of the top bar, after 8 px of padding.
+        assert!(SIDEBAR - px(8.) - TOGGLE >= crate::theme::WINDOW_BUTTONS_END, "the open toggle sits under the buttons");
+    }
+
+    #[test]
+    fn a_list_and_its_main_pane_fit_beside_the_open_sidebar_in_the_smallest_window() {
+        use crate::theme::{LIST_MIN, MAIN_MIN, WINDOW_MIN_WIDTH};
+        // 16 px is the widest gap between a list and its main pane (Calls).
+        assert!(SIDEBAR + LIST_MIN + px(16.) + MAIN_MIN <= WINDOW_MIN_WIDTH);
+    }
+
+    #[test]
+    fn the_collapsed_toggle_is_below_the_window_buttons_and_opens_the_sidebar() {
+        let mut shown = Shown::new();
+        shown.press("cmd-\\");
+        assert!(shown.collapsed());
+        // The toggle's row starts at the bottom of the top bar, which is the
+        // only part of the rail the buttons reach. (A click inside the top bar
+        // starts a window move, which the test window cannot do.)
+        shown.click(point(SIDEBAR_COLLAPSED / 2., TOP + ROW / 2.));
+        assert!(!shown.collapsed(), "the toggle below the top bar did not open the sidebar");
+    }
+
+    /// Text or a control that runs past a section's right padding gets cut off by the
+    /// window edge. Every section keeps at least 12 px of padding on the right, so in
+    /// the last 8 px each row of pixels must be one flat colour: the background or a
+    /// line that spans the width. A glyph or a button edge there means something overflowed.
+    #[test]
+    fn nothing_runs_past_the_right_edge_in_the_smallest_window() {
+        use crate::theme::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
+        let mut shown = Shown::in_folder(tempfile::tempdir().unwrap(), size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT));
+        let mut overflowing = Vec::new();
+        for collapsed in [false, true] {
+            if shown.collapsed() != collapsed {
+                shown.press("cmd-\\");
+            }
+            for (&section, keys) in Section::ALL.iter().zip(SHORTCUTS) {
+                shown.press(keys);
+                let image = shown.picture(section);
+                let rows = crate::sections::harness::uneven_rows(&image, WINDOW_MIN_WIDTH, WINDOW_MIN_WIDTH - px(8.), WINDOW_MIN_WIDTH);
+                if rows > 0 {
+                    let state = if collapsed { "collapsed" } else { "open" };
+                    overflowing.push(format!("{} with the sidebar {state}: {rows} rows", section.name()));
+                }
+            }
+        }
+        assert!(overflowing.is_empty(), "drawn past the right padding: {overflowing:?}");
+    }
+
+    /// Saves a picture of every section at the smallest and the usual window
+    /// size, open and collapsed, into the folder `MISA_WINDOW_SHOTS` names.
+    #[test]
+    #[ignore = "pictures for a person to look at"]
+    fn pictures_of_every_section_at_each_window_size() {
+        let folder = std::env::var_os("MISA_WINDOW_SHOTS").expect("MISA_WINDOW_SHOTS names a folder");
+        for (label, area) in [("small", size(px(720.), px(480.))), ("usual", size(px(1200.), px(800.)))] {
+            let mut shown = Shown::in_folder(tempfile::tempdir().unwrap(), area);
+            for collapsed in [false, true] {
+                if shown.collapsed() != collapsed {
+                    shown.press("cmd-\\");
+                }
+                for (&section, keys) in Section::ALL.iter().zip(SHORTCUTS) {
+                    shown.press(keys);
+                    let image = shown.picture(section);
+                    let state = if collapsed { "collapsed" } else { "open" };
+                    let name = format!("{label}-{state}-{}.png", section.name().to_lowercase());
+                    image.save(std::path::Path::new(&folder).join(name)).unwrap();
+                }
+            }
         }
     }
 }

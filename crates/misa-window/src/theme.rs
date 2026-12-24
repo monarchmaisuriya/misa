@@ -5,6 +5,23 @@ use std::borrow::Cow;
 
 /// The height of the bar at the top of the window, level with the window buttons.
 pub const TOP: Pixels = px(52.);
+/// The smallest window macOS lets the person drag the window down to.
+pub const WINDOW_MIN_WIDTH: Pixels = px(720.);
+pub const WINDOW_MIN_HEIGHT: Pixels = px(480.);
+/// Where macOS draws the close button, from the window's top-left corner.
+/// The minimise and zoom buttons follow it to the right.
+pub const WINDOW_BUTTONS_LEFT: Pixels = px(18.);
+pub const WINDOW_BUTTONS_TOP: Pixels = px(18.);
+/// The right edge of the zoom button, measured on a Mac. Inside the top bar,
+/// nothing may be drawn left of this, because the buttons cover it.
+pub const WINDOW_BUTTONS_END: Pixels = px(WINDOW_BUTTONS_END_POINTS);
+pub(crate) const WINDOW_BUTTONS_END_POINTS: f32 = 78.;
+/// The narrowest a list beside a main pane may get. Lists shrink to this
+/// in a small window, so the main pane always keeps room.
+pub const LIST_MIN: Pixels = px(200.);
+/// The narrowest a main pane beside a list may get. With the sidebar open
+/// at the smallest window size, a list at `LIST_MIN`, a gap and this fit.
+pub const MAIN_MIN: Pixels = px(260.);
 /// The height of one row in a list.
 pub const ROW: Pixels = px(32.);
 

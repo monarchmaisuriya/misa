@@ -244,12 +244,14 @@ impl Health {
                     .gap_4()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(div().font_weight(FontWeight::MEDIUM).child(command.name()))
                             .child(div().text_color(theme.muted).child(command.what())),
                     )
-                    .child(action),
+                    .child(div().flex_none().child(action)),
             )
             .when(self.asking == Some(command), |row| row.child(self.confirm(command, theme, cx)))
             .when_some(self.runs.get(&command), |row, run| row.child(run_view(command.id(), command.name(), run, theme)))
@@ -268,9 +270,10 @@ impl Health {
             .p_3()
             .rounded_md()
             .bg(theme.panel)
-            .child(question)
+            .child(div().flex_1().min_w_0().child(question))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .gap_2()
                     .child(

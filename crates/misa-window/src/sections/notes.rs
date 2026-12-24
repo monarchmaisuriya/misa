@@ -3,7 +3,7 @@
 
 use crate::controls::{filled, pressable};
 use crate::sections::{date_in_words, page, says};
-use crate::theme::{Theme, ROW};
+use crate::theme::{Theme, LIST_MIN, MAIN_MIN, ROW};
 use gpui::{div, prelude::*, px, relative, AnyElement, Context, FontWeight, Role, Window};
 use misa_time::NaiveDate;
 use std::path::{Path, PathBuf};
@@ -98,8 +98,9 @@ impl Notes {
             .role(Role::List)
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_shrink_1()
             .w(px(240.))
+            .min_w(LIST_MIN)
             .gap_0p5()
             .px_4()
             .pb_4()
@@ -114,8 +115,8 @@ impl Notes {
                     .h(ROW)
                     .px_2()
                     .when(open, |row| row.bg(theme.open))
-                    .child(div().flex_1().min_w_0().truncate().when(open, |day| day.font_weight(FontWeight::MEDIUM)).child(day))
-                    .child(div().flex_none().text_color(theme.muted).child(note.job.clone()))
+                    .child(div().flex_none().when(open, |day| day.font_weight(FontWeight::MEDIUM)).child(day))
+                    .child(div().flex_1().min_w_0().truncate().text_right().text_color(theme.muted).child(note.job.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show(position);
                         cx.notify();
@@ -133,7 +134,7 @@ impl Notes {
             .id("note")
             .role(Role::Document)
             .flex_1()
-            .min_w_0()
+            .min_w(MAIN_MIN)
             .pr_6()
             .pb_6()
             .overflow_y_scroll()
@@ -214,6 +215,21 @@ mod tests {
             found,
             vec![(date("2026-12-21"), "daily".into()), (date("2026-12-21"), "weekly".into()), (date("2026-12-20"), "daily".into())]
         );
+    }
+
+    /// At its narrowest the list is `LIST_MIN` wide. A long job name must end in "..."
+    /// inside the list's padding, not run on and get cut off at the list's edge.
+    #[test]
+    fn a_long_job_name_stays_inside_the_narrowest_list() {
+        use crate::sections::harness::uneven_rows;
+        let folder = tempfile::tempdir().unwrap();
+        write(folder.path(), "weekly-engineering-review-and-planning/2026-12-21.md", "# Week");
+        let path = folder.path().to_path_buf();
+        let width = LIST_MIN + MAIN_MIN;
+        let mut shown = Shown::sized(gpui::size(width, px(480.)), move |_, _| Notes::new(&path));
+        let image = shown.picture();
+        assert!(uneven_rows(&image, width, px(16.), LIST_MIN - px(12.)) > 0, "the list drew no rows");
+        assert_eq!(uneven_rows(&image, width, LIST_MIN - px(12.), LIST_MIN), 0, "a row ran into the list's edge");
     }
 
     #[test]

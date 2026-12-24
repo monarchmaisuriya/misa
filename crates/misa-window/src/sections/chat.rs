@@ -7,7 +7,7 @@ use crate::recorder::{self, AskState, Chat as Open, ChatList, ChatMessage, ToolU
 use crate::search::cloud_service;
 use crate::sections::{models::runner_label, page, says};
 use crate::text_field::TextField;
-use crate::theme::{icon, Theme};
+use crate::theme::{icon, Theme, LIST_MIN, MAIN_MIN};
 use gpui::{
     actions, div, hsla, prelude::*, px, AnyElement, Context, Div, Entity, FontWeight, KeyBinding, Role, Stateful, Task, Window,
 };
@@ -525,11 +525,13 @@ impl Chat {
         let Some(open) = self.open.as_ref().filter(|open| !open.messages.is_empty() || open.pending.is_some()) else {
             let examples = EXAMPLES.iter().enumerate().map(|(index, &example)| {
                 pressable(("example", index), example, theme)
-                    .h(px(32.))
+                    .min_h(px(32.))
+                    .max_w_full()
+                    .py_1()
                     .px_3()
                     .border_1()
                     .border_color(theme.line)
-                    .child(example)
+                    .child(div().min_w_0().text_center().child(example))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.composer.update(cx, |field, cx| field.set_text(example, cx));
                     }))
@@ -541,14 +543,16 @@ impl Chat {
                 .items_center()
                 .justify_center()
                 .gap_4()
+                .px_6()
                 .child(icon("message-square", theme.muted).size_6())
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Ask Misa about your day"))
                 .child(
                     div()
+                        .text_center()
                         .text_color(theme.muted)
                         .child("Misa looks through what you saw and heard, then answers."),
                 )
-                .child(div().flex().flex_wrap().justify_center().gap_2().children(examples))
+                .child(div().w_full().flex().flex_wrap().justify_center().gap_2().children(examples))
                 .into_any_element();
         };
         let mut column = div()
@@ -698,8 +702,9 @@ impl Render for Chat {
             .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx)));
         let list = div()
             .id("chats")
-            .flex_none()
+            .flex_shrink_1()
             .w(px(240.))
+            .min_w(LIST_MIN)
             .h_full()
             .overflow_y_scroll()
             .border_r_1()
@@ -708,7 +713,7 @@ impl Render for Chat {
             .child(self.list(theme, cx));
         let talk = div()
             .flex_1()
-            .min_w_0()
+            .min_w(MAIN_MIN)
             .h_full()
             .flex()
             .flex_col()

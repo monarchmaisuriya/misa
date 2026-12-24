@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::controls::{filled, pressable, Hint};
-use crate::theme::{icon, Theme, ROW, TOP};
+use crate::theme::{icon, Theme, LIST_MIN, MAIN_MIN, ROW, TOP};
 use gpui::{
     canvas, div, fill, img, point, px, size, uniform_list, AccessibleAction, AnyElement, AnyView, App, ClickEvent,
     CursorStyle, Div, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseMoveEvent, ObjectFit, Render, Role,
@@ -10,7 +10,7 @@ use gpui::{
 };
 use misa_db::CallSide;
 
-/// Room for the close, minimise and zoom buttons.
+/// The search results and moment list beside the screen.
 const SIDE: Pixels = px(308.);
 const RESULT: Pixels = px(56.);
 const STRIP: Pixels = px(32.);
@@ -431,8 +431,9 @@ impl Timeline {
             .id("side")
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_shrink_1()
             .w(SIDE)
+            .min_w(LIST_MIN)
             .mr_3()
             .mb_3()
             .p_2()
@@ -694,7 +695,7 @@ impl Render for Timeline {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(MAIN_MIN)
                             .child(self.screen(theme, cx))
                             .child(self.caption(theme)),
                     )

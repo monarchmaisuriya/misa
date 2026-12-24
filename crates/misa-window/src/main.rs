@@ -60,11 +60,11 @@ fn main() -> anyhow::Result<()> {
         .detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(800.)), cx))),
-            window_min_size: Some(size(px(720.), px(480.))),
+            window_min_size: Some(size(misa_window::WINDOW_MIN_WIDTH, misa_window::WINDOW_MIN_HEIGHT)),
             titlebar: Some(TitlebarOptions {
                 title: Some(TIMELINE_APP_NAME.into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(18.), px(18.))),
+                traffic_light_position: Some(point(misa_window::WINDOW_BUTTONS_LEFT, misa_window::WINDOW_BUTTONS_TOP)),
             }),
             ..Default::default()
         };

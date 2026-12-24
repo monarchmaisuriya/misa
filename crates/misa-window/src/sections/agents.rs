@@ -178,6 +178,7 @@ impl Agents {
                     .gap_4()
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .min_w_0()
@@ -216,9 +217,10 @@ impl Agents {
                     .p_3()
                     .rounded_md()
                     .bg(theme.panel)
-                    .child(question)
+                    .child(div().flex_1().min_w_0().child(question))
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .gap_2()
                             .child(
