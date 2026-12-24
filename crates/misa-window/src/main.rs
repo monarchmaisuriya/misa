@@ -74,7 +74,7 @@ fn unlock_data(
     if arguments.key_from_input {
         return Ok(Unlocked::Key(misa_db::read_handed_data_key(input)?));
     }
-    match reopen(arguments.section.map(|section| section.name().to_ascii_lowercase())) {
+    match reopen(arguments.section.map(|section| section.argument().to_string())) {
         Ok(()) => return Ok(Unlocked::Reopening),
         Err(error) => eprintln!("reading the data key from the keychain: {error:#}"),
     }

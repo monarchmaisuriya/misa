@@ -7,6 +7,7 @@ use crate::sections::{agents::Agents, calls::Calls, health::Health, models::Mode
 use crate::sections::chat::Chat;
 use crate::sections::get_started::{self, GetStarted, Leave};
 use crate::sections::plugins::Plugins;
+use crate::sections::settings::SettingsPage;
 use crate::theme::{icon, Theme, Type, ROW, TOP, WINDOW_BUTTONS_END_POINTS};
 use crate::window_prefs::WindowPrefs;
 use crate::window::{Close, NextControl, PreviousControl, Timeline};
@@ -24,6 +25,8 @@ const SIDEBAR: Pixels = px(240.);
 const SIDEBAR_COLLAPSED: Pixels = px(WINDOW_BUTTONS_END_POINTS + 12.);
 /// The sidebar's open and collapse button.
 const TOGGLE: Pixels = px(32.);
+/// A group heading's height in the collapsed sidebar, where it is only a line.
+const DIVIDER: Pixels = px(10.);
 /// How often the footer asks Misa whether it is recording.
 const STATE_CHECK: Duration = Duration::from_secs(2);
 
@@ -96,61 +99,120 @@ pub fn footer_line(reading: &Reading) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Timeline,
-    Notes,
-    Calls,
-    Settings,
-    Health,
-    Agents,
-    Models,
     Chat,
+    Calls,
+    Notes,
+    Recording,
+    CallsVoice,
+    NotesMemory,
+    App,
+    Models,
+    Agents,
     Plugins,
+    Health,
 }
 
 impl Section {
-    /// In the order the sidebar lists them, which is also Cmd+1 to Cmd+9.
-    pub const ALL: [Section; 9] = [
+    /// The pages used every day, in sidebar order, which is also Cmd+1 to Cmd+4.
+    pub const DAILY: [Section; 4] = [Section::Timeline, Section::Chat, Section::Calls, Section::Notes];
+    /// The preference pages, drawn by the Settings page.
+    pub const PREFERENCES: [Section; 4] = [Section::Recording, Section::CallsVoice, Section::NotesMemory, Section::App];
+    /// The tool pages, listed under the preferences.
+    pub const TOOLS: [Section; 4] = [Section::Models, Section::Agents, Section::Plugins, Section::Health];
+    pub const ALL: [Section; 12] = [
         Section::Timeline,
-        Section::Notes,
-        Section::Calls,
-        Section::Settings,
-        Section::Health,
-        Section::Agents,
-        Section::Models,
         Section::Chat,
+        Section::Calls,
+        Section::Notes,
+        Section::Recording,
+        Section::CallsVoice,
+        Section::NotesMemory,
+        Section::App,
+        Section::Models,
+        Section::Agents,
         Section::Plugins,
+        Section::Health,
     ];
 
     pub fn icon(self) -> &'static str {
         match self {
             Section::Timeline => "clock",
-            Section::Notes => "notebook-pen",
-            Section::Calls => "phone",
-            Section::Settings => "settings",
-            Section::Health => "heart-pulse",
-            Section::Agents => "bot",
-            Section::Models => "cpu",
             Section::Chat => "message-square",
+            Section::Calls => "phone",
+            Section::Notes => "notebook-pen",
+            Section::Recording => "circle-dot",
+            Section::CallsVoice => "mic",
+            Section::NotesMemory => "list-checks",
+            Section::App => "settings",
+            Section::Models => "cpu",
+            Section::Agents => "bot",
             Section::Plugins => "puzzle",
+            Section::Health => "wrench",
         }
     }
 
+    /// The name people see.
     pub fn name(self) -> &'static str {
         match self {
             Section::Timeline => "Timeline",
-            Section::Notes => "Notes",
-            Section::Calls => "Calls",
-            Section::Settings => "Settings",
-            Section::Health => "Health",
-            Section::Agents => "Agents",
-            Section::Models => "Models",
             Section::Chat => "Chat",
-            Section::Plugins => "Plugins",
+            Section::Calls => "Calls",
+            Section::Notes => "Notes",
+            Section::Recording => "Recording",
+            Section::CallsVoice => "Calls and voice",
+            Section::NotesMemory => "Notes and memory",
+            Section::App => "App",
+            Section::Models => "AI models",
+            Section::Agents => "Agents",
+            Section::Plugins => "Plugins and jobs",
+            Section::Health => "Maintenance",
+        }
+    }
+
+    /// The name after `--section`. Only lowercase letters and hyphens,
+    /// because the running Misa's window route accepts nothing else.
+    pub fn argument(self) -> &'static str {
+        match self {
+            Section::Timeline => "timeline",
+            Section::Chat => "chat",
+            Section::Calls => "calls",
+            Section::Notes => "notes",
+            Section::Recording => "recording",
+            Section::CallsVoice => "calls-and-voice",
+            Section::NotesMemory => "notes-and-memory",
+            Section::App => "app",
+            Section::Models => "models",
+            Section::Agents => "agents",
+            Section::Plugins => "plugins",
+            Section::Health => "maintenance",
         }
     }
 
     /// The section named on the command line (`--section notes`), any case.
+    /// The names from before Settings was split still work.
     pub fn from_argument(argument: &str) -> Option<Section> {
-        Section::ALL.into_iter().find(|section| section.name().eq_ignore_ascii_case(argument))
+        let argument = argument.to_ascii_lowercase();
+        match argument.as_str() {
+            "settings" => Some(Section::Recording),
+            "health" => Some(Section::Health),
+            _ => Section::ALL.into_iter().find(|section| section.argument() == argument),
+        }
+    }
+
+    /// True for the pages listed in the sidebar's Settings mode.
+    pub fn is_settings(self) -> bool {
+        !Section::DAILY.contains(&self)
+    }
+
+    /// The part of Settings this page shows, for the preference pages.
+    pub fn settings_page(self) -> Option<SettingsPage> {
+        match self {
+            Section::Recording => Some(SettingsPage::Recording),
+            Section::CallsVoice => Some(SettingsPage::CallsVoice),
+            Section::NotesMemory => Some(SettingsPage::NotesMemory),
+            Section::App => Some(SettingsPage::App),
+            _ => None,
+        }
     }
 
     /// The plugin that provides the section. While it is off, the sidebar
@@ -180,14 +242,20 @@ pub struct ToggleSidebar;
 #[action(namespace = shell, no_json)]
 pub struct Show(pub Section);
 
-const SHORTCUTS: [&str; 9] = ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9"];
-const SHORTCUT_NAMES: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
+/// Opens Settings on the settings page opened last.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = shell, no_json)]
+pub struct OpenSettings;
+
+const SHORTCUTS: [&str; 4] = ["cmd-1", "cmd-2", "cmd-3", "cmd-4"];
+const SHORTCUT_NAMES: [&str; 4] = ["⌘1", "⌘2", "⌘3", "⌘4"];
 
 pub fn keys() -> Vec<KeyBinding> {
     let shell = Some("Shell");
     let mut keys: Vec<KeyBinding> =
-        Section::ALL.iter().zip(SHORTCUTS).map(|(&section, keys)| KeyBinding::new(keys, Show(section), shell)).collect();
+        Section::DAILY.iter().zip(SHORTCUTS).map(|(&section, keys)| KeyBinding::new(keys, Show(section), shell)).collect();
     keys.extend([
+        KeyBinding::new("cmd-,", OpenSettings, shell),
         KeyBinding::new("cmd-k", Ask, shell),
         KeyBinding::new("cmd-\\", ToggleSidebar, shell),
         KeyBinding::new("cmd-w", Close, shell),
@@ -199,6 +267,10 @@ pub fn keys() -> Vec<KeyBinding> {
 
 pub struct Shell {
     open: Section,
+    /// The daily page Back returns to.
+    last_daily: Section,
+    /// The settings page Cmd+, opens.
+    last_settings: Section,
     timeline: Entity<Timeline>,
     notes: Entity<Notes>,
     calls: Entity<Calls>,
@@ -253,6 +325,7 @@ impl Shell {
                 this.get_started = None;
                 if let Leave::OpenModels = leave {
                     this.open = Section::Models;
+                    this.last_settings = Section::Models;
                     this.models.update(cx, |models, cx| models.reload(cx));
                 }
                 cx.notify();
@@ -260,6 +333,8 @@ impl Shell {
         });
         Self {
             open: Section::Timeline,
+            last_daily: Section::Timeline,
+            last_settings: Section::Recording,
             timeline,
             notes,
             calls,
@@ -315,9 +390,14 @@ impl Shell {
             self.reading = reading;
             self.refused = None;
             if self.hidden(self.open) {
-                // Focus still sits in the hidden section, so shortcuts would stop working.
-                self.open = Section::Timeline;
-                self.refocus = true;
+                if self.open.is_settings() {
+                    // Settings pages share one focus handle, so focus stays put.
+                    self.open = Section::Recording;
+                } else {
+                    // Focus still sits in the hidden section, so shortcuts would stop working.
+                    self.open = Section::Timeline;
+                    self.refocus = true;
+                }
             }
             cx.notify();
         }
@@ -382,13 +462,24 @@ impl Shell {
         }
         self.open = section;
         self.get_started = None;
+        if section.is_settings() {
+            self.last_settings = section;
+        } else {
+            self.last_daily = section;
+        }
+        if let Some(page) = section.settings_page() {
+            self.settings.update(cx, |settings, cx| {
+                settings.set_page(page, cx);
+                settings.reload(cx);
+            });
+        }
         match section {
             Section::Notes => self.notes.update(cx, |notes, cx| {
                 notes.reload();
                 cx.notify();
             }),
             Section::Calls => self.calls.update(cx, |calls, cx| calls.reload(cx)),
-            Section::Settings => self.settings.update(cx, |settings, cx| settings.reload(cx)),
+            Section::Recording | Section::CallsVoice | Section::NotesMemory | Section::App => {}
             Section::Health => self.health.update(cx, |health, cx| health.reload(cx)),
             Section::Agents => self.agents.update(cx, |agents, cx| agents.reload(cx)),
             Section::Models => self.models.update(cx, |models, cx| models.reload(cx)),
@@ -403,6 +494,18 @@ impl Shell {
         };
         focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Opens Settings on the page opened last, or Recording if that page is hidden.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = if self.hidden(self.last_settings) { Section::Recording } else { self.last_settings };
+        self.show(page, window, cx);
+    }
+
+    /// Leaves Settings for the daily page opened last, or Timeline if that page is hidden.
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = if self.hidden(self.last_daily) { Section::Timeline } else { self.last_daily };
+        self.show(page, window, cx);
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -455,29 +558,109 @@ impl Shell {
             .when(collapsed, |rail| {
                 rail.child(div().flex().flex_none().justify_center().h(ROW).mb_0p5().child(self.toggle(theme, cx)))
             })
-            .child(div().id("sections").flex().flex_col().gap_0p5().px_2().role(Role::List).children(
-                Section::ALL.iter().zip(SHORTCUT_NAMES).filter(|(&section, _)| !self.hidden(section)).map(|(&section, keys)| {
-                    let open = section == self.open && self.get_started.is_none();
-                    let name = section.name();
-                    pressable(name, name, theme)
-                        .aria_selected(open)
-                        .aria_keyshortcuts(keys)
-                        .h(ROW)
-                        .px_2()
-                        .gap_2()
-                        .when(collapsed, |row| {
-                            row.justify_center().tooltip(move |_, cx| -> AnyView {
-                                cx.new(|_| Hint(format!("{name}  {keys}").into())).into()
-                            })
-                        })
-                        .when(open, |row| row.bg(theme.open).label())
-                        .when(!open, |row| row.text_color(theme.muted))
-                        .child(icon(section.icon(), if open { theme.text } else { theme.muted }))
-                        .when(!collapsed, |row| row.child(name))
-                        .on_click(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))
-                }),
-            ))
+            .child(
+                div()
+                    .id("sections")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_2()
+                    .role(Role::List)
+                    .children(self.sidebar_rows(theme, cx)),
+            )
+            .when(!self.open.is_settings() || self.get_started.is_some(), |rail| {
+                rail.child(div().flex_none().px_2().child(self.settings_row(theme, cx)))
+            })
             .child(self.footer(theme, cx))
+    }
+
+    /// The rows of the sidebar list: the daily pages, or in Settings the
+    /// Back row and the settings pages under two headings.
+    fn sidebar_rows(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let collapsed = self.collapsed;
+        let page_row = |this: &Self, section: Section, keys: Option<&'static str>, cx: &mut Context<Self>| {
+            let open = section == this.open && this.get_started.is_none();
+            let name = section.name();
+            pressable(name, name, theme)
+                .aria_selected(open)
+                .when_some(keys, |row, keys| row.aria_keyshortcuts(keys))
+                .flex_none()
+                .h(ROW)
+                .px_2()
+                .gap_2()
+                .when(collapsed, |row| {
+                    row.justify_center().tooltip(move |_, cx| -> AnyView {
+                        let hint = match keys {
+                            Some(keys) => format!("{name}  {keys}"),
+                            None => name.to_string(),
+                        };
+                        cx.new(|_| Hint(hint.into())).into()
+                    })
+                })
+                .when(open, |row| row.bg(theme.open).label())
+                .when(!open, |row| row.text_color(theme.muted))
+                .child(icon(section.icon(), if open { theme.text } else { theme.muted }))
+                .when(!collapsed, |row| row.child(name))
+                .on_click(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))
+                .into_any_element()
+        };
+        if !self.open.is_settings() || self.get_started.is_some() {
+            return Section::DAILY
+                .iter()
+                .zip(SHORTCUT_NAMES)
+                .filter(|(&section, _)| !self.hidden(section))
+                .map(|(&section, keys)| page_row(self, section, Some(keys), cx))
+                .collect();
+        }
+        let heading = |title: &'static str| {
+            div()
+                .flex()
+                .flex_none()
+                .items_end()
+                .h(if collapsed { DIVIDER } else { ROW })
+                .px_2()
+                .when(collapsed, |row| row.items_center().justify_center().child(div().w_4().h_px().bg(theme.line)))
+                .when(!collapsed, |row| row.pb_1())
+                .when(!collapsed, |row| row.small().text_color(theme.muted).child(title))
+                .into_any_element()
+        };
+        let back = pressable("back", "Back", theme)
+            .flex_none()
+            .h(ROW)
+            .px_2()
+            .gap_2()
+            .text_color(theme.muted)
+            .when(collapsed, |row| row.justify_center().tooltip(|_, cx| -> AnyView { cx.new(|_| Hint("Back".into())).into() }))
+            .child(icon("back", theme.muted))
+            .when(!collapsed, |row| row.child("Back"))
+            .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)))
+            .into_any_element();
+        let mut rows = vec![back, heading("Preferences")];
+        rows.extend(Section::PREFERENCES.iter().map(|&section| page_row(self, section, None, cx)));
+        rows.push(heading("Tools"));
+        rows.extend(Section::TOOLS.iter().filter(|&&section| !self.hidden(section)).map(|&section| page_row(self, section, None, cx)));
+        rows
+    }
+
+    /// The row above the footer that opens Settings.
+    fn settings_row(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.collapsed;
+        pressable("Settings", "Settings", theme)
+            .aria_keyshortcuts("⌘,")
+            .h(ROW)
+            .px_2()
+            .mb_0p5()
+            .gap_2()
+            .text_color(theme.muted)
+            .when(collapsed, |row| {
+                row.justify_center().tooltip(|_, cx| -> AnyView { cx.new(|_| Hint("Settings  ⌘,".into())).into() })
+            })
+            .child(icon("settings", theme.muted))
+            .when(!collapsed, |row| row.child("Settings"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
     }
 
     /// One line at the bottom of the sidebar. Its height never changes, so
@@ -488,7 +671,6 @@ impl Shell {
         div()
             .id("recorder-state")
             .role(Role::Status)
-            .mt_auto()
             .flex()
             .flex_none()
             .items_center()
@@ -543,7 +725,9 @@ impl Shell {
             Section::Timeline => div().size_full().child(self.timeline.clone()),
             Section::Notes => div().size_full().track_focus(&self.focus).child(self.notes.clone()),
             Section::Calls => div().size_full().track_focus(&self.focus).child(self.calls.clone()),
-            Section::Settings => div().size_full().track_focus(&self.focus).child(self.settings.clone()),
+            Section::Recording | Section::CallsVoice | Section::NotesMemory | Section::App => {
+                div().size_full().track_focus(&self.focus).child(self.settings.clone())
+            }
             Section::Health => div().size_full().track_focus(&self.focus).child(self.health.clone()),
             Section::Agents => div().size_full().track_focus(&self.focus).child(self.agents.clone()),
             Section::Models => div().size_full().track_focus(&self.focus).child(self.models.clone()),
@@ -572,6 +756,7 @@ impl Render for Shell {
                 this.show(Section::Timeline, window, cx);
                 this.timeline.clone().update(cx, |timeline, cx| timeline.focus_question(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
@@ -703,6 +888,13 @@ mod tests {
             self.cx.update(|cx| shell.read_with(cx, |this, _| this.open_section())).unwrap()
         }
 
+        /// Opens `section` as a sidebar click or shortcut would.
+        fn show(&mut self, section: Section) {
+            let shell = self.window;
+            self.cx.update(|cx| shell.update(cx, |this, window, cx| this.show(section, window, cx))).unwrap();
+            self.cx.run_until_parked();
+        }
+
         fn collapsed(&mut self) -> bool {
             let shell = self.window;
             self.cx.update(|cx| shell.read_with(cx, |this, _| this.collapsed)).unwrap()
@@ -763,7 +955,7 @@ mod tests {
     #[test]
     fn opening_any_section_leaves_get_started_for_now_without_finishing_it() {
         let mut shown = Shown::first_run();
-        shown.press("cmd-2");
+        shown.press("cmd-4");
         assert_eq!(shown.open(), Section::Notes);
         assert!(!shown.getting_started());
         let mut shown = shown.reopen();
@@ -775,16 +967,95 @@ mod tests {
         assert_eq!(Section::from_argument("notes"), Some(Section::Notes));
         assert_eq!(Section::from_argument("Chat"), Some(Section::Chat));
         assert_eq!(Section::from_argument("notes-folder"), None);
+        // The names from before Settings was split.
+        assert_eq!(Section::from_argument("settings"), Some(Section::Recording));
+        assert_eq!(Section::from_argument("Health"), Some(Section::Health));
+        for section in Section::ALL {
+            assert_eq!(Section::from_argument(section.argument()), Some(section));
+            assert_eq!(Section::from_argument(&section.argument().to_uppercase()), Some(section));
+        }
+    }
+
+    /// The running Misa's window route takes only 1 to 32 lowercase letters
+    /// and hyphens, so every name the window sends on reopen must fit.
+    #[test]
+    fn every_section_name_passes_the_window_route_check() {
+        for section in Section::ALL {
+            let name = section.argument();
+            assert!((1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_lowercase() || c == '-'), "{name}");
+        }
     }
 
     #[test]
-    fn the_shortcuts_open_each_section_and_return_to_the_timeline() {
+    fn the_sidebar_lists_four_daily_pages_or_back_and_eight_settings_pages() {
+        let daily: Vec<_> = Section::ALL.into_iter().filter(|s| !s.is_settings()).collect();
+        assert_eq!(daily, Section::DAILY);
+        let settings: Vec<_> = Section::PREFERENCES.into_iter().chain(Section::TOOLS).collect();
+        assert_eq!(settings, Section::ALL.into_iter().filter(|s| s.is_settings()).collect::<Vec<_>>());
+        let pages: Vec<_> = Section::PREFERENCES.into_iter().filter_map(Section::settings_page).collect();
+        assert_eq!(pages, SettingsPage::ALL);
+    }
+
+    #[test]
+    fn the_shortcuts_open_each_daily_page_and_cmd_comma_opens_settings() {
         let mut shown = Shown::new();
         assert_eq!(shown.open(), Section::Timeline);
-        for (&section, keys) in Section::ALL.iter().zip(SHORTCUTS).rev() {
+        for (&section, keys) in Section::DAILY.iter().zip(SHORTCUTS).rev() {
             shown.press(keys);
             assert_eq!(shown.open(), section, "after {keys}");
         }
+        shown.press("cmd-,");
+        assert_eq!(shown.open(), Section::Recording, "Settings opens on Recording the first time");
+        shown.show(Section::Models);
+        shown.press("cmd-2");
+        assert_eq!(shown.open(), Section::Chat);
+        shown.press("cmd-,");
+        assert_eq!(shown.open(), Section::Models, "Settings opens on the page opened last");
+    }
+
+    #[test]
+    fn back_returns_to_the_daily_page_opened_last() {
+        let mut shown = Shown::new();
+        shown.press("cmd-3");
+        shown.press("cmd-,");
+        shown.show(Section::App);
+        // Back is the first row of the list in Settings.
+        shown.click(point(px(40.), TOP + ROW / 2.));
+        assert_eq!(shown.open(), Section::Calls);
+    }
+
+    #[test]
+    fn settings_and_back_fall_back_when_the_page_they_remember_is_hidden() {
+        let mut shown = Shown::new();
+        shown.press("cmd-2");
+        shown.show(Section::Models);
+        let mut off = running(false, None);
+        if let Reading::Running(state) = &mut off {
+            state.plugins_off = vec!["chat".into(), "models".into()];
+        }
+        let shell = shown.window;
+        shown.cx.update(|cx| shell.update(cx, |this, _, cx| this.heard(off, cx))).unwrap();
+        assert_eq!(shown.open(), Section::Recording, "a hidden settings page leaves for Recording");
+        shown.click(point(px(40.), TOP + ROW / 2.));
+        assert_eq!(shown.open(), Section::Timeline, "Back skips the hidden Chat");
+        shown.press("cmd-,");
+        assert_eq!(shown.open(), Section::Recording);
+    }
+
+    #[test]
+    fn open_models_from_get_started_shows_the_settings_sidebar() {
+        let mut shown = Shown::first_run();
+        let shell = shown.window;
+        shown.cx.update(|cx| {
+            let page = shell.read_with(cx, |this, _| this.get_started.clone().unwrap()).unwrap();
+            page.update(cx, |_, cx| cx.emit(Leave::OpenModels));
+        });
+        shown.cx.run_until_parked();
+        assert_eq!(shown.open(), Section::Models);
+        assert!(shown.open().is_settings());
+        shown.press("cmd-1");
+        shown.press("cmd-,");
+        assert_eq!(shown.open(), Section::Models);
     }
 
     fn running(paused: bool, status: Option<&str>) -> Reading {
@@ -883,7 +1154,7 @@ mod tests {
     #[test]
     fn cmd_k_opens_the_timeline_with_the_keyboard_in_its_question() {
         let mut shown = Shown::new();
-        shown.press("cmd-3");
+        shown.press("cmd-4");
         shown.press("cmd-k");
         assert_eq!(shown.open(), Section::Timeline);
         let shell = shown.window;
@@ -971,7 +1242,7 @@ mod tests {
         let notes = shown._folder.path().join("notes/daily");
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(notes.join("2026-12-22.md"), "# Tuesday").unwrap();
-        shown.press("cmd-2");
+        shown.press("cmd-4");
         let shell = shown.window;
         let listed = shown.cx.update(|cx| shell.read_with(cx, |this, cx| this.notes.read(cx).notes.clone())).unwrap();
         assert_eq!(listed.map(|notes| notes.len()), Ok(1));
@@ -980,17 +1251,32 @@ mod tests {
     #[test]
     fn clicking_a_sidebar_row_opens_its_section() {
         let mut shown = Shown::new();
-        for (row, &section) in Section::ALL.iter().enumerate().rev() {
+        for (row, &section) in Section::DAILY.iter().enumerate().rev() {
             // Rows sit under the top bar, 2 px apart.
             shown.click(point(px(40.), TOP + (ROW + px(2.)) * row as f32 + ROW / 2.));
             assert_eq!(shown.open(), section, "after clicking row {row}");
         }
+        // The Settings row sits just above the footer.
+        shown.click(point(px(40.), px(800.) - px(8.) - ROW - px(2.) - ROW / 2.));
+        assert_eq!(shown.open(), Section::Recording);
+        for (row, section) in settings_rows() {
+            shown.click(point(px(40.), TOP + (ROW + px(2.)) * row as f32 + ROW / 2.));
+            assert_eq!(shown.open(), section, "after clicking settings row {row}");
+        }
+    }
+
+    /// In Settings: row 0 is Back, 1 a heading, 2 to 5 the preferences,
+    /// 6 a heading, 7 to 10 the tools.
+    fn settings_rows() -> Vec<(usize, Section)> {
+        let preferences = Section::PREFERENCES.into_iter().enumerate().map(|(i, s)| (i + 2, s));
+        let tools = Section::TOOLS.into_iter().enumerate().map(|(i, s)| (i + 7, s));
+        preferences.chain(tools).rev().collect()
     }
 
     #[test]
     fn a_turned_off_plugin_hides_its_section_and_leaves_it_when_open() {
         let mut shown = Shown::new();
-        shown.press("cmd-8");
+        shown.press("cmd-2");
         assert_eq!(shown.open(), Section::Chat);
         let mut off = running(false, None);
         if let Reading::Running(state) = &mut off {
@@ -999,13 +1285,13 @@ mod tests {
         let shell = shown.window;
         shown.cx.update(|cx| shell.update(cx, |this, _, cx| this.heard(off, cx))).unwrap();
         assert_eq!(shown.open(), Section::Timeline);
-        shown.press("cmd-8");
+        shown.press("cmd-2");
         assert_eq!(shown.open(), Section::Timeline, "a hidden section's shortcut does nothing");
         let hidden: Vec<_> =
             shown.cx.update(|cx| shell.read_with(cx, |this, _| Section::ALL.into_iter().filter(|s| this.hidden(*s)).collect())).unwrap();
         assert_eq!(hidden, [Section::Chat]);
-        shown.press("cmd-9");
-        assert_eq!(shown.open(), Section::Plugins, "the next row still opens");
+        shown.press("cmd-3");
+        assert_eq!(shown.open(), Section::Calls, "the next row still opens");
     }
 
     #[test]
@@ -1030,9 +1316,17 @@ mod tests {
     fn clicking_a_collapsed_sidebar_icon_opens_its_section() {
         let mut shown = Shown::new();
         shown.press("cmd-\\");
-        for (row, &section) in Section::ALL.iter().enumerate().rev() {
+        for (row, &section) in Section::DAILY.iter().enumerate().rev() {
             shown.click(point(SIDEBAR_COLLAPSED / 2., collapsed_rows_top() + (ROW + px(2.)) * row as f32 + ROW / 2.));
             assert_eq!(shown.open(), section, "after clicking icon {row}");
+        }
+        shown.press("cmd-,");
+        for (row, section) in settings_rows() {
+            // Collapsed, the two group headings are short divider lines.
+            let dividers_above = [1, 6].iter().filter(|&&divider| divider < row).count() as f32;
+            let top = collapsed_rows_top() + (ROW + px(2.)) * row as f32 - (ROW - DIVIDER) * dividers_above;
+            shown.click(point(SIDEBAR_COLLAPSED / 2., top + ROW / 2.));
+            assert_eq!(shown.open(), section, "after clicking settings icon {row}");
         }
     }
 
@@ -1079,8 +1373,8 @@ mod tests {
             if shown.collapsed() != collapsed {
                 shown.press("cmd-\\");
             }
-            for (&section, keys) in Section::ALL.iter().zip(SHORTCUTS) {
-                shown.press(keys);
+            for section in Section::ALL {
+                shown.show(section);
                 let image = shown.picture(section);
                 let rows = crate::sections::harness::uneven_rows(&image, WINDOW_MIN_WIDTH, WINDOW_MIN_WIDTH - px(8.), WINDOW_MIN_WIDTH);
                 if rows > 0 {
@@ -1106,11 +1400,11 @@ mod tests {
                 if shown.collapsed() != collapsed {
                     shown.press("cmd-\\");
                 }
-                for (&section, keys) in Section::ALL.iter().zip(SHORTCUTS) {
-                    shown.press(keys);
+                for section in Section::ALL {
+                    shown.show(section);
                     let image = shown.picture(section);
                     let state = if collapsed { "collapsed" } else { "open" };
-                    let name = format!("{label}-{state}-{}.png", section.name().to_lowercase());
+                    let name = format!("{label}-{state}-{}.png", section.argument());
                     image.save(std::path::Path::new(&folder).join(name)).unwrap();
                 }
             }

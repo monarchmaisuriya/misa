@@ -26,7 +26,42 @@ const KEEP_CHOICES: [KeepDays; 6] = [
     KeepDays::Forever,
 ];
 
+/// The four pages Settings is split into. Each shows some of `layout`'s
+/// groups; together they show every group once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SettingsPage {
+    Recording,
+    CallsVoice,
+    NotesMemory,
+    App,
+}
+
+impl SettingsPage {
+    pub const ALL: [SettingsPage; 4] = [SettingsPage::Recording, SettingsPage::CallsVoice, SettingsPage::NotesMemory, SettingsPage::App];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsPage::Recording => "Recording",
+            SettingsPage::CallsVoice => "Calls and voice",
+            SettingsPage::NotesMemory => "Notes and memory",
+            SettingsPage::App => "App",
+        }
+    }
+
+    /// The `layout` group titles shown on this page, in order.
+    pub fn groups(self) -> &'static [&'static str] {
+        match self {
+            SettingsPage::Recording => &["Capture", "Keep", "Privacy", "Apps"],
+            SettingsPage::CallsVoice => &["Calls", "Voice", "Notifications"],
+            SettingsPage::NotesMemory => &["Notes", "Memory and goals", "Selected text and snippets"],
+            SettingsPage::App => &["Menu bar", "Misa"],
+        }
+    }
+}
+
 pub struct Settings {
+    /// The page being shown.
+    page: SettingsPage,
     data_dir: PathBuf,
     background: Handle,
     shown: Shown,
@@ -111,6 +146,7 @@ struct Row {
 impl Settings {
     pub fn new(data_dir: &Path, background: Handle, _misa: PathBuf, cx: &mut Context<Self>) -> Self {
         Self {
+            page: SettingsPage::Recording,
             data_dir: data_dir.to_path_buf(),
             background,
             shown: Shown::Reading,
@@ -128,6 +164,14 @@ impl Settings {
     }
 
     /// Called each time the section opens, and after each accepted change.
+    /// Shows one part of Settings.
+    pub fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            cx.notify();
+        }
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.data_dir.clone();
         self.away(async move { recorder::settings(&data_dir).await }, cx, |this, read, cx| {
@@ -636,7 +680,7 @@ fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
             "Capture",
             vec![
                 Row {
-                    label: "Capture",
+                    label: "Capture mode",
                     hint: Some("When something changes, or on a fixed beat.".into()),
                     control: choices_of(
                         "capture_mode",
@@ -711,7 +755,7 @@ fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
             "Notifications",
             vec![
                 Row {
-                    label: "Notifications",
+                    label: "Show notifications",
                     hint: Some("Tells you when a call summary is ready. Held during calls and quiet hours.".into()),
                     control: {
                         let n = &values.notifications;
@@ -1138,8 +1182,8 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
         let (values, live) = match &self.shown {
-            Shown::Reading => return page("Settings", None::<Div>, says("Reading settings", theme), theme),
-            Shown::Failed(error) => return page("Settings", None::<Div>, says(error.clone(), theme), theme),
+            Shown::Reading => return page(self.page.title(), None::<Div>, says("Reading settings", theme), theme),
+            Shown::Failed(error) => return page(self.page.title(), None::<Div>, says(error.clone(), theme), theme),
             Shown::Live(values) => (values.clone(), true),
             Shown::FromFile(values) => (values.clone(), false),
         };
@@ -1149,7 +1193,11 @@ impl Render for Settings {
                 self.instruction_field(app, &rule.instructions, cx);
             }
         }
-        let groups = layout(&values).into_iter().enumerate().map(|(index, (title, rows))| {
+        let mut groups = layout(&values);
+        let wanted = self.page.groups();
+        groups.retain(|(title, _)| wanted.contains(title));
+        groups.sort_by_key(|(title, _)| wanted.iter().position(|wanted| wanted == title));
+        let groups = groups.into_iter().enumerate().map(|(index, (title, rows))| {
             let rows = rows.into_iter().map(|row| {
                 let refused: Vec<_> = row.kinds.iter().filter_map(|kind| self.refused.get(kind).cloned()).collect();
                 let control = div()
@@ -1177,7 +1225,7 @@ impl Render for Settings {
                 body.child(notice("from-file", "Misa isn't running. These are the settings in config.toml; open Misa to change them.", Tone::Info, theme))
             })
             .children(groups);
-        page("Settings", None::<Div>, body, theme)
+        page(self.page.title(), None::<Div>, body, theme)
     }
 }
 
@@ -1602,5 +1650,15 @@ mod tests {
     fn draws_every_group() {
         let mut open = open(None, true);
         open.window.draw("settings");
+    }
+
+    #[test]
+    fn the_four_pages_show_every_group_exactly_once() {
+        let values = from_file(&misa_config::UserConfig::default());
+        let mut shown: Vec<&str> = SettingsPage::ALL.iter().flat_map(|page| page.groups().iter().copied()).collect();
+        let mut all: Vec<&str> = layout(&values).into_iter().map(|(title, _)| title).collect();
+        shown.sort();
+        all.sort();
+        assert_eq!(shown, all);
     }
 }

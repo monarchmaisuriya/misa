@@ -41,6 +41,8 @@ pub(crate) enum Look {
     Primary,
     /// Any other action.
     Secondary,
+    /// An action that deletes or rebuilds data.
+    Danger,
 }
 
 /// A button with words and, before them, an optional icon. Every action in
@@ -56,10 +58,15 @@ pub(crate) fn action(
     theme: Theme,
 ) -> Stateful<Div> {
     let label = label.into();
-    let ink = if look == Look::Primary { theme.background } else { theme.text };
+    let ink = match look {
+        Look::Primary => theme.background,
+        Look::Secondary => theme.text,
+        Look::Danger => theme.danger,
+    };
     let base = match look {
         Look::Primary => filled(id, label.clone(), theme),
         Look::Secondary => pressable(id, label.clone(), theme).border_1().border_color(theme.line),
+        Look::Danger => pressable(id, label.clone(), theme).border_1().border_color(theme.danger).text_color(theme.danger),
     };
     base.flex_none()
         .h(CONTROL)

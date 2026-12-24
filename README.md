@@ -97,25 +97,33 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 "Open Timeline" in the menu opens a window that shows one day: every screen and call in a list, the picture or the call's words beside it, and a strip of the whole day below. Play shows the screens one after another and plays the sound of a call.
 
-The window has nine sections in a sidebar, so everything the menu and the `misa` commands do can also be done from it. Cmd+1 to Cmd+9 open them, and Cmd+\\ collapses the sidebar to icons:
+The sidebar shows the four pages you use every day. Cmd+1 to Cmd+4 open them, and Cmd+\\ collapses the sidebar to icons:
 
-| Section | What it holds |
+| Page | What it holds |
 | --- | --- |
 | Timeline | The day, search, and Ask |
-| Notes | Daily notes, newest first |
-| Calls | Past calls, their words, and export to MP4 |
-| Settings | Every setting in `config.toml`, changed while Misa runs |
-| Health | Status, timings, doctor, database check, backup, unlock, cleanup and repair |
-| Agents | Install or remove agent skills, the API token, the agent read log, and skill drafts |
-| Models | The runner and model for daily notes, Ask and chat; the speech-to-text model; the search-by-meaning model (shown, not changeable). Speech models already downloaded are marked "on this Mac", the one that fits this Mac is marked "suggested", and Ollama's installed models are offered as choices |
 | Chat | Conversations with Misa, saved in `~/.misa/chats/` |
-| Plugins | Turn each plugin on or off, and see background jobs, with Retry or Cancel |
+| Calls | Past calls, their words, and export to MP4 |
+| Notes | Daily notes, newest first |
+
+Everything else is under **Settings** at the bottom of the sidebar (Cmd+,). The sidebar then lists the settings pages instead, with **Back** at the top to return to the page you came from. Everything the menu and the `misa` commands do can be done from these pages:
+
+| Settings page | What it holds |
+| --- | --- |
+| Recording | Capture mode, how long to keep media and text, privacy, apps never recorded, and rules per app |
+| Calls and voice | Call detection and transcript language, dictation and spoken replies, notifications |
+| Notes and memory | Daily notes, memory notes and goals, the selected-text popup and snippets |
+| App | Menu bar icons, start at login, and the Misa data folder |
+| AI models | The runner and model for daily notes, Ask and chat; the speech-to-text model; the search-by-meaning model (shown, not changeable). Speech models already downloaded are marked "on this Mac", the one that fits this Mac is marked "suggested", and Ollama's installed models are offered as choices |
+| Agents | Install or remove agent skills, the API token, the agent read log, and skill drafts |
+| Plugins and jobs | Turn each plugin on or off, and see background jobs, with Retry or Cancel |
+| Maintenance | Status, timings, doctor, database check, backup, unlock, cleanup and repair |
 
 The sidebar footer shows whether Misa is recording, with a Start or Stop button.
 
 The first time the window opens it shows **Get started**: the suggested speech model with a Use button, a link to Models, and a Done button. It comes back at each launch until Done is pressed, which writes `~/.misa/setup-done`. It changes nothing about recording.
 
-The Health page's **Timings** group shows the average time to read text from a screen, write to the database, take the first picture, and turn speech into text (averaged since Misa started), plus how many audio segments wait to be transcribed. The window reads them from `GET /control/timings`.
+The Maintenance page's **Timings** group shows the average time to read text from a screen, write to the database, take the first picture, and turn speech into text (averaged since Misa started), plus how many audio segments wait to be transcribed. The window reads them from `GET /control/timings`.
 
 **Chat** lets you talk to Misa the way an agent does through its MCP tools: the model can search your moments, read the timeline and open notes, and shows which tools it used. Chat uses the runner and model set for it on the Models page, or Ask's when none is set. Each chat is a file in `~/.misa/chats/`, readable only by you. Enter sends, Shift+Enter starts a new line, and "Ask again" retries a question that went unanswered. A cloud runner asks once per window before any text leaves the Mac.
 
@@ -129,7 +137,8 @@ The Health page's **Timings** group shows the average time to read text from a s
 | Escape | Leave the search |
 | Cmd [, Cmd ], Cmd T | Day before, day after, today |
 | Cmd L | Show or hide the list |
-| Cmd 1 to Cmd 6 | Open a section |
+| Cmd 1 to Cmd 4 | Open Timeline, Chat, Calls or Notes |
+| Cmd , | Open Settings |
 | Cmd K | Go to the search box |
 | Cmd Enter | Ask |
 | Cmd W, Cmd Q | Close the window |
@@ -286,7 +295,7 @@ pictures = false
 instructions = "Work chat. Name the channel when you quote it."
 ```
 
-A rule per app, set in Settings > Apps or under `[apps."Name"]`, applies while Misa runs:
+A rule per app, set in Settings > Recording > Apps or under `[apps."Name"]`, applies while Misa runs:
 
 - `record = false`: the app is never recorded, the same as listing it in `excluded_apps`.
 - `pictures = false`: the app's screen text is kept, but no screenshot is saved.

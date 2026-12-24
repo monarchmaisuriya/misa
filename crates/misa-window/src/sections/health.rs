@@ -30,14 +30,36 @@ impl Command {
 
     fn name(self) -> &'static str {
         match self {
-            Command::Status => "Status",
-            Command::Doctor => "Run doctor",
-            Command::Check => "Check database",
+            Command::Status => "Recorder status",
+            Command::Doctor => "Doctor",
+            Command::Check => "Database check",
+            Command::Backup => "Backup",
+            Command::Unlock => "Repair lock",
+            Command::CleanupPreview => "Clean-up preview",
+            Command::Cleanup => "Clean up old data",
+            Command::Repair => "Repair database",
+        }
+    }
+
+    /// The word on the row's button: what pressing it does.
+    fn button(self) -> &'static str {
+        match self {
+            Command::Status => "Show",
+            Command::Doctor => "Run",
+            Command::Check => "Check",
             Command::Backup => "Back up",
-            Command::Unlock => "Unlock",
-            Command::CleanupPreview => "Preview clean up",
+            Command::Unlock => "Clear",
+            Command::CleanupPreview => "Preview",
             Command::Cleanup => "Clean up",
             Command::Repair => "Repair",
+        }
+    }
+
+    /// How the button looks: red for the two that delete or rebuild data.
+    fn look(self) -> Look {
+        match self {
+            Command::Cleanup | Command::Repair => Look::Danger,
+            _ => Look::Secondary,
         }
     }
 
@@ -235,7 +257,7 @@ impl Health {
         let action = if running {
             div().small().text_color(theme.muted).child("Running…").into_any_element()
         } else {
-            action(command.id(), command.name(), None, Look::Secondary, true, theme)
+            action(command.id(), command.button(), None, command.look(), true, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.press(command, cx)))
                 .into_any_element()
         };
@@ -294,7 +316,7 @@ impl Health {
                             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
                     .child(
-                        action("confirm-go", command.name(), None, Look::Primary, true, theme)
+                        action("confirm-go", command.button(), None, if command.look() == Look::Danger { Look::Danger } else { Look::Primary }, true, theme)
                             .on_click(cx.listener(move |this, _, _, cx| this.press(command, cx))),
                     ),
             )
@@ -402,7 +424,7 @@ impl Render for Health {
             .child(heading("Repair"))
             .children(repairs)
             .when_some(note, |body, note| body.child(div().pt_3().child(notice("repairs-note", note, Tone::Info, theme))));
-        page("Health", None::<Div>, body, theme)
+        page("Maintenance", None::<Div>, body, theme)
     }
 }
 
@@ -455,6 +477,26 @@ mod tests {
 
     fn finished(health: &Health, command: Command) -> bool {
         matches!(health.runs.get(&command), Some(Run::Finished(_)))
+    }
+
+    #[test]
+    fn each_row_is_named_by_a_noun_and_its_button_by_a_verb() {
+        let pairs: Vec<_> = Command::CHECKS.iter().chain(&Command::REPAIRS).map(|c| (c.name(), c.button())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("Recorder status", "Show"),
+                ("Doctor", "Run"),
+                ("Database check", "Check"),
+                ("Backup", "Back up"),
+                ("Repair lock", "Clear"),
+                ("Clean-up preview", "Preview"),
+                ("Clean up old data", "Clean up"),
+                ("Repair database", "Repair"),
+            ]
+        );
+        let red: Vec<_> = Command::CHECKS.iter().chain(&Command::REPAIRS).filter(|c| c.look() == Look::Danger).collect();
+        assert_eq!(red, [&Command::Cleanup, &Command::Repair]);
     }
 
     #[test]

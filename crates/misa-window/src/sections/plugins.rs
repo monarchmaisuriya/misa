@@ -249,6 +249,18 @@ fn refusal(row: &str, error: String, theme: Theme) -> AnyElement {
     failed_line(SharedString::from(format!("refused:{row}")), error, theme).into_any_element()
 }
 
+/// A job's state, how often it was tried, and its age: "Failed · tried 5 of
+/// 5 times · 3 min ago". A job not yet tried leaves out the middle part.
+fn job_line(job: &Job, now: i64) -> String {
+    let state = capitalised(&job.state);
+    let ago = ago(job.created_at_ms, now);
+    if job.attempts == 0 {
+        format!("{state} · {ago}")
+    } else {
+        format!("{state} · tried {} of {} times · {ago}", job.attempts, job.max_attempts)
+    }
+}
+
 fn muted(line: impl Into<SharedString>, theme: Theme) -> Div {
     div().small().text_color(theme.muted).child(line.into())
 }
@@ -263,20 +275,13 @@ impl Plugins {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().label().child(plugin.name.clone()))
-                    .child(muted(format!("{kind} · v{}", plugin.version), theme)),
-            )
+            .child(div().label().child(plugin.name.clone()))
             .child(
                 div()
                     .id(SharedString::from(format!("state:{}", plugin.id)))
                     .small()
                     .text_color(if plugin.state == "failed" { theme.danger } else { theme.muted })
-                    .child(state_words(plugin)),
+                    .child(format!("{} · {kind} · v{}", state_words(plugin), plugin.version)),
             );
         if !plugin.requires.is_empty() {
             about = about.child(muted(format!("May use: {}", plugin.requires.join(", ")), theme));
@@ -315,18 +320,8 @@ impl Plugins {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().label().child(job_name(&job.kind)))
-                    .child(muted(format!("#{}", job.id), theme)),
-            )
-            .child(muted(
-                format!("{} · attempt {} of {} · {}", capitalised(&job.state), job.attempts, job.max_attempts, ago(job.created_at_ms, now)),
-                theme,
-            ));
+            .child(div().label().child(job_name(&job.kind)))
+            .child(muted(job_line(job, now), theme));
         if let Some(error) = &job.last_error {
             about = about.child(failed_line(SharedString::from(format!("job-error:{}", job.id)), error.clone(), theme));
         }
@@ -359,11 +354,11 @@ impl Render for Plugins {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
         let (plugins, jobs) = match &self.shown {
-            Shown::Reading => return page("Plugins", None::<Div>, says("Reading plugins", theme), theme),
+            Shown::Reading => return page("Plugins and jobs", None::<Div>, says("Reading plugins", theme), theme),
             Shown::NotRunning => {
-                return page("Plugins", None::<Div>, says("Misa isn't running. Open Misa to see and change plugins.", theme), theme)
+                return page("Plugins and jobs", None::<Div>, says("Misa isn't running. Open Misa to see and change plugins.", theme), theme)
             }
-            Shown::Failed(error) => return page("Plugins", None::<Div>, says(error.clone(), theme), theme),
+            Shown::Failed(error) => return page("Plugins and jobs", None::<Div>, says(error.clone(), theme), theme),
             Shown::Live { plugins, jobs } => (plugins.clone(), jobs.clone()),
         };
         let plugin_rows: Vec<_> = plugins.iter().map(|plugin| self.plugin_row(plugin, theme, cx)).collect();
@@ -402,7 +397,7 @@ impl Render for Plugins {
                     .children(job_rows)
                     .children(no_jobs),
             );
-        page("Plugins", None::<Div>, body, theme)
+        page("Plugins and jobs", None::<Div>, body, theme)
     }
 }
 
@@ -411,6 +406,16 @@ mod tests {
     use super::*;
     use crate::sections::harness::Shown as Window_;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_job_line_says_its_state_tries_and_age_without_its_id() {
+        let jobs: crate::recorder::JobList = serde_json::from_str(&jobs_json()).unwrap();
+        let now = 180_000;
+        let lines: Vec<_> = jobs.jobs.iter().map(|job| job_line(job, now)).collect();
+        assert_eq!(lines[0], "Failed · tried 5 of 5 times · 3 min ago");
+        assert_eq!(lines[1], "Queued · 3 min ago");
+        assert!(lines.iter().all(|line| !line.contains('#')));
+    }
 
     fn plugins_json() -> String {
         serde_json::json!({ "plugins": [
