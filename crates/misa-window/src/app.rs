@@ -509,7 +509,7 @@ fn Frame() -> Element {
     let setup = (shell.get_started)();
     let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
     let settings_page = crate::pages::settings::SettingsPage::of(open).is_some();
-    let built = settings_page || matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes);
+    let built = settings_page || matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes | Section::Models);
     rsx! {
         Sidebar {
             state,
@@ -579,6 +579,7 @@ fn Frame() -> Element {
                 }
                 // One holder for the four pages, so typed text stays when moving between them.
                 div { class: if settings_page && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::settings::SettingsPages {} }
+                div { class: if open == Section::Models && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::models::ModelsPage {} }
                 if setup {
                     div { class: "flex min-h-0 flex-1 flex-col", crate::pages::get_started::GetStartedPage {} }
                 } else if !built {

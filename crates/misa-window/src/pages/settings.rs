@@ -898,8 +898,6 @@ pub fn picks(control: Control) -> Vec<Pick> {
     }
 }
 
-/// shadcn/ui's outline toggle, small.
-const TOGGLE: &str = "inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-md border border-input bg-transparent px-2.5 text-sm font-medium whitespace-nowrap shadow-xs transition-[color,box-shadow] outline-none hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 data-[state=on]:bg-accent data-[state=on]:text-accent-foreground";
 
 /// One choice of a set: pressed in when it is the one in force.
 #[component]
@@ -908,7 +906,7 @@ fn Choice(pick: Pick, live: bool, on: EventHandler<Act>) -> Element {
     rsx! {
         button {
             r#type: "button",
-            class: TOGGLE,
+            class: crate::parts::TOGGLE,
             "data-pick": "{pick.id}",
             "data-state": if pick.picked { "on" } else { "off" },
             "aria-pressed": "{pick.picked}",
@@ -1195,14 +1193,14 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                         Choice { key: "{pick.id}", pick, live, on }
                     }
                     if own_image {
-                        button { r#type: "button", class: TOGGLE, "data-state": "on", "aria-pressed": "true", disabled: true,
+                        button { r#type: "button", class: crate::parts::TOGGLE, "data-state": "on", "aria-pressed": "true", disabled: true,
                             Check { class: "size-3.5" }
                             "Own image"
                         }
                     }
                     button {
                         r#type: "button",
-                        class: TOGGLE,
+                        class: crate::parts::TOGGLE,
                         "data-pick": "{kind}:choose",
                         "data-state": "off",
                         disabled: !live,

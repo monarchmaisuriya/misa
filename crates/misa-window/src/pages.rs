@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod calls;
+pub mod models;
 pub mod notes;
 pub mod settings;
 pub mod get_started;

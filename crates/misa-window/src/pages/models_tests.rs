@@ -1,0 +1,235 @@
+use super::*;
+use crate::fake_misa::FakeMisa;
+use std::sync::Arc;
+
+fn models_json() -> Value {
+    json!({
+        "jobs": [
+            { "job": "notes", "runner": "ollama", "model": "gemma4:12b", "chosen_runner": null, "chosen_model": null, "runner_from_job_file": true },
+            { "job": "ask", "runner": "codex", "model": "gpt-5", "chosen_runner": "codex", "chosen_model": "gpt-5", "runner_from_job_file": false },
+            { "job": "chat", "runner": "claude", "model": null, "chosen_runner": null, "chosen_model": null, "runner_from_job_file": false },
+        ],
+        "runners": ["ollama", "claude", "codex", "opencode"],
+        "speech_engine": "whisper-large-v3-turbo",
+        "speech_engines": ["whisper-large-v3-turbo", "parakeet"],
+        "meaning_model": "granite-embedding",
+        "speech_on_mac": ["whisper-large-v3-turbo"],
+        "suggested_speech": "parakeet",
+        "ollama_models": ["gemma4:12b", "llama3.3"],
+    })
+}
+
+fn state() -> ModelsState {
+    serde_json::from_value(models_json()).unwrap()
+}
+
+/// The page as it is after reading a running Misa.
+fn live() -> Models {
+    let mut models = Models::default();
+    models.read(Ok(Some(state())));
+    models
+}
+
+fn html(models: Models) -> String {
+    #[component]
+    fn Shown(models: Models) -> Element {
+        rsx! { ModelsView { models, on: |_| {} } }
+    }
+    let mut dom = VirtualDom::new_with_props(Shown, ShownProps { models });
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn run<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work)
+}
+
+fn sent(send: Option<Send>) -> (&'static str, Value) {
+    let send = send.expect("a change should be sent");
+    (send.route, send.body)
+}
+
+#[test]
+fn speech_choices_say_which_are_on_this_mac_and_which_is_suggested() {
+    let labels: Vec<_> = picks(&state()).into_iter().filter(|pick| pick.row == "speech").map(|pick| pick.label).collect();
+    assert_eq!(labels, ["whisper-large-v3-turbo (on this Mac)", "parakeet (suggested)"]);
+}
+
+#[test]
+fn a_job_on_ollama_offers_its_pulled_models_and_only_that_job_does() {
+    let mut state = state();
+    state.jobs[1].chosen_runner = Some("ollama".into());
+    state.jobs[1].chosen_model = Some("llama3.3".into());
+    let ollama: Vec<_> = picks(&state).into_iter().filter(|pick| pick.id.contains(":ollama:")).collect();
+    let ids: Vec<_> = ollama.iter().map(|pick| pick.id.as_str()).collect();
+    assert_eq!(ids, ["ask:ollama:gemma4:12b", "ask:ollama:llama3.3"]);
+    assert_eq!(ollama[1].body, json!({ "job": "ask", "runner": "ollama", "model": "llama3.3" }));
+    assert_eq!(ollama.iter().map(|pick| pick.picked).collect::<Vec<_>>(), [false, true]);
+
+    let mut models = Models::default();
+    models.read(Ok(Some(state)));
+    let page = html(models);
+    assert!(page.contains(r#"aria-label="Ask Ollama model""#));
+    assert!(!page.contains(r#"aria-label="Chat Ollama model""#));
+}
+
+#[test]
+fn an_older_misa_without_the_new_lists_still_reads() {
+    let mut old = models_json();
+    for key in ["speech_on_mac", "suggested_speech", "ollama_models"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    let live: ModelsState = serde_json::from_value(old).unwrap();
+    let labels: Vec<_> = picks(&live).into_iter().filter(|pick| pick.row == "speech").map(|pick| pick.label).collect();
+    assert_eq!(labels, ["whisper-large-v3-turbo", "parakeet"]);
+}
+
+#[test]
+fn choosing_a_runner_sends_its_job_and_clears_the_model() {
+    let mut models = live();
+    for (id, body) in [
+        ("ask:runner:claude", json!({ "job": "ask", "runner": "claude", "model": null })),
+        ("notes:runner:opencode", json!({ "job": "notes", "runner": "opencode", "model": null })),
+        ("ask:runner:default", json!({ "job": "ask", "runner": null, "model": null })),
+    ] {
+        assert_eq!(sent(models.act(Act::Press(id.into()))), ("models", body), "{id}");
+    }
+}
+
+#[test]
+fn the_runner_already_chosen_sends_nothing() {
+    let mut models = live();
+    assert_eq!(models.act(Act::Press("ask:runner:codex".into())), None);
+    assert_eq!(models.act(Act::Press("chat:runner:default".into())), None);
+    assert_eq!(models.act(Act::Press("speech:whisper-large-v3-turbo".into())), None);
+    assert_eq!(models.act(Act::Press("ask:runner:nobody".into())), None);
+}
+
+#[test]
+fn every_pick_drawn_can_be_pressed_by_its_id_and_the_one_in_force_is_pressed_in() {
+    let models = live();
+    let page = html(models.clone());
+    let all = picks(models.live().unwrap());
+    assert_eq!(page.matches("data-pick=").count(), all.len());
+    for pick in all {
+        let tag = page.split(&format!(r#"data-pick="{}""#, pick.id)).nth(1).unwrap_or_else(|| panic!("{} is not drawn", pick.id));
+        let tag = tag.split('>').next().unwrap();
+        assert!(tag.contains(&format!(r#"aria-pressed="{}""#, pick.picked)), "{}: {tag}", pick.id);
+    }
+}
+
+#[test]
+fn each_field_shows_the_saved_model() {
+    assert_eq!(live().typed, ["".to_string(), "gpt-5".to_string(), "".to_string()]);
+    assert!(html(live()).contains(r#"value="gpt-5""#));
+}
+
+#[test]
+fn a_typed_model_is_saved_with_the_chosen_runner_and_an_empty_one_goes_back_to_the_default() {
+    let mut models = live();
+    assert_eq!(models.act(Act::Type("ask", " gpt-5.1 ".into())), None);
+    assert_eq!(sent(models.act(Act::Save("ask"))), ("models", json!({ "job": "ask", "runner": "codex", "model": "gpt-5.1" })));
+    models.act(Act::Type("ask", "".into()));
+    assert_eq!(sent(models.act(Act::Save("ask"))), ("models", json!({ "job": "ask", "runner": "codex", "model": null })));
+}
+
+#[test]
+fn a_read_after_a_save_keeps_a_model_still_being_typed() {
+    let mut models = live();
+    models.act(Act::Type("chat", "llama3.3".into()));
+    let mut saved = state();
+    saved.jobs[1].chosen_model = Some("gpt-5.1".into());
+    models.read(Ok(Some(saved)));
+    assert_eq!(models.typed, ["".to_string(), "gpt-5.1".to_string(), "llama3.3".to_string()]);
+}
+
+#[test]
+fn a_model_is_not_sent_for_a_job_without_a_chosen_runner() {
+    let mut models = live();
+    models.act(Act::Type("chat", "sonnet".into()));
+    assert_eq!(models.act(Act::Save("chat")), None);
+    // Its field and Save button cannot be used, and the page says why.
+    let page = html(models);
+    for id in ["chat-model", "chat-model-save"] {
+        let tag = page.split(&format!(r#"id="{id}""#)).nth(1).unwrap().split('>').next().unwrap().to_string();
+        let before = page.split(&format!(r#"id="{id}""#)).next().unwrap().rsplit('<').next().unwrap().to_string();
+        assert!(format!("{before}{tag}").contains(" disabled=true"), "{id}");
+    }
+    let tag = page.split(r#"id="ask-model-save""#).nth(1).unwrap().split('>').next().unwrap().to_string();
+    let before = page.split(r#"id="ask-model-save""#).next().unwrap().rsplit('<').next().unwrap().to_string();
+    assert!(!format!("{before}{tag}").contains(" disabled=true"));
+    assert_eq!(page.matches("Choose a runner first; a model belongs to one runner.").count(), 2);
+}
+
+#[test]
+fn the_speech_engine_goes_to_its_own_route() {
+    let mut models = live();
+    assert_eq!(sent(models.act(Act::Press("speech:parakeet".into()))), ("models/speech", json!({ "engine": "parakeet" })));
+}
+
+#[test]
+fn changes_reach_misas_routes_and_a_refusal_shows_misas_words_under_its_row() {
+    let misa = FakeMisa::running(Arc::new(|_, _, body| {
+        if body.to_string().contains("bad name") {
+            (400, r#"{"error":"a model name has no spaces"}"#.to_string())
+        } else {
+            (200, r#"{"ok":true}"#.to_string())
+        }
+    }));
+    let mut models = live();
+
+    let send = models.act(Act::Press("speech:parakeet".into())).unwrap();
+    let answer = run(recorder::change(&misa.data_dir(), send.route, send.body));
+    assert_eq!(misa.sent(), ("post".into(), "/control/models/speech".into(), json!({ "engine": "parakeet" })));
+    assert!(models.sent(send.row, answer), "an accepted change reads again");
+
+    models.act(Act::Type("ask", "bad name".into()));
+    let send = models.act(Act::Save("ask")).unwrap();
+    let answer = run(recorder::change(&misa.data_dir(), send.route, send.body));
+    assert_eq!(misa.sent(), ("post".into(), "/control/models".into(), json!({ "job": "ask", "runner": "codex", "model": "bad name" })));
+    assert!(!models.sent(send.row, answer), "a refused change does not read again");
+    assert_eq!(models.refused.get("ask").map(String::as_str), Some("a model name has no spaces"));
+    assert_eq!(models.refused.len(), 1);
+    assert_eq!(html(models.clone()).matches("a model name has no spaces").count(), 1);
+
+    // The next successful read clears it and leaves the typed text alone.
+    models.read(Ok(Some(state())));
+    assert!(models.refused.is_empty());
+    assert_eq!(models.typed[1], "bad name");
+}
+
+#[test]
+fn a_runner_named_in_job_md_is_said_in_the_hint() {
+    let live = state();
+    assert!(uses(job_of(&live, "notes").unwrap()).contains("job.md names its runner"));
+    assert_eq!(uses(job_of(&live, "ask").unwrap()), "Uses Codex, gpt-5.");
+    assert_eq!(uses(job_of(&live, "chat").unwrap()), "Uses Claude, its default model.");
+}
+
+#[test]
+fn without_misa_the_page_says_so_and_offers_nothing() {
+    let mut models = Models::default();
+    models.read(Ok(None));
+    assert_eq!(models.shown, Shown::NotRunning);
+    assert_eq!(models.act(Act::Press("ask:runner:claude".into())), None);
+    assert_eq!(models.act(Act::Save("ask")), None);
+    let page = html(models.clone());
+    assert!(page.contains("Open Misa to see and change models."));
+    assert!(!page.contains("data-pick="));
+
+    models.read(Err(anyhow::anyhow!("the answer was not JSON")));
+    assert!(html(models).contains("the answer was not JSON"));
+    assert!(html(Models::default()).contains("Reading models"));
+}
+
+#[test]
+fn draws_every_group_and_the_fixed_search_model() {
+    let page = html(live());
+    for title in ["Agent jobs", "Speech", "Search"] {
+        assert_eq!(page.matches(&format!(r#"aria-label="{title}""#)).count(), 1, "{title}");
+    }
+    for label in ["Daily notes", "Ask", "Chat", "Speech to text", "Search by meaning"] {
+        assert!(page.contains(&format!(">{label}<")), "{label}");
+    }
+    assert!(page.contains("granite-embedding"));
+}
