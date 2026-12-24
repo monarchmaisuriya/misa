@@ -2,7 +2,8 @@ use super::*;
 use crate::fake_misa::FakeMisa;
 use std::sync::Arc;
 
-fn settings_json(port: u16) -> Value {
+/// A running Misa's settings, as `/control/state` gives them. Other pages' tests use it too.
+pub(crate) fn settings_json(port: u16) -> Value {
     json!({
         "capture_mode": "changes",
         "keep_media_days": 14,

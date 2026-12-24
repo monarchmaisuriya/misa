@@ -1370,4 +1370,4 @@ pub fn SettingsPages() -> Element {
 
 #[cfg(test)]
 #[path = "settings_tests.rs"]
-mod tests;
+pub(crate) mod tests;
