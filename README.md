@@ -211,6 +211,9 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `menu_bar_icon_active` | `"misa"` | `"misa"`, `"misa-dimmed"`, `"eye"`, `"eye-closed"`, `"circle-filled"`, `"circle-empty"`, or the full path of an image file |
 | `menu_bar_icon_inactive` | `"misa-dimmed"` | The same as `menu_bar_icon_active` |
 | `[notes] runner` | `"none"` | `"none"`, `"ollama"`, `"claude"`, `"codex"`, `"opencode"` |
+| `[notes] call_summary` | `true` | `true` or `false`. About 30 seconds after a call ends, the notes runner writes a summary with action items and decisions to `~/.misa/notes/calls/`. Needs a runner other than `"none"`. Calls that ended in the last 24 hours without a summary are summarized when Misa starts. |
+| `[notifications] enabled` | `true` | `true` or `false`. Misa shows a macOS notification when a call summary is ready. macOS asks once for permission. |
+| `[notifications] quiet_start`, `quiet_end` | `"22:00"`, `"08:00"` | Times as `"HH:MM"`. Notifications wait until quiet hours end, and until a call ends. Equal times mean no quiet hours. |
 | `[apps."Name"]` | none | A rule for one app: `record`, `pictures` and `call_audio` (`true` or `false`, each `true` when left out), and `instructions` (text, at most 500 characters). |
 
 `0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for", "Write calls in" and "Menu bar icon" menus, and the "Start at login" item, write to this file.
@@ -261,6 +264,7 @@ The database, screenshots, audio, notes and saved chats are encrypted with a key
 | `store.bin` | Saved `misa record` flags and other settings. Not encrypted, unless you run `misa record --encrypt-secrets` once: Misa then keeps an encryption key in your login keychain (service `com.misa.app`). |
 | `jobs/<name>/job.md` | Notes jobs, one folder each. |
 | `notes/daily/` | Written daily notes. Encrypted; the window shows them. |
+| `notes/calls/` | Call summaries, one per call, named by the call's start time. Encrypted; the window shows them. |
 | `chats/` | Saved chats from the window. Encrypted. |
 | `agent-reads/` | One file per day of agent reads: time, agent, tool, refused or not, and the first 200 characters of the query. Encrypted. Kept 30 days. |
 | `exports/` | MP4 files from `misa export`. Plain, so other apps can play them. |

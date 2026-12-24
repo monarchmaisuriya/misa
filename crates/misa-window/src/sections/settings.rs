@@ -302,7 +302,41 @@ fn from_file(config: &UserConfig) -> SettingsState {
                 (app.clone(), state)
             })
             .collect(),
+        call_summary: config.call_summary,
+        notifications: recorder::NotificationsState {
+            enabled: config.notifications.enabled,
+            quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
+            quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
+        },
     }
+}
+
+/// The quiet-hours choices for one end: a few common hours plus the current
+/// time. Each sends the whole `[notifications]` table with one time changed.
+/// "Off" on the start sets it equal to the end, which means no quiet hours.
+fn quiet_picks(values: &SettingsState, end: bool) -> Control {
+    let n = &values.notifications;
+    let (current, hours) = if end { (&n.quiet_end, ["06:00", "07:00", "08:00", "09:00"]) } else { (&n.quiet_start, ["20:00", "21:00", "22:00", "23:00"]) };
+    let field = if end { "quiet_end" } else { "quiet_start" };
+    let off = n.quiet_start == n.quiet_end;
+    let with = |time: &str| {
+        let mut changed = n.clone();
+        if end { changed.quiet_end = time.into() } else { changed.quiet_start = time.into() }
+        serde_json::to_value(changed).expect("notifications settings serialize")
+    };
+    let mut times: Vec<String> = hours.iter().map(|hour| hour.to_string()).collect();
+    if !off && !times.contains(current) {
+        times.push(current.clone());
+        times.sort();
+    }
+    let mut picks: Vec<Pick> = times
+        .iter()
+        .map(|time| pick(format!("notifications:{field}:{time}"), time, "notifications", with(time), !off && time == current, true))
+        .collect();
+    if !end {
+        picks.push(pick("notifications:quiet_start:off".into(), "Off", "notifications", with(&n.quiet_end), off, !off));
+    }
+    Control::Choices(picks)
 }
 
 /// The whole rule, as `app_rule` takes it.
@@ -532,7 +566,32 @@ fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
                     NotesRunner::ALL.iter().map(|runner| (runner_label(*runner).into(), runner.name().into())).collect(),
                 ),
                 kinds: &["notes_runner"],
+            },
+            Row {
+                label: "Summary after each call",
+                hint: Some("Writes a summary with action items into Notes, a little after a call ends. Uses the program above.".into()),
+                control: flag("call_summary", "Summary after each call", values.call_summary),
+                kinds: &["call_summary"],
             }],
+        ),
+        (
+            "Notifications",
+            vec![
+                Row {
+                    label: "Notifications",
+                    hint: Some("Tells you when a call summary is ready. Held during calls and quiet hours.".into()),
+                    control: {
+                        let n = &values.notifications;
+                        let mut flipped = n.clone();
+                        flipped.enabled = !n.enabled;
+                        let value = serde_json::to_value(flipped).expect("notifications settings serialize");
+                        Control::Switch(pick("notifications".into(), "Notifications", "notifications", value, n.enabled, true))
+                    },
+                    kinds: &["notifications"],
+                },
+                Row { label: "Quiet from", hint: None, control: quiet_picks(values, false), kinds: &[] },
+                Row { label: "Quiet until", hint: None, control: quiet_picks(values, true), kinds: &[] },
+            ],
         ),
         (
             "Privacy",
@@ -905,6 +964,8 @@ mod tests {
             "search_by_meaning": true,
             "api_port": port,
             "apps": {"Slack": {"record": true, "pictures": true, "call_audio": true, "instructions": "Work chat"}},
+            "call_summary": true,
+            "notifications": {"enabled": true, "quiet_start": "22:00", "quiet_end": "08:00"},
         })
         .to_string()
     }
@@ -973,8 +1034,18 @@ mod tests {
             ("notes_runner:claude", r#"{"kind":"notes_runner","value":"claude"}"#),
             ("search_by_meaning", r#"{"kind":"search_by_meaning","value":false}"#),
             ("excluded_apps_removed:Notes App", r#"{"kind":"excluded_apps_removed","value":"Notes App"}"#),
+            ("call_summary", r#"{"kind":"call_summary","value":false}"#),
+            ("notifications", r#"{"kind":"notifications","value":{"enabled":false,"quiet_end":"08:00","quiet_start":"22:00"}}"#),
+            ("notifications:quiet_start:21:00", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"21:00"}}"#),
+            ("notifications:quiet_start:off", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"08:00"}}"#),
+            ("notifications:quiet_end:07:00", r#"{"kind":"notifications","value":{"enabled":true,"quiet_end":"07:00","quiet_start":"22:00"}}"#),
         ] {
-            assert_eq!(open.press(id), format!("/control/settings {sent}"), "pressing {id}");
+            // Compared as JSON: key order depends on serde_json features
+            // that other crates in the workspace may turn on.
+            let asked = open.press(id);
+            let body = asked.strip_prefix("/control/settings ").unwrap_or_else(|| panic!("pressing {id} asked {asked}"));
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body, serde_json::from_str::<Value>(sent).unwrap(), "pressing {id}");
         }
     }
 

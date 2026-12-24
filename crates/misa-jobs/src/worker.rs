@@ -26,19 +26,25 @@ use tokio::task::JoinSet;
 
 use crate::queue::{Claimed, FailOutcome, Queue, RetryPolicy};
 
-/// A handler's error. `permanent` errors are not retried.
+/// A handler's error. `permanent` errors are not retried. A `later` error
+/// is not a failure: the job waits until that time and keeps its runs.
 #[derive(Debug, Clone)]
 pub struct JobError {
     pub message: String,
     pub permanent: bool,
+    /// Unix milliseconds to run again at, without using a run.
+    pub later: Option<i64>,
 }
 
 impl JobError {
     pub fn retry(message: impl Into<String>) -> Self {
-        JobError { message: message.into(), permanent: false }
+        JobError { message: message.into(), permanent: false, later: None }
     }
     pub fn permanent(message: impl Into<String>) -> Self {
-        JobError { message: message.into(), permanent: true }
+        JobError { message: message.into(), permanent: true, later: None }
+    }
+    pub fn later(run_after_ms: i64, reason: impl Into<String>) -> Self {
+        JobError { message: reason.into(), permanent: false, later: Some(run_after_ms) }
     }
 }
 
@@ -403,6 +409,13 @@ async fn run_one(
             Ok(false) => tracing::warn!(job = job.id, "jobs: job finished after it was lost; result dropped"),
             Err(e) => tracing::error!(job = job.id, "jobs: could not record success: {e:#}"),
         },
+        End::Finished(Ok(Err(JobError { later: Some(run_after_ms), message, .. }))) => {
+            match queue.defer(&job, run_after_ms, now_ms()).await {
+                Ok(true) => tracing::info!(job = job.id, kind = %kind.spec.kind, run_after_ms, "jobs: job waits: {message}"),
+                Ok(false) => tracing::warn!(job = job.id, "jobs: job asked to wait after it was lost"),
+                Err(e) => tracing::error!(job = job.id, "jobs: could not hold the job: {e:#}"),
+            }
+        }
         End::Finished(Ok(Err(err))) => record_failure(&queue, &kind, &job, &err.message, err.permanent).await,
         End::Finished(Err(join_err)) => {
             let msg = if join_err.is_panic() { "handler panicked" } else { "handler task ended" };
@@ -536,6 +549,32 @@ mod tests {
         let after_abort = ticks.load(std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(ticks.load(std::sync::atomic::Ordering::SeqCst), after_abort, "the handler kept running detached");
+    }
+
+    #[tokio::test]
+    async fn a_job_asked_to_wait_runs_again_later_without_using_a_run() {
+        let q = queue().await;
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = calls.clone();
+        let mut w = Worker::new(q.clone(), fast());
+        w.register(KindSpec::new("wait"), move |_ctx: JobContext, _p: Value| {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(JobError::later(now_ms() + 150, "not yet"));
+                }
+                Ok(None)
+            }
+        })
+        .unwrap();
+        let (stop, task) = start(w);
+        let id = q.enqueue(&new_job("wait", 1), now_ms()).await.unwrap().id();
+        let row = wait_for_state(&q, id, JobState::Succeeded).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(row.attempts, 1, "waiting used no run");
+        assert_eq!(row.last_error, None, "waiting is not a failure");
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

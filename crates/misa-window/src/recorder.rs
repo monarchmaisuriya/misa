@@ -66,6 +66,34 @@ pub struct SettingsState {
     /// The user's rule for each app named in `[apps]`.
     #[serde(default)]
     pub apps: std::collections::BTreeMap<String, AppRuleState>,
+    /// Whether a summary note is written when a call ends.
+    #[serde(default = "on")]
+    pub call_summary: bool,
+    #[serde(default)]
+    pub notifications: NotificationsState,
+}
+
+fn on() -> bool {
+    true
+}
+
+/// `[notifications]`, with times as "HH:MM", the way `notifications` takes them.
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+pub struct NotificationsState {
+    pub enabled: bool,
+    pub quiet_start: String,
+    pub quiet_end: String,
+}
+
+impl Default for NotificationsState {
+    fn default() -> Self {
+        let defaults = misa_config::Notifications::default();
+        NotificationsState {
+            enabled: defaults.enabled,
+            quiet_start: misa_config::format_time_of_day(defaults.quiet_start),
+            quiet_end: misa_config::format_time_of_day(defaults.quiet_end),
+        }
+    }
 }
 
 /// One app's rule, with the names `app_rule` takes.

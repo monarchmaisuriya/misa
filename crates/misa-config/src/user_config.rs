@@ -163,6 +163,11 @@ pub struct UserConfig {
     pub spoken_languages: Vec<Language>,
     /// `[notes] runner`.
     pub notes_runner: NotesRunner,
+    /// `[notes] call_summary`: write a summary note when a call ends. Runs
+    /// only when `notes_runner` is set.
+    pub call_summary: bool,
+    /// `[notifications]`.
+    pub notifications: Notifications,
     /// Find moments by meaning as well as by words. The search model is
     /// downloaded once, unless this is off.
     pub search_by_meaning: bool,
@@ -181,6 +186,73 @@ pub struct UserConfig {
     /// `[apps."<name>"]`: rules for one app. An app missing here is recorded
     /// as usual.
     pub apps: BTreeMap<String, AppRule>,
+}
+
+/// `[notifications]`: whether Misa may show macOS notifications, and the
+/// daily quiet hours they wait out. Times are minutes after midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notifications {
+    pub enabled: bool,
+    pub quiet_start: u16,
+    pub quiet_end: u16,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Notifications { enabled: true, quiet_start: 22 * 60, quiet_end: 8 * 60 }
+    }
+}
+
+impl Notifications {
+    /// Minutes until quiet hours end, or None when `minute_of_day` is
+    /// outside them. The hours may wrap past midnight; equal start and end
+    /// mean no quiet hours.
+    pub fn quiet_minutes_left(&self, minute_of_day: u16) -> Option<u16> {
+        const DAY: u16 = 24 * 60;
+        let (start, end, now) = (self.quiet_start, self.quiet_end, minute_of_day % DAY);
+        if start == end {
+            return None;
+        }
+        let since_start = (now + DAY - start) % DAY;
+        let length = (end + DAY - start) % DAY;
+        (since_start < length).then(|| length - since_start)
+    }
+}
+
+/// Reads "HH:MM" (two digits each, 00:00 to 23:59) as minutes after midnight.
+pub fn parse_time_of_day(text: &str) -> Option<u16> {
+    let (h, m) = text.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Minutes after midnight as "HH:MM".
+pub fn format_time_of_day(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+fn parse_notifications(value: &toml::Value) -> Result<Notifications, String> {
+    let table = value.as_table().ok_or("notifications must be a table")?;
+    let mut n = Notifications::default();
+    for (key, value) in table {
+        match key.as_str() {
+            "enabled" => n.enabled = value.as_bool().ok_or("notifications.enabled must be true or false")?,
+            "quiet_start" | "quiet_end" => {
+                let minutes = value
+                    .as_str()
+                    .and_then(parse_time_of_day)
+                    .ok_or_else(|| format!("notifications.{key} must be a time like 22:00"))?;
+                if key == "quiet_start" { n.quiet_start = minutes } else { n.quiet_end = minutes }
+            }
+            other => {
+                return Err(format!("notifications: unknown key `{other}`; allowed: enabled, quiet_start, quiet_end"))
+            }
+        }
+    }
+    Ok(n)
 }
 
 /// Longest `instructions` one app may carry, so prompts stay short.
@@ -276,6 +348,8 @@ impl Default for UserConfig {
             transcript_language: TranscriptLanguage::Always(Language::English),
             spoken_languages: Vec::new(),
             notes_runner: NotesRunner::None,
+            call_summary: true,
+            notifications: Notifications::default(),
             search_by_meaning: true,
             start_at_login: true,
             menu_bar_icon_active: MenuBarIcon::Misa,
@@ -299,7 +373,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 16] = [
+const KNOWN_KEYS: [&str; 17] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -316,6 +390,7 @@ const KNOWN_KEYS: [&str; 16] = [
     "plugins",
     "agent_tools",
     "apps",
+    "notifications",
 ];
 
 /// A plugin id: a lowercase letter, then up to 63 lowercase letters, digits,
@@ -468,6 +543,13 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
                 _ => return Err(message.to_string()),
             };
         }
+        if let Some(on) = value.as_table().and_then(|t| t.get("call_summary")) {
+            config.call_summary = on.as_bool().ok_or("notes.call_summary must be true or false")?;
+        }
+    }
+
+    if let Some(value) = table.get("notifications") {
+        config.notifications = parse_notifications(value)?;
     }
 
     if let Some(value) = table.get("plugins") {
@@ -564,6 +646,33 @@ pub enum ConfigChange {
     AppRule { app: String, rule: AppRule },
     /// Drops one app's rules from `[apps]`, matched in any case.
     AppRuleRemoved(String),
+    /// Sets `[notes] call_summary`; other notes keys are kept.
+    CallSummary(bool),
+    /// Replaces the `[notifications]` table.
+    Notifications(Notifications),
+}
+
+/// The `[notes]` table with one key set; other keys and an inline
+/// `notes = { .. }` form are kept.
+fn with_notes_key(doc: &toml_edit::DocumentMut, key: &str, value: toml_edit::Value) -> Result<toml_edit::Item, String> {
+    Ok(match doc.get("notes") {
+        None => {
+            let mut table = toml_edit::Table::new();
+            table[key] = toml_edit::Item::Value(value);
+            toml_edit::Item::Table(table)
+        }
+        Some(toml_edit::Item::Table(table)) => {
+            let mut table = table.clone();
+            table[key] = toml_edit::Item::Value(value);
+            toml_edit::Item::Table(table)
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => {
+            let mut table = table.clone();
+            table.insert(key, value);
+            toml_edit::value(table)
+        }
+        Some(other) => return Err(format!("notes must be a table, not {}", other.type_name())),
+    })
 }
 
 /// The file every settings save holds an exclusive lock on, so two saves
@@ -638,27 +747,14 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
         ConfigChange::StartAtLogin(on) => ("start_at_login", toml_edit::value(on)),
         // Changes only `runner`; other keys and an inline `notes = { .. }`
         // form are kept.
-        ConfigChange::NotesRunner(runner) => {
-            let runner = runner.name();
-            let notes = match doc.get("notes") {
-                None => {
-                    let mut table = toml_edit::Table::new();
-                    table["runner"] = toml_edit::value(runner);
-                    toml_edit::Item::Table(table)
-                }
-                Some(toml_edit::Item::Table(table)) => {
-                    let mut table = table.clone();
-                    table["runner"] = toml_edit::value(runner);
-                    toml_edit::Item::Table(table)
-                }
-                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => {
-                    let mut table = table.clone();
-                    table.insert("runner", runner.into());
-                    toml_edit::value(table)
-                }
-                Some(other) => return Err(format!("notes must be a table, not {}", other.type_name())),
-            };
-            ("notes", notes)
+        ConfigChange::NotesRunner(runner) => ("notes", with_notes_key(&doc, "runner", runner.name().into())?),
+        ConfigChange::CallSummary(on) => ("notes", with_notes_key(&doc, "call_summary", on.into())?),
+        ConfigChange::Notifications(n) => {
+            let mut table = toml_edit::Table::new();
+            table["enabled"] = toml_edit::value(n.enabled);
+            table["quiet_start"] = toml_edit::value(format_time_of_day(n.quiet_start));
+            table["quiet_end"] = toml_edit::value(format_time_of_day(n.quiet_end));
+            ("notifications", toml_edit::Item::Table(table))
         }
         ConfigChange::SpokenLanguages(languages) => {
             let names: toml_edit::Array = languages.iter().map(|language| language.to_string()).collect();
@@ -1042,6 +1138,66 @@ mod tests {
         for bad in ["[notes]\nrunner = \"gpt\"", "[notes]\nrunner = 1", "notes = 1"] {
             assert_eq!(error_for(bad), "notes.runner must be none, ollama, claude, codex or opencode");
         }
+    }
+
+    #[test]
+    fn call_summary_defaults_on_and_is_checked() {
+        assert!(parse_user_config("").unwrap().call_summary);
+        let config = parse_user_config("[notes]\nrunner = \"ollama\"\ncall_summary = false").unwrap();
+        assert!(!config.call_summary);
+        assert_eq!(config.notes_runner, NotesRunner::Ollama);
+        assert_eq!(error_for("[notes]\ncall_summary = \"yes\""), "notes.call_summary must be true or false");
+    }
+
+    #[test]
+    fn notifications_default_on_with_quiet_nights_and_are_checked() {
+        let n = parse_user_config("").unwrap().notifications;
+        assert_eq!(n, Notifications { enabled: true, quiet_start: 22 * 60, quiet_end: 8 * 60 });
+        let n = parse_user_config("[notifications]\nenabled = false\nquiet_start = \"23:30\"\nquiet_end = \"07:05\"")
+            .unwrap()
+            .notifications;
+        assert_eq!(n, Notifications { enabled: false, quiet_start: 23 * 60 + 30, quiet_end: 7 * 60 + 5 });
+        for bad in ["24:00", "7:5", "ab:cd", "12:60", "", "08:00:00"] {
+            let text = format!("[notifications]\nquiet_start = \"{bad}\"");
+            assert_eq!(error_for(&text), "notifications.quiet_start must be a time like 22:00");
+        }
+        assert_eq!(error_for("[notifications]\nenabled = 1"), "notifications.enabled must be true or false");
+        assert_eq!(error_for("[notifications]\nsound = true"), "notifications: unknown key `sound`; allowed: enabled, quiet_start, quiet_end");
+        assert_eq!(error_for("notifications = 1"), "notifications must be a table");
+    }
+
+    #[test]
+    fn quiet_hours_wrap_past_midnight_and_equal_times_mean_none() {
+        let n = Notifications { enabled: true, quiet_start: 22 * 60, quiet_end: 8 * 60 };
+        assert_eq!(n.quiet_minutes_left(21 * 60 + 59), None);
+        assert_eq!(n.quiet_minutes_left(22 * 60), Some(10 * 60));
+        assert_eq!(n.quiet_minutes_left(23 * 60 + 59), Some(8 * 60 + 1));
+        assert_eq!(n.quiet_minutes_left(0), Some(8 * 60));
+        assert_eq!(n.quiet_minutes_left(7 * 60 + 59), Some(1));
+        assert_eq!(n.quiet_minutes_left(8 * 60), None);
+        let day = Notifications { enabled: true, quiet_start: 12 * 60, quiet_end: 13 * 60 };
+        assert_eq!(day.quiet_minutes_left(12 * 60 + 30), Some(30));
+        assert_eq!(day.quiet_minutes_left(13 * 60), None);
+        let none = Notifications { enabled: true, quiet_start: 9 * 60, quiet_end: 9 * 60 };
+        assert!((0..24 * 60).all(|m| none.quiet_minutes_left(m).is_none()));
+    }
+
+    #[test]
+    fn saving_call_summary_and_notifications_keeps_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE_NAME), "# mine\n[notes]\nrunner = \"ollama\"\nmodel = \"x\"\n").unwrap();
+        let saved = save_config_change(dir.path(), ConfigChange::CallSummary(false)).unwrap();
+        assert!(!saved.call_summary);
+        assert_eq!(saved.notes_runner, NotesRunner::Ollama);
+        let want = Notifications { enabled: false, quiet_start: 21 * 60, quiet_end: 6 * 60 + 15 };
+        let saved = save_config_change(dir.path(), ConfigChange::Notifications(want)).unwrap();
+        assert_eq!(saved.notifications, want);
+        assert!(!saved.call_summary);
+        let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(text.contains("# mine") && text.contains("model = \"x\"") && text.contains("quiet_end = \"06:15\""));
+        let bad = Notifications { enabled: true, quiet_start: 24 * 60, quiet_end: 0 };
+        assert!(save_config_change(dir.path(), ConfigChange::Notifications(bad)).is_err());
+        assert_eq!(load_user_config(dir.path()).unwrap().notifications, want, "a refused save leaves the file");
     }
 
     #[test]

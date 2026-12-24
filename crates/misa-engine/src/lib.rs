@@ -24,6 +24,8 @@ pub mod data_unlock;
 pub mod seal_old_files;
 #[cfg(target_os = "macos")]
 pub mod user_presence;
+pub mod notifications;
+pub mod call_summary;
 pub mod live_settings;
 pub mod local_api_client;
 #[cfg(target_os = "macos")]

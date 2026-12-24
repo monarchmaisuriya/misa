@@ -1,7 +1,7 @@
 # Misa feature program: voice, call summaries, agent trust, memory, per-app rules, selected text, and more
 
 - Date: 2026-12-24 15:21
-- Status: in progress (stage 2 of 7); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
+- Status: in progress (stage 4 of 7); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
 - Repos: misa   Folders: crates/misa-engine, crates/misa-config, crates/misa-window, crates/misa-jobs, crates/misa-audio, docs
 - Files: listed per stage under Parts
 - Subagents: none
@@ -221,10 +221,22 @@ Decisions, each reusing a gate that already exists so no new path can leak:
 - [x] Engine: record, pictures and call-audio gates, and the chat prompt, with tests (done: 574 engine tests pass)
 - [x] Notes prompt carries the instructions, with a test (done: red seen, then green)
 - [x] Settings "Apps" section and route kinds, with tests (done: red seen as 4 missing parts, then green; picture checked)
-- [ ] README and docs; full suite; build, install, live check, commit, push
+- [x] README and docs; full suite; build, install, live check, commit, push
 
 ### Stage 3: call summary and notifications
-Detailed when the stage starts; first part is a notification trial.
+How it works:
+- **Notification trial first.** `UNUserNotificationCenter` (binding `objc2-user-notifications` 0.3.2, already in `Cargo.lock`) needs a bundle id. Misa.app has one (`dev.misa.app`). The trial checks that the self-signed app may ask for and post notifications.
+- **Held notifications.** A notification is a durable job of kind `notify` (title, body). Its handler shows it now, or hands it back to the queue until later: while a call is on (check again in 60 s) or during quiet hours (until they end). The queue gets one generic step for this, `JobError::later(run_after)`, which puts the job back without using a try. Setting: `[notifications] enabled = true, quiet_start = "22:00", quiet_end = "08:00"`; times are checked where the config loads; equal start and end mean no quiet hours. When macOS says notifications are off for Misa, the job finishes with that reason instead of retrying.
+- **Call summary.** When a call ends (`meeting_ended` with a `meeting_id`), a `call-summary` job is queued 30 s later, so the last transcript lines land first. On start, calls that ended in the last 24 hours with no summary file are queued again. The handler reads the call's transcript lines, builds a prompt (call app and times, owner's app instructions, the transcript), runs the notes runner, and writes `notes/calls/YYYY-MM-DD-HHMM-<id>.md`, sealed like daily notes. Then it queues a `notify` job "Call summary ready". No runner or no transcript: the job finishes as skipped and starts nothing. Setting: `[notes] call_summary = true`.
+- **Cloud runner consent.** The call summary uses the notes runner, which the owner chose, so that choice is the consent the brief asks for; no job Misa creates picks a runner by itself. So no separate `cloud_runners_allowed` list is added.
+- Both run as built-in plugins, `call-summary` and `notifications`, so the Plugins page can turn them off.
+
+- [ ] Notification trial in the installed app
+- [x] Queue: `JobError::later` (tests first)
+- [x] Config: `[notifications]` and `[notes] call_summary` (tests first)
+- [x] Notifications plugin: hold rule (tests first), macOS delivery
+- [x] Call summary plugin: queue on call end and on start, handler (tests first)
+- [x] Settings rows, README; full suite; build, install, live check, commit, push
 
 ### Stage 4: voice
 Detailed when the stage starts; first part is a shortcut and paste trial.
@@ -261,6 +273,9 @@ No finding left open.
 - Stage 1: a refused read shows in the danger colour, not bold. Reason: the shared-style guard bans page-picked font weights.
 - Stage 2: the route tests for `app_rule` were written in the same edit as the route code, so no separate red run exists. In its place, a break-it check: forcing `pictures` to `true` made 3 tests fail, and the file was restored byte for byte.
 - Stage 2: a rule's switches send the whole rule with one value turned, so a switch never clears the saved instructions.
+- Stage 3: each plugin carries the data folder itself (`data_dir`), because the shared server state has no data folder.
+- Stage 3: `/control/state` now sends `call_summary` and `notifications` (times as "HH:MM"), so the window shows the running values. Compatible: new fields only; the window reads them with defaults.
+- Stage 3: quiet hours are picked from a few common hours plus the current one; "Off" sets the start equal to the end, which the config already reads as no quiet hours.
 
 ## Open questions
 

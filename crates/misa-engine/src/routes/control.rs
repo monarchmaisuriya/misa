@@ -39,7 +39,7 @@ pub const CONTROL_ROUTES: &[&str] = &[
 ];
 
 /// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
-pub const SETTING_KINDS: [&str; 16] = [
+pub const SETTING_KINDS: [&str; 18] = [
     "capture_mode",
     "keep_media_days",
     "keep_text_days",
@@ -56,6 +56,8 @@ pub const SETTING_KINDS: [&str; 16] = [
     "agent_tool_allowed",
     "app_rule",
     "app_rule_removed",
+    "call_summary",
+    "notifications",
 ];
 
 #[derive(Debug, Serialize)]
@@ -296,9 +298,20 @@ pub struct Settings {
     pub agent_tools: std::collections::BTreeMap<String, Vec<String>>,
     /// The rules set per app, by app name.
     pub apps: std::collections::BTreeMap<String, AppRuleSetting>,
+    /// `[notes] call_summary`.
+    pub call_summary: bool,
+    /// `[notifications]`, with times as "HH:MM", the way `notifications` takes them.
+    pub notifications: NotificationsSetting,
     /// The port this server listens on. Read-only: a change in config.toml
     /// takes effect after a restart.
     pub api_port: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NotificationsSetting {
+    pub enabled: bool,
+    pub quiet_start: String,
+    pub quiet_end: String,
 }
 
 /// One app's rule as the window reads it.
@@ -344,6 +357,12 @@ impl Settings {
                     (app.clone(), setting)
                 })
                 .collect(),
+            call_summary: config.call_summary,
+            notifications: NotificationsSetting {
+                enabled: config.notifications.enabled,
+                quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
+                quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
+            },
             api_port,
         }
     }
@@ -657,6 +676,18 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
             }
         }
         "app_rule_removed" => ConfigChange::AppRuleRemoved(text()?.to_string()),
+        "call_summary" => ConfigChange::CallSummary(flag()?),
+        "notifications" => {
+            let message = || format!("{kind} must be {{\"enabled\": true or false, \"quiet_start\", \"quiet_end\": \"HH:MM\"}}");
+            let time = |key: &str| {
+                value.get(key).and_then(Value::as_str).and_then(misa_config::parse_time_of_day).ok_or_else(message)
+            };
+            ConfigChange::Notifications(misa_config::Notifications {
+                enabled: value.get("enabled").and_then(Value::as_bool).ok_or_else(message)?,
+                quiet_start: time("quiet_start")?,
+                quiet_end: time("quiet_end")?,
+            })
+        }
         _ => return Err(format!("unknown setting kind {kind}")),
     })
 }
@@ -713,6 +744,16 @@ mod tests {
                 },
             ),
             ("app_rule_removed", json!("Slack"), ConfigChange::AppRuleRemoved("Slack".into())),
+            ("call_summary", json!(false), ConfigChange::CallSummary(false)),
+            (
+                "notifications",
+                json!({"enabled": true, "quiet_start": "23:00", "quiet_end": "07:30"}),
+                ConfigChange::Notifications(misa_config::Notifications {
+                    enabled: true,
+                    quiet_start: 23 * 60,
+                    quiet_end: 7 * 60 + 30,
+                }),
+            ),
         ];
         let kinds: Vec<&str> = cases.iter().map(|(kind, _, _)| *kind).collect();
         assert_eq!(kinds, SETTING_KINDS);

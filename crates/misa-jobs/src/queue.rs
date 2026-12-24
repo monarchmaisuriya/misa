@@ -345,6 +345,24 @@ impl Queue {
         Ok(changed)
     }
 
+    /// Puts a running job back until `run_after_ms` without using a run,
+    /// for a handler that must wait (a call is on, quiet hours).
+    pub async fn defer(&self, job: &Claimed, run_after_ms: i64, now_ms: i64) -> Result<bool> {
+        let changed = self
+            .update_owned(
+                job,
+                "UPDATE jobs SET state = 'queued', attempts = attempts - 1, lease_until = NULL,
+                        run_after = ?, updated_at = ?
+                  WHERE id = ? AND state = 'running' AND claim_token = ?",
+                move |q| q.bind(run_after_ms.max(now_ms)).bind(now_ms),
+            )
+            .await?;
+        if changed {
+            self.wake.notify_waiters();
+        }
+        Ok(changed)
+    }
+
     /// Cancels a queued or running job. A running handler finds out at its
     /// next renew. `false` when the job was already finished or does not exist.
     pub async fn cancel(&self, id: i64, now_ms: i64) -> Result<bool> {
@@ -721,6 +739,18 @@ mod tests {
         assert!(q.release(&c, 2_000).await.unwrap());
         assert!(!q.release(&c, 2_001).await.unwrap(), "a released job is no longer held");
         let again = q.claim("k", 1, LEASE, 2_000).await.unwrap().unwrap();
+        assert_eq!(again.attempts, 1, "the single allowed run is still available");
+    }
+
+    #[tokio::test]
+    async fn defer_holds_a_job_until_its_time_without_using_a_run() {
+        let q = queue().await;
+        q.enqueue(&job("k", None, 1), 0).await.unwrap();
+        let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        assert!(q.defer(&c, 5_000, 2_000).await.unwrap());
+        assert!(!q.defer(&c, 6_000, 2_001).await.unwrap(), "a deferred job is no longer held");
+        assert!(q.claim("k", 1, LEASE, 4_999).await.unwrap().is_none(), "claimed before its time");
+        let again = q.claim("k", 1, LEASE, 5_000).await.unwrap().unwrap();
         assert_eq!(again.attempts, 1, "the single allowed run is still available");
     }
 
