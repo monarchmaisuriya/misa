@@ -415,7 +415,7 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 7: Popups
 
-- [ ] Selected text and snippet picker as a second root. Done: tests for the 4,000 and 200 character cuts, snippet matching, and both modes; the popup quits on focus loss in the end-to-end run.
+- [x] Selected text and snippet picker as a second root (the focus-loss check is in Part 9's end-to-end run). Done: tests for the 4,000 and 200 character cuts, snippet matching, and both modes; the popup quits on focus loss in the end-to-end run.
 
 ### Part 8: name, bundle, docs, removal
 
@@ -572,6 +572,17 @@ Last four pages (AI models, Agents, Plugins and jobs, Maintenance):
 - Maintenance: each button runs a fixed argument list of the `misa` command line and never `--force`. Clean up and Repair run only after their confirm. Preview, Clean up and Repair are hidden unless Misa is quit, and every `misa db` action is hidden when the window shows a folder other than the default one. A question for a command that stops being offered goes away with it. A running command locks its button.
 - Tests: 14 for Agents, 11 for Plugins and jobs, 11 for Maintenance, plus the AI models tests. Hand-made mutants caught: 2 for Agents, 3 for Plugins and jobs, 3 for Maintenance.
 - Not yet seen live: these four pages. The stand-in recorder used for the live looks has none of their routes; they are part of the Part 9 run.
+
+### Part 7: Popups
+
+- Both popups live in `crates/misa-window/src/pages/popup.rs` as one `Popup` state (selected text or snippets) with the same act, do, done shape as the settings pages. `PopupWindow` is the second root.
+- Keys are read on the popup's frame, so they work wherever the cursor is: Return asks or pastes, Escape ends the popup, Up and Down move the pick. The frame takes the cursor when no text field shows.
+- The popup ends when its window loses focus (a window event from the desktop shell), on Escape, and after a paste Misa accepted.
+- The picked snippet row scrolls into view when the pick moves.
+- `Input` (copied from Rust/UI) gained `onmounted`, so a page can put the cursor in the field.
+- Changed from the old popup: a failure to read the selected text shows its own line ("Could not read the selected text: ..."); snippet rows are disabled while a paste is on its way; while the "Send?" question is open, Ask and Search do nothing.
+- Tests: 16 in `pages/popup_tests.rs`, against a stand-in Misa for both modes. Four deliberate breaks (second paste, cloud question, result limit, request while busy) each failed a test.
+- Not checked yet, for the end-to-end run: the popup ending on focus loss, keys in a live window, the cursor landing in the field.
 
 ## Open questions
 

@@ -7,6 +7,7 @@ pub mod models;
 pub mod health;
 pub mod plugins;
 pub mod notes;
+pub mod popup;
 pub mod settings;
 pub mod get_started;
 pub mod timeline;

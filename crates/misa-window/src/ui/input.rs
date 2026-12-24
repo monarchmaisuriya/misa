@@ -1,5 +1,5 @@
 // Copied from Rust/UI (https://github.com/rust-ui/ui), MIT licence: app_crates/registry/src/ui/input.rs
-// Changes: none.
+// Changes: added `onmounted`, so a page can put the cursor in the field.
 
 use dioxus::prelude::*;
 use tw_merge::tw_merge;
@@ -48,6 +48,7 @@ pub fn Input(
     #[props(optional)] readonly: bool,
     #[props(optional)] required: bool,
     #[props(into, optional)] oninput: Option<EventHandler<FormEvent>>,
+    #[props(into, optional)] onmounted: Option<EventHandler<MountedEvent>>,
 ) -> Element {
     let merged_class = tw_merge!(
         "text-foreground file:text-foreground placeholder:text-muted-foreground selection:bg-primary selection:text-primary-foreground dark:bg-input/30 border-input flex h-9 w-full min-w-0 rounded-md border bg-transparent px-3 py-1 text-base shadow-xs transition-[color,box-shadow] outline-none file:inline-flex file:h-7 file:border-0 file:bg-transparent file:text-sm file:font-medium disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
@@ -70,6 +71,11 @@ pub fn Input(
             disabled: disabled,
             readonly: readonly,
             required: required,
+            onmounted: move |e| {
+                if let Some(handler) = &onmounted {
+                    handler.call(e);
+                }
+            },
             oninput: move |e| {
                 if let Some(handler) = &oninput {
                     handler.call(e);

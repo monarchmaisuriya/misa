@@ -597,9 +597,7 @@ fn Frame() -> Element {
 
 /// A popup's page.
 pub fn popup_window() -> Element {
-    rsx! {
-        div { class: "h-full w-full bg-popover p-3 text-sm text-popover-foreground", "Misa" }
-    }
+    rsx! { crate::pages::popup::PopupWindow {} }
 }
 
 #[cfg(test)]
