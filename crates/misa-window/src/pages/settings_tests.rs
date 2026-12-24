@@ -1,0 +1,449 @@
+use super::*;
+use crate::fake_misa::FakeMisa;
+use std::sync::Arc;
+
+fn settings_json(port: u16) -> Value {
+    json!({
+        "capture_mode": "changes",
+        "keep_media_days": 14,
+        "keep_text_days": 90,
+        "transcript_language": "english",
+        "menu_bar_icon_active": "misa",
+        "menu_bar_icon_inactive": "misa-dimmed",
+        "start_at_login": true,
+        "notes_runner": "ollama",
+        "spoken_languages": ["english", "hindi"],
+        "excluded_apps": ["1Password", "Notes App"],
+        "built_in_excluded_apps": ["1Password"],
+        "continuous_interval_seconds": 5,
+        "search_by_meaning": true,
+        "api_port": port,
+        "apps": {"Slack": {"record": true, "pictures": true, "call_audio": true, "instructions": "Work chat"}},
+        "call_summary": true,
+        "memory_notes": true,
+        "notifications": {"enabled": true, "quiet_start": "22:00", "quiet_end": "08:00"},
+        "voice": {"shortcut": "ctrl+option+space", "spoken_replies": false},
+        "shortcuts": {"selection_popup": true, "snippet_picker": true},
+    })
+}
+
+fn values() -> SettingsState {
+    serde_json::from_value(settings_json(3131)).unwrap()
+}
+
+/// The pages as they are with Misa running, snippets and goals read.
+fn live() -> Settings {
+    let mut settings = Settings::default();
+    assert!(settings.read(Ok(Some(values())), Path::new("/nowhere")));
+    settings.heard_snippets(Ok(Some(vec![
+        Snippet { name: "Address".into(), text: "1 Main St".into() },
+        Snippet { name: "Sign-off".into(), text: "Thanks".into() },
+    ])));
+    settings.heard_goals(Ok(Some("Ship the billing page".into())));
+    settings
+}
+
+fn setting(sent: Option<Send>) -> Value {
+    match sent {
+        Some(Send::Setting { kind, value }) => json!({"kind": kind, "value": value}),
+        other => panic!("expected a setting change, got {other:?}"),
+    }
+}
+
+fn html(page: SettingsPage, settings: Settings) -> String {
+    #[component]
+    fn Shown(page: SettingsPage, settings: Settings) -> Element {
+        rsx! { SettingsView { page, settings, on: |_| {} } }
+    }
+    let mut dom = VirtualDom::new_with_props(Shown, ShownProps { page, settings });
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// Whether the element whose text starts `tag` cannot be pressed.
+fn disabled(tag: &str) -> bool {
+    tag.split('>').next().unwrap().contains(" disabled=true")
+}
+
+fn run<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work)
+}
+
+/// A Misa that accepts everything except a body that contains `refuse`.
+fn misa(refuse: Option<&'static str>) -> FakeMisa {
+    FakeMisa::running(Arc::new(move |_, _, body| {
+        if refuse.is_some_and(|word| body.to_string().contains(word)) {
+            (400, r#"{"error":"keep_text_days must cover keep_media_days"}"#.to_string())
+        } else {
+            (200, r#"{"ok":true}"#.to_string())
+        }
+    }))
+}
+
+#[test]
+fn each_control_sends_its_kind_and_value() {
+    let mut settings = live();
+    for (id, sent) in [
+        ("capture_mode:continuous", json!({"kind":"capture_mode","value":"continuous"})),
+        ("continuous_interval_seconds:more", json!({"kind":"continuous_interval_seconds","value":6})),
+        ("continuous_interval_seconds:less", json!({"kind":"continuous_interval_seconds","value":4})),
+        ("keep_media_days:30 days", json!({"kind":"keep_media_days","value":30})),
+        ("keep_text_days:Forever", json!({"kind":"keep_text_days","value":"forever"})),
+        ("transcript_language:spoken", json!({"kind":"transcript_language","value":"spoken"})),
+        ("spoken_languages:remove:hindi", json!({"kind":"spoken_languages","value":["english"]})),
+        ("menu_bar_icon_active:eye", json!({"kind":"menu_bar_icon_active","value":"eye"})),
+        ("menu_bar_icon_inactive:circle-empty", json!({"kind":"menu_bar_icon_inactive","value":"circle-empty"})),
+        ("start_at_login", json!({"kind":"start_at_login","value":false})),
+        ("notes_runner:claude", json!({"kind":"notes_runner","value":"claude"})),
+        ("search_by_meaning", json!({"kind":"search_by_meaning","value":false})),
+        ("excluded_apps_removed:Notes App", json!({"kind":"excluded_apps_removed","value":"Notes App"})),
+        ("call_summary", json!({"kind":"call_summary","value":false})),
+        ("memory_notes", json!({"kind":"memory_notes","value":false})),
+        ("notifications", json!({"kind":"notifications","value":{"enabled":false,"quiet_end":"08:00","quiet_start":"22:00"}})),
+        ("notifications:quiet_start:21:00", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"21:00"}})),
+        ("notifications:quiet_start:off", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"08:00"}})),
+        ("notifications:quiet_end:07:00", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"07:00","quiet_start":"22:00"}})),
+        ("voice:shortcut:ctrl+option+d", json!({"kind":"voice","value":{"shortcut":"ctrl+option+d","spoken_replies":false}})),
+        ("voice:shortcut:off", json!({"kind":"voice","value":{"shortcut":"off","spoken_replies":false}})),
+        ("voice:spoken_replies", json!({"kind":"voice","value":{"shortcut":"ctrl+option+space","spoken_replies":true}})),
+        ("shortcuts:selection_popup", json!({"kind":"shortcuts","value":{"selection_popup":false,"snippet_picker":true}})),
+        ("shortcuts:snippet_picker", json!({"kind":"shortcuts","value":{"selection_popup":true,"snippet_picker":false}})),
+    ] {
+        assert_eq!(setting(settings.act(Act::Press(id.to_string()))), sent, "pressing {id}");
+    }
+    assert_eq!(settings.act(Act::Press("no_such_control".into())), None);
+}
+
+#[test]
+fn every_pick_the_pages_draw_can_be_pressed_by_its_id() {
+    let settings = live();
+    let drawn: String = SettingsPage::ALL.iter().map(|page| html(*page, settings.clone())).collect();
+    let all: Vec<Pick> = layout(&values()).into_iter().flat_map(|(_, rows)| rows).flat_map(|row| picks(row.control)).collect();
+    assert!(all.len() > 40, "only {} picks", all.len());
+    for pick in all {
+        let id = pick.id.replace('&', "&amp;").replace('"', "&quot;");
+        let found = [format!("data-pick=\"{id}\""), format!("id=\"{id}\"")].iter().any(|mark| drawn.contains(mark));
+        assert!(found, "{} is not drawn", pick.id);
+    }
+}
+
+#[test]
+fn typed_entries_are_added_through_misa() {
+    let mut settings = live();
+    for (field, adds, typed, sent) in [
+        (Field::Language, Adds::Language, " Tamil ", json!({"kind":"spoken_languages","value":["english","hindi","Tamil"]})),
+        (Field::App, Adds::App, "Signal", json!({"kind":"excluded_apps_added","value":"Signal"})),
+    ] {
+        assert_eq!(settings.act(Act::Add(adds)), None, "an empty field sent something");
+        assert_eq!(settings.act(Act::Type(field, typed.to_string())), None);
+        assert_eq!(setting(settings.act(Act::Add(adds))), sent);
+    }
+    // The fields empty once their text is sent.
+    assert_eq!((settings.typed.language.as_str(), settings.typed.app.as_str()), ("", ""));
+}
+
+#[test]
+fn snippets_are_saved_by_name_and_removed_as_a_whole_list() {
+    let mut settings = live();
+    let list = |sent: Option<Send>| match sent {
+        Some(Send::Snippets(list)) => list.into_iter().map(|snippet| (snippet.name, snippet.text)).collect::<Vec<_>>(),
+        other => panic!("expected the snippet list, got {other:?}"),
+    };
+    let pair = |name: &str, text: &str| (name.to_string(), text.to_string());
+    // A new name is added at the end.
+    settings.act(Act::Type(Field::SnippetName, "Zoom".into()));
+    settings.act(Act::Type(Field::SnippetText, "link".into()));
+    assert_eq!(list(settings.act(Act::SaveSnippet)), [pair("Address", "1 Main St"), pair("Sign-off", "Thanks"), pair("Zoom", "link")]);
+    // A saved name is replaced in place, not added twice.
+    assert_eq!(settings.act(Act::EditSnippet("Address".into())), None);
+    assert_eq!((settings.typed.snippet_name.as_str(), settings.typed.snippet_text.as_str()), ("Address", "1 Main St"));
+    settings.act(Act::Type(Field::SnippetText, "2 Side St".into()));
+    assert_eq!(list(settings.act(Act::SaveSnippet)), [pair("Address", "2 Side St"), pair("Sign-off", "Thanks")]);
+    // An empty name or text sends nothing.
+    settings.act(Act::Type(Field::SnippetText, "text".into()));
+    assert_eq!(settings.act(Act::SaveSnippet), None);
+    settings.act(Act::Type(Field::SnippetName, "Name".into()));
+    settings.act(Act::Type(Field::SnippetText, "  ".into()));
+    assert_eq!(settings.act(Act::SaveSnippet), None);
+    assert_eq!(list(settings.act(Act::RemoveSnippet("Sign-off".into()))), [pair("Address", "1 Main St")]);
+}
+
+#[test]
+fn goals_are_shown_as_saved_and_sent_whole_only_when_changed() {
+    let mut settings = live();
+    assert_eq!(settings.typed.goals, "Ship the billing page");
+    assert!(html(SettingsPage::NotesMemory, settings.clone()).contains("Ship the billing page"));
+    // Unchanged goals send nothing.
+    assert!(!settings.goals_changed());
+    assert_eq!(settings.act(Act::SaveGoals), None);
+    settings.act(Act::Type(Field::Goals, "Ship billing\nHire a designer".into()));
+    assert!(settings.goals_changed());
+    assert_eq!(settings.act(Act::SaveGoals), Some(Send::Goals("Ship billing\nHire a designer".into())));
+    // A later read never wipes goals being typed.
+    settings.heard_goals(Ok(Some("Ship the billing page".into())));
+    assert_eq!(settings.typed.goals, "Ship billing\nHire a designer");
+}
+
+#[test]
+fn app_rules_send_the_whole_rule_with_one_switch_turned() {
+    let mut settings = live();
+    let slack = |record: bool, pictures: bool, call_audio: bool, instructions: &str| {
+        json!({"kind": "app_rule", "value": {"app": "Slack", "record": record, "pictures": pictures, "call_audio": call_audio, "instructions": instructions}})
+    };
+    let mut press = |id: &str| setting(settings.act(Act::Press(id.to_string())));
+    assert_eq!(press("app_rule:Slack:record"), slack(false, true, true, "Work chat"));
+    assert_eq!(press("app_rule:Slack:pictures"), slack(true, false, true, "Work chat"));
+    assert_eq!(press("app_rule:Slack:call_audio"), slack(true, true, false, "Work chat"));
+    assert_eq!(press("app_rule_removed:Slack"), json!({"kind": "app_rule_removed", "value": "Slack"}));
+}
+
+#[test]
+fn an_app_added_to_the_rules_starts_with_everything_on_and_instructions_are_saved() {
+    let mut settings = live();
+    settings.act(Act::Type(Field::RuleApp, "Zoom".into()));
+    assert_eq!(
+        setting(settings.act(Act::Add(Adds::RuleApp))),
+        json!({"kind": "app_rule", "value": {"app": "Zoom", "record": true, "pictures": true, "call_audio": true, "instructions": ""}})
+    );
+    assert!(html(SettingsPage::Recording, settings.clone()).contains("Work chat"));
+    settings.act(Act::Type(Field::Instructions("Slack".into()), "Coworkers only".into()));
+    assert_eq!(
+        setting(settings.act(Act::SaveInstructions("Slack".into()))),
+        json!({"kind": "app_rule", "value": {"app": "Slack", "record": true, "pictures": true, "call_audio": true, "instructions": "Coworkers only"}})
+    );
+    assert_eq!(settings.act(Act::SaveInstructions("No such app".into())), None);
+}
+
+#[test]
+fn a_refused_change_shows_misas_words_until_the_next_read() {
+    let misa = misa(Some("keep_text_days"));
+    let mut settings = live();
+    let change = settings.act(Act::Press("keep_text_days:Forever".into())).unwrap();
+    let kind = change.kind();
+    let ended = run(send(&misa.data_dir(), change));
+    assert!(!settings.sent(kind, ended));
+    assert_eq!(settings.refused.get("keep_text_days").map(String::as_str), Some("keep_text_days must cover keep_media_days"));
+    assert!(html(SettingsPage::Recording, settings.clone()).contains("keep_text_days must cover keep_media_days"));
+    // An accepted change asks for a new read, and that read drops the words.
+    let other = settings.act(Act::Press("start_at_login".into())).unwrap();
+    let ended = run(send(&misa.data_dir(), other));
+    assert!(settings.sent("start_at_login", ended));
+    assert!(!settings.refused.is_empty());
+    settings.read(Ok(Some(values())), &misa.data_dir());
+    assert!(settings.refused.is_empty());
+    assert!(!html(SettingsPage::Recording, settings).contains("must cover"));
+}
+
+#[test]
+fn keep_choices_that_would_keep_text_shorter_than_media_cannot_be_pressed() {
+    let mut settings = live();
+    let allowed = |kind: &str| -> Vec<String> {
+        layout(&values())
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .flat_map(|row| picks(row.control))
+            .filter(|pick| pick.kind == kind && pick.allowed)
+            .map(|pick| pick.label)
+            .collect()
+    };
+    // Text is kept 90 days, media 14.
+    assert_eq!(allowed("keep_media_days"), ["7 days", "14 days", "30 days", "90 days"]);
+    assert_eq!(allowed("keep_text_days"), ["14 days", "30 days", "90 days", "365 days", "Forever"]);
+    assert_eq!(settings.act(Act::Press("keep_media_days:365 days".into())), None, "a disallowed pair was sent");
+    // The choice is drawn, and cannot be pressed.
+    let drawn = html(SettingsPage::Recording, settings);
+    let button = drawn.split("<button").find(|button| button.contains("data-pick=\"keep_media_days:365 days\"")).unwrap();
+    assert!(disabled(button), "{button}");
+    let button = drawn.split("<button").find(|button| button.contains("data-pick=\"keep_media_days:30 days\"")).unwrap();
+    assert!(!disabled(button), "{button}");
+}
+
+#[test]
+fn the_choice_in_force_is_pressed_in() {
+    let drawn = html(SettingsPage::Recording, live());
+    let state = |id: &str| {
+        let button = drawn.split("<button").find(|button| button.contains(&format!("data-pick=\"{id}\""))).unwrap();
+        button.contains("aria-pressed=\"true\"")
+    };
+    assert!(state("capture_mode:changes"));
+    assert!(!state("capture_mode:continuous"));
+    assert!(state("keep_media_days:14 days"));
+}
+
+/// Every kind Settings can send.
+fn settings_kinds() -> Vec<&'static str> {
+    layout(&values()).into_iter().flat_map(|(_, rows)| rows).flat_map(|row| picks(row.control)).map(|pick| pick.kind).collect()
+}
+
+#[test]
+fn the_api_port_is_shown_but_cannot_be_changed() {
+    let row = layout(&values()).into_iter().flat_map(|(_, rows)| rows).find(|row| row.label == "Local API port").unwrap();
+    assert_eq!(row.control, Control::Port(3131));
+    assert!(picks(row.control).is_empty());
+    assert!(!settings_kinds().contains(&"api_port"));
+    assert!(html(SettingsPage::App, live()).contains("3131"));
+}
+
+#[test]
+fn every_setting_kind_misa_takes_can_be_sent() {
+    let mut kinds = settings_kinds();
+    kinds.extend(["excluded_apps_added", "menu_bar_icon_active", "menu_bar_icon_inactive"]);
+    for kind in [
+        "capture_mode",
+        "keep_media_days",
+        "keep_text_days",
+        "transcript_language",
+        "menu_bar_icon_active",
+        "menu_bar_icon_inactive",
+        "start_at_login",
+        "notes_runner",
+        "spoken_languages",
+        "excluded_apps_added",
+        "excluded_apps_removed",
+        "continuous_interval_seconds",
+        "search_by_meaning",
+        "app_rule",
+        "app_rule_removed",
+        "call_summary",
+        "memory_notes",
+        "notifications",
+        "voice",
+        "shortcuts",
+    ] {
+        assert!(kinds.contains(&kind), "{kind} cannot be changed in Settings");
+    }
+}
+
+#[test]
+fn each_change_goes_to_its_own_route() {
+    let misa = misa(None);
+    let mut settings = live();
+    let dir = misa.data_dir();
+    let mut sent = |change: Option<Send>| {
+        run(send(&dir, change.unwrap())).unwrap();
+        misa.sent()
+    };
+    assert_eq!(
+        sent(settings.act(Act::Press("capture_mode:continuous".into()))),
+        ("post".into(), "/control/settings".into(), json!({"kind": "capture_mode", "value": "continuous"}))
+    );
+    assert_eq!(sent(settings.act(Act::Quit)), ("post".into(), "/control/quit".into(), json!({})));
+    assert_eq!(
+        sent(settings.use_image("inactive", "menu_bar_icon_inactive", PathBuf::from("/tmp/icon.png"))),
+        ("post".into(), "/control/menu-icon-image".into(), json!({"state": "inactive", "source_path": "/tmp/icon.png"}))
+    );
+    assert_eq!(
+        sent(settings.act(Act::RemoveSnippet("Sign-off".into()))),
+        ("put".into(), "/control/snippets".into(), json!({"snippets": [{"name": "Address", "text": "1 Main St"}]}))
+    );
+    settings.act(Act::Type(Field::Goals, "Hire a designer".into()));
+    assert_eq!(sent(settings.act(Act::SaveGoals)), ("put".into(), "/control/goals".into(), json!({"text": "Hire a designer"})));
+}
+
+#[test]
+fn choosing_an_image_sends_nothing_until_a_file_is_picked() {
+    let mut settings = live();
+    assert_eq!(settings.act(Act::ChooseImage { state: "active", kind: "menu_bar_icon_active" }), None);
+    assert_eq!(
+        settings.use_image("active", "menu_bar_icon_active", PathBuf::from("/tmp/a.png")).map(|send| send.kind()),
+        Some("menu_bar_icon_active")
+    );
+    let drawn = html(SettingsPage::App, settings);
+    assert!(drawn.contains("data-pick=\"menu_bar_icon_active:choose\"") && drawn.contains("data-pick=\"menu_bar_icon_inactive:choose\""));
+}
+
+#[test]
+fn without_misa_the_settings_come_from_config_toml_and_cannot_be_changed() {
+    let misa = FakeMisa::stopped();
+    let dir = misa.data_dir();
+    let port: toml_port::Port = toml_port::read(&dir);
+    std::fs::write(dir.join("config.toml"), format!("api_port = {}\ncapture_mode = \"continuous\"\nkeep_media_days = 30\n", port.0)).unwrap();
+    let mut settings = Settings::default();
+    let read = run(recorder::settings(&dir));
+    assert!(!settings.read(read, &dir));
+    let Shown::FromFile(values) = settings.shown.clone() else { panic!("expected settings from config.toml, got {:?}", settings.shown) };
+    assert_eq!((values.capture_mode.as_str(), values.keep_media_days.clone()), ("continuous", json!(30)));
+    assert_eq!((settings.snippets.clone(), settings.goals_saved.clone()), (None, None));
+    // Nothing can be sent.
+    for act in [
+        Act::Press("capture_mode:changes".into()),
+        Act::Add(Adds::App),
+        Act::Quit,
+        Act::SaveGoals,
+        Act::SaveSnippet,
+        Act::RemoveSnippet("Address".into()),
+        Act::SaveInstructions("Slack".into()),
+    ] {
+        settings.typed.app = "Signal".into();
+        assert_eq!(settings.act(act.clone()), None, "{act:?} was sent while Misa is not running");
+    }
+    assert_eq!(settings.use_image("active", "menu_bar_icon_active", PathBuf::from("/tmp/a.png")), None);
+    // Each page says so, and no control can be pressed.
+    for page in SettingsPage::ALL {
+        let drawn = html(page, settings.clone());
+        assert!(drawn.contains("These are the settings in config.toml; open Misa to change them."), "{page:?}");
+        for button in drawn.split("<button").skip(1) {
+            assert!(disabled(button), "{page:?} has a live control: {button:.200}");
+        }
+        assert!(!drawn.contains("<input") && !drawn.contains("<textarea"), "{page:?} has a field");
+    }
+}
+
+/// The port the stopped Misa's config.toml names.
+mod toml_port {
+    pub struct Port(pub u16);
+    pub fn read(dir: &std::path::Path) -> Port {
+        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        Port(text.trim().strip_prefix("api_port = ").unwrap().parse().unwrap())
+    }
+}
+
+#[test]
+fn a_failed_read_keeps_the_refusals_and_says_what_failed() {
+    let mut settings = live();
+    settings.sent("goals", Err(anyhow::anyhow!("no room")));
+    assert!(!settings.read(Err(anyhow::anyhow!("Misa replied 500")), Path::new("/nowhere")));
+    assert_eq!(settings.shown, Shown::Failed("Misa replied 500".into()));
+    assert_eq!(settings.refused.len(), 1);
+    assert!(html(SettingsPage::App, settings).contains("Misa replied 500"));
+    assert!(html(SettingsPage::App, Settings::default()).contains("Reading settings"));
+}
+
+#[test]
+fn the_running_config_replaces_what_is_shown_and_asks_for_the_rest_once() {
+    let mut settings = Settings::default();
+    assert!(settings.heard(values()), "snippets and goals are not read");
+    assert!(!settings.heard(values()));
+    let mut changed = values();
+    changed.capture_mode = "continuous".into();
+    assert!(!settings.heard(changed.clone()));
+    assert_eq!(settings.live(), Some(&changed));
+}
+
+#[test]
+fn the_four_pages_show_every_group_exactly_once() {
+    let values = from_file(&misa_config::UserConfig::default());
+    let mut shown: Vec<&str> = SettingsPage::ALL.iter().flat_map(|page| page.groups().iter().copied()).collect();
+    let mut all: Vec<&str> = layout(&values).into_iter().map(|(title, _)| title).collect();
+    shown.sort();
+    all.sort();
+    assert_eq!(shown, all);
+    // Each page draws its own groups and no other page's.
+    let settings = live();
+    for page in SettingsPage::ALL {
+        let drawn = html(page, settings.clone());
+        for title in &all {
+            let heading = format!(">{title}</");
+            assert_eq!(drawn.contains(&heading), page.groups().contains(title), "{title} on {page:?}");
+        }
+    }
+    for (section, page) in [
+        (Section::Recording, SettingsPage::Recording),
+        (Section::CallsVoice, SettingsPage::CallsVoice),
+        (Section::NotesMemory, SettingsPage::NotesMemory),
+        (Section::App, SettingsPage::App),
+    ] {
+        assert_eq!(SettingsPage::of(section), Some(page));
+    }
+    assert_eq!(SettingsPage::of(Section::Chat), None);
+}

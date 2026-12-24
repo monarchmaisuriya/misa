@@ -547,6 +547,21 @@ VERIFY: ran `cargo test -p misa-window --lib pages::timeline` with four rules br
 VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
 VERIFY: ran the window as a scratch app bundle on a fake recorded day, dark mode, 1200 x 800: PASS (empty today leads to the recorded day; a picture, "No picture was kept for this moment." and "This picture could not be read." each show; Play steps through the day and stops at the end; speed changes to 2x; the filter panel lists six groups with counts)
 
+### Part 6: Settings pages
+
+First four pages (Recording, Calls and voice, Notes and memory, App):
+
+- File picker: the system file dialog from `rfd` 0.17.2, already in the tree through `dioxus-desktop` 0.7.10 and now a direct dependency. The OSV lookup in `scripts/check-advisories.sh` lists no advisory for it. Not yet seen live.
+- Clipboard: `navigator.clipboard.writeText` through `document::eval`, with `pbcopy` as the fallback, as Chat and Notes already do. No settings page copies.
+- One `SettingsPages` holder serves the four pages, so typed text and a refusal stay while moving between them.
+- Each choice set is a row of shadcn outline toggles; the one in force is pressed in and shows a check mark. A choice Misa would refuse (text kept shorter than pictures and sound) is disabled.
+- Return in an add field adds the entry. Not yet seen live.
+- With Misa not running, the pages show what `config.toml` says, hide the text fields and disable every control.
+- Rust/UI's `Switch` and `Textarea` are patched so the page controls their value; each file's header says so.
+- Tests: 21 for settings (each control's kind and value, the five routes against a stand-in recorder, refusals, the file fallback). Seven hand-made mutants were each caught.
+- Seen live on a stand-in recorder at 1200x800, dark: the Recording and Notes and memory pages; two presses sent `keep_text_days`=`forever` (refused, with Misa's words shown) and `capture_mode`=`continuous`.
+- Still to do in this part: AI models, Agents, Plugins and jobs, Maintenance.
+
 ## Open questions
 
 None block the build. Two decided rows are shown to the user at the end, each with a way back:

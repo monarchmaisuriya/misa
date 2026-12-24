@@ -508,7 +508,8 @@ fn Frame() -> Element {
     // Get started covers the open page until setup is done or a page is opened.
     let setup = (shell.get_started)();
     let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
-    let built = matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes);
+    let settings_page = crate::pages::settings::SettingsPage::of(open).is_some();
+    let built = settings_page || matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes);
     rsx! {
         Sidebar {
             state,
@@ -576,6 +577,8 @@ fn Frame() -> Element {
                 if !notes_hidden {
                     div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }
                 }
+                // One holder for the four pages, so typed text stays when moving between them.
+                div { class: if settings_page && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::settings::SettingsPages {} }
                 if setup {
                     div { class: "flex min-h-0 flex-1 flex-col", crate::pages::get_started::GetStartedPage {} }
                 } else if !built {
