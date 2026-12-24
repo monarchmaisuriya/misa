@@ -1968,6 +1968,20 @@ pub struct RunningMeetingApp {
     pub browser_url: Option<String>,
 }
 
+/// The apps call detection skips now: the start-up list plus apps whose
+/// rule turns call audio off, read from the current config on each scan.
+pub fn meeting_apps_ignored_now(base: &[String], config: Option<&misa_config::UserConfig>) -> Vec<String> {
+    let mut ignored = base.to_vec();
+    if let Some(config) = config {
+        for app in config.no_call_audio_apps() {
+            if !ignored.iter().any(|a| a.eq_ignore_ascii_case(&app)) {
+                ignored.push(app);
+            }
+        }
+    }
+    ignored
+}
+
 /// Returns true if a detected meeting app should be skipped because the user
 /// listed it in the `ignoredMeetingApps` setting.
 ///
@@ -2863,11 +2877,15 @@ pub async fn run_meeting_detection_loop(
         // Drop apps the user excluded from detection (settings: ignoredMeetingApps).
         // Done before the AX scan so an ignored app costs nothing past enumeration,
         // and applied uniformly to native, browser, and DB-hint matches.
-        if !ignored_meeting_apps.is_empty() {
+        let ignored = meeting_apps_ignored_now(
+            &ignored_meeting_apps,
+            crate::live_settings::current_config().as_ref(),
+        );
+        if !ignored.is_empty() {
             let before = running_apps.len();
             running_apps.retain(|app| match profiles.get(app.profile_index) {
                 Some(profile) => {
-                    !meeting_app_is_ignored(&app.app_name, profile, &ignored_meeting_apps)
+                    !meeting_app_is_ignored(&app.app_name, profile, &ignored)
                 }
                 None => true,
             });
@@ -3572,6 +3590,16 @@ mod tests {
             call_signals: vec![],
             min_signals_required: 1,
         }
+    }
+
+    #[test]
+    fn an_app_rule_without_call_audio_joins_the_ignored_meeting_apps() {
+        let base = vec!["Teams".to_string()];
+        assert_eq!(meeting_apps_ignored_now(&base, None), base);
+        let user = misa_config::parse_user_config("[apps.\"Zoom\"]\ncall_audio = false\n[apps.\"Slack\"]\nrecord = false").unwrap();
+        let now = meeting_apps_ignored_now(&base, Some(&user));
+        assert_eq!(now, vec!["Teams".to_string(), "Zoom".to_string()]);
+        assert!(meeting_app_is_ignored("zoom.us", &zoom_test_profile(), &now));
     }
 
     #[test]

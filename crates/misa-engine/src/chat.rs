@@ -781,8 +781,8 @@ async fn note_tool_use(data_dir: &Path, turn: &TurnPayload, used: ToolUse) {
 }
 
 /// The instructions every turn starts with.
-pub fn system_prompt(tools: &[String]) -> String {
-    format!(
+pub fn system_prompt(tools: &[String], app_instructions: &[(String, String)]) -> String {
+    let mut prompt = format!(
         "You are Misa, the assistant for this Mac's own recording of on-screen text and calls.\n\
          Tools: {}. Use them to look things up before answering about what the user saw, heard or did.\n\
          Now: {}. Times without a zone are on this Mac's clock.\n\
@@ -790,7 +790,11 @@ pub fn system_prompt(tools: &[String]) -> String {
          If the records do not hold the answer, say so.",
         if tools.is_empty() { "none are on now".to_string() } else { tools.join(", ") },
         Local::now().to_rfc3339(),
-    )
+    );
+    for (app, instructions) in app_instructions {
+        prompt.push_str(&format!("\nWhen records come from {app}: {instructions}"));
+    }
+    prompt
 }
 
 /// The messages the model sees: the latest `CONTEXT_MESSAGES`, without
@@ -818,7 +822,10 @@ async fn answer_turn(
 ) -> Result<Answer, String> {
     let tools = chat_tools(env);
     let names: Vec<String> = tools.iter().map(|t| t.spec.name.clone()).collect();
-    let system = system_prompt(&names);
+    let app_instructions = crate::live_settings::current_config()
+        .map(|c| c.app_instructions())
+        .unwrap_or_default();
+    let system = system_prompt(&names, &app_instructions);
     let history = history(chat, &turn.message_id);
     if runner == NotesRunner::Ollama {
         let model = model.ok_or("Set a model in the daily note job")?;

@@ -41,6 +41,16 @@ pub struct CaptureParams<'a> {
     pub tree_walker_config: TreeWalkerConfig,
     pub pause_on_drm_content: bool,
     pub languages: &'a [misa_core::Language],
+    /// Apps whose rule turns pictures off; their frames keep text only.
+    pub no_picture_apps: Vec<String>,
+}
+
+/// True when `app_name` has a rule that turns pictures off.
+pub(crate) fn picture_skipped(app_name: Option<&str>, no_picture_apps: &[String]) -> bool {
+    match app_name {
+        Some(app) => no_picture_apps.iter().any(|a| a.eq_ignore_ascii_case(app)),
+        None => false,
+    }
 }
 
 async fn capture_with_timeout<F, T>(
@@ -410,7 +420,7 @@ impl EventDrivenCapture {
 
     /// The windows to skip under `config`'s excluded apps.
     pub fn ignored_windows_for(&self, config: &misa_config::UserConfig) -> Vec<String> {
-        crate::recording_config::ignored_windows_with(&self.config.base_ignored_windows, &config.excluded_apps)
+        crate::recording_config::ignored_windows_with(&self.config.base_ignored_windows, &config.unrecorded_apps())
     }
 
     /// The screenshot-diff check only runs in `changes` mode while the user
@@ -584,6 +594,9 @@ pub async fn event_driven_capture_loop(
         tree_walker_config,
         pause_on_drm_content,
         languages: &languages,
+        no_picture_apps: crate::live_settings::current_config()
+            .map(|c| c.no_picture_apps())
+            .unwrap_or_default(),
     };
 
     // Capture immediately on startup so the timeline has a frame right away.
@@ -887,6 +900,7 @@ pub async fn event_driven_capture_loop(
                 let user_config = rx.borrow_and_update();
                 state.apply_capture_mode(&user_config);
                 capture_params.tree_walker_config.ignored_windows = state.ignored_windows_for(&user_config);
+                capture_params.no_picture_apps = user_config.no_picture_apps();
             }
         }
 
@@ -1947,7 +1961,8 @@ async fn do_capture(
         capture_trigger: trigger.as_str(),
         languages: params.languages.to_vec(),
         elements_ref_frame_id,
-        screenshot_disabled,
+        screenshot_disabled: screenshot_disabled
+            || picture_skipped(app_name_owned.as_deref(), &params.no_picture_apps),
     };
 
     let result = paired_capture(&ctx, tree_snapshot.as_ref()).await?;
@@ -2594,6 +2609,22 @@ mod tests {
         for always in ["1password", "keychain access", "misa timeline"] {
             assert!(matches_any(&changed, always, "any window"), "{always} captured");
         }
+    }
+
+    #[test]
+    fn app_rules_changed_while_running_reach_the_capture_gates() {
+        use misa_core::window_pattern::{matches_any, WindowPattern};
+        let state = EventDrivenCapture::new(EventDrivenCaptureConfig::default());
+        let user = misa_config::parse_user_config("[apps.\"Zoom\"]\nrecord = false\n[apps.\"Slack\"]\npictures = false").unwrap();
+        let ignored = WindowPattern::parse_list(&state.ignored_windows_for(&user));
+        assert!(matches_any(&ignored, "zoom", "call"), "an app set not to record is captured");
+        assert!(!matches_any(&ignored, "slack", "chat"));
+        let no_pictures = user.no_picture_apps();
+        assert!(picture_skipped(Some("Slack"), &no_pictures));
+        assert!(picture_skipped(Some("slack"), &no_pictures), "app names match in any case");
+        assert!(!picture_skipped(Some("Safari"), &no_pictures));
+        assert!(!picture_skipped(None, &no_pictures));
+        assert!(!picture_skipped(Some("Slack"), &[]));
     }
 
     #[test]

@@ -312,3 +312,11 @@ async fn opening_a_chat_whose_job_is_queued_keeps_the_wait() {
     let settled = load_settled(data.path(), &queue, CHAT_ID.to_string()).await.unwrap().unwrap();
     assert!(settled.pending.is_some());
 }
+
+#[test]
+fn app_instructions_reach_the_chat_prompt() {
+    let plain = system_prompt(&["search".to_string()], &[]);
+    assert!(!plain.contains("When records come from"));
+    let with = system_prompt(&["search".to_string()], &[("Slack".to_string(), "Work chat; names are coworkers".to_string())]);
+    assert!(with.contains("When records come from Slack: Work chat; names are coworkers"), "{with}");
+}

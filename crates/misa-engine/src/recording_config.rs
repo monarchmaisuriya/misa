@@ -278,8 +278,9 @@ impl RecordingConfig {
     /// every capture path (screenshots, accessibility text, UI events) skips
     /// those apps. `api_port` applies unless `--port` was given.
     pub fn apply_user_config(&mut self, user: misa_config::UserConfig, port_from_cli: bool) {
-        self.ignored_windows = ignored_windows_with(&self.base_ignored_windows, &user.excluded_apps);
-        self.live_ignored.set(&user.excluded_apps);
+        let unrecorded = user.unrecorded_apps();
+        self.ignored_windows = ignored_windows_with(&self.base_ignored_windows, &unrecorded);
+        self.live_ignored.set(&unrecorded);
         if let (Some(port), false) = (user.api_port, port_from_cli) {
             self.port = port;
         }
@@ -443,6 +444,21 @@ mod tests {
         assert!(!matches_any(&screen, "safari", "news"));
         // A page about the timeline is not the timeline.
         assert!(!matches_any(&screen, "safari", "misa timeline"));
+    }
+
+    #[test]
+    fn an_app_set_not_to_record_reaches_every_capture_gate() {
+        use misa_core::window_pattern::{matches_any, WindowPattern};
+        let mut config = build(&misa_config::RecordingSettings::default());
+        let user = misa_config::parse_user_config("[apps.\"Zoom\"]\nrecord = false\n[apps.\"Slack\"]\npictures = false").unwrap();
+        config.apply_user_config(user, false);
+        let vision = config.to_vision_manager_config("out".to_string(), std::sync::Arc::new(PipelineMetrics::new()));
+        let ui = config.to_ui_recorder_config();
+        let screen = WindowPattern::parse_list(&vision.ignored_windows);
+        assert!(matches_any(&screen, "zoom", "any window"), "zoom still captured");
+        assert!(ui.live_ignored.matches("zoom", ""), "zoom still in UI events");
+        assert!(!matches_any(&screen, "slack", "any window"), "a pictures rule must not stop recording");
+        assert!(matches_any(&screen, "1password", "any window"));
     }
 
     #[test]

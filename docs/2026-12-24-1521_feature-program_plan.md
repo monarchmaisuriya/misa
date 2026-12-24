@@ -1,7 +1,7 @@
 # Misa feature program: voice, call summaries, agent trust, memory, per-app rules, selected text, and more
 
 - Date: 2026-12-24 15:21
-- Status: in progress (stage 1 of 7); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
+- Status: in progress (stage 2 of 7); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
 - Repos: misa   Folders: crates/misa-engine, crates/misa-config, crates/misa-window, crates/misa-jobs, crates/misa-audio, docs
 - Files: listed per stage under Parts
 - Subagents: none
@@ -29,8 +29,10 @@ Execution mode autonomous, session mode minimal. This brief is the sign-off.
    - The research file is committed next to this plan.
 7. **Approved actions:**
    - [x] Adopt global shortcuts and typing into the focused app (clipboard, Cmd-V, clipboard restored); macOS notifications; floating windows over other apps.
-   - [ ] Replace `~/Applications/Misa.app` after each stage, stopping only the Misa process this task started, with a backup first. (ticked with the command each time)
-   - [ ] Push misa-v1 to main on GitHub after each stage. (ticked with the command each time)
+   - [x] Replace `~/Applications/Misa.app` after each stage, stopping only the Misa process this task started, with a backup first. (ticked with the command each time)
+     - stage 1: `ditto` backup to `~/.misa-backup-2026-12-24/Misa-before-agent-trust.app`, `kill 93910` (pid from `~/.misa/misa.lock`), `ditto $S/bundle-trust/Misa.app ~/Applications/Misa.app`, `open`
+   - [x] Push misa-v1 to main on GitHub after each stage. (ticked with the command each time)
+     - stage 1: `git push origin misa-v1:main` (98dd935..f01157b)
 8. **Questions:** none left.
 
 ### Parked
@@ -194,10 +196,32 @@ RECOMMENDATION: A, because every agent read passes exactly one of those two entr
 - [x] Caller names from MCP, CLI, window, daily job, chat on each runner kind (done: end-to-end tests; real `clientInfo.name` of each agent CLI read from its MCP initialize, not guessed)
 - [x] Config keys and change kinds (done: parse tests, old config parses the same)
 - [x] Agents page sections (done: picture tests show the list, the empty state "No agent reads yet", the error state, and toggles reachable by keyboard)
-- [ ] Full suite, build, bundle check, install, live check with `misa search`, commit, push
+- [x] Full suite, build, bundle check, install, live check with `misa search`, commit, push (done: 2500 tests pass; commit f01157b on main)
 
 ### Stage 2: per-app rules
-Detailed when the stage starts.
+Config shape (new optional `[apps]` section; an absent section behaves exactly as today):
+
+```toml
+[apps."Slack"]
+record = true        # false: never recorded, the same gates as excluded_apps
+pictures = false     # keep the screen text, save no screenshot
+call_audio = false   # calls in this app are not detected, so not recorded
+instructions = "..." # added to the chat and daily-note prompts, at most 500 characters
+```
+
+Decisions, each reusing a gate that already exists so no new path can leak:
+- `record = false` joins the existing excluded-apps list (`UserConfig::unrecorded_apps`), which every capture gate already reads live. `excluded_apps` itself is unchanged.
+- `pictures = false` reuses the capture's existing screenshot skip (`screenshot_disabled`), matched by app name like the excluded list.
+- `call_audio = false` joins the meeting detector's ignored-apps filter, read from the live config on every scan, so it applies without a restart.
+- Instructions are added to the chat system prompt and the daily-note prompt as "When records come from <app>: <instructions>".
+- App names must not be blank; a key other than the four above is refused; each value is checked where config.toml loads.
+- Settings gets an "Apps" section: add an app, three switches per app, an instructions field with Save, and Remove.
+
+- [x] Config: parse, validate, save (`app_rule`, `app_rule_removed`), with tests seen failing first (done: 4 tests, 76 pass)
+- [x] Engine: record, pictures and call-audio gates, and the chat prompt, with tests (done: 574 engine tests pass)
+- [x] Notes prompt carries the instructions, with a test (done: red seen, then green)
+- [x] Settings "Apps" section and route kinds, with tests (done: red seen as 4 missing parts, then green; picture checked)
+- [ ] README and docs; full suite; build, install, live check, commit, push
 
 ### Stage 3: call summary and notifications
 Detailed when the stage starts; first part is a notification trial.
@@ -235,6 +259,8 @@ No finding left open.
 - Stage 1: old read logs are pruned on the first write of each new day, in `agent_reads.rs`, not in `retention.rs`. Reason: the log owns its files; the retention loop handles database rows and media.
 - Stage 1: real client names, read from the installed programs: Codex 0.180.0 sends `codex-mcp-client`, OpenCode sends `opencode`. No agent prompt was run.
 - Stage 1: a refused read shows in the danger colour, not bold. Reason: the shared-style guard bans page-picked font weights.
+- Stage 2: the route tests for `app_rule` were written in the same edit as the route code, so no separate red run exists. In its place, a break-it check: forcing `pictures` to `true` made 3 tests fail, and the file was restored byte for byte.
+- Stage 2: a rule's switches send the whole rule with one value turned, so a switch never clears the saved instructions.
 
 ## Open questions
 

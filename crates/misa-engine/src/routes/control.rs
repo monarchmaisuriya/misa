@@ -39,7 +39,7 @@ pub const CONTROL_ROUTES: &[&str] = &[
 ];
 
 /// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
-pub const SETTING_KINDS: [&str; 14] = [
+pub const SETTING_KINDS: [&str; 16] = [
     "capture_mode",
     "keep_media_days",
     "keep_text_days",
@@ -54,6 +54,8 @@ pub const SETTING_KINDS: [&str; 14] = [
     "continuous_interval_seconds",
     "search_by_meaning",
     "agent_tool_allowed",
+    "app_rule",
+    "app_rule_removed",
 ];
 
 #[derive(Debug, Serialize)]
@@ -292,9 +294,20 @@ pub struct Settings {
     pub search_by_meaning: bool,
     /// Tools each agent may not use.
     pub agent_tools: std::collections::BTreeMap<String, Vec<String>>,
+    /// The rules set per app, by app name.
+    pub apps: std::collections::BTreeMap<String, AppRuleSetting>,
     /// The port this server listens on. Read-only: a change in config.toml
     /// takes effect after a restart.
     pub api_port: u16,
+}
+
+/// One app's rule as the window reads it.
+#[derive(Debug, Serialize)]
+pub struct AppRuleSetting {
+    pub record: bool,
+    pub pictures: bool,
+    pub call_audio: bool,
+    pub instructions: String,
 }
 
 impl Settings {
@@ -318,6 +331,19 @@ impl Settings {
             continuous_interval_seconds: config.continuous_interval_s,
             search_by_meaning: config.search_by_meaning,
             agent_tools: config.agent_tools.clone(),
+            apps: config
+                .apps
+                .iter()
+                .map(|(app, rule)| {
+                    let setting = AppRuleSetting {
+                        record: rule.record,
+                        pictures: rule.pictures,
+                        call_audio: rule.call_audio,
+                        instructions: rule.instructions.clone(),
+                    };
+                    (app.clone(), setting)
+                })
+                .collect(),
             api_port,
         }
     }
@@ -609,6 +635,28 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
                 allowed: value.get("allowed").and_then(Value::as_bool).ok_or_else(message)?,
             }
         }
+        "app_rule" => {
+            let message = || {
+                format!(
+                    "{kind} must be {{\"app\": name, \"record\", \"pictures\", \"call_audio\": true or false, \"instructions\": text}}"
+                )
+            };
+            let switch = |key: &str| value.get(key).and_then(Value::as_bool).ok_or_else(message);
+            let instructions = match value.get("instructions") {
+                None | Some(Value::Null) => String::new(),
+                Some(text) => text.as_str().ok_or_else(message)?.to_string(),
+            };
+            ConfigChange::AppRule {
+                app: value.get("app").and_then(Value::as_str).ok_or_else(message)?.to_string(),
+                rule: misa_config::AppRule {
+                    record: switch("record")?,
+                    pictures: switch("pictures")?,
+                    call_audio: switch("call_audio")?,
+                    instructions,
+                },
+            }
+        }
+        "app_rule_removed" => ConfigChange::AppRuleRemoved(text()?.to_string()),
         _ => return Err(format!("unknown setting kind {kind}")),
     })
 }
@@ -651,6 +699,20 @@ mod tests {
                 json!({"agent": "codex-mcp-client", "tool": "search", "allowed": false}),
                 ConfigChange::AgentToolAllowed { agent: "codex-mcp-client".into(), tool: "search".into(), allowed: false },
             ),
+            (
+                "app_rule",
+                json!({"app": "Slack", "record": true, "pictures": false, "call_audio": true, "instructions": "Work chat"}),
+                ConfigChange::AppRule {
+                    app: "Slack".into(),
+                    rule: misa_config::AppRule {
+                        record: true,
+                        pictures: false,
+                        call_audio: true,
+                        instructions: "Work chat".into(),
+                    },
+                },
+            ),
+            ("app_rule_removed", json!("Slack"), ConfigChange::AppRuleRemoved("Slack".into())),
         ];
         let kinds: Vec<&str> = cases.iter().map(|(kind, _, _)| *kind).collect();
         assert_eq!(kinds, SETTING_KINDS);
@@ -683,6 +745,10 @@ mod tests {
             ("excluded_apps_added", json!(3)),
             ("continuous_interval_seconds", json!("fast")),
             ("search_by_meaning", json!("yes")),
+            ("app_rule", json!({"record": true, "pictures": true, "call_audio": true})),
+            ("app_rule", json!({"app": "Slack", "record": true, "pictures": "no", "call_audio": true})),
+            ("app_rule", json!({"app": "Slack", "record": true, "pictures": true})),
+            ("app_rule_removed", json!(3)),
         ] {
             assert!(config_change(kind, &value).is_err(), "{kind} {value}");
         }

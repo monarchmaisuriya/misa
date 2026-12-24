@@ -242,7 +242,8 @@ pub async fn run_job(
     if skip_if_empty && text.trim().is_empty() {
         return Ok(None);
     }
-    let prompt = build_prompt(day, &job.prompt, &text);
+    let app_instructions = misa_config::load_user_config(&settings.data_dir)?.app_instructions();
+    let prompt = build_prompt(day, &job.prompt, &text, &app_instructions);
 
     let work_dir = settings.jobs_dir().join(&job.name).join("work");
     std::fs::create_dir_all(&work_dir)
@@ -267,7 +268,7 @@ pub async fn run_job(
 }
 
 /// Starts with `Date:`, so an agent CLI never reads the prompt as a flag.
-fn build_prompt(day: NaiveDate, job_prompt: &str, records: &str) -> String {
+fn build_prompt(day: NaiveDate, job_prompt: &str, records: &str, app_instructions: &[(String, String)]) -> String {
     let records = if records.chars().count() > MAX_RECORD_CHARS {
         let kept: String = records.chars().take(MAX_RECORD_CHARS).collect();
         format!("{kept}\n[records cut at {MAX_RECORD_CHARS} characters]")
@@ -276,8 +277,13 @@ fn build_prompt(day: NaiveDate, job_prompt: &str, records: &str) -> String {
     } else {
         records.to_string()
     };
+    let rules: String = app_instructions
+        .iter()
+        .map(|(app, instructions)| format!("When records come from {app}: {instructions}\n"))
+        .collect();
+    let rules = if rules.is_empty() { rules } else { format!("\n{rules}") };
     format!(
-        "Date: {}\n\n{job_prompt}\n\n<records>\n{records}\n</records>\n",
+        "Date: {}\n\n{job_prompt}\n{rules}\n<records>\n{records}\n</records>\n",
         day.format("%Y-%m-%d")
     )
 }
@@ -1375,9 +1381,19 @@ mod tests {
     fn long_records_are_cut_and_empty_records_are_named() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let long = "x".repeat(MAX_RECORD_CHARS + 10);
-        let prompt = build_prompt(day, "p", &long);
+        let prompt = build_prompt(day, "p", &long, &[]);
         assert!(prompt.contains(&format!("[records cut at {MAX_RECORD_CHARS} characters]")));
         assert!(prompt.chars().count() < MAX_RECORD_CHARS + 200);
-        assert!(build_prompt(day, "p", " \n").contains("(nothing was recorded)"));
+        assert!(build_prompt(day, "p", " \n", &[]).contains("(nothing was recorded)"));
+    }
+
+    #[test]
+    fn app_instructions_reach_the_note_prompt_before_the_records() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let rules = [("Slack".to_string(), "Work chat; names are coworkers".to_string())];
+        let prompt = build_prompt(day, "p", "Slack: hello", &rules);
+        let line = prompt.find("When records come from Slack: Work chat; names are coworkers").expect(&prompt);
+        assert!(line < prompt.find("<records>").unwrap(), "{prompt}");
+        assert!(!build_prompt(day, "p", "x", &[]).contains("When records come from"));
     }
 }

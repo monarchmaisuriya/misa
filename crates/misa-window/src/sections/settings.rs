@@ -3,7 +3,7 @@
 //! the menu and the window cannot disagree.
 
 use crate::controls::{action, choice, choices, failed_line, field_box, icon_button, notice, switch, Look, Tone};
-use crate::recorder::{self, SettingsState};
+use crate::recorder::{self, AppRuleState, SettingsState};
 use crate::sections::{group, page, says, setting_row};
 use crate::text_field::TextField;
 use crate::theme::{Theme, Type, CONTROL};
@@ -35,6 +35,9 @@ pub struct Settings {
     refused: HashMap<&'static str, String>,
     new_language: Entity<TextField>,
     new_app: Entity<TextField>,
+    new_rule_app: Entity<TextField>,
+    /// Each app rule's instructions while being edited, by app name.
+    instruction_fields: HashMap<String, Entity<TextField>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,14 +69,24 @@ enum Control {
     /// Each name with its remove, if it can be removed; then a field to add.
     List { items: Vec<(String, Option<Pick>)>, add: Adds },
     Icon { picks: Vec<Pick>, own_image: bool, state: &'static str, kind: &'static str },
+    /// Each app's three switches, its remove, and its saved instructions.
+    AppRules(Vec<AppRuleRow>),
     Port(u16),
     Quit,
+}
+
+struct AppRuleRow {
+    app: String,
+    switches: Vec<Pick>,
+    remove: Pick,
+    instructions: String,
 }
 
 #[derive(Clone, Copy)]
 enum Adds {
     Language,
     App,
+    RuleApp,
 }
 
 struct Row {
@@ -93,6 +106,8 @@ impl Settings {
             refused: HashMap::new(),
             new_language: cx.new(|cx| TextField::new("Add a language, such as Hindi", cx)),
             new_app: cx.new(|cx| TextField::new("Add an app by name", cx)),
+            new_rule_app: cx.new(|cx| TextField::new("Add an app by name", cx)),
+            instruction_fields: HashMap::new(),
         }
     }
 
@@ -183,6 +198,7 @@ impl Settings {
         let field = match adds {
             Adds::Language => &self.new_language,
             Adds::App => &self.new_app,
+            Adds::RuleApp => &self.new_rule_app,
         };
         let typed = field.read(cx).text().trim().to_string();
         if typed.is_empty() {
@@ -196,6 +212,10 @@ impl Settings {
                 ("spoken_languages", json!(names))
             }
             Adds::App => ("excluded_apps_added", json!(typed)),
+            Adds::RuleApp => {
+                let everything_on = AppRuleState { record: true, pictures: true, call_audio: true, instructions: String::new() };
+                ("app_rule", app_rule_value(&typed, &everything_on))
+            }
         };
         field.clone().update(cx, |field, cx| field.clear(window, cx));
         self.set(kind, value, cx);
@@ -219,6 +239,30 @@ impl Settings {
     fn use_image(&mut self, state: &'static str, kind: &'static str, path: PathBuf, cx: &mut Context<Self>) {
         let data_dir = self.data_dir.clone();
         self.send(kind, async move { recorder::use_icon_image(&data_dir, state, &path).await }, cx);
+    }
+
+    /// The instructions field for `app`, made with the saved text the first
+    /// time it is needed.
+    fn instruction_field(&mut self, app: &str, saved: &str, cx: &mut Context<Self>) -> Entity<TextField> {
+        self.instruction_fields
+            .entry(app.to_string())
+            .or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut field = TextField::new("Instructions for this app's records", cx);
+                    field.set_text(saved, cx);
+                    field
+                })
+            })
+            .clone()
+    }
+
+    /// Sends `app`'s rule with the typed instructions and its switches as they are.
+    fn save_instructions(&mut self, app: &str, cx: &mut Context<Self>) {
+        let Some(mut rule) = self.live().and_then(|values| values.apps.get(app)).cloned() else { return };
+        if let Some(field) = self.instruction_fields.get(app) {
+            rule.instructions = field.read(cx).text().trim().to_string();
+        }
+        self.set("app_rule", app_rule_value(app, &rule), cx);
     }
 
     fn quit(&mut self, cx: &mut Context<Self>) {
@@ -250,7 +294,44 @@ fn from_file(config: &UserConfig) -> SettingsState {
         search_by_meaning: config.search_by_meaning,
         api_port: config.api_port.unwrap_or(misa_config::DEFAULT_API_PORT),
         agent_tools: config.agent_tools.clone(),
+        apps: config
+            .apps
+            .iter()
+            .map(|(app, rule)| {
+                let state = AppRuleState { record: rule.record, pictures: rule.pictures, call_audio: rule.call_audio, instructions: rule.instructions.clone() };
+                (app.clone(), state)
+            })
+            .collect(),
     }
+}
+
+/// The whole rule, as `app_rule` takes it.
+fn app_rule_value(app: &str, rule: &AppRuleState) -> Value {
+    json!({"app": app, "record": rule.record, "pictures": rule.pictures, "call_audio": rule.call_audio, "instructions": rule.instructions})
+}
+
+fn app_rule_rows(values: &SettingsState) -> Vec<AppRuleRow> {
+    values
+        .apps
+        .iter()
+        .map(|(app, rule)| {
+            let turned = |part: &str| {
+                let mut rule = rule.clone();
+                match part {
+                    "record" => rule.record = !rule.record,
+                    "pictures" => rule.pictures = !rule.pictures,
+                    _ => rule.call_audio = !rule.call_audio,
+                }
+                app_rule_value(app, &rule)
+            };
+            let switches = [("record", "Record", rule.record), ("pictures", "Pictures", rule.pictures), ("call_audio", "Call audio", rule.call_audio)]
+                .into_iter()
+                .map(|(part, label, on)| pick(format!("app_rule:{app}:{part}"), label, "app_rule", turned(part), on, true))
+                .collect();
+            let remove = pick(format!("app_rule_removed:{app}"), format!("Remove {app}"), "app_rule_removed", json!(app), false, true);
+            AppRuleRow { app: app.clone(), switches, remove, instructions: rule.instructions.clone() }
+        })
+        .collect()
 }
 
 fn keep_days(value: &Value) -> KeepDays {
@@ -471,6 +552,15 @@ fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
+            "Apps",
+            vec![Row {
+                label: "Rules per app",
+                hint: Some("Turn off recording, pictures or call audio for one app, and tell Misa how to read its records.".into()),
+                control: Control::AppRules(app_rule_rows(values)),
+                kinds: &["app_rule", "app_rule_removed"],
+            }],
+        ),
+        (
             "Misa",
             vec![
                 Row {
@@ -496,6 +586,7 @@ fn picks(control: Control) -> Vec<Pick> {
         Control::Switch(pick) => vec![pick],
         Control::Stepper { less, more, .. } => vec![less, more],
         Control::List { items, .. } => items.into_iter().filter_map(|(_, remove)| remove).collect(),
+        Control::AppRules(rules) => rules.into_iter().flat_map(|rule| rule.switches.into_iter().chain([rule.remove])).collect(),
         Control::Port(_) | Control::Quit => vec![],
     }
 }
@@ -561,6 +652,7 @@ impl Settings {
                 let (field, id, name) = match add {
                     Adds::Language => (self.new_language.clone(), "add-language", "Add language"),
                     Adds::App => (self.new_app.clone(), "add-app", "Add app"),
+                    Adds::RuleApp => (self.new_rule_app.clone(), "add-rule-app", "Add app rule"),
                 };
                 let rows = items.iter().enumerate().map(|(position, (name, remove))| {
                     div()
@@ -604,6 +696,79 @@ impl Settings {
                     })
                     .into_any_element()
             }
+            Control::AppRules(rules) => {
+                let mut cards = Vec::new();
+                for rule in rules {
+                    let app = rule.app.clone();
+                    let mut switches = Vec::new();
+                    for pick in &rule.switches {
+                        let element = switch(SharedString::from(pick.id.clone()), format!("{} for {app}", pick.label), pick.picked, theme);
+                        switches.push(div().flex().items_center().gap_2().child(self.pressing(pick, element, live, cx)).child(pick.label.clone()));
+                    }
+                    let remove = icon_button(SharedString::from(rule.remove.id.clone()), rule.remove.label.clone(), "trash", live, theme);
+                    let instructions = match self.instruction_fields.get(&app).filter(|_| live) {
+                        Some(field) => {
+                            let saving = app.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(field_box(theme).flex_1().min_w_0().child(field.clone()))
+                                .child(
+                                    action(SharedString::from(format!("save-instructions:{app}")), "Save", None, Look::Secondary, true, theme)
+                                        .aria_label(format!("Save instructions for {app}"))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.save_instructions(&saving, cx))),
+                                )
+                                .into_any_element()
+                        }
+                        None if rule.instructions.is_empty() => div().small().text_color(theme.muted).child("No instructions").into_any_element(),
+                        None => div().small().child(rule.instructions.clone()).into_any_element(),
+                    };
+                    let remove = self.pressing(&rule.remove, remove, live, cx);
+                    cards.push(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.panel)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().min_w_0().truncate().label().child(app.clone()))
+                                    .child(remove),
+                            )
+                            .child(div().flex().flex_wrap().gap_4().children(switches))
+                            .child(instructions),
+                    );
+                }
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(cards)
+                    .when(live, |list| {
+                        list.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(field_box(theme).flex_1().min_w_0().child(self.new_rule_app.clone()))
+                                .child(
+                                    action("add-rule-app", "Add", Some("plus"), Look::Secondary, true, theme)
+                                        .aria_label("Add app rule")
+                                        .on_click(cx.listener(|this, _, window, cx| this.add(Adds::RuleApp, window, cx))),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
             Control::Port(port) => div().code().child(port.to_string()).into_any_element(),
             Control::Quit => {
                 let quit = action("quit", "Quit Misa", None, Look::Secondary, live, theme);
@@ -626,6 +791,12 @@ impl Render for Settings {
             Shown::Live(values) => (values.clone(), true),
             Shown::FromFile(values) => (values.clone(), false),
         };
+        if live {
+            self.instruction_fields.retain(|app, _| values.apps.contains_key(app));
+            for (app, rule) in &values.apps {
+                self.instruction_field(app, &rule.instructions, cx);
+            }
+        }
         let groups = layout(&values).into_iter().enumerate().map(|(index, (title, rows))| {
             let rows = rows.into_iter().map(|row| {
                 let refused: Vec<_> = row.kinds.iter().filter_map(|kind| self.refused.get(kind).cloned()).collect();
@@ -733,6 +904,7 @@ mod tests {
             "continuous_interval_seconds": 5,
             "search_by_meaning": true,
             "api_port": port,
+            "apps": {"Slack": {"record": true, "pictures": true, "call_audio": true, "instructions": "Work chat"}},
         })
         .to_string()
     }
@@ -745,6 +917,11 @@ mod tests {
     }
 
     fn open(refuse: Option<&'static str>, running: bool) -> Open {
+        open_sized(refuse, running, gpui::size(gpui::px(980.), gpui::px(700.)))
+    }
+
+    /// `open` in a window of `area`, so a picture can show the whole page.
+    fn open_sized(refuse: Option<&'static str>, running: bool, area: gpui::Size<gpui::Pixels>) -> Open {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let asked = if running {
@@ -761,7 +938,7 @@ mod tests {
             mpsc::channel().1
         };
         let (data_dir, background) = (folder.path().to_path_buf(), runtime.handle().clone());
-        let mut window = Window_::new(move |_, cx| {
+        let mut window = Window_::sized(area, move |_, cx| {
             let mut settings = Settings::new(&data_dir, background, PathBuf::from("misa"), cx);
             settings.reload(cx);
             settings
@@ -812,12 +989,56 @@ mod tests {
                 let field_entity = match field {
                     Adds::Language => this.new_language.clone(),
                     Adds::App => this.new_app.clone(),
+                    Adds::RuleApp => this.new_rule_app.clone(),
                 };
                 field_entity.update(cx, |field, cx| field.replace_text_in_range(None, typed, window, cx));
                 this.add(field, window, cx);
             });
             assert_eq!(open.asked.recv_timeout(Duration::from_secs(5)).unwrap(), format!("/control/settings {sent}"), "adding an {add}");
         }
+    }
+
+    fn sent_body(asked: &str) -> Value {
+        let (route, body) = asked.split_once(' ').unwrap();
+        assert_eq!(route, "/control/settings");
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn app_rules_send_the_whole_rule_with_one_switch_turned() {
+        let mut open = open(None, true);
+        let slack = |record: bool, pictures: bool, call_audio: bool, instructions: &str| {
+            json!({"kind": "app_rule", "value": {"app": "Slack", "record": record, "pictures": pictures, "call_audio": call_audio, "instructions": instructions}})
+        };
+        assert_eq!(sent_body(&open.press("app_rule:Slack:record")), slack(false, true, true, "Work chat"));
+        assert_eq!(sent_body(&open.press("app_rule:Slack:pictures")), slack(true, false, true, "Work chat"));
+        assert_eq!(sent_body(&open.press("app_rule:Slack:call_audio")), slack(true, true, false, "Work chat"));
+        assert_eq!(sent_body(&open.press("app_rule_removed:Slack")), json!({"kind": "app_rule_removed", "value": "Slack"}));
+    }
+
+    #[test]
+    fn an_app_added_to_the_rules_starts_with_everything_on_and_instructions_are_saved() {
+        let mut open = open_sized(None, true, gpui::size(gpui::px(980.), gpui::px(3600.)));
+        open.window.act(|this, window, cx| {
+            this.new_rule_app.clone().update(cx, |field, cx| field.replace_text_in_range(None, "Zoom", window, cx));
+            this.add(Adds::RuleApp, window, cx);
+        });
+        assert_eq!(
+            sent_body(&open.asked.recv_timeout(Duration::from_secs(5)).unwrap()),
+            json!({"kind": "app_rule", "value": {"app": "Zoom", "record": true, "pictures": true, "call_audio": true, "instructions": ""}})
+        );
+        open.window.draw("settings-apps");
+        open.window.act(|this, _, cx| {
+            let field = this.instruction_field("Slack", "Work chat", cx);
+            field.update(cx, |field, cx| {
+                field.set_text("Coworkers only", cx);
+            });
+            this.save_instructions("Slack", cx);
+        });
+        assert_eq!(
+            sent_body(&open.asked.recv_timeout(Duration::from_secs(5)).unwrap()),
+            json!({"kind": "app_rule", "value": {"app": "Slack", "record": true, "pictures": true, "call_audio": true, "instructions": "Coworkers only"}})
+        );
     }
 
     #[test]
@@ -899,6 +1120,8 @@ mod tests {
             "excluded_apps_removed",
             "continuous_interval_seconds",
             "search_by_meaning",
+            "app_rule",
+            "app_rule_removed",
         ] {
             assert!(kinds.contains(&kind), "{kind} cannot be changed in Settings");
         }

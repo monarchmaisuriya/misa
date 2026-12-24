@@ -63,6 +63,18 @@ pub struct SettingsState {
     /// The tools each agent may not use; an agent missing here may use all.
     #[serde(default)]
     pub agent_tools: std::collections::BTreeMap<String, Vec<String>>,
+    /// The user's rule for each app named in `[apps]`.
+    #[serde(default)]
+    pub apps: std::collections::BTreeMap<String, AppRuleState>,
+}
+
+/// One app's rule, with the names `app_rule` takes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AppRuleState {
+    pub record: bool,
+    pub pictures: bool,
+    pub call_audio: bool,
+    pub instructions: String,
 }
 
 /// `Ok(None)` when Misa is not running, or has not loaded its config yet.

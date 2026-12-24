@@ -112,10 +112,10 @@ pub fn follow_speech_languages(audio: Arc<AudioManager>, mut config: watch::Rece
 /// added or removed while misa runs applies to the next keystroke, click,
 /// clipboard copy or focus change.
 pub fn follow_excluded_apps(list: misa_a11y::LiveIgnoreList, mut config: watch::Receiver<UserConfig>) {
-    list.set(&config.borrow_and_update().excluded_apps);
+    list.set(&config.borrow_and_update().unrecorded_apps());
     tokio::spawn(async move {
         while config.changed().await.is_ok() {
-            list.set(&config.borrow_and_update().excluded_apps);
+            list.set(&config.borrow_and_update().unrecorded_apps());
         }
     });
 }
@@ -161,6 +161,21 @@ pub async fn quit_requested() {
 mod tests {
     use super::*;
     use misa_config::CaptureMode;
+
+    #[tokio::test]
+    async fn an_app_set_not_to_record_while_running_reaches_the_ui_recorder_list() {
+        let list = misa_a11y::LiveIgnoreList::default();
+        let (tx, rx) = watch::channel(UserConfig::default());
+        follow_excluded_apps(list.clone(), rx);
+        tx.send(misa_config::parse_user_config("[apps.\"Zoom\"]\nrecord = false").unwrap()).unwrap();
+        for _ in 0..100 {
+            if list.matches("zoom", "") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(list.matches("zoom", ""));
+    }
 
     #[tokio::test]
     async fn an_excluded_app_saved_while_running_reaches_the_ui_recorder_list() {

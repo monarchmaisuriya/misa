@@ -211,6 +211,7 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `menu_bar_icon_active` | `"misa"` | `"misa"`, `"misa-dimmed"`, `"eye"`, `"eye-closed"`, `"circle-filled"`, `"circle-empty"`, or the full path of an image file |
 | `menu_bar_icon_inactive` | `"misa-dimmed"` | The same as `menu_bar_icon_active` |
 | `[notes] runner` | `"none"` | `"none"`, `"ollama"`, `"claude"`, `"codex"`, `"opencode"` |
+| `[apps."Name"]` | none | A rule for one app: `record`, `pictures` and `call_audio` (`true` or `false`, each `true` when left out), and `instructions` (text, at most 500 characters). |
 
 `0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for", "Write calls in" and "Menu bar icon" menus, and the "Start at login" item, write to this file.
 
@@ -223,7 +224,20 @@ keep_media_days = 30
 keep_text_days = "forever"
 capture_mode = "changes"
 excluded_apps = ["Signal"]
+
+[apps."Slack"]
+pictures = false
+instructions = "Work chat. Name the channel when you quote it."
 ```
+
+A rule per app, set in Settings > Apps or under `[apps."Name"]`, applies while Misa runs:
+
+- `record = false`: the app is never recorded, the same as listing it in `excluded_apps`.
+- `pictures = false`: the app's screen text is kept, but no screenshot is saved.
+- `call_audio = false`: calls in the app are not detected, so not recorded.
+- `instructions`: added to the chat prompt and the daily note prompt, as "When records come from Name: ...".
+
+An app's name matches whatever its case.
 
 ### Which setting wins
 

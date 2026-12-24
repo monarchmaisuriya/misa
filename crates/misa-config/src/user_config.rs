@@ -178,9 +178,64 @@ pub struct UserConfig {
     /// `[agent_tools] <agent> = ["tool", ..]`: tools each agent may not use.
     /// An agent missing here may use every tool.
     pub agent_tools: BTreeMap<String, Vec<String>>,
+    /// `[apps."<name>"]`: rules for one app. An app missing here is recorded
+    /// as usual.
+    pub apps: BTreeMap<String, AppRule>,
+}
+
+/// Longest `instructions` one app may carry, so prompts stay short.
+pub const MAX_APP_INSTRUCTIONS_CHARS: usize = 500;
+
+/// What Misa does in one app. The default does what Misa does in any app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRule {
+    /// False: never recorded, the same as listing the app in `excluded_apps`.
+    pub record: bool,
+    /// False: the screen text is kept but no screenshot is saved.
+    pub pictures: bool,
+    /// False: calls in this app are not detected, so not recorded.
+    pub call_audio: bool,
+    /// Added to the chat and daily-note prompts; empty adds nothing.
+    pub instructions: String,
+}
+
+impl Default for AppRule {
+    fn default() -> Self {
+        Self { record: true, pictures: true, call_audio: true, instructions: String::new() }
+    }
 }
 
 impl UserConfig {
+    /// `excluded_apps` plus every app whose rule says `record = false`.
+    pub fn unrecorded_apps(&self) -> Vec<String> {
+        let mut apps = self.excluded_apps.clone();
+        for (app, _) in self.apps.iter().filter(|(_, rule)| !rule.record) {
+            if !apps.iter().any(|known| known.eq_ignore_ascii_case(app)) {
+                apps.push(app.clone());
+            }
+        }
+        apps
+    }
+
+    /// Apps whose rule says `pictures = false`.
+    pub fn no_picture_apps(&self) -> Vec<String> {
+        self.apps.iter().filter(|(_, rule)| !rule.pictures).map(|(app, _)| app.clone()).collect()
+    }
+
+    /// Apps whose rule says `call_audio = false`.
+    pub fn no_call_audio_apps(&self) -> Vec<String> {
+        self.apps.iter().filter(|(_, rule)| !rule.call_audio).map(|(app, _)| app.clone()).collect()
+    }
+
+    /// Each app with non-empty instructions, by app name.
+    pub fn app_instructions(&self) -> Vec<(String, String)> {
+        self.apps
+            .iter()
+            .filter(|(_, rule)| !rule.instructions.is_empty())
+            .map(|(app, rule)| (app.clone(), rule.instructions.clone()))
+            .collect()
+    }
+
     /// False only when `[agent_tools]` refuses `tool` to `agent`.
     pub fn agent_may_use(&self, agent: &str, tool: &str) -> bool {
         !self.agent_tools.get(agent).is_some_and(|refused| refused.iter().any(|t| t == tool))
@@ -227,6 +282,7 @@ impl Default for UserConfig {
             menu_bar_icon_inactive: MenuBarIcon::MisaDimmed,
             plugins: BTreeMap::new(),
             agent_tools: BTreeMap::new(),
+            apps: BTreeMap::new(),
         }
     }
 }
@@ -243,7 +299,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 15] = [
+const KNOWN_KEYS: [&str; 16] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -259,6 +315,7 @@ const KNOWN_KEYS: [&str; 15] = [
     "notes",
     "plugins",
     "agent_tools",
+    "apps",
 ];
 
 /// A plugin id: a lowercase letter, then up to 63 lowercase letters, digits,
@@ -442,7 +499,40 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         }
     }
 
+    if let Some(value) = table.get("apps") {
+        let apps = value.as_table().ok_or("apps must be a table of app names, for example [apps.\"Slack\"]")?;
+        for (app, rules) in apps {
+            let rule = parse_app_rule(app, rules)?;
+            config.apps.insert(app.trim().to_string(), rule);
+        }
+    }
+
     Ok(config)
+}
+
+fn parse_app_rule(app: &str, rules: &toml::Value) -> Result<AppRule, String> {
+    if app.trim().is_empty() {
+        return Err("apps: an app name must not be blank".to_string());
+    }
+    let rules = rules.as_table().ok_or_else(|| format!("apps.{app} must be a table of rules"))?;
+    let mut rule = AppRule::default();
+    for (key, value) in rules {
+        let flag = || value.as_bool().ok_or_else(|| format!("apps.{app}.{key} must be true or false"));
+        match key.as_str() {
+            "record" => rule.record = flag()?,
+            "pictures" => rule.pictures = flag()?,
+            "call_audio" => rule.call_audio = flag()?,
+            "instructions" => {
+                let text = value.as_str().ok_or_else(|| format!("apps.{app}.instructions must be text"))?;
+                if text.chars().count() > MAX_APP_INSTRUCTIONS_CHARS {
+                    return Err(format!("apps.{app}.instructions must be at most {MAX_APP_INSTRUCTIONS_CHARS} characters"));
+                }
+                rule.instructions = text.trim().to_string();
+            }
+            other => return Err(format!("apps.{app}: {other} is not a rule; use record, pictures, call_audio or instructions")),
+        }
+    }
+    Ok(rule)
 }
 
 /// One setting changed from the menu bar or the Misa window.
@@ -469,6 +559,11 @@ pub enum ConfigChange {
     /// Lets one agent use one tool, or refuses it, under `[agent_tools]`;
     /// other agents' lists are kept.
     AgentToolAllowed { agent: String, tool: String, allowed: bool },
+    /// Sets one app's rules under `[apps]`, replacing any rule for the same
+    /// app name in any case; other apps are kept.
+    AppRule { app: String, rule: AppRule },
+    /// Drops one app's rules from `[apps]`, matched in any case.
+    AppRuleRemoved(String),
 }
 
 /// The file every settings save holds an exclusive lock on, so two saves
@@ -641,6 +736,28 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
             }
             ("agent_tools", toml_edit::Item::Table(table))
         }
+        ConfigChange::AppRule { app, rule } => {
+            let app = app.trim();
+            if app.is_empty() {
+                return Err("an app name must not be blank".to_string());
+            }
+            let mut table = app_rules_table(&doc)?;
+            remove_app_rule(&mut table, app);
+            let mut entry = toml_edit::Table::new();
+            entry.insert("record", toml_edit::value(rule.record));
+            entry.insert("pictures", toml_edit::value(rule.pictures));
+            entry.insert("call_audio", toml_edit::value(rule.call_audio));
+            if !rule.instructions.trim().is_empty() {
+                entry.insert("instructions", toml_edit::value(rule.instructions.trim()));
+            }
+            table.insert(app, toml_edit::Item::Table(entry));
+            ("apps", toml_edit::Item::Table(table))
+        }
+        ConfigChange::AppRuleRemoved(app) => {
+            let mut table = app_rules_table(&doc)?;
+            remove_app_rule(&mut table, app.trim());
+            ("apps", toml_edit::Item::Table(table))
+        }
     };
     doc[key] = value;
     let new_text = doc.to_string();
@@ -674,6 +791,21 @@ pub fn write_private_atomically(data_dir: &Path, file_name: &str, new_text: &str
     std::fs::File::open(data_dir)
         .and_then(|folder| folder.sync_all())
         .map_err(|e| format!("failed to flush {}: {}", data_dir.display(), e))
+}
+
+fn app_rules_table(doc: &toml_edit::DocumentMut) -> Result<toml_edit::Table, String> {
+    match doc.get("apps") {
+        None => Ok(toml_edit::Table::new()),
+        Some(toml_edit::Item::Table(table)) => Ok(table.clone()),
+        Some(other) => Err(format!("apps must be a table, not {}", other.type_name())),
+    }
+}
+
+fn remove_app_rule(table: &mut toml_edit::Table, app: &str) {
+    let same: Vec<String> = table.iter().map(|(key, _)| key.to_string()).filter(|key| key.trim().eq_ignore_ascii_case(app)).collect();
+    for key in same {
+        table.remove(&key);
+    }
 }
 
 /// The user's own `excluded_apps` list from config.toml, without the
@@ -1250,5 +1382,62 @@ mod tests {
         assert!(back.agent_may_use("codex", "search"));
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("# mine"));
         assert!(save_config_change(dir.path(), ConfigChange::AgentToolAllowed { agent: "Bad Name".into(), tool: "search".into(), allowed: false }).is_err());
+    }
+
+    #[test]
+    fn no_apps_section_leaves_every_app_recorded_as_today() {
+        let config = parse_user_config("").unwrap();
+        assert!(config.apps.is_empty());
+        assert_eq!(config.unrecorded_apps(), config.excluded_apps);
+        assert!(config.no_picture_apps().is_empty());
+        assert!(config.no_call_audio_apps().is_empty());
+        assert!(config.app_instructions().is_empty());
+    }
+
+    #[test]
+    fn app_rules_are_read_with_safe_defaults() {
+        let config = parse_user_config(
+            "[apps.\"Slack\"]\npictures = false\ninstructions = \"Work chat\"\n[apps.\"Zoom\"]\nrecord = false\ncall_audio = false\n",
+        )
+        .unwrap();
+        let slack = &config.apps["Slack"];
+        assert_eq!((slack.record, slack.pictures, slack.call_audio), (true, false, true));
+        assert_eq!(config.no_picture_apps(), vec!["Slack".to_string()]);
+        assert_eq!(config.no_call_audio_apps(), vec!["Zoom".to_string()]);
+        assert!(config.unrecorded_apps().iter().any(|app| app == "Zoom"));
+        assert!(config.excluded_apps.iter().all(|app| app != "Zoom"));
+        assert_eq!(config.app_instructions(), vec![("Slack".to_string(), "Work chat".to_string())]);
+    }
+
+    #[test]
+    fn bad_app_rules_are_refused_with_the_reason() {
+        assert_eq!(error_for("apps = 3"), "apps must be a table of app names, for example [apps.\"Slack\"]");
+        assert_eq!(error_for("[apps.\" \"]\nrecord = false"), "apps: an app name must not be blank");
+        assert_eq!(error_for("[apps.\"Slack\"]\nrecord = \"no\""), "apps.Slack.record must be true or false");
+        assert_eq!(
+            error_for("[apps.\"Slack\"]\nvideo = false"),
+            "apps.Slack: video is not a rule; use record, pictures, call_audio or instructions"
+        );
+        let long = "x".repeat(MAX_APP_INSTRUCTIONS_CHARS + 1);
+        assert_eq!(
+            error_for(&format!("[apps.\"Slack\"]\ninstructions = \"{long}\"")),
+            format!("apps.Slack.instructions must be at most {MAX_APP_INSTRUCTIONS_CHARS} characters")
+        );
+    }
+
+    #[test]
+    fn a_saved_app_rule_reads_back_and_removal_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "# mine\nkeep_media_days = 7\n").unwrap();
+        let rule = AppRule { record: true, pictures: false, call_audio: false, instructions: "Be brief".into() };
+        let saved = save_config_change(dir.path(), ConfigChange::AppRule { app: " Slack ".into(), rule: rule.clone() }).unwrap();
+        assert_eq!(saved.apps.get("Slack"), Some(&rule));
+        assert_eq!(load_user_config(dir.path()).unwrap().apps.get("Slack"), Some(&rule));
+        let removed = save_config_change(dir.path(), ConfigChange::AppRuleRemoved("slack".into())).unwrap();
+        assert!(removed.apps.is_empty());
+        assert_eq!(removed.keep_media_days, KeepDays::Days(7));
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("# mine"));
+        assert!(save_config_change(dir.path(), ConfigChange::AppRule { app: "  ".into(), rule }).is_err());
     }
 }
