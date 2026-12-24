@@ -27,6 +27,11 @@ pub fn date_in_words(date: NaiveDate) -> String {
 /// shadcn/ui's outline toggle, small.
 pub const TOGGLE: &str = "inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-md border border-input bg-transparent px-2.5 text-sm font-medium whitespace-nowrap shadow-xs transition-[color,box-shadow] outline-none hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 data-[state=on]:bg-accent data-[state=on]:text-accent-foreground";
 
+/// The clock, in milliseconds since 1970.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_millis() as i64).unwrap_or(0)
+}
+
 /// A page: its title, an optional line about it and an optional action at the
 /// right, then the body in one reading column that scrolls.
 #[component]

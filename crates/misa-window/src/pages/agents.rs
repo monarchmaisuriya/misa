@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::app::{Section, Shell, Start};
 use crate::cli::{self, Outcome};
 use crate::pages::models::runner_label;
-use crate::parts::{capitalised, Confirm, Failed, Group, Page, Row, Run, RunResult, Says};
+use crate::parts::{capitalised, now_ms, Confirm, Failed, Group, Page, Row, Run, RunResult, Says};
 use crate::recorder::{self, AgentRead, AskState, SkillDraft};
 use crate::search::cloud_service;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -684,10 +684,6 @@ pub fn AgentsView(agents: Agents, on: EventHandler<Act>) -> Element {
             DraftSkill { agents, on }
         }
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_millis() as i64).unwrap_or(0)
 }
 
 /// The page with its state: each piece of work runs away from the page, and
