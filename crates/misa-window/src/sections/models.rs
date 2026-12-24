@@ -202,11 +202,23 @@ fn picks(live: &ModelsState) -> Vec<Pick> {
                 picked: models.chosen_runner.as_ref() == Some(runner),
             });
         }
+        if models.chosen_runner.as_deref() == Some("ollama") {
+            for model in &live.ollama_models {
+                picks.push(Pick {
+                    id: format!("{job}:ollama:{model}"),
+                    label: model.clone(),
+                    row,
+                    route: "models",
+                    body: json!({ "job": job, "runner": "ollama", "model": model }),
+                    picked: models.chosen_model.as_ref() == Some(model),
+                });
+            }
+        }
     }
     for engine in &live.speech_engines {
         picks.push(Pick {
             id: format!("speech:{engine}"),
-            label: engine.clone(),
+            label: speech_label(live, engine),
             row: "speech",
             route: "models/speech",
             body: json!({ "engine": engine }),
@@ -214,6 +226,23 @@ fn picks(live: &ModelsState) -> Vec<Pick> {
         });
     }
     picks
+}
+
+/// An engine's name, with whether its file is on this Mac and whether
+/// Misa suggests it, so a fast engine already downloaded is easy to find.
+fn speech_label(live: &ModelsState, engine: &str) -> String {
+    let notes: Vec<&str> = [
+        live.speech_on_mac.iter().any(|each| each == engine).then_some("on this Mac"),
+        (live.suggested_speech.as_deref() == Some(engine)).then_some("suggested"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if notes.is_empty() {
+        engine.to_string()
+    } else {
+        format!("{engine} ({})", notes.join(", "))
+    }
 }
 
 impl Models {
@@ -281,6 +310,9 @@ impl Render for Models {
                 .flex_col()
                 .gap_2()
                 .child(self.choices_for(&live, &format!("{job}:runner:"), theme, cx))
+                .when(models.chosen_runner.as_deref() == Some("ollama") && !live.ollama_models.is_empty(), |line| {
+                    line.child(self.choices_for(&live, &format!("{job}:ollama:"), theme, cx))
+                })
                 .child(self.model_field(job, index, models.chosen_runner.is_some(), theme, cx))
                 .into_any_element();
             job_rows.push(row(job_label(job), Some(uses(models)), control, self.refused.get(job).cloned(), theme));
@@ -333,8 +365,44 @@ mod tests {
             "speech_engine": "whisper-large-v3-turbo",
             "speech_engines": ["whisper-large-v3-turbo", "parakeet"],
             "meaning_model": "granite-embedding",
+            "speech_on_mac": ["whisper-large-v3-turbo"],
+            "suggested_speech": "parakeet",
+            "ollama_models": ["gemma4:12b", "llama3.3"],
         })
         .to_string()
+    }
+
+    fn live() -> ModelsState {
+        serde_json::from_str(&models_json()).unwrap()
+    }
+
+    #[test]
+    fn speech_choices_say_which_are_on_this_mac_and_which_is_suggested() {
+        let labels: Vec<_> = picks(&live()).into_iter().filter(|pick| pick.row == "speech").map(|pick| pick.label).collect();
+        assert_eq!(labels, ["whisper-large-v3-turbo (on this Mac)", "parakeet (suggested)"]);
+    }
+
+    #[test]
+    fn a_job_on_ollama_offers_its_pulled_models_and_only_that_job_does() {
+        let mut live = live();
+        live.jobs[1].chosen_runner = Some("ollama".into());
+        live.jobs[1].chosen_model = Some("llama3.3".into());
+        let ollama: Vec<_> = picks(&live).into_iter().filter(|pick| pick.id.contains(":ollama:")).collect();
+        let ids: Vec<_> = ollama.iter().map(|pick| pick.id.as_str()).collect();
+        assert_eq!(ids, ["ask:ollama:gemma4:12b", "ask:ollama:llama3.3"]);
+        assert_eq!(ollama[1].body, json!({ "job": "ask", "runner": "ollama", "model": "llama3.3" }));
+        assert_eq!(ollama.iter().map(|pick| pick.picked).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn an_older_misa_without_the_new_lists_still_reads() {
+        let mut old: Value = serde_json::from_str(&models_json()).unwrap();
+        for key in ["speech_on_mac", "suggested_speech", "ollama_models"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let live: ModelsState = serde_json::from_value(old).unwrap();
+        let labels: Vec<_> = picks(&live).into_iter().filter(|pick| pick.row == "speech").map(|pick| pick.label).collect();
+        assert_eq!(labels, ["whisper-large-v3-turbo", "parakeet"]);
     }
 
     /// A stand-in for the running Misa. Answers `/control/models`, keeps

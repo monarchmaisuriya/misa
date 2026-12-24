@@ -214,6 +214,37 @@ pub struct ModelsState {
     pub speech_engine: String,
     pub speech_engines: Vec<String>,
     pub meaning_model: String,
+    /// Speech engines whose model file is already on this Mac. Empty from
+    /// an older Misa, which did not send it.
+    #[serde(default)]
+    pub speech_on_mac: Vec<String>,
+    /// The engine Misa suggests for this Mac's memory.
+    #[serde(default)]
+    pub suggested_speech: Option<String>,
+    /// The models Ollama has pulled; empty when Ollama does not answer.
+    #[serde(default)]
+    pub ollama_models: Vec<String>,
+}
+
+/// How long each recording step takes on average, from `/control/timings`.
+/// A step that has not run yet is `None`; an older Misa sends none of it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct Timings {
+    #[serde(default)]
+    pub text_reading_ms: Option<f64>,
+    #[serde(default)]
+    pub database_write_ms: Option<f64>,
+    #[serde(default)]
+    pub first_picture_ms: Option<f64>,
+    #[serde(default)]
+    pub speech_to_text_ms: Option<f64>,
+    #[serde(default)]
+    pub segments_waiting: u64,
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn timings(data_dir: &Path) -> Result<Option<Timings>> {
+    read(data_dir, "timings").await
 }
 
 /// `Ok(None)` when Misa is not running.
@@ -298,6 +329,29 @@ pub async fn goals(data_dir: &Path) -> Result<Option<String>> {
 /// the old ones.
 pub async fn set_goals(data_dir: &Path, text: &str) -> Result<()> {
     request(data_dir, reqwest::Method::PUT, "goals", Some(serde_json::json!({ "text": text }))).await.map(|_| ())
+}
+
+/// A skill draft Misa wrote from a stretch of recording.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SkillDraft {
+    pub name: String,
+    pub text: String,
+}
+
+/// The saved skill drafts, by name; `Ok(None)` when Misa is not running.
+pub async fn skill_drafts(data_dir: &Path) -> Result<Option<Vec<SkillDraft>>> {
+    #[derive(Deserialize)]
+    struct List {
+        drafts: Vec<SkillDraft>,
+    }
+    Ok(read::<List>(data_dir, "skill-drafts").await?.map(|list| list.drafts))
+}
+
+/// Asks Misa to draft the skill `name` from what was recorded between the
+/// two times, with `runner`. Misa refuses when chat's runner is no longer
+/// `runner`, so the person always agreed to the runner that gets the records.
+pub async fn draft_skill(data_dir: &Path, name: &str, from_ms: i64, to_ms: i64, runner: &str) -> Result<()> {
+    change(data_dir, "skill-draft", serde_json::json!({ "name": name, "from_ms": from_ms, "to_ms": to_ms, "runner": runner })).await
 }
 
 /// Asks Misa to paste the named snippet into the app in front, once this

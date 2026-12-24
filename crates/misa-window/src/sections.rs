@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod calls;
 pub mod chat;
+pub mod get_started;
 pub mod health;
 pub mod models;
 pub mod notes;

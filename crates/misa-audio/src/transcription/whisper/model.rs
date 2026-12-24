@@ -144,8 +144,13 @@ pub fn download_whisper_model(engine: Arc<AudioTranscriptionEngine>) -> Result<P
 }
 
 pub fn get_cached_whisper_model_path(engine: &AudioTranscriptionEngine) -> Option<PathBuf> {
-    let repo_cache = whisper_repo_cache(&hugging_face_home().ok()?);
-    cached_file(&repo_cache, whisper_model_filename(engine))
+    cached_whisper_model_in(&hugging_face_home().ok()?, engine)
+}
+
+/// The engine's model file under the Hugging Face home `hf_home`, when it
+/// has been downloaded there.
+pub fn cached_whisper_model_in(hf_home: &Path, engine: &AudioTranscriptionEngine) -> Option<PathBuf> {
+    cached_file(&whisper_repo_cache(hf_home), whisper_model_filename(engine))
 }
 
 pub fn create_whisper_context_parameters<'a>(
@@ -217,6 +222,24 @@ mod tests {
             }
         });
         (address, receiver)
+    }
+
+    #[test]
+    fn only_an_engine_whose_file_is_cached_is_found() {
+        let home = std::env::temp_dir().join(format!("hf-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let repo = whisper_repo_cache(&home);
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs").join(WHISPER_REVISION), "abc123\n").unwrap();
+        std::fs::create_dir_all(repo.join("snapshots/abc123")).unwrap();
+        std::fs::write(repo.join("snapshots/abc123/ggml-tiny.bin"), b"model").unwrap();
+
+        let tiny = cached_whisper_model_in(&home, &AudioTranscriptionEngine::WhisperTiny);
+        let large = cached_whisper_model_in(&home, &AudioTranscriptionEngine::WhisperLargeV3);
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(tiny, Some(repo.join("snapshots/abc123/ggml-tiny.bin")));
+        assert_eq!(large, None);
     }
 
     #[test]

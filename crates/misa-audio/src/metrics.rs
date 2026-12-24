@@ -28,6 +28,9 @@ pub struct AudioPipelineMetrics {
     pub transcriptions_completed: AtomicU64,
     /// Transcription engine returned empty string
     pub transcriptions_empty: AtomicU64,
+    /// Speech-to-text passes timed, and their total milliseconds
+    pub transcription_passes: AtomicU64,
+    pub transcription_ms_sum: AtomicU64,
     /// Transcription engine errors
     pub transcription_errors: AtomicU64,
 
@@ -84,6 +87,8 @@ impl AudioPipelineMetrics {
             speech_ratio_sum_x1000: AtomicU64::new(0),
             transcriptions_completed: AtomicU64::new(0),
             transcriptions_empty: AtomicU64::new(0),
+            transcription_passes: AtomicU64::new(0),
+            transcription_ms_sum: AtomicU64::new(0),
             transcription_errors: AtomicU64::new(0),
             db_inserted: AtomicU64::new(0),
             db_duplicates_blocked: AtomicU64::new(0),
@@ -145,6 +150,12 @@ impl AudioPipelineMetrics {
     pub fn record_transcription_completed(&self) {
         self.transcriptions_completed
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How long one speech-to-text pass over a chunk's speech took.
+    pub fn record_transcription_time(&self, took: std::time::Duration) {
+        self.transcription_ms_sum.fetch_add(took.as_millis() as u64, Ordering::Relaxed);
+        self.transcription_passes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_transcription_empty(&self) {
@@ -276,6 +287,10 @@ impl AudioPipelineMetrics {
             transcriptions_completed,
             transcriptions_empty: self.transcriptions_empty.load(Ordering::Relaxed),
             transcription_errors: self.transcription_errors.load(Ordering::Relaxed),
+            avg_transcription_ms: match self.transcription_passes.load(Ordering::Relaxed) {
+                0 => None,
+                passes => Some(self.transcription_ms_sum.load(Ordering::Relaxed) as f64 / passes as f64),
+            },
             // DB
             db_inserted,
             db_duplicates_blocked: self.db_duplicates_blocked.load(Ordering::Relaxed),
@@ -335,6 +350,8 @@ pub struct AudioMetricsSnapshot {
     pub transcriptions_completed: u64,
     pub transcriptions_empty: u64,
     pub transcription_errors: u64,
+    /// Average milliseconds per speech-to-text pass; None before the first.
+    pub avg_transcription_ms: Option<f64>,
 
     // DB stage
     pub db_inserted: u64,
@@ -359,4 +376,18 @@ pub struct AudioMetricsSnapshot {
     pub last_db_write_ts: u64,
     /// Unix timestamp (secs) of most recent transcription attempt (heartbeat)
     pub last_transcription_attempt_ts: u64,
+}
+
+#[cfg(test)]
+mod transcription_time_tests {
+    use super::*;
+
+    #[test]
+    fn the_average_speech_to_text_time_counts_each_pass_and_is_absent_before_the_first() {
+        let metrics = AudioPipelineMetrics::new();
+        assert_eq!(metrics.snapshot().avg_transcription_ms, None);
+        metrics.record_transcription_time(std::time::Duration::from_millis(100));
+        metrics.record_transcription_time(std::time::Duration::from_millis(300));
+        assert_eq!(metrics.snapshot().avg_transcription_ms, Some(200.0));
+    }
 }

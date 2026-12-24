@@ -157,6 +157,9 @@ pub struct AudioPipelineHealthInfo {
     pub transcriptions_completed: u64,
     pub transcriptions_empty: u64,
     pub transcription_errors: u64,
+    /// Average milliseconds per speech-to-text pass; absent before the first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_transcription_ms: Option<f64>,
     pub db_inserted: u64,
     pub total_words: u64,
     pub words_per_minute: f64,
@@ -277,7 +280,7 @@ fn degraded_response() -> HealthCheckResponse {
     }
 }
 
-async fn get_audio_reconciliation_backlog(
+pub(crate) async fn get_audio_reconciliation_backlog(
     state: &Arc<AppState>,
     now: DateTime<Utc>,
 ) -> Option<(u64, Option<DateTime<Utc>>)> {
@@ -875,6 +878,7 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
                 transcriptions_completed: audio_snap.transcriptions_completed,
                 transcriptions_empty: audio_snap.transcriptions_empty,
                 transcription_errors: audio_snap.transcription_errors,
+                avg_transcription_ms: audio_snap.avg_transcription_ms,
                 db_inserted: audio_snap.db_inserted,
                 total_words: audio_snap.total_words,
                 words_per_minute: audio_snap.words_per_minute,

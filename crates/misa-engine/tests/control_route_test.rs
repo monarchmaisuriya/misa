@@ -602,6 +602,40 @@ async fn a_saved_model_choice_is_read_back_for_its_job_only() {
     assert!(!view["runners"].as_array().unwrap().contains(&json!("none")));
 }
 
+/// Answers every request with Ollama's tags list naming `names`.
+async fn fake_ollama_tags(names: &[&str]) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = json!({ "models": names.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>() }).to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn models_lists_ollama_models_the_speech_files_on_this_mac_and_a_suggestion() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = fake_ollama_tags(&["gemma4:12b", "llama3.2:latest"]).await;
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    let programs = RunnerPrograms { ollama_port: port, ..RunnerPrograms::default() };
+    let router = router_with_parts(dir.path(), Arc::new(FakeControls::default()), db, programs).await;
+
+    let view = json(get(&router, "/control/models", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(view["ollama_models"], json!(["gemma4:12b", "llama3.2:latest"]));
+    let engines = view["speech_engines"].as_array().unwrap();
+    assert!(engines.contains(&view["suggested_speech"]), "{view}");
+    for on_mac in view["speech_on_mac"].as_array().unwrap() {
+        assert!(engines.contains(on_mac), "{on_mac} is not a choice");
+    }
+}
+
 #[tokio::test]
 async fn a_runner_named_in_job_md_wins_for_notes() {
     let _config = RUNNING_CONFIG.lock().await;
@@ -744,4 +778,25 @@ async fn goals_are_saved_whole_and_too_long_goals_are_refused() {
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     let still = get(&router, "/control/goals", &local_host(), CONTROL_TOKEN).await;
     assert_eq!(json(still).await, goals);
+}
+
+#[tokio::test]
+async fn timings_reach_the_window_with_its_token_and_are_empty_before_any_work() {
+    let router = router_with(Some(CONTROL_TOKEN)).await;
+    let response = get(&router, "/control/timings", &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let timings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        timings,
+        serde_json::json!({
+            "text_reading_ms": null,
+            "database_write_ms": null,
+            "first_picture_ms": null,
+            "speech_to_text_ms": null,
+            "segments_waiting": 0,
+        })
+    );
+    let refused = get(&router, "/control/timings", &local_host(), AGENT_TOKEN).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
 }

@@ -4,7 +4,7 @@
 
 use crate::cli::{self, Outcome};
 use crate::controls::{action, failed_line, notice, Look, Tone};
-use crate::sections::{group, page};
+use crate::sections::{group, page, setting_row};
 use crate::theme::{Theme, Type};
 use gpui::{div, prelude::*, AnyElement, Context, Div, Role, Task, Window};
 use std::collections::HashMap;
@@ -130,6 +130,8 @@ pub struct Health {
     background: Handle,
     misa: PathBuf,
     misa_is: MisaIs,
+    /// The running Misa's step timings, or why they could not be read.
+    timings: Option<Result<crate::recorder::Timings, String>>,
     runs: HashMap<Command, Run>,
     asking: Option<Command>,
     reading: Task<()>,
@@ -144,6 +146,7 @@ impl Health {
             background,
             misa,
             misa_is: MisaIs::NotRead,
+            timings: None,
             runs: HashMap::new(),
             asking: None,
             reading: Task::ready(()),
@@ -172,12 +175,25 @@ impl Health {
     /// Called each time the section opens: reads again whether Misa is running.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.data_dir.clone();
-        self.reading = self.away(async move { crate::recorder::state(&data_dir).await }, cx, |this, state, _| {
+        let work = async move {
+            let state = crate::recorder::state(&data_dir).await;
+            let timings = match state {
+                Ok(Some(_)) => Some(crate::recorder::timings(&data_dir).await),
+                _ => None,
+            };
+            (state, timings)
+        };
+        self.reading = self.away(work, cx, |this, (state, timings), _| {
             this.misa_is = match state {
                 Ok(Some(_)) => MisaIs::Running,
                 Ok(None) => MisaIs::Quit,
                 Err(error) => MisaIs::Unknown(format!("{error:#}")),
             };
+            this.timings = timings.and_then(|read| match read {
+                Ok(Some(timings)) => Some(Ok(timings)),
+                Ok(None) => None,
+                Err(error) => Some(Err(format!("{error:#}"))),
+            });
         });
         cx.notify();
     }
@@ -302,6 +318,32 @@ impl Health {
 }
 
 /// The last run of one command: its output, or why it failed and its last lines.
+/// Each step's average time in plain units, for the Timings group.
+fn timing_rows(timings: &crate::recorder::Timings) -> Vec<(&'static str, String)> {
+    let time = |ms: Option<f64>| match ms {
+        None => "Not measured yet".to_string(),
+        Some(ms) if ms < 999.5 => format!("{ms:.0} ms"),
+        Some(ms) => format!("{:.1} s", ms / 1000.0),
+    };
+    vec![
+        ("Text reading", time(timings.text_reading_ms)),
+        ("Database write", time(timings.database_write_ms)),
+        ("First picture", time(timings.first_picture_ms)),
+        ("Speech to text", time(timings.speech_to_text_ms)),
+        ("Segments waiting", timings.segments_waiting.to_string()),
+    ]
+}
+
+fn timings_view(timings: &Result<crate::recorder::Timings, String>, theme: Theme) -> Vec<Div> {
+    match timings {
+        Ok(timings) => timing_rows(timings)
+            .into_iter()
+            .map(|(label, value)| setting_row(label, None, div().code().text_color(theme.muted).child(value), theme))
+            .collect(),
+        Err(error) => vec![div().child(failed_line("timings-failed", format!("Misa's timings could not be read: {error}"), theme))],
+    }
+}
+
 pub(crate) fn run_view(id: &'static str, name: &str, run: &Run, theme: Theme) -> AnyElement {
     let status = div().id(gpui::ElementId::Name(format!("{id}-result").into())).role(Role::Status).flex().flex_col().gap_2();
     let lines = |text: &str| {
@@ -354,6 +396,9 @@ impl Render for Health {
             .flex()
             .flex_col()
             .children(checks)
+            .when_some(self.timings.as_ref(), |body, timings| {
+                body.child(div().pt_6().child(group("timings-heading", "Timings", theme))).children(timings_view(timings, theme))
+            })
             .child(heading("Repair"))
             .children(repairs)
             .when_some(note, |body, note| body.child(div().pt_3().child(notice("repairs-note", note, Tone::Info, theme))));
@@ -377,6 +422,35 @@ mod tests {
         });
         shown.until("Misa's state", |health| health.misa_is != MisaIs::NotRead);
         shown
+    }
+
+    #[test]
+    fn timings_read_in_plain_units_and_a_step_not_run_yet_says_so() {
+        let timings = crate::recorder::Timings {
+            text_reading_ms: Some(120.4),
+            database_write_ms: None,
+            first_picture_ms: Some(2440.0),
+            speech_to_text_ms: Some(999.6),
+            segments_waiting: 3,
+        };
+        let rows: Vec<(&str, String)> = timing_rows(&timings);
+        assert_eq!(
+            rows,
+            [
+                ("Text reading", "120 ms".to_string()),
+                ("Database write", "Not measured yet".to_string()),
+                ("First picture", "2.4 s".to_string()),
+                ("Speech to text", "1.0 s".to_string()),
+                ("Segments waiting", "3".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_older_misa_without_timings_still_reads() {
+        let timings: crate::recorder::Timings = serde_json::from_str(r#"{"paused":false}"#).unwrap();
+        assert_eq!(timing_rows(&timings)[0].1, "Not measured yet");
+        assert_eq!(timing_rows(&timings)[4].1, "0");
     }
 
     fn finished(health: &Health, command: Command) -> bool {

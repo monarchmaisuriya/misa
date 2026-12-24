@@ -1082,6 +1082,34 @@ pub(crate) fn speech_engine_names() -> Vec<&'static str> {
     CliAudioTranscriptionEngine::value_variants().iter().map(cli_engine_to_str).collect()
 }
 
+/// The speech choices whose model file is already downloaded on this Mac.
+pub(crate) fn speech_engines_on_mac() -> Vec<&'static str> {
+    speech_engines_with(|engine| misa_audio::transcription::whisper::model::get_cached_whisper_model_path(engine).is_some())
+}
+
+fn speech_engines_with(on_mac: impl Fn(&CoreAudioTranscriptionEngine) -> bool) -> Vec<&'static str> {
+    CliAudioTranscriptionEngine::value_variants()
+        .iter()
+        .filter(|engine| !matches!(engine, CliAudioTranscriptionEngine::Disabled))
+        .filter(|engine| on_mac(&CoreAudioTranscriptionEngine::from((*engine).clone())))
+        .map(cli_engine_to_str)
+        .collect()
+}
+
+#[cfg(test)]
+mod speech_on_mac_tests {
+    use super::*;
+
+    #[test]
+    fn engines_on_the_mac_are_named_as_the_choices_and_disabled_is_never_one() {
+        let only_tiny = speech_engines_with(|engine| matches!(engine, CoreAudioTranscriptionEngine::WhisperTiny));
+        assert_eq!(only_tiny, vec!["whisper-tiny"]);
+        let all = speech_engines_with(|_| true);
+        assert!(!all.contains(&"disabled"));
+        assert!(all.iter().all(|name| speech_engine_names().contains(name)));
+    }
+}
+
 /// The speech engine Misa uses from its next start: the stored one, else the
 /// default for this Mac.
 pub(crate) fn stored_speech_engine(data_dir: &Path) -> anyhow::Result<String> {

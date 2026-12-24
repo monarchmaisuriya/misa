@@ -104,10 +104,12 @@ pub async fn process_audio_input(
     // two seconds heard alone has too little context: whisper guesses the
     // wrong language and writes filler such as "you" or "Yeah." for a cough.
     let lengths: Vec<usize> = pieces.iter().map(|p| p.samples.len()).collect();
+    let started = std::time::Instant::now();
     let texts = session
         .transcribe_timed(&joined_speech(&pieces), &piece_ranges(&lengths))
         .await
         .map(|parts| texts_for_pieces(&lengths, &parts));
+    metrics.record_transcription_time(started.elapsed());
 
     for (i, segment) in pieces.into_iter().enumerate() {
         let text = match &texts {

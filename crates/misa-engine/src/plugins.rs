@@ -189,7 +189,7 @@ pub fn add_api_plugins(
     note_jobs: Option<NotesJobs>,
 ) {
     let port = state.api_port;
-    let plugins: [Arc<dyn Plugin<EngineShared>>; 8] = [
+    let plugins: [Arc<dyn Plugin<EngineShared>>; 9] = [
         Arc::new(SearchPlugin { state: state.clone(), data_dir: data_dir.clone() }),
         Arc::new(crate::call_summary::CallSummaryPlugin { state: state.clone(), data_dir: data_dir.clone() }),
         Arc::new(crate::notifications::NotificationsPlugin { state: state.clone(), data_dir: data_dir.clone() }),
@@ -201,6 +201,7 @@ pub fn add_api_plugins(
         Arc::new(NotesPlugin { data_dir, port, jobs: note_jobs }),
         Arc::new(ControlPlugin { state: state.clone() }),
         Arc::new(ModelsPlugin { state: state.clone() }),
+        Arc::new(crate::skill_draft::SkillDraftPlugin { state: state.clone() }),
         Arc::new(crate::chat::ChatPlugin { state }),
     ];
     for plugin in plugins {

@@ -28,6 +28,7 @@ pub mod notifications;
 pub mod call_summary;
 pub mod goals;
 pub mod memory_notes;
+pub mod skill_draft;
 pub mod live_settings;
 pub mod local_api_client;
 #[cfg(target_os = "macos")]

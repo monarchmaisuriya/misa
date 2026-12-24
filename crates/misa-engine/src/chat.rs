@@ -393,7 +393,7 @@ fn refusal_response(refusal: Refusal) -> Response {
 
 /// The runner a send or retry may use, or why it can't: the chat runner
 /// must be ready and must still be the one the window showed and confirmed.
-fn checked_runner(data_dir: &Path, shown: &str) -> Result<NotesRunner, Response> {
+pub(crate) fn checked_runner(data_dir: &Path, shown: &str) -> Result<NotesRunner, Response> {
     let (runner, _, blocked) = job_readiness(data_dir, ModelJob::Chat);
     if let Some(reason) = blocked {
         return Err(json_error(StatusCode::BAD_REQUEST, reason));

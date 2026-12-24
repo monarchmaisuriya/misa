@@ -305,10 +305,10 @@ What each item does, and what is left out:
 - **A recorded task becomes a draft skill.** `POST /control/skill-draft {"name","from","to"}` queues a job: the chat runner reads the moments in that time range (logged as reader `misa-skill-draft`) and writes `~/.misa/skill-drafts/<name>/SKILL.md`, sealed. The window lists drafts and copies one to the clipboard on request. Nothing is installed into any agent.
 - **Left out: guide mode** (chat drawing a ring around on-screen text). It needs live text positions from the current screen and a new overlay window, which is the largest and least tested piece; it is first in the agreed cut order.
 
-- [ ] Models on this Mac and the suggestion (tests first)
-- [ ] Speech-to-text timing and the Health Timings group (tests first)
-- [ ] Get started page (tests first)
-- [ ] Draft skill from a time range (tests first)
+- [x] Models on this Mac and the suggestion (tests first)
+- [x] Speech-to-text timing and the Health Timings group (tests first)
+- [x] Get started page (tests first)
+- [x] Draft skill from a time range (tests first)
 - [ ] README; full suite; build, install, live check, commit, push
 
 ## Independent check
@@ -355,3 +355,12 @@ None.
 - Stage 6: the memory job reads records through the local API under the reader name `misa-memory`, so its reads show in the agent-read log like every other reader.
 - Stage 6: a reply with no JSON list is retried (up to the job's retries); a list whose items all fail the quote check is not an error and writes a note that says nothing was kept.
 - Stage 6: the window's goals field only takes Misa's goals while it still shows the last saved ones, so a reload after another setting changes never wipes goals being typed.
+- Stage 7: the Models page reads Ollama's model names from `GET /control/models` (new optional fields `speech_on_mac`, `suggested_speech`, `ollama_models`; compatible). Ollama not answering lists no names and is not an error.
+- Stage 7: the Health page reads timings from a new `GET /control/timings` route, not from `/health` as planned. Reason: `/health` takes the agent token, and the window only holds the control token; a second token in the window would widen what the window can read.
+- Stage 7: speech-to-text time is the average over every transcription pass since Misa started; it resets when Misa restarts.
+- Get started is drawn over whichever section is open; the sidebar shows no section as open while it shows. Choosing any section (a click or Cmd-1 to Cmd-9) hides it for this window only, so it comes back at the next launch until Done writes `~/.misa/setup-done`. Reason: a first run should not be forced through setup, and setup should not be lost by one stray click.
+- While Get started shows, the shell's own focus handle takes the keyboard, because the timeline (which usually holds focus) is not drawn. Without it the section shortcuts went nowhere on first run.
+- Stage 7: the skill-draft plugin owns its two routes (`POST /control/skill-draft`, `GET /control/skill-drafts`), the way the chat plugin owns its routes. The request takes `name`, `from_ms`, `to_ms` and `runner`, not `from` and `to` as planned, because every other control route takes times in milliseconds.
+- Stage 7: the request names the runner the person agreed to. Misa checks it against chat's runner when the request arrives and again when the job runs, so records never go to a runner the person did not see in the confirm.
+- Stage 7: a draft range is at most 8 hours. Reason: the records are cut at the same character limit as other jobs, so a longer range would mostly be cut.
+- Stage 7: records for a draft are read an hour at a time through the new `DailyRecords::text_between`, which uses the same reading code as the daily note.

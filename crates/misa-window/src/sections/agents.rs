@@ -4,12 +4,14 @@
 //! control token is never read here.
 
 use crate::cli::{self, Outcome};
-use crate::controls::{action, switch, Look};
-use crate::recorder::{self, AgentRead};
+use crate::controls::{action, field_box, switch, Look};
+use crate::recorder::{self, AgentRead, SkillDraft};
+use crate::search::cloud_service;
 use crate::sections::health::{run_view, Run};
 use crate::sections::{group, models::runner_label, page, says, setting_row};
+use crate::text_field::TextField;
 use crate::theme::{Theme, Type};
-use gpui::{div, prelude::*, ClipboardItem, Context, Div, Role, SharedString, Task, Window};
+use gpui::{div, prelude::*, ClipboardItem, Context, Div, Entity, Role, SharedString, Task, Window};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,35 @@ const BUILT_IN_TOOLS: [&str; 3] = ["search", "timeline", "get_note"];
 const READ_DAYS: u32 = 7;
 /// The most reads the list shows.
 const SHOWN_READS: usize = 50;
+
+/// The stretches of recording a skill can be drafted from, in minutes.
+const DRAFT_RANGES: [(u32, &str); 3] = [(30, "Last 30 minutes"), (60, "Last hour"), (120, "Last 2 hours")];
+
+/// The saved skill drafts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Drafts {
+    Reading,
+    NotRunning,
+    Failed(String),
+    Live(Vec<SkillDraft>),
+}
+
+/// A draft waiting for the person to agree to send records to a cloud service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DraftAsk {
+    name: String,
+    minutes: u32,
+    runner: String,
+    service: &'static str,
+}
+
+/// How the last draft request went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DraftStatus {
+    Sending,
+    Queued(String),
+    Refused(String),
+}
 
 /// The read log and the tools each agent may not use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,10 +130,17 @@ pub struct Agents {
     trust_note: Option<String>,
     reading_trust: Task<()>,
     switching: Task<()>,
+    draft_name: Entity<TextField>,
+    drafts: Drafts,
+    /// Set while a cloud runner waits for the person's yes.
+    draft_ask: Option<DraftAsk>,
+    draft_status: Option<DraftStatus>,
+    reading_drafts: Task<()>,
+    drafting: Task<()>,
 }
 
 impl Agents {
-    pub fn new(data_dir: &Path, background: Handle, misa: PathBuf, _cx: &mut Context<Self>) -> Self {
+    pub fn new(data_dir: &Path, background: Handle, misa: PathBuf, cx: &mut Context<Self>) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
             background,
@@ -119,6 +157,12 @@ impl Agents {
             trust_note: None,
             reading_trust: Task::ready(()),
             switching: Task::ready(()),
+            draft_name: cx.new(|cx| TextField::new("Skill name, such as file-expenses", cx)),
+            drafts: Drafts::Reading,
+            draft_ask: None,
+            draft_status: None,
+            reading_drafts: Task::ready(()),
+            drafting: Task::ready(()),
         }
     }
 
@@ -151,6 +195,7 @@ impl Agents {
         self.token = None;
         self.token_note = None;
         self.read_trust(cx);
+        self.read_drafts(cx);
         self.list = Some(Run::Running);
         let listing = self.misa(&["install-skills", "--list"]);
         self.listing = self.away(listing, cx, |this, outcome, _| {
@@ -178,6 +223,160 @@ impl Agents {
                 Err(error) => Trust::Failed(format!("{error:#}")),
             };
         });
+    }
+
+    fn read_drafts(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        let work = async move { recorder::skill_drafts(&data_dir).await };
+        self.reading_drafts = self.away(work, cx, |this, read, _| {
+            this.drafts = match read {
+                Ok(Some(drafts)) => Drafts::Live(drafts),
+                Ok(None) => Drafts::NotRunning,
+                Err(error) => Drafts::Failed(format!("{error:#}")),
+            };
+        });
+    }
+
+    /// Starts a draft from the last `minutes` of recording. Reads chat's
+    /// runner first: a cloud runner waits for a yes that names its service.
+    fn draft(&mut self, minutes: u32, cx: &mut Context<Self>) {
+        self.draft_ask = None;
+        let name = self.draft_name.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            self.draft_status = Some(DraftStatus::Refused("Name the skill first, such as file-expenses.".into()));
+            cx.notify();
+            return;
+        }
+        self.draft_status = Some(DraftStatus::Sending);
+        let data_dir = self.data_dir.clone();
+        let work = async move { recorder::state(&data_dir).await };
+        self.drafting = self.away(work, cx, move |this, read, cx| {
+            let chat = match read {
+                Ok(Some(state)) => state.chat,
+                Ok(None) => {
+                    this.draft_status = Some(DraftStatus::Refused("Misa is not running.".into()));
+                    return;
+                }
+                Err(error) => {
+                    this.draft_status = Some(DraftStatus::Refused(format!("{error:#}")));
+                    return;
+                }
+            };
+            match chat {
+                None => this.draft_status = Some(DraftStatus::Refused("This Misa has no chat runner to draft with.".into())),
+                Some(recorder::AskState { blocked: Some(reason), .. }) => this.draft_status = Some(DraftStatus::Refused(reason)),
+                Some(recorder::AskState { runner, blocked: None }) => match cloud_service(&runner) {
+                    Some(service) => {
+                        this.draft_status = None;
+                        this.draft_ask = Some(DraftAsk { name, minutes, runner, service });
+                    }
+                    None => this.send(DraftAsk { name, minutes, runner, service: "" }, cx),
+                },
+            }
+        });
+        cx.notify();
+    }
+
+    /// The person agreed to send the records to the cloud service.
+    fn send_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(ask) = self.draft_ask.take() {
+            self.send(ask, cx);
+        }
+    }
+
+    fn cancel_draft(&mut self, cx: &mut Context<Self>) {
+        self.draft_ask = None;
+        cx.notify();
+    }
+
+    fn send(&mut self, ask: DraftAsk, cx: &mut Context<Self>) {
+        self.draft_status = Some(DraftStatus::Sending);
+        let to_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_millis() as i64).unwrap_or(0);
+        let from_ms = to_ms - i64::from(ask.minutes) * 60 * 1000;
+        let data_dir = self.data_dir.clone();
+        let name = ask.name.clone();
+        let work = async move { recorder::draft_skill(&data_dir, &ask.name, from_ms, to_ms, &ask.runner).await };
+        self.drafting = self.away(work, cx, move |this, sent, cx| match sent {
+            Ok(()) => {
+                this.draft_status = Some(DraftStatus::Queued(name));
+                this.draft_name.update(cx, |field, cx| field.set_text("", cx));
+            }
+            Err(error) => this.draft_status = Some(DraftStatus::Refused(format!("{error:#}"))),
+        });
+        cx.notify();
+    }
+
+    fn copy_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Drafts::Live(drafts) = &self.drafts {
+            if let Some(draft) = drafts.get(index) {
+                cx.write_to_clipboard(ClipboardItem::new_string(draft.text.clone()));
+            }
+        }
+    }
+
+    fn drafts_view(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let quiet = |line: String| div().py_2().text_color(theme.muted).child(line);
+        let busy = matches!(self.draft_status, Some(DraftStatus::Sending));
+        let ranges = DRAFT_RANGES.map(|(minutes, label)| {
+            let button = action(SharedString::from(format!("draft-{minutes}")), label, None, Look::Secondary, !busy, theme);
+            if busy {
+                button
+            } else {
+                button.on_click(cx.listener(move |this, _, _, cx| this.draft(minutes, cx)))
+            }
+        });
+        let ask = self.draft_ask.as_ref().map(|ask| {
+            div()
+                .id("draft-confirm")
+                .py_2()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(format!("Send what Misa recorded in the last {} minutes to {}?", ask.minutes, ask.service))
+                .child(
+                    action("draft-send", format!("Send to {}", ask.service), None, Look::Primary, true, theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.send_draft(cx))),
+                )
+                .child(action("draft-cancel", "Cancel", None, Look::Secondary, true, theme).on_click(cx.listener(|this, _, _, cx| this.cancel_draft(cx))))
+        });
+        let status = self.draft_status.as_ref().map(|status| match status {
+            DraftStatus::Sending => quiet("Sending…".into()).into_any_element(),
+            DraftStatus::Queued(name) => quiet(format!("Drafting {name}. A notification says when it's ready.")).into_any_element(),
+            DraftStatus::Refused(reason) => div().id("draft-note").py_2().role(Role::Alert).child(reason.clone()).into_any_element(),
+        });
+        let saved: Vec<Div> = match &self.drafts {
+            Drafts::Reading => vec![quiet("Reading saved drafts…".into())],
+            Drafts::NotRunning => vec![quiet("Misa is not running, so saved drafts can't be shown.".into())],
+            Drafts::Failed(error) => vec![quiet(format!("Could not read saved drafts: {error}"))],
+            Drafts::Live(drafts) if drafts.is_empty() => vec![quiet("No drafts yet.".into())],
+            Drafts::Live(drafts) => std::iter::once(div().pt_4().child(group("saved-drafts-heading", "Saved drafts", theme)))
+                .chain(drafts.iter().enumerate().map(|(index, draft)| {
+                    let copy = action(SharedString::from(format!("draft-copy-{index}")), "Copy", None, Look::Secondary, true, theme)
+                        .on_click(cx.listener(move |this, _, _, cx| this.copy_draft(index, cx)));
+                    setting_row(draft.name.clone(), None, copy, theme)
+                }))
+                .collect(),
+        };
+        div()
+            .pt_6()
+            .flex()
+            .flex_col()
+            .child(group("drafts-heading", "Draft a skill", theme))
+            .child(quiet("Misa sends what it recorded in that time to chat's model, which writes a SKILL.md for the task.".into()))
+            .child(
+                div()
+                    .py_2()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(field_box(theme).flex_1().min_w_0().child(self.draft_name.clone()))
+                    .children(ranges),
+            )
+            .children(ask)
+            .children(status)
+            .children(saved)
     }
 
     fn may_use(&self, agent: &str, tool: &str) -> bool {
@@ -485,7 +684,8 @@ impl Render for Agents {
             .children(skills)
             .when_some(self.change.as_ref(), |body, (what, run)| body.child(div().py_3().child(run_view("change", what, run, theme))))
             .child(self.token_row(theme, cx))
-            .child(self.trust_view(theme, cx));
+            .child(self.trust_view(theme, cx))
+            .child(self.drafts_view(theme, cx));
         page("Agents", action, body, theme)
     }
 }
@@ -591,7 +791,12 @@ fi"#;
 
     /// The settings `/control/state` gives, with `agent_tools`.
     fn state_json(agent_tools: serde_json::Value) -> String {
-        serde_json::json!({ "settings": {
+        state_with_runner(agent_tools, "claude")
+    }
+
+    /// The recorder's state with `runner` as chat's runner.
+    fn state_with_runner(agent_tools: serde_json::Value, runner: &str) -> String {
+        serde_json::json!({ "paused": false, "chat": { "runner": runner, "blocked": null }, "settings": {
             "capture_mode": "changes", "keep_media_days": 7, "keep_text_days": "forever",
             "transcript_language": "en", "menu_bar_icon_active": "misa", "menu_bar_icon_inactive": "misa",
             "start_at_login": false, "notes_runner": "ollama", "spoken_languages": [], "excluded_apps": [],
@@ -632,6 +837,8 @@ fi"#;
                     state.clone()
                 } else if request.starts_with("GET /control/agent-reads") {
                     reads.clone()
+                } else if request.starts_with("GET /control/skill-drafts") {
+                    SAVED_DRAFTS.to_string()
                 } else {
                     r#"{"ok":true}"#.to_string()
                 };
@@ -643,6 +850,98 @@ fi"#;
             }
         });
         asked
+    }
+
+/// One saved draft, as `GET /control/skill-drafts` lists it.
+    const SAVED_DRAFTS: &str = r#"{"drafts":[{"name":"file-expenses","text":"---\nname: file-expenses\ndescription: File an expense report.\n---\n1. Open the expenses app.\n"}]}"#;
+
+    fn drafts_read(agents: &Agents) -> bool {
+        !matches!(agents.drafts, Drafts::Reading)
+    }
+
+    /// Waits up to 5 s for the first POST the fake recorder hears.
+    fn sent_post(shown: &mut Shown<Agents>, asked: &std::sync::mpsc::Receiver<String>) -> Option<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            shown.act(|_, _, _| ());
+            if let Some(post) = asked.try_iter().find(|line| line.starts_with("POST")) {
+                return Some(post);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn body_of(post: &str) -> serde_json::Value {
+        serde_json::from_str(post.split_once(' ').unwrap().1.split_once(' ').unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn a_draft_goes_to_a_cloud_runner_only_after_a_confirm_that_names_its_service() {
+        let folder = Folder::new();
+        let asked = fake_recorder(folder.path(), state_json(serde_json::json!({})), serde_json::json!([]));
+        let mut shown = shown(&folder, fake_misa_program(folder.path(), LISTS_SKILLS));
+        shown.until("the drafts", drafts_read);
+        shown.act(|agents, _, cx| agents.draft_name.update(cx, |field, cx| field.set_text("file-expenses", cx)));
+        let _ = asked.try_iter().count();
+        shown.act(|agents, _, cx| agents.draft(60, cx));
+        shown.until("the confirm", |agents| agents.draft_ask.is_some());
+        assert_eq!(shown.act(|agents, _, _| agents.draft_ask.as_ref().map(|ask| ask.service)), Some("Anthropic"));
+        shown.draw("agents-draft-confirm");
+        assert!(!asked.try_iter().any(|line| line.starts_with("POST")), "nothing is sent before the confirm");
+        shown.act(|agents, _, cx| agents.send_draft(cx));
+        let post = sent_post(&mut shown, &asked).expect("no draft request was sent");
+        assert!(post.starts_with("POST /control/skill-draft "), "{post}");
+        let body = body_of(&post);
+        assert_eq!(body["name"], "file-expenses");
+        assert_eq!(body["runner"], "claude");
+        assert_eq!(body["to_ms"].as_i64().unwrap() - body["from_ms"].as_i64().unwrap(), 60 * 60 * 1000);
+        shown.until("the queued note", |agents| matches!(agents.draft_status, Some(DraftStatus::Queued(_))));
+        assert_eq!(shown.act(|agents, _, cx| agents.draft_name.read(cx).text().to_string()), "");
+    }
+
+    #[test]
+    fn a_draft_with_a_local_runner_is_sent_without_a_confirm() {
+        let folder = Folder::new();
+        let asked = fake_recorder(folder.path(), state_with_runner(serde_json::json!({}), "ollama"), serde_json::json!([]));
+        let mut shown = shown(&folder, fake_misa_program(folder.path(), LISTS_SKILLS));
+        shown.until("the drafts", drafts_read);
+        shown.act(|agents, _, cx| agents.draft_name.update(cx, |field, cx| field.set_text("file-expenses", cx)));
+        let _ = asked.try_iter().count();
+        shown.act(|agents, _, cx| agents.draft(30, cx));
+        let post = sent_post(&mut shown, &asked).expect("no draft request was sent");
+        assert_eq!(body_of(&post)["runner"], "ollama");
+        assert!(shown.act(|agents, _, _| agents.draft_ask.is_none()));
+    }
+
+    #[test]
+    fn an_empty_name_is_refused_before_anything_is_sent() {
+        let folder = Folder::new();
+        let asked = fake_recorder(folder.path(), state_json(serde_json::json!({})), serde_json::json!([]));
+        let mut shown = shown(&folder, fake_misa_program(folder.path(), LISTS_SKILLS));
+        shown.until("the drafts", drafts_read);
+        let _ = asked.try_iter().count();
+        shown.act(|agents, _, cx| agents.draft(60, cx));
+        assert!(shown.act(|agents, _, _| matches!(agents.draft_status, Some(DraftStatus::Refused(_)))));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(asked.try_iter().all(|line| !line.starts_with("GET /control/state") && !line.starts_with("POST")));
+    }
+
+    #[test]
+    fn saved_drafts_show_and_copy_puts_the_text_on_the_clipboard() {
+        let folder = Folder::new();
+        let _asked = fake_recorder(folder.path(), state_json(serde_json::json!({})), serde_json::json!([]));
+        let mut shown = shown(&folder, fake_misa_program(folder.path(), LISTS_SKILLS));
+        shown.until("the drafts", drafts_read);
+        let names = shown.act(|agents, _, _| match &agents.drafts {
+            Drafts::Live(drafts) => drafts.iter().map(|draft| draft.name.clone()).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(names, ["file-expenses"]);
+        shown.draw("agents-drafts");
+        shown.act(|agents, _, cx| agents.copy_draft(0, cx));
+        let copied = shown.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default();
+        assert!(copied.starts_with("---\nname: file-expenses\n"), "{copied}");
     }
 
     fn trust_read(agents: &Agents) -> bool {

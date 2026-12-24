@@ -19,15 +19,25 @@ impl DailyRecords {
     /// moment is a short preview, and each window is listed at most once every
     /// `SAME_WINDOW_MINUTES`, so a busy screen leaves room for the whole day.
     pub async fn text_for_day(&self, day: NaiveDate) -> anyhow::Result<String> {
+        let hours = (0..24).filter_map(|hour| {
+            let start = day.and_hms_opt(hour, 0, 0).expect("valid hour");
+            let since = start.and_local_timezone(Local).earliest()?.with_timezone(&Utc);
+            Some((since, since + Duration::hours(1) - Duration::milliseconds(1)))
+        });
+        self.text_for_slices(hours.collect()).await
+    }
+
+    /// The records from `since` to `until`, in the same form as a day's.
+    pub async fn text_between(&self, since: DateTime<Utc>, until: DateTime<Utc>) -> anyhow::Result<String> {
+        self.text_for_slices(hour_slices(since, until)).await
+    }
+
+    /// Reads each slice in turn, an hour at most, so no single call asks
+    /// for more than the API returns at once.
+    async fn text_for_slices(&self, slices: Vec<(DateTime<Utc>, DateTime<Utc>)>) -> anyhow::Result<String> {
         let mut lines: Vec<(DateTime<Utc>, String)> = Vec::new();
         let mut last_listed: HashMap<String, DateTime<Utc>> = HashMap::new();
-        for hour in 0..24 {
-            let start = day.and_hms_opt(hour, 0, 0).expect("valid hour");
-            let Some(since) = start.and_local_timezone(Local).earliest() else {
-                continue;
-            };
-            let since = since.with_timezone(&Utc);
-            let until = since + Duration::hours(1) - Duration::milliseconds(1);
+        for (since, until) in slices {
             for item in self.moments(MomentKind::Audio, since, until).await? {
                 if let ContentItem::Audio(c) = item {
                     let line = format!("audio - {}\n    {}\n", c.device_name, one_line(&c.transcription));
@@ -86,8 +96,43 @@ impl DailyRecords {
     }
 }
 
+/// `since` to `until` as back-to-back slices of an hour at most, each
+/// ending 1 ms before the next starts, the last ending at `until`.
+fn hour_slices(since: DateTime<Utc>, until: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut slices = Vec::new();
+    let mut start = since;
+    while start < until {
+        let end = (start + Duration::hours(1) - Duration::milliseconds(1)).min(until);
+        slices.push((start, end));
+        start = end + Duration::milliseconds(1);
+    }
+    slices
+}
+
 impl RecordSource for DailyRecords {
     fn day_records(&self, day: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>> {
         Box::pin(self.text_for_day(day))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use misa_time::TimeZone;
+
+    fn at(ms: i64) -> DateTime<Utc> {
+        Utc.timestamp_millis_opt(ms).single().unwrap()
+    }
+
+    #[test]
+    fn a_range_is_read_in_back_to_back_slices_of_an_hour_at_most() {
+        let hour = 3_600_000;
+        let slices = hour_slices(at(0), at(2 * hour + 5));
+        assert_eq!(
+            slices,
+            vec![(at(0), at(hour - 1)), (at(hour), at(2 * hour - 1)), (at(2 * hour), at(2 * hour + 5))]
+        );
+        assert_eq!(hour_slices(at(0), at(30)), vec![(at(0), at(30))]);
+        assert!(hour_slices(at(5), at(5)).is_empty());
     }
 }

@@ -500,6 +500,25 @@ async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String,
 /// model may call; returns the reply's `message`, which holds either text in
 /// `content` or calls in `tool_calls`. Format:
 /// https://docs.ollama.com/capabilities/tool-calling
+/// The models Ollama has pulled, from `GET /api/tags`. Empty when Ollama
+/// does not answer within 2 s or answers with something else, because the
+/// list only offers choices and never decides one.
+pub async fn ollama_model_names(port: u16) -> Vec<String> {
+    let Ok(client) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build() else {
+        return Vec::new();
+    };
+    let Ok(response) = client.get(format!("http://127.0.0.1:{port}/api/tags")).send().await else {
+        return Vec::new();
+    };
+    let Ok(body) = response.json::<Value>().await else {
+        return Vec::new();
+    };
+    body["models"]
+        .as_array()
+        .map(|models| models.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
 pub async fn ollama_chat(port: u16, model: &str, messages: &[Value], tools: &[Value]) -> Result<Value, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -978,6 +997,25 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&request).into_owned()
         });
         (port, handle)
+    }
+
+    #[tokio::test]
+    async fn ollama_model_names_come_from_its_tags_list() {
+        let tags = serde_json::json!({ "models": [{ "name": "gemma4:12b" }, { "name": "llama3.2:latest" }] });
+        let (port, server) = fake_ollama_answer(tags).await;
+        assert_eq!(ollama_model_names(port).await, vec!["gemma4:12b".to_string(), "llama3.2:latest".to_string()]);
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /api/tags HTTP/1.1\r\n"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn no_ollama_or_a_strange_answer_lists_no_models() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(ollama_model_names(closed).await.is_empty());
+        let (port, _server) = fake_ollama_answer(serde_json::json!({ "models": "none" })).await;
+        assert!(ollama_model_names(port).await.is_empty());
     }
 
     #[tokio::test]

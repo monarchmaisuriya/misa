@@ -5,6 +5,7 @@ use crate::controls::{pressable, button, Hint};
 use crate::recorder::RecorderState;
 use crate::sections::{agents::Agents, calls::Calls, health::Health, models::Models, notes::Notes, settings::Settings};
 use crate::sections::chat::Chat;
+use crate::sections::get_started::{self, GetStarted, Leave};
 use crate::sections::plugins::Plugins;
 use crate::theme::{icon, Theme, Type, ROW, TOP, WINDOW_BUTTONS_END_POINTS};
 use crate::window_prefs::WindowPrefs;
@@ -207,6 +208,10 @@ pub struct Shell {
     models: Entity<Models>,
     chat: Entity<Chat>,
     plugins: Entity<Plugins>,
+    /// The Get started page, shown over the open section until Done is
+    /// pressed or another section is opened.
+    get_started: Option<Entity<GetStarted>>,
+    _leave_get_started: Option<gpui::Subscription>,
     /// Holds the keyboard while a section without its own controls is open.
     focus: FocusHandle,
     reading: Reading,
@@ -236,6 +241,23 @@ impl Shell {
         let chat = cx.new(|cx| Chat::new(&data_dir, background.clone(), cx));
         let plugins = cx.new(|_| Plugins::new(&data_dir, background.clone()));
         let watch = Self::watch_state(data_dir.clone(), background.clone(), cx);
+        let get_started = get_started::needs_setup(&data_dir).then(|| {
+            cx.new(|cx| {
+                let mut page = GetStarted::new(&data_dir, background.clone());
+                page.reload(cx);
+                page
+            })
+        });
+        let leave_get_started = get_started.as_ref().map(|page| {
+            cx.subscribe(page, |this, _, leave: &Leave, cx| {
+                this.get_started = None;
+                if let Leave::OpenModels = leave {
+                    this.open = Section::Models;
+                    this.models.update(cx, |models, cx| models.reload(cx));
+                }
+                cx.notify();
+            })
+        });
         Self {
             open: Section::Timeline,
             timeline,
@@ -247,6 +269,8 @@ impl Shell {
             models,
             chat,
             plugins,
+            get_started,
+            _leave_get_started: leave_get_started,
             focus: cx.focus_handle(),
             reading: Reading::Unknown,
             collapsed: WindowPrefs::load(&data_dir).sidebar_collapsed,
@@ -357,6 +381,7 @@ impl Shell {
             return;
         }
         self.open = section;
+        self.get_started = None;
         match section {
             Section::Notes => self.notes.update(cx, |notes, cx| {
                 notes.reload();
@@ -432,7 +457,7 @@ impl Shell {
             })
             .child(div().id("sections").flex().flex_col().gap_0p5().px_2().role(Role::List).children(
                 Section::ALL.iter().zip(SHORTCUT_NAMES).filter(|(&section, _)| !self.hidden(section)).map(|(&section, keys)| {
-                    let open = section == self.open;
+                    let open = section == self.open && self.get_started.is_none();
                     let name = section.name();
                     pressable(name, name, theme)
                         .aria_selected(open)
@@ -511,6 +536,9 @@ impl Shell {
     }
 
     fn section(&self) -> impl IntoElement {
+        if let Some(page) = &self.get_started {
+            return div().size_full().track_focus(&self.focus).child(page.clone());
+        }
         match self.open {
             Section::Timeline => div().size_full().child(self.timeline.clone()),
             Section::Notes => div().size_full().track_focus(&self.focus).child(self.notes.clone()),
@@ -530,6 +558,11 @@ impl Render for Shell {
         let theme = Theme::of(window);
         if std::mem::take(&mut self.refocus) {
             self.timeline.read(cx).focus_handle().focus(window, cx);
+        }
+        // On first run the timeline is not drawn, so the page takes the
+        // keyboard and the section shortcuts still work.
+        if self.get_started.is_some() && !self.focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
         }
         div()
             .id("shell")
@@ -599,7 +632,19 @@ mod tests {
 
     impl Shown {
         fn new() -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            crate::sections::get_started::mark_setup_done(folder.path()).unwrap();
+            Self::in_folder(folder, size(px(1200.), px(800.)))
+        }
+
+        /// A window over a folder where setup was never finished.
+        fn first_run() -> Self {
             Self::in_folder(tempfile::tempdir().unwrap(), size(px(1200.), px(800.)))
+        }
+
+        fn getting_started(&mut self) -> bool {
+            let shell = self.window;
+            self.cx.update(|cx| shell.read_with(cx, |this, _| this.get_started.is_some())).unwrap()
         }
 
         /// Opens the window again over the same data folder, as a relaunch would.
@@ -694,6 +739,35 @@ mod tests {
                 .unwrap();
             self.cx.run_until_parked();
         }
+    }
+
+    #[test]
+    fn the_first_window_opens_on_get_started_until_done_is_pressed() {
+        let mut shown = Shown::first_run();
+        assert!(shown.getting_started());
+        let shell = shown.window;
+        shown
+            .cx
+            .update(|cx| {
+                let page = shell.read_with(cx, |this, _| this.get_started.clone().unwrap()).unwrap();
+                page.update(cx, |page, cx| page.press_done(cx));
+            });
+        shown.cx.run_until_parked();
+        assert!(!shown.getting_started());
+        assert_eq!(shown.open(), Section::Timeline);
+        let shown = shown.reopen();
+        let mut shown = shown;
+        assert!(!shown.getting_started(), "Done is remembered across a relaunch");
+    }
+
+    #[test]
+    fn opening_any_section_leaves_get_started_for_now_without_finishing_it() {
+        let mut shown = Shown::first_run();
+        shown.press("cmd-2");
+        assert_eq!(shown.open(), Section::Notes);
+        assert!(!shown.getting_started());
+        let mut shown = shown.reopen();
+        assert!(shown.getting_started(), "setup is offered again until Done");
     }
 
     #[test]
@@ -1026,6 +1100,8 @@ mod tests {
         let folder = std::env::var_os("MISA_WINDOW_SHOTS").expect("MISA_WINDOW_SHOTS names a folder");
         for (label, area) in [("small", size(px(720.), px(480.))), ("usual", size(px(1200.), px(800.)))] {
             let mut shown = Shown::in_folder(tempfile::tempdir().unwrap(), area);
+            let image = shown.picture(Section::Timeline);
+            image.save(std::path::Path::new(&folder).join(format!("{label}-get-started.png"))).unwrap();
             for collapsed in [false, true] {
                 if shown.collapsed() != collapsed {
                     shown.press("cmd-\\");

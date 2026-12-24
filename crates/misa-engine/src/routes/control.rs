@@ -36,6 +36,7 @@ pub const CONTROL_ROUTES: &[&str] = &[
     "/control/models/speech",
     "/control/chats",
     "/control/agent-reads",
+    "/control/timings",
 ];
 
 /// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
@@ -162,6 +163,12 @@ pub struct ModelsView {
     pub speech_engines: Vec<&'static str>,
     /// Fixed: changing it needs a full re-index.
     pub meaning_model: &'static str,
+    /// Speech choices whose model file is already downloaded.
+    pub speech_on_mac: Vec<&'static str>,
+    /// The speech choice a fresh install picks for this Mac's memory and cores.
+    pub suggested_speech: &'static str,
+    /// Models Ollama has pulled; empty when Ollama does not answer.
+    pub ollama_models: Vec<String>,
 }
 
 /// The Models page: each job's runner and model, speech and meaning models.
@@ -169,6 +176,7 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
     let Some(control) = state.recorder_control.clone() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
     };
+    let ollama_models = misa_jobs::runner::ollama_model_names(control.runner_programs.ollama_port).await;
     let outcome = tokio::task::spawn_blocking(move || -> Result<ModelsView, String> {
         let data_dir = &control.data_dir;
         let models = misa_config::load_models_config(data_dir)?;
@@ -195,6 +203,9 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
             speech_engine: crate::cli::stored_speech_engine(data_dir).map_err(|e| format!("{e:#}"))?,
             speech_engines: crate::cli::speech_engine_names(),
             meaning_model: misa_meaning::MeaningModel::ID,
+            speech_on_mac: crate::cli::speech_engines_on_mac(),
+            suggested_speech: misa_config::best_engine_for_platform(misa_config::detect_tier()),
+            ollama_models,
         })
     })
     .await;
@@ -510,6 +521,28 @@ impl Settings {
 #[derive(Deserialize)]
 pub struct AgentReadsQuery {
     days: Option<i64>,
+}
+
+/// `GET /control/timings`: how long each step of recording takes on
+/// average, for the window's Health page. A step that has not run yet is
+/// null, because an average of nothing is not zero.
+pub async fn timings(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let vision = state.vision_metrics.snapshot();
+    let audio = state.audio_metrics.snapshot();
+    let waiting = if state.audio_disabled {
+        0
+    } else {
+        crate::routes::health::get_audio_reconciliation_backlog(&state, misa_time::Utc::now())
+            .await
+            .map_or(0, |(count, _)| count)
+    };
+    Json(serde_json::json!({
+        "text_reading_ms": (vision.ocr_completed > 0).then_some(vision.avg_ocr_latency_ms),
+        "database_write_ms": (vision.frames_db_written > 0).then_some(vision.avg_db_latency_ms),
+        "first_picture_ms": vision.time_to_first_frame_ms,
+        "speech_to_text_ms": audio.avg_transcription_ms,
+        "segments_waiting": waiting,
+    }))
 }
 
 /// `GET /control/agent-reads?days=N`: the newest reads of the last N days

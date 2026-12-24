@@ -105,13 +105,17 @@ The window has nine sections in a sidebar, so everything the menu and the `misa`
 | Notes | Daily notes, newest first |
 | Calls | Past calls, their words, and export to MP4 |
 | Settings | Every setting in `config.toml`, changed while Misa runs |
-| Health | Status, doctor, database check, backup, unlock, cleanup and repair |
-| Agents | Install or remove agent skills, and the API token |
-| Models | The runner and model for daily notes, Ask and chat; the speech-to-text model; the search-by-meaning model (shown, not changeable) |
+| Health | Status, timings, doctor, database check, backup, unlock, cleanup and repair |
+| Agents | Install or remove agent skills, the API token, the agent read log, and skill drafts |
+| Models | The runner and model for daily notes, Ask and chat; the speech-to-text model; the search-by-meaning model (shown, not changeable). Speech models already downloaded are marked "on this Mac", the one that fits this Mac is marked "suggested", and Ollama's installed models are offered as choices |
 | Chat | Conversations with Misa, saved in `~/.misa/chats/` |
 | Plugins | Turn each plugin on or off, and see background jobs, with Retry or Cancel |
 
 The sidebar footer shows whether Misa is recording, with a Start or Stop button.
+
+The first time the window opens it shows **Get started**: the suggested speech model with a Use button, a link to Models, and a Done button. It comes back at each launch until Done is pressed, which writes `~/.misa/setup-done`. It changes nothing about recording.
+
+The Health page's **Timings** group shows the average time to read text from a screen, write to the database, take the first picture, and turn speech into text (averaged since Misa started), plus how many audio segments wait to be transcribed. The window reads them from `GET /control/timings`.
 
 **Chat** lets you talk to Misa the way an agent does through its MCP tools: the model can search your moments, read the timeline and open notes, and shows which tools it used. Chat uses the runner and model set for it on the Models page, or Ask's when none is set. Each chat is a file in `~/.misa/chats/`, readable only by you. Enter sends, Shift+Enter starts a new line, and "Ask again" retries a question that went unanswered. A cloud runner asks once per window before any text leaves the Mac.
 
@@ -201,6 +205,8 @@ Every command that reads data also takes `--data-dir <folder>`. Commands that ta
 [docs/agents.md](docs/agents.md) explains how to connect Claude Code, Codex and OpenCode: the skill that `misa install-skills` writes, and how to register `misa mcp` with each agent. The MCP tools are read-only. Misa gives agents text only, never screenshots.
 
 Misa logs every search, timeline and note read an agent makes, kept 30 days in `~/.misa/agent-reads/` (encrypted). The window's Agents page lists the last 7 days, and has a switch per agent for each tool. A tool switched off is refused and logged as refused. Misa names an agent by the name its MCP client sends; `misa mcp --agent <name>` sets a name instead.
+
+**Draft a skill.** On the Agents page, name a skill (lowercase words joined by hyphens, such as `file-expenses`) and pick the last 30 minutes, hour or 2 hours. Misa sends what it recorded in that time to chat's runner and model, which writes a `SKILL.md` with numbered steps. When chat's runner is a cloud service, the window first asks before sending, and names the service. The job reads the records through the local API as reader `misa-skill-draft`, so the reads show in the read log. A range can be at most 8 hours, and a name that already has a draft is refused. Drafts are saved in `~/.misa/skill-drafts/<name>/SKILL.md` (encrypted), listed on the Agents page with a Copy button, and read through `GET /control/skill-drafts`. Misa never installs a draft into an agent; copy it where you want it.
 
 ## Notes jobs
 
@@ -313,6 +319,8 @@ The database, screenshots, audio, notes and saved chats are encrypted with a key
 | `notes/daily/` | Written daily notes. Encrypted; the window shows them. |
 | `notes/calls/` | Call summaries, one per call, named by the call's start time. Encrypted; the window shows them. |
 | `chats/` | Saved chats from the window. Encrypted. |
+| `skill-drafts/<name>/SKILL.md` | Skill drafts written from a stretch of recording. Encrypted. |
+| `setup-done` | Written when Get started's Done is pressed; the window then opens on the timeline. |
 | `agent-reads/` | One file per day of agent reads: time, agent, tool, refused or not, and the first 200 characters of the query. Encrypted. Kept 30 days. |
 | `exports/` | MP4 files from `misa export`. Plain, so other apps can play them. |
 | `tmp/` | Short-lived working files. |

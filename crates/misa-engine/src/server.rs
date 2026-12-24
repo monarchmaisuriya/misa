@@ -166,6 +166,7 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
         .route("/control/jobs", get(control::list_jobs))
         .route("/control/jobs/:id/:action", post(control::act_on_job))
         .route("/control/agent-reads", get(control::agent_reads))
+        .route("/control/timings", get(control::timings))
 }
 
 /// The Models page's routes, added by the models plugin.
