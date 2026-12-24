@@ -1,8 +1,15 @@
 //! The window's root: which page is showing, and what the window was started with.
 
-use crate::ui::card::{Card, CardContent, CardDescription, CardHeader, CardTitle};
+use crate::recorder::{self, ChatList, RecorderState};
+use crate::sidebar::{Sidebar, SidebarState};
+use crate::ui::sidenav::{SidenavContext, SidenavInset, SidenavWrapper};
+use crate::window_prefs::WindowPrefs;
 use dioxus::prelude::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How often the window asks Misa whether it is recording.
+const STATE_CHECK: Duration = Duration::from_secs(2);
 
 /// What the main window was started with.
 #[derive(Clone, PartialEq)]
@@ -129,18 +136,426 @@ impl Mode {
     }
 }
 
-/// The main window's page.
+/// True while the plugin that provides `section` is off.
+pub fn hidden(section: Section, plugins_off: &[String]) -> bool {
+    section.plugin().is_some_and(|plugin| plugins_off.iter().any(|off| off == plugin))
+}
+
+/// Which page is open, and which settings page was open last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nav {
+    pub open: Section,
+    pub last_settings: Section,
+}
+
+impl Nav {
+    /// The window opens on the page it was asked for, or on Chat.
+    pub fn starting(asked: Option<Section>) -> Self {
+        let open = asked.unwrap_or(Section::Chat);
+        Nav { open, last_settings: if open.is_settings() { open } else { Section::Recording } }
+    }
+
+    /// Opens `section` unless its plugin is off. True when it opened.
+    pub fn show(&mut self, section: Section, plugins_off: &[String]) -> bool {
+        if hidden(section, plugins_off) {
+            return false;
+        }
+        self.open = section;
+        if section.is_settings() {
+            self.last_settings = section;
+        }
+        true
+    }
+
+    /// The settings page that Cmd+, and the Settings row open.
+    pub fn settings_page(&self, plugins_off: &[String]) -> Section {
+        if hidden(self.last_settings, plugins_off) { Section::Recording } else { self.last_settings }
+    }
+
+    /// Leaves a page whose plugin was just turned off: a settings page for
+    /// Recording, any other page for Timeline.
+    pub fn settle(&mut self, plugins_off: &[String]) {
+        if hidden(self.open, plugins_off) {
+            self.open = if self.open.is_settings() { Section::Recording } else { Section::Timeline };
+        }
+    }
+}
+
+/// What a Cmd key does anywhere in the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Show(Section),
+    Settings,
+    /// Timeline, with the keyboard in its search field.
+    Search,
+    Sidebar,
+}
+
+/// The shortcut for `key` pressed with Cmd.
+pub fn shortcut(key: &str) -> Option<Shortcut> {
+    match key {
+        "1" | "2" | "3" | "4" => Some(Shortcut::Show(Section::DAILY[key.parse::<usize>().ok()? - 1])),
+        "," => Some(Shortcut::Settings),
+        "k" => Some(Shortcut::Search),
+        "\\" => Some(Shortcut::Sidebar),
+        _ => None,
+    }
+}
+
+/// Tells the window about the keys in `shortcut`. The page handles every other key.
+const WATCH_KEYS: &str = r#"
+window.addEventListener("keydown", (event) => {
+    if (!event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!["1", "2", "3", "4", ",", "k", "\\"].includes(event.key)) return;
+    event.preventDefault();
+    dioxus.send(event.key);
+});
+"#;
+
+/// What the window last heard from the running Misa.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reading {
+    /// Before the first answer.
+    Unknown,
+    NotRunning,
+    Running(RecorderState),
+    Failed,
+}
+
+impl Reading {
+    pub fn plugins_off(&self) -> &[String] {
+        match self {
+            Reading::Running(state) => &state.plugins_off,
+            _ => &[],
+        }
+    }
+
+    /// True while Misa runs and records.
+    pub fn recording(&self) -> bool {
+        matches!(self, Reading::Running(state) if !state.paused)
+    }
+}
+
+/// The footer's one button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FooterAction {
+    Start,
+    Stop,
+    OpenMisa,
+}
+
+impl FooterAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            FooterAction::Start => "Start",
+            FooterAction::Stop => "Stop",
+            FooterAction::OpenMisa => "Open Misa",
+        }
+    }
+}
+
+/// What the footer offers for `reading`: nothing until Misa answers, and
+/// Open Misa only from a window that runs inside Misa.app.
+pub fn footer_action(reading: &Reading, inside_app: bool) -> Option<FooterAction> {
+    match reading {
+        Reading::Unknown | Reading::Failed => None,
+        Reading::NotRunning => inside_app.then_some(FooterAction::OpenMisa),
+        Reading::Running(state) if state.paused => Some(FooterAction::Start),
+        Reading::Running(_) => Some(FooterAction::Stop),
+    }
+}
+
+/// The footer's line: a refused Start or Stop until Misa's next answer,
+/// otherwise Misa's state.
+pub fn footer_text(reading: &Reading, refused: &Option<String>) -> String {
+    refused.clone().unwrap_or_else(|| footer_line(reading))
+}
+
+/// The footer's words for `reading`.
+pub fn footer_line(reading: &Reading) -> String {
+    match reading {
+        Reading::Unknown => String::new(),
+        Reading::NotRunning => "Misa isn't running".into(),
+        Reading::Failed => "Can't reach Misa".into(),
+        Reading::Running(state) => match &state.status {
+            Some(status) => status.clone(),
+            None if state.paused => "Stopped".into(),
+            None => "Recording".into(),
+        },
+    }
+}
+
+/// The saved chats, as the sidebar lists them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Chats {
+    Reading,
+    NotRunning,
+    Failed(String),
+    List(ChatList),
+}
+
+/// What every part of the main window shares.
+#[derive(Clone, Copy)]
+pub struct Shell {
+    pub nav: Signal<Nav>,
+    pub reading: Signal<Reading>,
+    /// Why the last Start, Stop or Open Misa did not happen.
+    pub refused: Signal<Option<String>>,
+    /// True while the sidebar lists the settings pages.
+    pub settings_menu: Signal<bool>,
+    /// True while Get started covers the open page.
+    pub get_started: Signal<bool>,
+    /// The open chat; `None` is a chat not yet sent.
+    pub chat: Signal<Option<String>>,
+    pub chats: Signal<Chats>,
+    /// Changes when the chat list must be read again.
+    pub chats_changed: Signal<u32>,
+    /// Changes when the Timeline's search field should take the keyboard.
+    pub search_asked: Signal<u32>,
+}
+
+impl Shell {
+    fn starting(start: &Start) -> Self {
+        let nav = Nav::starting(start.section);
+        Shell {
+            nav: Signal::new(nav),
+            reading: Signal::new(Reading::Unknown),
+            refused: Signal::new(None),
+            settings_menu: Signal::new(nav.open.is_settings()),
+            get_started: Signal::new(!start.data_dir.join("setup-done").exists()),
+            chat: Signal::new(None),
+            chats: Signal::new(Chats::Reading),
+            chats_changed: Signal::new(0),
+            search_asked: Signal::new(0),
+        }
+    }
+
+    /// Opens `section`, which also leaves Get started for this run.
+    pub fn show(mut self, section: Section) {
+        let off = self.reading.peek().plugins_off().to_vec();
+        let mut nav = *self.nav.peek();
+        if nav.show(section, &off) {
+            self.nav.set(nav);
+            self.get_started.set(false);
+            if section.is_settings() {
+                self.settings_menu.set(true);
+            }
+        }
+    }
+
+    /// The Settings row and Cmd+,: opens the settings page opened last.
+    pub fn show_settings(self) {
+        let page = self.nav.peek().settings_page(self.reading.peek().plugins_off());
+        self.show(page);
+    }
+
+    /// Takes Misa's newest answer. A change made in Misa's menu shows here within one check.
+    fn heard(mut self, reading: Reading) {
+        if *self.reading.peek() == reading {
+            return;
+        }
+        self.refused.set(None);
+        let mut nav = *self.nav.peek();
+        nav.settle(reading.plugins_off());
+        if nav != *self.nav.peek() {
+            self.nav.set(nav);
+        }
+        self.reading.set(reading);
+    }
+
+    /// Does what the footer's button offers.
+    fn press_footer(mut self, action: FooterAction, data_dir: PathBuf, app: Option<PathBuf>) {
+        self.refused.set(None);
+        let on = match action {
+            FooterAction::Start => true,
+            FooterAction::Stop => false,
+            FooterAction::OpenMisa => {
+                let opened = match &app {
+                    Some(app) => std::process::Command::new("/usr/bin/open").arg(app).status(),
+                    None => Err(std::io::Error::other("this window is not inside Misa.app")),
+                };
+                match opened {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => self.refused.set(Some(format!("Couldn't open Misa: open ended with {status}"))),
+                    Err(error) => self.refused.set(Some(format!("Couldn't open Misa: {error}"))),
+                }
+                return;
+            }
+        };
+        spawn(async move {
+            let sent = recorder::set_recording(&data_dir, on).await;
+            self.heard(read_state(&data_dir).await);
+            if let Err(why) = sent {
+                let verb = if on { "start" } else { "stop" };
+                self.refused.set(Some(format!("Couldn't {verb}: {why}")));
+            }
+        });
+    }
+}
+
+async fn read_state(data_dir: &Path) -> Reading {
+    match recorder::state(data_dir).await {
+        Ok(Some(state)) => Reading::Running(state),
+        Ok(None) => Reading::NotRunning,
+        Err(_) => Reading::Failed,
+    }
+}
+
+async fn read_chats(data_dir: &Path) -> Chats {
+    match recorder::chats(data_dir).await {
+        Ok(Some(list)) => Chats::List(list),
+        Ok(None) => Chats::NotRunning,
+        Err(error) => Chats::Failed(error.to_string()),
+    }
+}
+
+/// The main window: the sidebar, and the open page beside it.
 pub fn main_window() -> Element {
     let start = use_context::<Start>();
-    let section = start.section.unwrap_or(Section::Chat);
+    let collapsed = use_hook(|| WindowPrefs::load(&start.data_dir).sidebar_collapsed);
     rsx! {
-        div { class: "flex h-full w-full items-center justify-center bg-background p-6",
-            Card { class: "w-full max-w-sm",
-                CardHeader {
-                    CardTitle { "Misa" }
-                    CardDescription { "{section.name()}" }
+        SidenavWrapper { default_open: !collapsed, Frame {} }
+    }
+}
+
+/// Everything inside the sidebar's wrapper, which owns whether the sidebar is open.
+#[component]
+fn Frame() -> Element {
+    let start = use_context::<Start>();
+    let sidenav = use_context::<SidenavContext>();
+    let shell = use_context_provider(|| Shell::starting(&start));
+    let app = use_hook(|| crate::cli::misa_program().ok().and_then(|misa| crate::cli::app_holding(&misa)));
+
+    let data_dir = start.data_dir.clone();
+    use_future(move || {
+        let data_dir = data_dir.clone();
+        async move {
+            loop {
+                shell.heard(read_state(&data_dir).await);
+                tokio::time::sleep(STATE_CHECK).await;
+            }
+        }
+    });
+
+    // The chat list is read when Misa starts answering, when chat is switched on, and when a chat changes.
+    let chat_ready = use_memo(move || {
+        let reading = shell.reading.read();
+        matches!(*reading, Reading::Running(_)) && !hidden(Section::Chat, reading.plugins_off())
+    });
+    let data_dir = start.data_dir.clone();
+    use_effect(move || {
+        let (ready, _) = (chat_ready(), (shell.chats_changed)());
+        let (data_dir, mut chats) = (data_dir.clone(), shell.chats);
+        spawn(async move {
+            let list = if ready { read_chats(&data_dir).await } else { Chats::NotRunning };
+            chats.set(list);
+        });
+    });
+
+    use_effect(move || {
+        spawn(async move {
+            let mut keys = document::eval(WATCH_KEYS);
+            while let Ok(key) = keys.recv::<String>().await {
+                match shortcut(&key) {
+                    Some(Shortcut::Show(section)) => shell.show(section),
+                    Some(Shortcut::Settings) => shell.show_settings(),
+                    Some(Shortcut::Search) => {
+                        shell.show(Section::Timeline);
+                        let mut asked = shell.search_asked;
+                        asked += 1;
+                    }
+                    Some(Shortcut::Sidebar) => sidenav.toggle(),
+                    None => {}
                 }
-                CardContent { class: "text-sm text-muted-foreground", "This page is being rebuilt." }
+            }
+        });
+    });
+
+    // The sidebar is reopened the way it was left.
+    let data_dir = start.data_dir.clone();
+    let mut saved_open = use_signal(|| *sidenav.open.peek());
+    use_effect(move || {
+        let open = (sidenav.open)();
+        if *saved_open.peek() != open {
+            saved_open.set(open);
+            if let Err(error) = (WindowPrefs { sidebar_collapsed: !open }).save(&data_dir) {
+                eprintln!("could not save window.json: {error}");
+            }
+        }
+    });
+
+    let reading = shell.reading.read().clone();
+    let refused = shell.refused.read().clone();
+    let state = SidebarState {
+        nav: (shell.nav)(),
+        settings_menu: (shell.settings_menu)(),
+        plugins_off: reading.plugins_off().to_vec(),
+        recording: reading.recording(),
+        footer_text: footer_text(&reading, &refused),
+        footer_action: footer_action(&reading, app.is_some()),
+        chats: shell.chats.read().clone(),
+        open_chat: shell.chat.read().clone(),
+    };
+    let data_dir = start.data_dir.clone();
+    let delete_dir = start.data_dir.clone();
+    let open = (shell.nav)().open;
+    rsx! {
+        Sidebar {
+            state,
+            on_show: move |section| shell.show(section),
+            on_settings: move |_| {
+                let mut menu = shell.settings_menu;
+                if menu() && !(sidenav.open)() {
+                    // Collapsed to icons, the list of pages can't be seen: open the sidebar instead.
+                    let mut open = sidenav.open;
+                    open.set(true);
+                } else if menu() {
+                    menu.set(false);
+                } else {
+                    let mut open = sidenav.open;
+                    open.set(true);
+                    shell.show_settings();
+                }
+            },
+            on_new_chat: move |_| {
+                let mut chat = shell.chat;
+                chat.set(None);
+                shell.show(Section::Chat);
+            },
+            on_open_chat: move |id: String| {
+                let mut chat = shell.chat;
+                chat.set(Some(id));
+                shell.show(Section::Chat);
+            },
+            on_delete_chat: move |id: String| {
+                let data_dir = delete_dir.clone();
+                spawn(async move {
+                    let deleted = recorder::delete_chat(&data_dir, &id).await;
+                    let (mut chat, mut changed, mut refused) = (shell.chat, shell.chats_changed, shell.refused);
+                    match deleted {
+                        Ok(()) => {
+                            if chat.peek().as_deref() == Some(id.as_str()) {
+                                chat.set(None);
+                            }
+                        }
+                        Err(error) => refused.set(Some(format!("Couldn't delete the chat: {error}"))),
+                    }
+                    changed += 1;
+                });
+            },
+            on_footer: move |action| shell.press_footer(action, data_dir.clone(), app.clone()),
+        }
+        SidenavInset { class: "min-w-0 h-full overflow-hidden",
+            // The window has no title bar of its own: this strip moves it.
+            div {
+                class: "h-7 shrink-0",
+                onmousedown: move |_| dioxus::desktop::window().drag(),
+                ondoubleclick: move |_| dioxus::desktop::window().toggle_maximized(),
+            }
+            main { class: "flex min-h-0 flex-1 flex-col", "data-section": open.argument(),
+                div { class: "flex flex-1 items-center justify-center text-sm text-muted-foreground",
+                    "{open.name()} is being rebuilt."
+                }
             }
         }
     }
@@ -157,6 +572,23 @@ pub fn popup_window() -> Element {
 mod tests {
     use super::*;
 
+    fn off(plugins: &[&str]) -> Vec<String> {
+        plugins.iter().map(|plugin| plugin.to_string()).collect()
+    }
+
+    fn running(paused: bool, status: Option<&str>, plugins_off: &[&str]) -> Reading {
+        Reading::Running(RecorderState {
+            paused,
+            status: status.map(str::to_string),
+            login_item: None,
+            last_note_failure: None,
+            settings: None,
+            ask: None,
+            chat: None,
+            plugins_off: off(plugins_off),
+        })
+    }
+
     #[test]
     fn every_section_is_named_by_its_own_argument() {
         assert_eq!(Section::all().count(), 12);
@@ -164,6 +596,7 @@ mod tests {
             assert_eq!(Section::from_argument(section.argument()), Some(section));
             assert_eq!(Section::from_argument(&section.argument().to_uppercase()), Some(section));
             assert!(section.argument().bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-'));
+            assert!((1..=32).contains(&section.argument().len()));
             assert_eq!(section.is_settings(), Section::SETTINGS.contains(&section));
         }
     }
@@ -176,19 +609,96 @@ mod tests {
     }
 
     #[test]
-    fn chat_is_the_first_page() {
-        assert_eq!(Section::DAILY[0], Section::Chat);
-        assert_eq!(Section::DAILY[1], Section::Timeline);
+    fn the_window_opens_on_the_named_page_or_chat() {
+        assert_eq!(Nav::starting(None), Nav { open: Section::Chat, last_settings: Section::Recording });
+        assert_eq!(Nav::starting(Some(Section::Notes)).open, Section::Notes);
+        assert_eq!(
+            Nav::starting(Some(Section::Agents)),
+            Nav { open: Section::Agents, last_settings: Section::Agents }
+        );
     }
 
     #[test]
-    fn the_window_opens_on_the_named_page_or_chat() {
-        for (section, shown) in [(None, "Chat"), (Some(Section::Notes), "Notes")] {
-            let mut dom = VirtualDom::new(main_window);
-            dom.insert_any_root_context(Box::new(Start { data_dir: PathBuf::from("/data"), section }));
-            dom.rebuild_in_place();
-            let html = dioxus_ssr::render(&dom);
-            assert!(html.contains(shown), "{html}");
+    fn a_page_whose_plugin_is_off_does_not_open() {
+        for (section, plugin) in [(Section::Chat, "chat"), (Section::Notes, "notes"), (Section::Models, "models")] {
+            let mut nav = Nav::starting(Some(Section::Calls));
+            assert!(!nav.show(section, &off(&[plugin])), "{section:?}");
+            assert_eq!(nav.open, Section::Calls);
+            assert!(nav.show(section, &[]));
+            assert_eq!(nav.open, section);
         }
+        for section in Section::all().filter(|section| section.plugin().is_none()) {
+            assert!(!hidden(section, &off(&["chat", "notes", "models"])), "{section:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_page_is_left_when_its_plugin_is_turned_off() {
+        let mut nav = Nav::starting(None);
+        nav.settle(&off(&["chat"]));
+        assert_eq!(nav.open, Section::Timeline);
+        let mut nav = Nav::starting(Some(Section::Notes));
+        nav.settle(&off(&["notes"]));
+        assert_eq!(nav.open, Section::Timeline);
+        let mut nav = Nav::starting(Some(Section::Models));
+        nav.settle(&off(&["models"]));
+        assert_eq!(nav.open, Section::Recording);
+        let mut nav = Nav::starting(Some(Section::Calls));
+        nav.settle(&off(&["chat", "notes", "models"]));
+        assert_eq!(nav.open, Section::Calls);
+    }
+
+    #[test]
+    fn settings_reopens_the_page_opened_last() {
+        let mut nav = Nav::starting(None);
+        assert_eq!(nav.settings_page(&[]), Section::Recording);
+        nav.show(Section::Models, &[]);
+        nav.show(Section::Timeline, &[]);
+        assert_eq!(nav.settings_page(&[]), Section::Models);
+        assert_eq!(nav.settings_page(&off(&["models"])), Section::Recording);
+    }
+
+    #[test]
+    fn each_shortcut_has_its_target() {
+        assert_eq!(shortcut("1"), Some(Shortcut::Show(Section::Chat)));
+        assert_eq!(shortcut("2"), Some(Shortcut::Show(Section::Timeline)));
+        assert_eq!(shortcut("3"), Some(Shortcut::Show(Section::Calls)));
+        assert_eq!(shortcut("4"), Some(Shortcut::Show(Section::Notes)));
+        assert_eq!(shortcut(","), Some(Shortcut::Settings));
+        assert_eq!(shortcut("k"), Some(Shortcut::Search));
+        assert_eq!(shortcut("\\"), Some(Shortcut::Sidebar));
+        for other in ["0", "5", "w", "q", "K", ""] {
+            assert_eq!(shortcut(other), None, "{other:?}");
+        }
+        // The page only tells the window about keys that have a target.
+        for key in ["1", "2", "3", "4", ",", "k", "\\\\"] {
+            assert!(WATCH_KEYS.contains(&format!("\"{key}\"")), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_footer_offers_what_misas_state_allows() {
+        assert_eq!(footer_action(&Reading::Unknown, true), None);
+        assert_eq!(footer_action(&Reading::Failed, true), None);
+        assert_eq!(footer_action(&Reading::NotRunning, true), Some(FooterAction::OpenMisa));
+        assert_eq!(footer_action(&Reading::NotRunning, false), None);
+        assert_eq!(footer_action(&running(true, None, &[]), false), Some(FooterAction::Start));
+        assert_eq!(footer_action(&running(false, None, &[]), false), Some(FooterAction::Stop));
+    }
+
+    #[test]
+    fn the_footer_says_misas_state_or_the_last_refusal() {
+        assert_eq!(footer_line(&Reading::Unknown), "");
+        assert_eq!(footer_line(&Reading::NotRunning), "Misa isn't running");
+        assert_eq!(footer_line(&Reading::Failed), "Can't reach Misa");
+        assert_eq!(footer_line(&running(true, None, &[])), "Stopped");
+        assert_eq!(footer_line(&running(false, None, &[])), "Recording");
+        assert_eq!(footer_line(&running(false, Some("In a call"), &[])), "In a call");
+        let refused = Some("Couldn't stop: busy".to_string());
+        assert_eq!(footer_text(&running(false, None, &[]), &refused), "Couldn't stop: busy");
+        assert_eq!(footer_text(&running(false, None, &[]), &None), "Recording");
+        assert!(running(false, None, &[]).recording());
+        assert!(!running(true, None, &[]).recording());
+        assert!(!Reading::NotRunning.recording());
     }
 }

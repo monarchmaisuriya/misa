@@ -1,7 +1,7 @@
 # Rewrite the Misa window in Dioxus with Rust/UI components and the shadcn look
 
 - Date: 2026-12-24 21:22
-- Status: in progress (part 1 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
+- Status: in progress (part 2 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
 - Repos: misa (branch `dioxus-window`, checkout `/Users/monarchmaisuriya/Experiment/misa-dioxus`)   Folders: `crates/misa-window`, `app`, `scripts`, `docs`   Files: see the file table under Parts
 - Subagents: none for the foundation and Chat; one per page for the parts marked so under Parts
 
@@ -387,9 +387,9 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 2: shell and sidebar
 
-- [ ] Title bar trial (transparent, drag area). Done: the window drags and its buttons work, or the fallback is recorded.
-- [ ] `app.rs`: section state, default Chat, plugin-hidden fallbacks, shortcuts, 2 s recorder poll, `window.json`, reader list closed on quit. Done: tests for the default section, each fallback, each shortcut's target, and that every listed reader is closed before exit.
-- [ ] `sidebar.rs`: rows, Chats group, Settings sub-menu, footer. Done: view tests cover open and collapsed, each footer state, hidden plugins, and the section argument aliases.
+- [x] Title bar trial (transparent, drag area). Done: the window drags and its buttons work, or the fallback is recorded.
+- [x] `app.rs`: section state, default Chat, plugin-hidden fallbacks, shortcuts, 2 s recorder poll, `window.json`, reader list closed on quit. Done: tests for the default section, each fallback, each shortcut's target, and that every listed reader is closed before exit.
+- [x] `sidebar.rs`: rows, Chats group, Settings sub-menu, footer. Done: view tests cover open and collapsed, each footer state, hidden plugins, and the section argument aliases.
 
 ### Part 3: Chat
 
@@ -403,6 +403,7 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 5: Timeline
 
+- [ ] List of open database readers in `app.rs`, each closed before exit. Done: a test shows every listed reader is closed.
 - [ ] Sound trial in the Dioxus process. Done: a clip plays and pauses.
 - [ ] Windowed moments list. Done: only visible rows plus 10 each side are in the page.
 - [ ] Page: every row of Today section 3.1, with `day.rs` unchanged. Done: tests for play timing (500 ms, speed, calls), search, Ask, filter, picture states; the 5,000-moment measurement is written under Changes made.
@@ -471,6 +472,22 @@ VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 41 passed)
 VERIFY: ran `cargo build --locked --workspace -p misa-window`: PASS (exit 0)
 VERIFY: ran `bash scripts/check-advisories.sh`: exit 1, 14 advisory lines, each with a row in `docs/release.md` (chrono, paste, quick-xml and the zbus family were there before)
 VERIFY: ran the window as a scratch app bundle on an empty data folder with `--section notes --key-from-input`: PASS (a styled card names the Notes page)
+
+### Part 2: shell and sidebar
+
+- Title bar trial: the transparent title bar works. The macOS window buttons sit above the sidebar header, a 36 px strip over the header and a 28 px strip over the page drag the window, and a double click on a strip maximises it. No fallback is needed.
+- `src/app.rs` holds the shell: which page is open (`Nav`), the reading of Misa's state every 2 s (`Reading`), the chat list (`Chats`), the shortcuts (cmd-1 to cmd-4, cmd-comma, cmd-k, cmd-backslash) and the footer's one action. Pages are placeholders that name themselves until their part lands.
+- `src/sidebar.rs` is one pure component: header, four page rows, the Settings row with its eight pages, the Chats group, and the footer. The Settings list is drawn only while the sidebar is open, so a collapsed sidebar marks the Settings icon instead.
+- The copied `src/ui/sidenav.rs` has four patches, each listed in its header: the collapsed sidebar keeps its icons; buttons take a title, a click handler and an accessible name; the shared state is read with `try_consume_context`, because `has_context` reads only the calling component's own scope and so missed the state when the sidebar sat one component below the wrapper; and the collapsed button padding is shadcn's `p-2`, because the upstream `p-0` showed the first letter of each label.
+- `styles/input.css` gains the sidebar colour names the component uses, a 40 rem breakpoint so the sidebar shows at the 720 px minimum width, and the scrollbar utilities the copied components name.
+- A failed chat delete now shows in the footer line.
+- Moved to Part 5: the list of open database readers closed before exit. No page opens a reader until the Timeline lands, so there is nothing to close or test yet.
+- Not checked in this part, left for the Part 9 run with a fake recorder: clicks and shortcuts in the live window, the Chats group with real rows, the saved collapsed state, light mode, and the 720 x 480 size.
+
+VERIFY: ran `cargo test -p misa-window --lib` with `default_open: false` before the `try_consume_context` patch: FAIL (exit 101; the collapsed test read `data-state` "Expanded")
+VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 53 passed)
+VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
+VERIFY: ran the window as a scratch app bundle on a fake data folder, dark mode, 1200 x 800: PASS (open on Chat: one sidebar, Chat marked; collapsed on Agents: icons only, Settings icon marked; open on Agents: eight settings pages, Agents marked)
 
 ## Open questions
 

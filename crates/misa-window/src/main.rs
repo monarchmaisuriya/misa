@@ -1,4 +1,5 @@
 use dioxus::desktop::tao::dpi::LogicalSize;
+use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
 use dioxus::desktop::{Config, WindowBuilder};
 use misa_core::{TIMELINE_APP_NAME, WINDOW_KEY_FROM_INPUT};
 use misa_window::app::{main_window, popup_window, Mode, Section, Start};
@@ -124,9 +125,14 @@ fn main() -> anyhow::Result<()> {
         Unlocked::NoKey => {}
     }
     let Arguments { data_dir, section, .. } = arguments;
+    // The page runs up to the window's top edge, under the window's own buttons:
+    // the sidebar and the page each keep a strip there that moves the window.
     let window = WindowBuilder::new()
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(720.0, 480.0));
+        .with_min_inner_size(LogicalSize::new(720.0, 480.0))
+        .with_titlebar_transparent(true)
+        .with_fullsize_content_view(true)
+        .with_title_hidden(true);
     dioxus::LaunchBuilder::desktop()
         .with_cfg(window_config(window))
         .with_context(Start { data_dir, section })

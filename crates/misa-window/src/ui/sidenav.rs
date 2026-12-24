@@ -1,9 +1,14 @@
 // Copied from Rust/UI (https://github.com/rust-ui/ui), MIT licence: app_crates/registry/src/ui/sidenav.rs
-// Changes: none.
+// Changes: a collapsed sidebar keeps its icons (`data-collapsible="Icon"`) and is
+// no longer hidden; the menu button, sub button and action take `onclick`,
+// `title` and `aria_label`, because this window has no routes to link to; the
+// sub button is a button, not a link; the trigger takes `aria_label` and `title`; the sidebar, its rail and its
+// trigger look for the open state in their parents (`try_consume_context`), not only in their own
+// component, so they work when another component sits between them and the wrapper.
+// Collapsed, a menu button keeps its padding (`p-2!`, as in shadcn/ui), so its icon is centred and its label is cut off whole.
 
 use dioxus::document::eval;
 use dioxus::prelude::*;
-use dioxus_core::has_context;
 use tw_merge::tw_merge;
 
 #[derive(Clone, Copy)]
@@ -348,9 +353,11 @@ pub fn SidenavMenuButton(
     #[props(default = SidenavMenuButtonVariant::default())] variant: SidenavMenuButtonVariant,
     #[props(default = SidenavMenuButtonSize::default())] size: SidenavMenuButtonSize,
     #[props(into, optional)] aria_current: Option<String>,
+    #[props(into, optional)] title: Option<String>,
+    #[props(optional)] onclick: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
-    let base = "peer/menu-button flex w-full items-center gap-2 overflow-hidden rounded-md p-2 text-left text-sm outline-hidden ring-sidenav-ring transition-[width,height,padding] hover:bg-sidenav-accent hover:text-sidenav-accent-foreground focus-visible:ring-2 active:bg-sidenav-accent active:text-sidenav-accent-foreground disabled:pointer-events-none disabled:opacity-50 group-has-data-[sidenav=menu-action]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 aria-[current=page]:bg-sidenav-accent aria-[current=page]:font-medium aria-[current=page]:text-sidenav-accent-foreground data-[state=open]:hover:bg-sidenav-accent data-[state=open]:hover:text-sidenav-accent-foreground [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0 group-data-[collapsible=Icon]:size-8! group-data-[collapsible=Icon]:p-0! [&>svg]:stroke-2 aria-[current=page]:[&>svg]:stroke-[2.7]";
+    let base = "peer/menu-button flex w-full items-center gap-2 overflow-hidden rounded-md p-2 text-left text-sm outline-hidden ring-sidenav-ring transition-[width,height,padding] hover:bg-sidenav-accent hover:text-sidenav-accent-foreground focus-visible:ring-2 active:bg-sidenav-accent active:text-sidenav-accent-foreground disabled:pointer-events-none disabled:opacity-50 group-has-data-[sidenav=menu-action]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 aria-[current=page]:bg-sidenav-accent aria-[current=page]:font-medium aria-[current=page]:text-sidenav-accent-foreground data-[state=open]:hover:bg-sidenav-accent data-[state=open]:hover:text-sidenav-accent-foreground [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0 group-data-[collapsible=Icon]:size-8! group-data-[collapsible=Icon]:p-2! [&>svg]:stroke-2 aria-[current=page]:[&>svg]:stroke-[2.7]";
     let variant_class = match variant {
         SidenavMenuButtonVariant::Default => "hover:bg-sidenav-accent hover:text-sidenav-accent-foreground",
         SidenavMenuButtonVariant::Outline => {
@@ -397,6 +404,13 @@ pub fn SidenavMenuButton(
                     SidenavMenuButtonSize::Lg => "lg",
                 },
                 class: "{merged_class}",
+                title,
+                "aria-current": aria_current.unwrap_or_else(|| "false".to_string()),
+                onclick: move |event| {
+                    if let Some(handler) = onclick {
+                        handler.call(event);
+                    }
+                },
                 {children}
             }
         }
@@ -412,7 +426,7 @@ pub fn Sidenav(
     #[props(default = SidenavCollapsible::default())] data_collapsible: SidenavCollapsible,
     children: Element,
 ) -> Element {
-    let ctx = has_context::<SidenavContext>();
+    let ctx = try_consume_context::<SidenavContext>();
     let is_open = ctx.map_or_else(|| use_signal(|| data_state == SidenavState::Expanded), |c| c.open);
     let class_value = class.as_deref().unwrap_or("").to_string();
 
@@ -458,8 +472,9 @@ pub fn Sidenav(
                 "data-name": "Sidenav",
                 "data-sidenav": data_state.as_str(),
                 "data-state": if is_open() { "Expanded" } else { "Collapsed" },
+                "data-collapsible": if is_open() { "" } else { data_collapsible.as_str() },
                 "data-side": data_side.as_str(),
-                class: "hidden md:block group peer text-sidenav-foreground data-[state=Collapsed]:hidden",
+                class: "hidden md:block group peer text-sidenav-foreground",
                 div { "data-name": "SidenavGap", class: "{gap_class}" }
                 div {
                     "data-name": "SidenavContainer",
@@ -473,11 +488,17 @@ pub fn Sidenav(
 }
 
 #[component]
-pub fn SidenavTrigger(children: Element) -> Element {
-    let ctx = has_context::<SidenavContext>();
+pub fn SidenavTrigger(
+    #[props(into, optional)] aria_label: Option<String>,
+    #[props(into, optional)] title: Option<String>,
+    children: Element,
+) -> Element {
+    let ctx = try_consume_context::<SidenavContext>();
     rsx! {
         button {
             "data-name": "SidenavTrigger",
+            "aria-label": aria_label,
+            title,
             class: "inline-flex gap-2 justify-center items-center -ml-1 text-sm font-medium whitespace-nowrap rounded-md transition-all outline-none disabled:opacity-50 disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 aria-invalid:ring-destructive/20 aria-invalid:border-destructive size-7 dark:aria-invalid:ring-destructive/40 dark:hover:bg-accent/50 hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
             onclick: move |_| {
                 if let Some(c) = ctx {
@@ -491,7 +512,7 @@ pub fn SidenavTrigger(children: Element) -> Element {
 
 #[component]
 fn SidenavToggleRail() -> Element {
-    let ctx = has_context::<SidenavContext>();
+    let ctx = try_consume_context::<SidenavContext>();
     rsx! {
         button {
             "data-name": "SidenavToggleRail",
@@ -509,26 +530,26 @@ fn SidenavToggleRail() -> Element {
 
 #[component]
 pub fn SidenavMenuSubButton(
-    #[props(into)] href: String,
     #[props(into, optional)] class: Option<String>,
+    #[props(into, optional)] aria_current: Option<String>,
+    #[props(optional)] onclick: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
     let merged_class = tw_merge!(
         "text-sidenav-foreground ring-sidenav-ring hover:bg-sidenav-accent hover:text-sidenav-accent-foreground active:bg-sidenav-accent active:text-sidenav-accent-foreground flex h-7 min-w-0 -translate-x-px items-center gap-2 overflow-hidden rounded-md px-2 text-sm outline-hidden focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 aria-[current=page]:bg-sidenav-accent aria-[current=page]:font-medium aria-[current=page]:text-sidenav-accent-foreground [&>svg]:size-4 [&>svg]:shrink-0",
         class.as_deref().unwrap_or("")
     );
-    #[cfg(target_arch = "wasm32")]
-    let path = web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default();
-    #[cfg(not(target_arch = "wasm32"))]
-    let path = String::new();
-    let is_active = path == href || path.starts_with(&format!("{href}/"));
 
     rsx! {
-        a {
+        button {
             "data-name": "SidenavMenuSubButton",
-            class: "{merged_class}",
-            href: "{href}",
-            "aria-current": if is_active { "page" } else { "false" },
+            class: "w-full text-left {merged_class}",
+            "aria-current": aria_current.unwrap_or_else(|| "false".to_string()),
+            onclick: move |event| {
+                if let Some(handler) = onclick {
+                    handler.call(event);
+                }
+            },
             {children}
         }
     }
@@ -538,6 +559,8 @@ pub fn SidenavMenuSubButton(
 pub fn SidenavMenuAction(
     #[props(optional)] show_on_hover: bool,
     #[props(into, optional)] class: Option<String>,
+    #[props(into, optional)] aria_label: Option<String>,
+    #[props(optional)] onclick: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
     let merged_class = tw_merge!(
@@ -550,5 +573,18 @@ pub fn SidenavMenuAction(
         class.as_deref().unwrap_or("")
     );
 
-    rsx! { button { "data-sidenav": "menu-action", "data-name": "SidenavMenuAction", class: "{merged_class}", {children} } }
+    rsx! {
+        button {
+            "data-sidenav": "menu-action",
+            "data-name": "SidenavMenuAction",
+            class: "{merged_class}",
+            "aria-label": aria_label,
+            onclick: move |event| {
+                if let Some(handler) = onclick {
+                    handler.call(event);
+                }
+            },
+            {children}
+        }
+    }
 }

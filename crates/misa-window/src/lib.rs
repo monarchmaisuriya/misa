@@ -14,6 +14,7 @@ pub mod open;
 pub mod page;
 mod recorder;
 mod search;
+mod sidebar;
 mod sound;
 mod speech;
 #[allow(dead_code, unused)]
