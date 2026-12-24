@@ -1,8 +1,10 @@
 use dioxus::desktop::tao::dpi::LogicalSize;
+use dioxus::desktop::tao::event::Event;
 use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
 use dioxus::desktop::{Config, WindowBuilder};
 use misa_core::{TIMELINE_APP_NAME, WINDOW_KEY_FROM_INPUT};
 use misa_window::app::{main_window, popup_window, Mode, Section, Start};
+use misa_window::readers::Readers;
 use misa_window::{open, page, reopen_with_key};
 use std::path::PathBuf;
 
@@ -133,9 +135,17 @@ fn main() -> anyhow::Result<()> {
         .with_titlebar_transparent(true)
         .with_fullsize_content_view(true)
         .with_title_hidden(true);
+    let readers = Readers::default();
+    let open = readers.clone();
+    // The process ends right after this event, so the readers close inside it.
+    let config = window_config(window).with_custom_event_handler(move |event, _| {
+        if matches!(event, Event::LoopDestroyed) {
+            open.close_before_exit();
+        }
+    });
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(window_config(window))
-        .with_context(Start { data_dir, section })
+        .with_cfg(config)
+        .with_context(Start { data_dir, section, readers })
         .launch(main_window);
     Ok(())
 }

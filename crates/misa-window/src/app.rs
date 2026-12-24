@@ -17,6 +17,7 @@ pub struct Start {
     pub data_dir: PathBuf,
     /// The page named on the command line, if any.
     pub section: Option<Section>,
+    pub readers: crate::readers::Readers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -503,6 +504,11 @@ fn Frame() -> Element {
     let delete_dir = start.data_dir.clone();
     let open = (shell.nav)().open;
     let chat_hidden = hidden(Section::Chat, shell.reading.read().plugins_off());
+    let notes_hidden = hidden(Section::Notes, shell.reading.read().plugins_off());
+    // Get started covers the open page until setup is done or a page is opened.
+    let setup = (shell.get_started)();
+    let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
+    let built = matches!(open, Section::Chat | Section::Calls | Section::Notes);
     rsx! {
         Sidebar {
             state,
@@ -560,11 +566,18 @@ fn Frame() -> Element {
             main { class: "flex min-h-0 flex-1 flex-col", "data-section": open.argument(),
                 if !chat_hidden {
                     // Kept while another page shows, so an answer still arrives and typed text stays.
-                    div { class: if open == Section::Chat { "flex min-h-0 flex-1 flex-col" } else { "hidden" },
+                    div { class: shown(Section::Chat),
                         crate::pages::chat::ChatPage {}
                     }
                 }
-                if open != Section::Chat {
+                // Kept too, so a running export finishes and the open call stays open.
+                div { class: shown(Section::Calls), crate::pages::calls::CallsPage {} }
+                if !notes_hidden {
+                    div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }
+                }
+                if setup {
+                    div { class: "flex min-h-0 flex-1 flex-col", crate::pages::get_started::GetStartedPage {} }
+                } else if !built {
                     div { class: "flex flex-1 items-center justify-center text-sm text-muted-foreground",
                         "{open.name()} is being rebuilt."
                     }

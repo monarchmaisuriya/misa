@@ -3,10 +3,26 @@
 
 use dioxus::prelude::*;
 use icons::CircleAlert;
+use misa_time::{Local, NaiveDate};
 
 use crate::cli::Outcome;
 use crate::ui::alert::{Alert, AlertDescription};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+
+/// `text` with its first letter in upper case: app and job names are stored in lower case.
+pub fn capitalised(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// A day as people say it: "Today", "Yesterday", or its date.
+pub fn date_in_words(date: NaiveDate) -> String {
+    match (Local::now().date_naive() - date).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => date.format("%a %-d %b %Y").to_string(),
+    }
+}
 
 /// A page: its title, an optional line about it and an optional action at the
 /// right, then the body in one reading column that scrolls.
@@ -159,6 +175,16 @@ pub fn RunResult(name: String, run: Run) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn days_and_names_read_as_people_say_them() {
+        let today = Local::now().date_naive();
+        assert_eq!(date_in_words(today), "Today");
+        assert_eq!(date_in_words(today.pred_opt().unwrap()), "Yesterday");
+        assert_eq!(date_in_words(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap()), "Thu 3 Dec 2026");
+        assert_eq!(capitalised("zoom"), "Zoom");
+        assert_eq!(capitalised(""), "");
+    }
 
     #[component]
     fn Sample(run: Run) -> Element {

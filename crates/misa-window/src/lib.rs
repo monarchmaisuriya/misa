@@ -18,6 +18,7 @@ pub mod page;
 mod pages;
 #[allow(dead_code)]
 mod parts;
+pub mod readers;
 mod recorder;
 mod search;
 mod sidebar;

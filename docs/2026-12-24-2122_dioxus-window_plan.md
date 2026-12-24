@@ -1,7 +1,7 @@
 # Rewrite the Misa window in Dioxus with Rust/UI components and the shadcn look
 
 - Date: 2026-12-24 21:22
-- Status: in progress (part 3 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
+- Status: in progress (part 4 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
 - Repos: misa (branch `dioxus-window`, checkout `/Users/monarchmaisuriya/Experiment/misa-dioxus`)   Folders: `crates/misa-window`, `app`, `scripts`, `docs`   Files: see the file table under Parts
 - Subagents: none for the foundation and Chat; one per page for the parts marked so under Parts
 
@@ -232,7 +232,7 @@ Each page is two things: a view component that takes plain data and callbacks, a
 
 - All HTTP and file calls keep using `recorder.rs`, `search.rs`, `local_api.rs`, `misa_db` and `cli.rs`. These are blocking or async Rust calls. Containers run them with `spawn` plus `tokio::task::spawn_blocking`, and write the result into a signal.
 - Polling keeps today's periods: recorder state every 2 s, held in one signal that every page reads; an answering chat every 1 s; call-in-progress check every 2 s.
-- Database readers: `app.rs` keeps every open `DayReader` in one list. When the last window closes, it closes each reader and waits for that before the process exits. This replaces `close_reader_on_quit`.
+- Database readers: `src/readers.rs` holds one store, made in `main.rs` and handed to every page in `Start.readers`. It opens one shared `DayReader` on first use, so Calls and Timeline read through the same one. When the event loop ends, the store closes each reader and waits for that before the process exits. This replaces `close_reader_on_quit`.
 - Quitting: the app quits when its last window closes, and the app menu keeps "Quit Misa", as today.
 - Pictures: `use_asset_handler("pictures", ...)` answers `/pictures/<moment id>` with PNG bytes from memory and the header `Cache-Control: no-store`. The cache keeps today's limits: at most 24 pictures and 200 MiB, and it reads up to 7 pictures ahead.
 - Sound and speech: `sound.rs` and `speech.rs` are called from the containers on the main thread, as today.
@@ -399,11 +399,11 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 4: Calls, Notes, Get started (one subagent each allowed)
 
-- [ ] Each page covers its Today section (3.4, 3.5, 3.6). Done: view tests for every state, and container tests for export-once, note reload, and the setup marker.
+- [x] Each page covers its Today section (3.4, 3.5, 3.6). Done: view tests for every state, and container tests for export-once, note reload, and the setup marker.
 
 ### Part 5: Timeline
 
-- [ ] List of open database readers in `app.rs`, each closed before exit. Done: a test shows every listed reader is closed.
+- [x] One store of open database readers (`src/readers.rs`), each closed before exit. Done in Part 4, because Calls opens a reader: a test shows every listed reader is closed.
 - [ ] Sound trial in the Dioxus process. Done: a clip plays and pauses.
 - [ ] Windowed moments list. Done: only visible rows plus 10 each side are in the page.
 - [ ] Page: every row of Today section 3.1, with `day.rs` unchanged. Done: tests for play timing (500 ms, speed, calls), search, Ask, filter, picture states; the 5,000-moment measurement is written under Changes made.
@@ -503,6 +503,22 @@ VERIFY: ran `cargo test -p misa-window --lib` with four rules broken on purpose 
 VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 98 passed)
 VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
 VERIFY: ran the window as a scratch app bundle on a fake data folder, dark mode, 1200 x 800, Chat page: PASS after one fix (the composer was drawn narrow and centered; it now fills its box)
+
+### Part 4: Calls, Notes, Get started
+
+- `src/readers.rs` is the store of open database readers (see Design). `main.rs` closes it when the event loop ends.
+- `src/pages/calls.rs`: `Calls` holds the rules (list, open, reload, older calls, export once), `CallsView` draws one state, `CallsPage` reads the database and runs `misa export`.
+- `src/pages/notes.rs`: `Notes` holds the rules (list order, reload, pick), `NotesView` draws one state, `NotesPage` reads the folder each time the page opens.
+- `src/pages/get_started.rs`: `Speech` holds the speech model states, `GetStartedView` draws them, `GetStartedPage` reads Misa's models and writes the `setup-done` file.
+- Decision: Calls and Notes have no second list column. Reason: a list column beside the sidebar reads as two sidebars. Calls opens on the list of calls by day; a call opens in place, with "All calls" to go back. Notes opens on the newest note, with "All notes" to show the list.
+- Decision: Calls and Notes stay mounted while another page shows. Reason: a running export must finish and the open call or note must stay open. Each reads its data again when its page opens.
+- Changed behaviour, shown to the user at the end: Calls opens on the list, where the old window opened the newest call; a reload that no longer lists the open call returns to the list.
+- Not checked in this part, left for the Part 9 run with a fake database and notes: a call with lines and a note drawn live, a real export, "Open folder", and the readers closing when the window closes.
+
+VERIFY: ran `cargo test -p misa-window --lib pages::` with six rules broken one at a time (note order, open note kept on reload, the Use row only when the suggestion differs, the setup file's name, export once, late read dropped): FAIL each time (exit 101; 1 or 2 tests failed per rule)
+VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 118 passed)
+VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
+VERIFY: ran the window as a scratch app bundle on a fake data folder, dark mode, 1200 x 800: PASS after one fix (Get started covers the open page and its speech line now has padding; Calls shows "No calls yet")
 
 ## Open questions
 
