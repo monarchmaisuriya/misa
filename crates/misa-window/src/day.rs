@@ -171,8 +171,8 @@ impl Day {
     /// Moves on after a call part that ended at `end`. The screens recorded
     /// while it played were shown with it.
     pub fn step_past_call(&mut self, end: DateTime<Utc>) -> bool {
-        let next = self.shown.iter().enumerate().skip(self.open + 1).find(|(_, &ix)| {
-            let moment = &self.moments[ix];
+        let next = self.shown.iter().enumerate().skip(self.open + 1).find(|(_, ix)| {
+            let moment = &self.moments[**ix];
             moment.at >= end || matches!(moment.kind, DayMomentKind::Call { .. })
         });
         next.map(|(position, _)| self.open = position).is_some()

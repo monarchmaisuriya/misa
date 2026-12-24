@@ -6,7 +6,8 @@ description = { workspace = true }
 repository = { workspace = true }
 license-file.workspace = true
 publish = false
-edition = { workspace = true }
+# The copied Rust/UI components use `if let` chains, which need this edition.
+edition = "2024"
 
 [[bin]]
 name = "misa-timeline"
@@ -15,9 +16,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 misa-time = { path = "../misa-time" }
-gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
-# Shaders are compiled when the window opens, so a build needs no extra Apple tools.
-gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+# The window is a web page in the system's WebKit view, drawn by Dioxus.
+dioxus = { version = "0.7.10", features = ["desktop"] }
+# Used by the components copied from Rust/UI (src/ui).
+tw_merge = "0.1.22"
+icons = { version = "0.19", features = ["dioxus"] }
+strum = { version = "0.28", features = ["derive"] }
+# Puts the bundled fonts into the page as data.
+base64 = "0.22.1"
 image = { workspace = true }
 misa-config = { path = "../misa-config" }
 misa-core = { path = "../misa-core" }
@@ -30,15 +36,13 @@ objc2-foundation = "0.3.2"
 reqwest = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-smallvec = "1"
 tokio = { workspace = true }
-unicode-segmentation = "1"
 # Parses Markdown in chat answers and notes. Defaults add a command-line tool and HTML output, which the window doesn't use.
 pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [dev-dependencies]
-gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
-gpui_platform = { version = "=0.3.0", default-features = false, features = ["test-support"] }
-gpui_platform_apple = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+# Draws a page to HTML text, so tests need no window.
+dioxus-ssr = "0.7"
+sha2 = "0.10"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3.3.0"

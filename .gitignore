@@ -1,3 +1,4 @@
 /target/
 # vendor/ holds copied libraries misa builds from; it must be tracked.
 !/vendor/
+/crates/misa-window/styles/node_modules/
