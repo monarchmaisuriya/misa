@@ -2,9 +2,10 @@
 //! `<data dir>/notes/<job>/<YYYY-MM-DD>.md`.
 
 use crate::controls::{action, Look};
+use crate::markdown::markdown;
 use crate::sections::{capitalised, date_in_words, list_pane, list_row, page, says};
-use crate::theme::{Theme, Type, MAIN_MIN, READING};
-use gpui::{div, prelude::*, relative, AnyElement, Context, Role, Window};
+use crate::theme::{Theme, MAIN_MIN, READING};
+use gpui::{div, prelude::*, AnyElement, Context, Role, Window};
 use misa_time::NaiveDate;
 use std::path::{Path, PathBuf};
 
@@ -110,48 +111,22 @@ impl Notes {
     }
 
     fn reader(&self, theme: Theme) -> impl IntoElement {
-        let lines: Vec<AnyElement> = match &self.text {
-            None => Vec::new(),
-            Some(Err(error)) => vec![says(format!("Couldn't read this note: {error}"), theme).px_0().into_any_element()],
-            Some(Ok(text)) => text.lines().map(|line| line_of_note(line, theme)).collect(),
+        let body: Option<AnyElement> = match &self.text {
+            None => None,
+            Some(Err(error)) => Some(says(format!("Couldn't read this note: {error}"), theme).px_0().into_any_element()),
+            Some(Ok(text)) => Some(markdown("note", text, theme).into_any_element()),
         };
         div()
             .id("note")
             .role(Role::Document)
             .flex_1()
             .min_w(MAIN_MIN)
-            .px_6()
-            .py_4()
+            .px_10()
+            .pt_2()
+            .pb_10()
             .overflow_y_scroll()
-            .child(div().flex().flex_col().max_w(READING).line_height(relative(1.5)).children(lines))
+            .child(div().max_w(READING).children(body))
     }
-}
-
-/// A heading (`#` to `######`) set in its own size, a `- ` or `* ` line as a
-/// bulleted item, and any other line as it is.
-fn line_of_note(line: &str, theme: Theme) -> AnyElement {
-    let level = line.chars().take_while(|&c| c == '#').count();
-    let heading = (1..=6).contains(&level).then(|| line[level..].strip_prefix(' ')).flatten();
-    let item = line.trim_start().strip_prefix("- ").or_else(|| line.trim_start().strip_prefix("* "));
-    match (heading, level) {
-        (Some(words), 1) => div().id("heading").role(Role::Heading).aria_level(1).mt_4().mb_1().title().child(words.to_string()),
-        (Some(words), 2) => div().id("heading").role(Role::Heading).aria_level(2).mt_4().mb_1().heading().child(words.to_string()),
-        (Some(words), level) => div().id("heading").role(Role::Heading).aria_level(level).mt_2().label().child(words.to_string()),
-        (None, _) if line.trim().is_empty() => return div().h_2().into_any_element(),
-        (None, _) if item.is_some() => {
-            let words = item.unwrap_or_default().to_string();
-            return div()
-                .flex()
-                .gap_2()
-                .pl_1()
-                .text_color(theme.text)
-                .child(div().flex_none().text_color(theme.muted).child("•"))
-                .child(div().flex_1().min_w_0().child(words))
-                .into_any_element();
-        }
-        (None, _) => return div().text_color(theme.text).child(line.to_string()).into_any_element(),
-    }
-    .into_any_element()
 }
 
 impl Render for Notes {
@@ -172,7 +147,7 @@ impl Render for Notes {
                 .child(self.reader(theme))
                 .into_any_element(),
         };
-        page("Notes", "notebook-pen", open_folder, body, theme)
+        page("Notes", open_folder, body, theme)
     }
 }
 
@@ -227,6 +202,17 @@ mod tests {
         // The list pads its rows by 8 px and ends in a 1 px line.
         assert!(uneven_rows(&image, width, px(8.), LIST_MIN - px(8.)) > 0, "the list drew no rows");
         assert_eq!(uneven_rows(&image, width, LIST_MIN - px(8.), LIST_MIN - px(1.)), 0, "a row ran into the list's edge");
+    }
+
+    #[test]
+    #[ignore = "saves pictures; run with MISA_WINDOW_SHOTS set"]
+    fn draws_a_long_note() {
+        let folder = tempfile::tempdir().unwrap();
+        write(folder.path(), "daily/2026-12-20.md", "# Sunday\n\nRested.");
+        write(folder.path(), "daily/2026-12-21.md", crate::markdown::tests::LONG_NOTE);
+        let path = folder.path().to_path_buf();
+        let mut shown = Shown::new(move |_, _| Notes::new(&path));
+        shown.draw("notes-long");
     }
 
     #[test]

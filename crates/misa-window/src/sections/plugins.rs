@@ -359,11 +359,11 @@ impl Render for Plugins {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
         let (plugins, jobs) = match &self.shown {
-            Shown::Reading => return page("Plugins", "puzzle", None::<Div>, says("Reading plugins", theme), theme),
+            Shown::Reading => return page("Plugins", None::<Div>, says("Reading plugins", theme), theme),
             Shown::NotRunning => {
-                return page("Plugins", "puzzle", None::<Div>, says("Misa isn't running. Open Misa to see and change plugins.", theme), theme)
+                return page("Plugins", None::<Div>, says("Misa isn't running. Open Misa to see and change plugins.", theme), theme)
             }
-            Shown::Failed(error) => return page("Plugins", "puzzle", None::<Div>, says(error.clone(), theme), theme),
+            Shown::Failed(error) => return page("Plugins", None::<Div>, says(error.clone(), theme), theme),
             Shown::Live { plugins, jobs } => (plugins.clone(), jobs.clone()),
         };
         let plugin_rows: Vec<_> = plugins.iter().map(|plugin| self.plugin_row(plugin, theme, cx)).collect();
@@ -402,7 +402,7 @@ impl Render for Plugins {
                     .children(job_rows)
                     .children(no_jobs),
             );
-        page("Plugins", "puzzle", None::<Div>, body, theme)
+        page("Plugins", None::<Div>, body, theme)
     }
 }
 

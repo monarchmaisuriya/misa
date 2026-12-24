@@ -185,6 +185,7 @@ pub mod tests {
             ("sections/health.rs", include_str!("sections/health.rs")),
             ("sections/models.rs", include_str!("sections/models.rs")),
             ("sections/notes.rs", include_str!("sections/notes.rs")),
+            ("markdown.rs", include_str!("markdown.rs")),
             ("sections/plugins.rs", include_str!("sections/plugins.rs")),
             ("sections/settings.rs", include_str!("sections/settings.rs")),
         ];

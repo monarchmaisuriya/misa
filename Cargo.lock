@@ -5607,6 +5607,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-avf-audio",
  "objc2-foundation 0.3.2",
+ "pulldown-cmark",
  "reqwest",
  "serde",
  "serde_json",
@@ -7214,6 +7215,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]

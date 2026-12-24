@@ -8,6 +8,7 @@ mod controls;
 mod day;
 pub mod fonts;
 mod local_api;
+mod markdown;
 mod picture;
 mod recorder;
 mod search;

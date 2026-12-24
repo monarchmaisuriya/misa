@@ -4,8 +4,8 @@
 use crate::cli::{self, Outcome};
 use crate::controls::{action, failed_line, Look};
 use crate::sections::{capitalised as app_label, date_in_words, list_heading, list_pane, list_row, page, says};
-use crate::theme::{Theme, Type, BUBBLE, MAIN_MIN};
-use gpui::{div, prelude::*, AnyElement, Context, ElementId, Role, Task, Window};
+use crate::theme::{Theme, Type, MAIN_MIN, READING};
+use gpui::{div, prelude::*, relative, AnyElement, Context, ElementId, Role, Task, Window};
 use misa_db::{CallLine, CallSide, DayReader, RecordedCall};
 use misa_time::{DateTime, Local, Utc};
 use std::future::Future;
@@ -233,10 +233,10 @@ impl Calls {
             rows.push(
                 list_row(("call", position), format!("{time} {app} {title} {length}"), open, theme)
                     .aria_selected(open)
-                    .child(div().flex_none().code().text_color(theme.muted).child(time))
+                    .child(div().flex_none().text_color(theme.muted).child(time))
                     .child(div().min_w_0().truncate().label().child(app))
                     .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(title))
-                    .child(div().flex_none().code().text_color(theme.muted).child(length))
+                    .child(div().flex_none().text_color(theme.muted).child(length))
                     .on_click(cx.listener(move |this, _, _, cx| this.open(position, cx)))
                     .into_any_element(),
             );
@@ -266,20 +266,21 @@ impl Calls {
             Transcript::Lines(lines) if lines.is_empty() => {
                 vec![muted_line("Nothing was transcribed in this call.".to_string(), theme)]
             }
-            Transcript::Lines(lines) => lines
-                .iter()
-                .map(|line| {
-                    let words = div().max_w(BUBBLE).child(line.text.clone());
-                    // Like a chat: this side of the call on the right, the other on the left.
-                    match line.side {
-                        CallSide::Microphone => div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .child(words.px_3().py_1p5().rounded_lg().bg(theme.hover)),
-                        CallSide::Computer => div().flex().flex_col().items_start().child(words),
-                    }
-                    .into_any_element()
+            Transcript::Lines(lines) => turns(lines)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (side, words))| {
+                    let who = match side {
+                        CallSide::Microphone => "You",
+                        CallSide::Computer => "Them",
+                    };
+                    div()
+                        .id(("turn", index))
+                        .flex()
+                        .gap_4()
+                        .child(div().flex_none().w_12().label().text_color(theme.muted).child(who))
+                        .child(div().flex_1().min_w_0().text_color(theme.text).child(words))
+                        .into_any_element()
                 })
                 .collect(),
         };
@@ -289,9 +290,10 @@ impl Calls {
             .flex_col()
             .flex_1()
             .min_w(MAIN_MIN)
-            .gap_4()
-            .px_6()
-            .py_4()
+            .gap_6()
+            .px_10()
+            .pt_2()
+            .pb_10()
             .overflow_y_scroll()
             .child(
                 div()
@@ -314,7 +316,18 @@ impl Calls {
                     ))),
             )
             .children(self.export_state(call.id, theme))
-            .child(div().id("transcript").role(Role::Document).aria_label("What was said").flex().flex_col().gap_2().children(lines))
+            .child(
+                div()
+                    .id("transcript")
+                    .role(Role::Document)
+                    .aria_label("What was said")
+                    .max_w(READING)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .line_height(relative(1.6))
+                    .children(lines),
+            )
     }
 
     /// What the export of call `id` is doing, if it was asked for.
@@ -347,6 +360,26 @@ impl Calls {
         };
         Some(element.into_any_element())
     }
+}
+
+/// Joins the lines one side said in a row into one turn, so a sentence the
+/// transcriber cut into pieces reads as one paragraph.
+fn turns(lines: &[CallLine]) -> Vec<(CallSide, String)> {
+    let mut turns: Vec<(CallSide, String)> = Vec::new();
+    for line in lines {
+        let words = line.text.trim();
+        if words.is_empty() {
+            continue;
+        }
+        match turns.last_mut() {
+            Some((side, text)) if *side == line.side => {
+                text.push(' ');
+                text.push_str(words);
+            }
+            _ => turns.push((line.side, words.to_string())),
+        }
+    }
+    turns
 }
 
 fn muted_line(line: String, theme: Theme) -> AnyElement {
@@ -384,7 +417,7 @@ impl Render for Calls {
                 .child(self.open_call_view(theme))
                 .into_any_element(),
         };
-        page("Calls", "phone", action, body, theme)
+        page("Calls", action, body, theme)
     }
 }
 
@@ -405,6 +438,11 @@ mod tests {
     impl Recorded {
         /// A standup with two clips, and an earlier call with nothing said.
         fn new() -> Self {
+            Self::saying(&[(true, "Shall we ship the calls list?"), (false, "Yes, after the tests pass.")])
+        }
+
+        /// The same two calls, with the standup's lines in order: `true` is the microphone.
+        fn saying(lines: &[(bool, &str)]) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let folder = tempfile::tempdir().unwrap();
             let database = folder.path().join("db.sqlite");
@@ -423,11 +461,10 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                for (file, second, microphone, said) in
-                    [("mic.mp4", 5, true, "Shall we ship the calls list?"), ("out.mp4", 6, false, "Yes, after the tests pass.")]
-                {
+                for (second, &(microphone, said)) in (5..).zip(lines) {
+                    let file = format!("{}-{second}.mp4", if microphone { "mic" } else { "out" });
                     let at = DateTime::parse_from_rfc3339("2026-12-22T10:05:00Z").unwrap().with_timezone(&Utc);
-                    let id = db.insert_audio_chunk(file, Some(at)).await.unwrap();
+                    let id = db.insert_audio_chunk(&file, Some(at)).await.unwrap();
                     sqlx::query(
                         "INSERT INTO audio_transcriptions
                              (audio_chunk_id, offset_index, timestamp, transcription, is_input_device, start_time)
@@ -498,6 +535,49 @@ mod tests {
             Transcript::Lines(lines) => lines.iter().map(|line| line.text.clone()).collect(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn lines_one_side_said_in_a_row_read_as_one_turn() {
+        let line = |side, text: &str| CallLine { side, text: text.into() };
+        let lines = [
+            line(CallSide::Microphone, "I"),
+            line(CallSide::Microphone, " will "),
+            line(CallSide::Microphone, "give you an update."),
+            line(CallSide::Computer, "Thanks."),
+            line(CallSide::Computer, "   "),
+            line(CallSide::Microphone, "Done."),
+        ];
+        assert_eq!(
+            turns(&lines),
+            vec![
+                (CallSide::Microphone, "I will give you an update.".to_string()),
+                (CallSide::Computer, "Thanks.".into()),
+                (CallSide::Microphone, "Done.".into()),
+            ]
+        );
+        assert!(turns(&[]).is_empty());
+    }
+
+    /// A long call as the speech step writes it: short pieces, one side after another.
+    #[test]
+    #[ignore = "saves pictures; run with MISA_WINDOW_SHOTS set"]
+    fn draws_a_long_call() {
+        let mut lines = Vec::new();
+        for _ in 0..4 {
+            lines.extend([
+                (true, "I"),
+                (true, "will"),
+                (true, "give you an"),
+                (true, "update on the release: the window is done and the tests pass."),
+                (false, "Great."),
+                (false, "What is left before we ship it to everyone on the team?"),
+                (true, "Only the keychain prompt, which should ask once after the Mac unlocks."),
+            ]);
+        }
+        let recorded = Recorded::saying(&lines);
+        let mut shown = recorded.show(recorded.misa("exit 0"));
+        shown.draw("calls-long");
     }
 
     #[test]

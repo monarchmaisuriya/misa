@@ -266,11 +266,11 @@ impl Render for Models {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
         let live = match &self.shown {
-            Shown::Reading => return page("Models", "cpu", None::<Div>, says("Reading models", theme), theme),
+            Shown::Reading => return page("Models", None::<Div>, says("Reading models", theme), theme),
             Shown::NotRunning => {
-                return page("Models", "cpu", None::<Div>, says("Misa isn't running. Open Misa to see and change models.", theme), theme)
+                return page("Models", None::<Div>, says("Misa isn't running. Open Misa to see and change models.", theme), theme)
             }
-            Shown::Failed(error) => return page("Models", "cpu", None::<Div>, says(error.clone(), theme), theme),
+            Shown::Failed(error) => return page("Models", None::<Div>, says(error.clone(), theme), theme),
             Shown::Live(live) => live.clone(),
         };
         let mut job_rows = Vec::new();
@@ -311,7 +311,7 @@ impl Render for Models {
             .child(group(0, "Agent jobs", job_rows, theme))
             .child(group(1, "Speech", vec![speech], theme))
             .child(group(2, "Search", vec![meaning], theme));
-        page("Models", "cpu", None::<Div>, body, theme)
+        page("Models", None::<Div>, body, theme)
     }
 }
 

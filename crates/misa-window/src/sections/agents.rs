@@ -318,7 +318,7 @@ impl Render for Agents {
             .children(skills)
             .when_some(self.change.as_ref(), |body, (what, run)| body.child(div().py_3().child(run_view("change", what, run, theme))))
             .child(self.token_row(theme, cx));
-        page("Agents", "bot", action, body, theme)
+        page("Agents", action, body, theme)
     }
 }
 

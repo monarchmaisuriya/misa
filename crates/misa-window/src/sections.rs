@@ -11,15 +11,14 @@ pub mod settings;
 
 use crate::fonts::BODY;
 use crate::controls::pressable;
-use crate::theme::{icon, Theme, Type, BODY_SIZE, LABEL, LIST, LIST_MIN, ROW, TOP};
+use crate::theme::{Theme, Type, BODY_SIZE, LABEL, LIST, LIST_MIN, ROW, TOP};
 use gpui::{div, prelude::*, Div, ElementId, Role, SharedString, Stateful};
 use misa_time::{Local, NaiveDate};
 
-/// A section: its icon and title with at most one action beside it, a
-/// line, then `body`. The icon is the one beside the section in the sidebar.
+/// A section: its title with at most one action beside it, then `body`.
+/// No line or icon: the sidebar already says which section is open.
 pub(crate) fn page(
     title: &'static str,
-    glyph: &'static str,
     action: Option<impl IntoElement>,
     body: impl IntoElement,
     theme: Theme,
@@ -40,17 +39,8 @@ pub(crate) fn page(
                 .justify_between()
                 .gap_4()
                 .h(TOP)
-                .px_6()
-                .border_b_1()
-                .border_color(theme.line)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(glyph, theme.muted))
-                        .child(div().id("section-title").role(Role::Heading).title().child(title)),
-                )
+                .px_4()
+                .child(div().id("section-title").role(Role::Heading).heading().child(title))
                 .children(action),
         )
         .child(div().flex().flex_1().min_h_0().child(body))

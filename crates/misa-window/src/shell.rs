@@ -407,8 +407,6 @@ impl Shell {
             .w(if collapsed { SIDEBAR_COLLAPSED } else { SIDEBAR })
             .h_full()
             .bg(theme.panel)
-            .border_r_1()
-            .border_color(theme.line)
             // The top bar is only a handle to move the window. Open, it also
             // holds the toggle at its right end, clear of the window buttons.
             // Collapsed, the rail is too narrow for both, so the toggle moves

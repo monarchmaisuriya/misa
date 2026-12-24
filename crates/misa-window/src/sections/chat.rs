@@ -3,6 +3,7 @@
 //! note tools, and keeps the chat in ~/.misa/chats.
 
 use crate::controls::{action, chip, failed_line, filled, icon_button, notice, Look, Tone};
+use crate::markdown::markdown;
 use crate::recorder::{self, AskState, Chat as Open, ChatList, ChatMessage, ToolUse};
 use crate::search::cloud_service;
 use crate::sections::{list_pane, list_row, models::runner_label, page, says};
@@ -446,7 +447,7 @@ fn message(index: usize, said: &ChatMessage, theme: Theme) -> Stateful<Div> {
                 .flex_col()
                 .gap_2()
                 .when(!said.tools.is_empty(), |column| column.child(chips(&said.tools, theme)))
-                .child(div().child(said.text.clone())),
+                .child(markdown(format!("answer-{index}"), &said.text, theme)),
         )
 }
 
@@ -517,14 +518,11 @@ impl Chat {
                 .into_any_element();
         };
         let mut column = div()
-            .id("conversation")
-            .size_full()
-            .overflow_y_scroll()
+            .w_full()
+            .max_w(READING)
             .flex()
             .flex_col()
             .gap_5()
-            .px_6()
-            .py_4()
             .children(open.messages.iter().enumerate().map(|(index, said)| message(index, said, theme)));
         if can_retry(open) {
             column = column.child(
@@ -553,7 +551,17 @@ impl Chat {
                     ),
             );
         }
-        column.into_any_element()
+        div()
+            .id("conversation")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_6()
+            .py_4()
+            .child(column)
+            .into_any_element()
     }
 
     fn composer(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -580,20 +588,22 @@ impl Chat {
             .flex_1()
             .min_w_0()
             .child(self.composer.clone());
+        let pill = runner.map(|runner| {
+            div().flex_none().px_2().py_0p5().rounded_full().border_1().border_color(theme.line).small().text_color(theme.muted).child(runner)
+        });
         let row = div()
             .flex()
-            .items_end()
-            .gap_3()
-            .pl_3()
-            .pr_1()
-            .py_1()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .pt_2()
+            .pb_2()
             .rounded_lg()
             .border_1()
             .border_color(theme.line)
             .bg(theme.panel)
             .child(field)
-            .children(runner.map(|runner| div().flex_none().pb_1p5().small().text_color(theme.muted).child(runner)))
-            .child(button);
+            .child(div().flex().items_center().justify_between().gap_3().child(div().flex().children(pill)).child(button));
         let mut under = div().flex().flex_col().gap_2().px_1();
         if let Some((service, _)) = self.confirm {
             let agree = action("agree", "Send", None, Look::Primary, true, theme)
@@ -631,7 +641,8 @@ impl Chat {
             Some(AskState { runner, .. }) => Some(goes_to(runner)),
         };
         under = under.children(line.map(|line| div().small().text_color(theme.muted).child(line)));
-        div().flex_none().flex().flex_col().gap_2().px_6().pb_4().child(row).child(under)
+        let stack = div().w_full().max_w(READING).flex().flex_col().gap_2().child(row).child(under);
+        div().flex_none().flex().flex_col().items_center().px_6().pb_4().child(stack)
     }
 }
 
@@ -649,7 +660,7 @@ impl Render for Chat {
             .flex_col()
             .child(div().flex_1().min_h_0().child(self.conversation(theme, cx)))
             .child(self.composer(theme, cx));
-        page("Chat", "message-square", Some(new_chat), div().size_full().flex().child(list).child(talk), theme)
+        page("Chat", Some(new_chat), div().size_full().flex().child(list).child(talk), theme)
     }
 }
 
@@ -990,7 +1001,7 @@ mod tests {
                 "c2",
                 json!([
                     { "id": "m1", "role": "user", "text": "What did I do?", "tools": [], "error": null },
-                    { "id": "m2", "role": "assistant", "text": "You worked on Misa.", "tools": [{ "name": "search", "summary": "misa" }], "error": null },
+                    { "id": "m2", "role": "assistant", "text": crate::markdown::tests::LONG_NOTE, "tools": [{ "name": "search", "summary": "misa" }], "error": null },
                     { "id": "m3", "role": "user", "text": "Then?", "tools": [], "error": "Stopped" },
                 ]),
                 json!({ "message_id": "m3", "runner": "claude", "tools": [{ "name": "timeline", "summary": "today" }] }),
