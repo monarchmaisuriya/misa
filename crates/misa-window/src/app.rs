@@ -509,7 +509,7 @@ fn Frame() -> Element {
     let setup = (shell.get_started)();
     let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
     let settings_page = crate::pages::settings::SettingsPage::of(open).is_some();
-    let built = settings_page || matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes | Section::Models | Section::Agents | Section::Plugins);
+    let built = settings_page || matches!(open, Section::Chat | Section::Timeline | Section::Calls | Section::Notes | Section::Models | Section::Agents | Section::Plugins | Section::Health);
     rsx! {
         Sidebar {
             state,
@@ -582,6 +582,7 @@ fn Frame() -> Element {
                 div { class: if open == Section::Models && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::models::ModelsPage {} }
                 div { class: if open == Section::Agents && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::agents::AgentsPage {} }
                 div { class: if open == Section::Plugins && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::plugins::PluginsPage {} }
+                div { class: if open == Section::Health && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::health::HealthPage {} }
                 if setup {
                     div { class: "flex min-h-0 flex-1 flex-col", crate::pages::get_started::GetStartedPage {} }
                 } else if !built {

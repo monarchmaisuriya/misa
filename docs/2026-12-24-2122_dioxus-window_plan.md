@@ -410,8 +410,8 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 6: Settings pages (one subagent per page allowed)
 
-- [ ] Clipboard and file picker trial. Done: the kept method is recorded.
-- [ ] Recording, Calls and voice, Notes and memory, App, AI models, Agents, Plugins and jobs, Maintenance: each covers its Today section (3.7 to 3.15). Done: for each control, a test asserts the kind and value, route, or command it sends.
+- [x] Clipboard and file picker trial. Done: the kept method is recorded.
+- [x] Recording, Calls and voice, Notes and memory, App, AI models, Agents, Plugins and jobs, Maintenance: each covers its Today section (3.7 to 3.15). Done: for each control, a test asserts the kind and value, route, or command it sends.
 
 ### Part 7: Popups
 
@@ -552,7 +552,7 @@ VERIFY: ran the window as a scratch app bundle on a fake recorded day, dark mode
 First four pages (Recording, Calls and voice, Notes and memory, App):
 
 - File picker: the system file dialog from `rfd` 0.17.2, already in the tree through `dioxus-desktop` 0.7.10 and now a direct dependency. The OSV lookup in `scripts/check-advisories.sh` lists no advisory for it. Not yet seen live.
-- Clipboard: `navigator.clipboard.writeText` through `document::eval`, with `pbcopy` as the fallback, as Chat and Notes already do. No settings page copies.
+- Clipboard: `/usr/bin/pbcopy`, fed through its input (`agents::copy_text`), so the text never appears on a command line. The window uses no `navigator.clipboard`. Only the Agents page copies (the agent token). Not yet seen live.
 - One `SettingsPages` holder serves the four pages, so typed text and a refusal stay while moving between them.
 - Each choice set is a row of shadcn outline toggles; the one in force is pressed in and shows a check mark. A choice Misa would refuse (text kept shorter than pictures and sound) is disabled.
 - Return in an add field adds the entry. Not yet seen live.
@@ -560,7 +560,18 @@ First four pages (Recording, Calls and voice, Notes and memory, App):
 - Rust/UI's `Switch` and `Textarea` are patched so the page controls their value; each file's header says so.
 - Tests: 21 for settings (each control's kind and value, the five routes against a stand-in recorder, refusals, the file fallback). Seven hand-made mutants were each caught.
 - Seen live on a stand-in recorder at 1200x800, dark: the Recording and Notes and memory pages; two presses sent `keep_text_days`=`forever` (refused, with Misa's words shown) and `capture_mode`=`continuous`.
-- Still to do in this part: AI models, Agents, Plugins and jobs, Maintenance.
+
+Last four pages (AI models, Agents, Plugins and jobs, Maintenance):
+
+- Each is its own file with its own container: `pages/models.rs` (`ModelsPage`), `pages/agents.rs` (`AgentsPage`), `pages/plugins.rs` (`PluginsPage`), `pages/health.rs` (`HealthPage`). Each stays mounted and reads again when its page opens.
+- Agents, Plugins and jobs, and Maintenance share one shape: a press becomes a list of work, `perform` carries one piece out, and its result goes back to the page, which may ask for more. The tests drive the same three steps the container runs.
+- The outline toggle style (`TOGGLE`) and the clock (`now_ms`) live in `parts.rs`, because more than one page uses them.
+- AI models: the model field and Save are disabled until a runner is chosen; Return in the model field saves.
+- Agents: a cloud runner or a remove is sent only after its confirm; Misa's own readers get no tool switches; a second draft press while one is sending is ignored; a failed copy shows under the token.
+- Plugins and jobs: a press is looked up in the list the page draws from, so only what the live lists offer is sent. The window's own controls plugin shows on and locked. A failed chat reply offers no Retry here, because its chat owns the retry. A row is locked while its change is on its way, and a late answer for a filter no longer shown is dropped.
+- Maintenance: each button runs a fixed argument list of the `misa` command line and never `--force`. Clean up and Repair run only after their confirm. Preview, Clean up and Repair are hidden unless Misa is quit, and every `misa db` action is hidden when the window shows a folder other than the default one. A question for a command that stops being offered goes away with it. A running command locks its button.
+- Tests: 14 for Agents, 11 for Plugins and jobs, 11 for Maintenance, plus the AI models tests. Hand-made mutants caught: 2 for Agents, 3 for Plugins and jobs, 3 for Maintenance.
+- Not yet seen live: these four pages. The stand-in recorder used for the live looks has none of their routes; they are part of the Part 9 run.
 
 ## Open questions
 
