@@ -1308,6 +1308,11 @@ pub struct McpArgs {
     /// Offer only these tools, comma-separated; any other call is refused.
     #[arg(long, value_delimiter = ',')]
     pub only: Option<Vec<String>>,
+
+    /// The agent name Misa records and limits by, in place of the name the
+    /// MCP client sends.
+    #[arg(long)]
+    pub agent: Option<String>,
 }
 
 #[derive(Parser, Clone, Debug)]

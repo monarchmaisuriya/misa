@@ -74,6 +74,8 @@ pub async fn search(data_dir: &Path, question: &str) -> Result<Option<Answer>> {
         .get(format!("http://127.0.0.1:{port}/search"))
         .query(&[("q", question), ("content_type", "all"), ("limit", MOST_RESULTS)])
         .bearer_auth(token)
+        // Names this read in Misa's agent-read log.
+        .header("x-misa-agent", "misa-window")
         .send()
         .await;
     let response = match sent {

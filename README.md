@@ -172,6 +172,8 @@ Every command that reads data also takes `--data-dir <folder>`. Commands that ta
 
 [docs/agents.md](docs/agents.md) explains how to connect Claude Code, Codex and OpenCode: the skill that `misa install-skills` writes, and how to register `misa mcp` with each agent. The MCP tools are read-only. Misa gives agents text only, never screenshots.
 
+Misa logs every search, timeline and note read an agent makes, kept 30 days in `~/.misa/agent-reads/` (encrypted). The window's Agents page lists the last 7 days, and has a switch per agent for each tool. A tool switched off is refused and logged as refused. Misa names an agent by the name its MCP client sends; `misa mcp --agent <name>` sets a name instead.
+
 ## Notes jobs
 
 Misa can write a daily note from what it saw that day. This is **off by default**.
@@ -246,6 +248,7 @@ The database, screenshots, audio, notes and saved chats are encrypted with a key
 | `jobs/<name>/job.md` | Notes jobs, one folder each. |
 | `notes/daily/` | Written daily notes. Encrypted; the window shows them. |
 | `chats/` | Saved chats from the window. Encrypted. |
+| `agent-reads/` | One file per day of agent reads: time, agent, tool, refused or not, and the first 200 characters of the query. Encrypted. Kept 30 days. |
 | `exports/` | MP4 files from `misa export`. Plain, so other apps can play them. |
 | `tmp/` | Short-lived working files. |
 | `misa.lock` | Stops a second Misa from using the same folder. |

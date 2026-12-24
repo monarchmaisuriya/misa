@@ -37,9 +37,10 @@ impl Plugin<EngineShared> for SearchPlugin {
     }
 
     fn register(&self, cx: &mut PluginContext) -> Result<()> {
-        cx.route(search_api().with_state(self.state.clone()));
+        let routes = search_api().with_state(self.state.clone());
+        cx.route(routes.clone());
         for name in ["search", "timeline"] {
-            builtin_tool(cx, name, self.data_dir.clone(), self.state.api_port)?;
+            builtin_tool(cx, name, self.data_dir.clone(), self.state.api_port, Some(routes.clone()))?;
         }
         Ok(())
     }
@@ -70,7 +71,7 @@ impl Plugin<EngineShared> for NotesPlugin {
             let (spec, handler) = misa_jobs::notes_job(notes.jobs.scheduler.clone());
             cx.job_handler(spec, handler);
         }
-        builtin_tool(cx, "get_note", self.data_dir.clone(), self.port)
+        builtin_tool(cx, "get_note", self.data_dir.clone(), self.port, None)
     }
 
     fn service(&self, mut cx: RunContext<EngineShared>) -> Option<BoxFuture<Result<()>>> {
@@ -118,16 +119,29 @@ impl Plugin<EngineShared> for ModelsPlugin {
 }
 
 /// Adds one of `misa mcp`'s built-in tools, run the same way `misa mcp` runs it.
-fn builtin_tool(cx: &mut PluginContext, name: &'static str, data_dir: Option<PathBuf>, port: u16) -> Result<()> {
+/// A tool given `routes` reads them in this process: the request skips the
+/// socket and the server's outer layers, so the caller's limit and log
+/// line, already handled at `/tools/:name`, are not applied twice.
+fn builtin_tool(
+    cx: &mut PluginContext,
+    name: &'static str,
+    data_dir: Option<PathBuf>,
+    port: u16,
+    routes: Option<Router>,
+) -> Result<()> {
     let spec = builtin_tool_specs()
         .into_iter()
         .find(|spec| spec.name == name)
         .with_context(|| format!("no built-in tool {name}"))?;
     cx.agent_tool(spec, move |args: Value| {
         let data_dir = data_dir.clone();
+        let routes = routes.clone();
         async move {
             let data_dir = data_dir.context("Misa's data folder is not set, so its tools cannot run")?;
-            let api = LocalApiClient::over_http(data_dir.clone(), port)?;
+            let api = match routes {
+                Some(routes) => LocalApiClient::with_transport(data_dir.clone(), port, Box::new(InProcess(routes))),
+                None => LocalApiClient::over_http(data_dir.clone(), port)?.internal(),
+            };
             let text = run_builtin_tool(&api, &data_dir.join("notes"), name, &args)
                 .await
                 .with_context(|| format!("no built-in tool {name}"))??;
@@ -135,6 +149,28 @@ fn builtin_tool(cx: &mut PluginContext, name: &'static str, data_dir: Option<Pat
         }
     });
     Ok(())
+}
+
+/// Hands a request to a router in this process instead of a socket.
+struct InProcess(Router);
+
+impl crate::local_api_client::ApiTransport for InProcess {
+    fn send(&self, request: reqwest::Request) -> futures::future::BoxFuture<'_, Result<(u16, Vec<u8>)>> {
+        use tower::ServiceExt;
+        Box::pin(async move {
+            let url = request.url();
+            let mut builder = axum::http::Request::builder()
+                .method(request.method().as_str())
+                .uri(format!("{}?{}", url.path(), url.query().unwrap_or("")));
+            for (name, value) in request.headers() {
+                builder = builder.header(name.as_str(), value.as_bytes());
+            }
+            let body = request.body().and_then(|b| b.as_bytes()).map(<[u8]>::to_vec).unwrap_or_default();
+            let response = self.0.clone().oneshot(builder.body(axum::body::Body::from(body))?).await?;
+            let status = response.status().as_u16();
+            Ok((status, axum::body::to_bytes(response.into_body(), usize::MAX).await?.to_vec()))
+        })
+    }
 }
 
 /// Adds the plugins that serve the local API. An error names the plugin

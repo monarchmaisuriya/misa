@@ -1353,7 +1353,8 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
     }
     let job_queue = misa_jobs::queue::Queue::new(db.clone());
     let records = misa_engine::daily_records::DailyRecords(
-        misa_engine::local_api_client::LocalApiClient::over_http(local_data_dir.clone(), config.port)?,
+        misa_engine::local_api_client::LocalApiClient::over_http(local_data_dir.clone(), config.port)?
+            .named(misa_engine::agent_reads::MISA_NOTES),
     );
     let note_jobs = misa_jobs::prepare(
         misa_jobs::JobSettings {

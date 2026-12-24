@@ -56,7 +56,7 @@ impl OutsidePlugin {
             Box::pin(async move {
                 let args: Value = serde_json::from_str(&input)
                     .map_err(|e| format!("the input for {tool} is not JSON: {e}"))?;
-                let api = LocalApiClient::over_http(data_dir.clone(), port).map_err(|e| format!("{e:#}"))?;
+                let api = LocalApiClient::over_http(data_dir.clone(), port).map_err(|e| format!("{e:#}"))?.internal();
                 match run_builtin_tool(&api, &data_dir.join("notes"), &tool, &args).await {
                     Some(Ok(text)) => Ok(text),
                     Some(Err(e)) => Err(format!("{e:#}")),

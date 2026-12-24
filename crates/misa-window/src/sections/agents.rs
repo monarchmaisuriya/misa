@@ -1,13 +1,16 @@
 //! The Agents section: Misa's skill in each agent, through `misa install-skills`,
-//! and the token agents use for Misa's local API. The window's own control
-//! token is never read here.
+//! the token agents use for Misa's local API, the recent agent reads from
+//! Misa's read log, and which tools each agent may use. The window's own
+//! control token is never read here.
 
 use crate::cli::{self, Outcome};
-use crate::controls::{action, Look};
+use crate::controls::{action, switch, Look};
+use crate::recorder::{self, AgentRead};
 use crate::sections::health::{run_view, Run};
-use crate::sections::{models::runner_label, page, says};
+use crate::sections::{group, models::runner_label, page, says, setting_row};
 use crate::theme::{Theme, Type};
 use gpui::{div, prelude::*, ClipboardItem, Context, Div, Role, SharedString, Task, Window};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
@@ -32,6 +35,51 @@ impl Skill {
     }
 }
 
+/// Misa's own readers: logged, but never limited, so they get no switches.
+const OWN_READERS: [&str; 3] = ["misa-window", "misa-notes", "misa-cli"];
+/// Misa's built-in agent tools; tools seen in the log are added to these.
+const BUILT_IN_TOOLS: [&str; 3] = ["search", "timeline", "get_note"];
+/// How far back the read list looks.
+const READ_DAYS: u32 = 7;
+/// The most reads the list shows.
+const SHOWN_READS: usize = 50;
+
+/// The read log and the tools each agent may not use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Trust {
+    Reading,
+    NotRunning,
+    Failed(String),
+    Live { reads: Vec<AgentRead>, refused: BTreeMap<String, Vec<String>> },
+}
+
+/// The agents that get switches: each one in the log or in the refused
+/// list, apart from Misa's own readers, sorted by name.
+fn limited_agents(reads: &[AgentRead], refused: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let seen = reads.iter().map(|read| read.caller.clone()).chain(refused.keys().cloned());
+    seen.filter(|agent| !OWN_READERS.contains(&agent.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// The built-in tools first, then any other tool the log or the refused list names.
+fn known_tools(reads: &[AgentRead], refused: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut tools: Vec<String> = BUILT_IN_TOOLS.iter().map(|tool| tool.to_string()).collect();
+    let others = reads.iter().map(|read| read.tool.clone()).chain(refused.values().flatten().cloned());
+    for tool in others.collect::<BTreeSet<_>>() {
+        if !tools.contains(&tool) {
+            tools.push(tool);
+        }
+    }
+    tools
+}
+
+/// `2026-12-24T10:02:00Z` as the local "Dec 24, 15:32"; the text as given
+/// when it does not parse.
+fn local_time(at: &str) -> String {
+    misa_time::DateTime::parse_from_rfc3339(at)
+        .map(|time| time.with_timezone(&misa_time::Local).format("%b %-d, %H:%M").to_string())
+        .unwrap_or_else(|_| at.to_string())
+}
+
 pub struct Agents {
     data_dir: PathBuf,
     background: Handle,
@@ -46,6 +94,11 @@ pub struct Agents {
     token_note: Option<String>,
     listing: Task<()>,
     changing: Task<()>,
+    trust: Trust,
+    /// The last tool switch that failed, said under the switches.
+    trust_note: Option<String>,
+    reading_trust: Task<()>,
+    switching: Task<()>,
 }
 
 impl Agents {
@@ -62,6 +115,10 @@ impl Agents {
             token_note: None,
             listing: Task::ready(()),
             changing: Task::ready(()),
+            trust: Trust::Reading,
+            trust_note: None,
+            reading_trust: Task::ready(()),
+            switching: Task::ready(()),
         }
     }
 
@@ -93,6 +150,7 @@ impl Agents {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.token = None;
         self.token_note = None;
+        self.read_trust(cx);
         self.list = Some(Run::Running);
         let listing = self.misa(&["install-skills", "--list"]);
         self.listing = self.away(listing, cx, |this, outcome, _| {
@@ -103,6 +161,115 @@ impl Agents {
             this.list = Some(Run::Finished(outcome));
         });
         cx.notify();
+    }
+
+    /// Reads the read log and the refused tools again.
+    fn read_trust(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        let work = async move {
+            let Some(reads) = recorder::agent_reads(&data_dir, READ_DAYS).await? else { return Ok(None) };
+            let refused = recorder::settings(&data_dir).await?.map(|settings| settings.agent_tools).unwrap_or_default();
+            anyhow::Ok(Some((reads, refused)))
+        };
+        self.reading_trust = self.away(work, cx, |this, read, _| {
+            this.trust = match read {
+                Ok(Some((reads, refused))) => Trust::Live { reads, refused },
+                Ok(None) => Trust::NotRunning,
+                Err(error) => Trust::Failed(format!("{error:#}")),
+            };
+        });
+    }
+
+    fn may_use(&self, agent: &str, tool: &str) -> bool {
+        match &self.trust {
+            Trust::Live { refused, .. } => !refused.get(agent).is_some_and(|tools| tools.iter().any(|t| t == tool)),
+            _ => true,
+        }
+    }
+
+    /// Lets `agent` use `tool`, or stops it, then reads the log and the
+    /// refused tools again.
+    fn allow(&mut self, agent: String, tool: String, allowed: bool, cx: &mut Context<Self>) {
+        self.trust_note = None;
+        let data_dir = self.data_dir.clone();
+        let work = async move { recorder::allow_agent_tool(&data_dir, &agent, &tool, allowed).await.map(|()| (agent, tool)) };
+        self.switching = self.away(work, cx, move |this, sent, cx| {
+            if let Err(error) = sent {
+                this.trust_note = Some(format!("Could not change the tool: {error:#}"));
+            }
+            this.read_trust(cx);
+        });
+    }
+
+    fn read_row(&self, index: usize, read: &AgentRead, theme: Theme) -> Div {
+        let outcome = if read.allowed { "read" } else { "refused" };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_x_3()
+            .gap_y_1()
+            .py_2()
+            .border_t_1()
+            .border_color(theme.line)
+            .child(div().flex_none().small().text_color(theme.muted).child(local_time(&read.at)))
+            .child(div().flex_none().label().child(read.caller.clone()))
+            .child(div().flex_none().child(read.tool.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .small()
+                    .text_color(if read.allowed { theme.muted } else { theme.danger })
+                    .child(outcome),
+            )
+            .child(div().id(("read-query", index)).min_w_0().flex_1().small().text_color(theme.muted).truncate().child(read.query.clone()))
+    }
+
+    fn trust_view(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let reads_group = div().pt_6().flex().flex_col().child(group("reads-heading", "Recent reads", theme));
+        let tools_group = div().pt_6().flex().flex_col().child(group("tools-heading", "Tools each agent may use", theme));
+        let quiet = |line: String| div().py_2().text_color(theme.muted).child(line);
+        match &self.trust {
+            Trust::Reading => div().child(reads_group.child(quiet("Reading the read log…".into()))),
+            Trust::NotRunning => div().child(reads_group.child(quiet("Misa is not running, so its read log can't be shown.".into()))),
+            Trust::Failed(error) => div().child(reads_group.child(quiet(format!("Could not read the read log: {error}")))),
+            Trust::Live { reads, refused } => {
+                let rows: Vec<Div> = reads.iter().take(SHOWN_READS).enumerate().map(|(i, read)| self.read_row(i, read, theme)).collect();
+                let reads_group = if rows.is_empty() {
+                    reads_group.child(quiet("No agent reads yet. Each search, timeline or note an agent reads shows here.".into()))
+                } else {
+                    reads_group.children(rows)
+                };
+                let tools = known_tools(reads, refused);
+                let agents = limited_agents(reads, refused);
+                let switches: Vec<Div> = agents
+                    .iter()
+                    .map(|agent| {
+                        let row = div().flex().flex_wrap().gap_x_6().gap_y_2().children(tools.iter().map(|tool| {
+                            let on = self.may_use(agent, tool);
+                            let (agent_id, tool_id) = (agent.clone(), tool.clone());
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    switch(SharedString::from(format!("tool-{agent}-{tool}")), format!("{agent} may use {tool}"), on, theme)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.allow(agent_id.clone(), tool_id.clone(), !on, cx))),
+                                )
+                                .child(tool.clone())
+                        }));
+                        setting_row(agent.clone(), None, row, theme)
+                    })
+                    .collect();
+                let tools_group = if switches.is_empty() {
+                    tools_group.child(quiet("Switches show for each agent after its first read.".into()))
+                } else {
+                    tools_group.children(switches)
+                };
+                div()
+                    .child(reads_group)
+                    .child(tools_group.children(self.trust_note.clone().map(|note| div().id("tool-note").py_2().role(Role::Alert).child(note))))
+            }
+        }
     }
 
     fn install(&mut self, cx: &mut Context<Self>) {
@@ -317,7 +484,8 @@ impl Render for Agents {
             .children(list_state)
             .children(skills)
             .when_some(self.change.as_ref(), |body, (what, run)| body.child(div().py_3().child(run_view("change", what, run, theme))))
-            .child(self.token_row(theme, cx));
+            .child(self.token_row(theme, cx))
+            .child(self.trust_view(theme, cx));
         page("Agents", action, body, theme)
     }
 }
@@ -419,5 +587,122 @@ fi"#;
         assert!(last_lines.contains("Error: could not find the home folder"));
         assert!(shown.act(|agents, _, _| agents.skills.is_empty()));
         shown.draw("agents-failed");
+    }
+
+    /// The settings `/control/state` gives, with `agent_tools`.
+    fn state_json(agent_tools: serde_json::Value) -> String {
+        serde_json::json!({ "settings": {
+            "capture_mode": "changes", "keep_media_days": 7, "keep_text_days": "forever",
+            "transcript_language": "en", "menu_bar_icon_active": "misa", "menu_bar_icon_inactive": "misa",
+            "start_at_login": false, "notes_runner": "ollama", "spoken_languages": [], "excluded_apps": [],
+            "built_in_excluded_apps": [], "continuous_interval_seconds": 5, "search_by_meaning": true,
+            "api_port": 3131, "agent_tools": agent_tools,
+        }})
+        .to_string()
+    }
+
+    /// A stand-in for the running Misa: answers the state and read-log routes
+    /// with `state` and `reads`, and sends each request as "METHOD /route body".
+    fn fake_recorder(folder: &Path, state: String, reads: serde_json::Value) -> std::sync::mpsc::Receiver<String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(folder.join("config.toml"), format!("api_port = {port}\n")).unwrap();
+        std::fs::write(folder.join("control-token"), "control\n").unwrap();
+        let reads = serde_json::json!({ "reads": reads }).to_string();
+        let (heard, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap_or(0)))
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                let _ = stream.read_exact(&mut body);
+                let request: String = head.lines().next().unwrap_or_default().rsplitn(2, ' ').nth(1).unwrap_or_default().into();
+                let _ = heard.send(format!("{request} {}", String::from_utf8_lossy(&body)));
+                let reply = if request.starts_with("GET /control/state") {
+                    state.clone()
+                } else if request.starts_with("GET /control/agent-reads") {
+                    reads.clone()
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        asked
+    }
+
+    fn trust_read(agents: &Agents) -> bool {
+        !matches!(agents.trust, Trust::Reading)
+    }
+
+    #[test]
+    fn recent_reads_show_and_a_tool_switch_sends_the_change() {
+        let folder = Folder::new();
+        let reads = serde_json::json!([
+            { "at": "2026-12-24T10:02:00Z", "caller": "codex", "tool": "search", "allowed": false, "query": "deploy failed" },
+            { "at": "2026-12-24T10:01:00Z", "caller": "chat", "tool": "timeline", "allowed": true, "query": "2026-12-24T00:00:00Z..2026-12-24T10:00:00Z" },
+            { "at": "2026-12-24T10:00:00Z", "caller": "misa-window", "tool": "search", "allowed": true, "query": "standup" },
+        ]);
+        let asked = fake_recorder(folder.path(), state_json(serde_json::json!({ "codex": ["search"] })), reads);
+        let mut shown = shown(&folder, fake_misa_program(folder.path(), LISTS_SKILLS));
+        shown.until("the read log", trust_read);
+        let (reads, agents) = shown.act(|agents, _, _| match &agents.trust {
+            Trust::Live { reads, refused } => (reads.len(), limited_agents(reads, refused)),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(reads, 3);
+        assert_eq!(agents, ["chat", "codex"], "Misa's own readers are never limited, so they get no switches");
+        assert!(!shown.act(|agents, _, _| agents.may_use("codex", "search")));
+        assert!(shown.act(|agents, _, _| agents.may_use("codex", "timeline")));
+        shown.draw("agents-reads");
+        let _ = asked.try_iter().count();
+        shown.act(|agents, _, cx| agents.allow("codex".into(), "search".into(), true, cx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut sent = Vec::new();
+        while std::time::Instant::now() < deadline && !sent.iter().any(|line: &String| line.starts_with("POST")) {
+            shown.act(|_, _, _| ());
+            sent.extend(asked.try_iter());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let post = sent.iter().find(|line| line.starts_with("POST")).expect("no change was sent");
+        assert!(post.starts_with("POST /control/settings"), "{post}");
+        let body: serde_json::Value = serde_json::from_str(post.split_once(' ').unwrap().1.split_once(' ').unwrap().1).unwrap();
+        assert_eq!(body, serde_json::json!({ "kind": "agent_tool_allowed", "value": { "agent": "codex", "tool": "search", "allowed": true } }));
+    }
+
+    #[test]
+    fn no_reads_yet_says_so() {
+        let folder = Folder::new();
+        let _asked = fake_recorder(folder.path(), state_json(serde_json::json!({})), serde_json::json!([]));
+        let mut shown = shown(&folder, fake_misa_program(folder.path(), LISTS_SKILLS));
+        shown.until("the read log", trust_read);
+        assert!(shown.act(|agents, _, _| matches!(&agents.trust, Trust::Live { reads, .. } if reads.is_empty())));
+        shown.draw("agents-no-reads");
+    }
+
+    #[test]
+    fn the_read_log_says_when_misa_is_not_running() {
+        let folder = Folder::new();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(folder.path().join("config.toml"), format!("api_port = {port}\n")).unwrap();
+        std::fs::write(folder.path().join("control-token"), "control\n").unwrap();
+        let mut shown = shown(&folder, fake_misa_program(folder.path(), LISTS_SKILLS));
+        shown.until("the read log", trust_read);
+        assert!(shown.act(|agents, _, _| matches!(agents.trust, Trust::NotRunning)));
+        shown.draw("agents-not-running");
     }
 }

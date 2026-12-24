@@ -1,0 +1,241 @@
+# Misa feature program: voice, call summaries, agent trust, memory, per-app rules, selected text, and more
+
+- Date: 2026-12-24 15:21
+- Status: in progress (stage 1 of 7); full, because it adds new macOS access (global shortcut, typing into other apps, notifications, floating windows), new stored files, and new agent controls
+- Repos: misa   Folders: crates/misa-engine, crates/misa-config, crates/misa-window, crates/misa-jobs, crates/misa-audio, docs
+- Files: listed per stage under Parts
+- Subagents: none
+
+## Confirmed task brief
+
+Execution mode autonomous, session mode minimal. This brief is the sign-off.
+
+1. **Goal:** Misa gains the seven feature rows in `docs/2026-12-24-1459_misa-feature-ideas_research.md`: voice, call summaries, agent trust, memory and goals, per-app rules, a selected-text popup, and the "Other" items. Every feature Misa has today keeps working the same way.
+2. **Problem:** none of these exist today (evidence under What is true today).
+3. **Done means:** for each feature, a test that failed before the change and passes after it; the full suite passes; the release build, the bundle check (14 of 14 ok) and the signature check pass; the build is installed; and each feature is checked end to end with the agent's own tools on synthetic audio and text. The real Misa window is never screenshotted and the owner's recordings are never read.
+4. **In scope:** the misa repo; new keys in `~/.misa/config.toml`; new files under `~/.misa`; the installed app. **Out of scope:** an agent that clicks and types for the user, phone or web access, team login and spending controls, autocomplete everywhere.
+5. **Constraints:** macOS on Apple Silicon only; local first (nothing leaves the Mac unless a cloud runner was confirmed); new settings are additive so the current config reads the same; dependencies must be maintained.
+6. **Assumptions (decisions):**
+   - Dictation: hold Ctrl+Option+Space to talk; the shortcut can be changed in Settings; it uses the installed Whisper model and the transcript language setting.
+   - Chat gets a microphone button. Spoken replies use the macOS system voice, off by default.
+   - Call summary: when a call ends, a job writes a summary with action items to `notes/calls/`, sealed like daily notes, with the chosen notes runner. A cloud runner needs a one-time yes in Settings before any background job may use it; the runner already set as `notes_runner` counts as that yes, so daily notes keep working unchanged.
+   - Notifications wait while a call is on and during quiet hours (22:00 to 08:00 by default), then deliver.
+   - Agent trust: one gate records each agent read and enforces which tools each agent may use; by default every agent may use every tool, as today. The log is sealed and kept 30 days, and shows on the Agents page.
+   - Per-app rules: a new `[apps]` section (record, pictures, call audio, notes and chat instructions). `excluded_apps` keeps working exactly as now.
+   - Selected text: Ctrl+Option+S opens a popup: search Misa, ask Misa, summarize. Snippets come from a picker opened by a shortcut; no watching of every key.
+   - Memory: a nightly job writes notes on people, projects and decisions; each quote must match recorded text exactly or it is dropped. Goals live in a file that Chat reads and the window can edit.
+   - Other: the Models page lists models already on the Mac (Whisper files, Ollama) and suggests one that fits the Mac's memory; the faster speech option is a smaller Whisper model on the same engine; guide mode lets Chat point at on-screen text with a short ring; a first-run setup page; per-step timings on the Health page; a recorded task becomes a draft skill file for review, never installed automatically.
+   - Order: agent trust, per-app rules, call summary, voice, selected text, memory, other.
+   - The research file is committed next to this plan.
+7. **Approved actions:**
+   - [x] Adopt global shortcuts and typing into the focused app (clipboard, Cmd-V, clipboard restored); macOS notifications; floating windows over other apps.
+   - [ ] Replace `~/Applications/Misa.app` after each stage, stopping only the Misa process this task started, with a backup first. (ticked with the command each time)
+   - [ ] Push misa-v1 to main on GitHub after each stage. (ticked with the command each time)
+8. **Questions:** none left.
+
+### Parked
+
+None.
+
+### Decision log
+
+- Program plan details each stage when it starts, after re-reading its files; stage 1 is detailed now. Reason: seven stages over several days; details written weeks ahead go stale, and the plan rule "re-read the files before starting a part" applies anyway.
+- A runner named in a job file counts as consent, like `notes_runner`. Reason: the brief requires today's jobs to keep working, and a job file's runner wins over `notes_runner` (crates/misa-jobs/src/scheduler.rs:87-88); without this, such a job would stop.
+- The cloud-runner yes ships in stage 3, not stage 1. Reason: no job Misa creates by itself exists before stage 3, so the rule would have nothing to act on.
+- Limits act at the tool layer only; Misa's own readers (window, daily job) are recorded but never limited. Reason: limiting them could break search and notes.
+
+## Context and problem
+
+Misa records the screen, calls and activity on one Mac, and lets the owner and local agents search it. The research brief found features in seven similar tools that fit Misa because they reuse what it already has: the Whisper model, the job queue, call detection, the plugin host, and the local API. The owner wants all of them, built so that today's behavior is unchanged.
+
+The function each stage must perform:
+
+- **Agent trust:** the owner can see every read an agent made, and can stop a given agent from using a given tool.
+- **Per-app rules:** the owner sets, per app, whether Misa records it, keeps pictures, records call audio, and what instructions notes and chat follow for it.
+- **Call summary:** after a call, the owner gets a summary with action items without asking, and is told without being interrupted mid-call.
+- **Voice:** the owner can speak text into any app, talk to Chat, and optionally hear replies.
+- **Selected text:** from any app, selected text can be searched, asked about, or summarized; saved snippets can be inserted.
+- **Memory and goals:** notes about people, projects and decisions build up from recordings, with quotes that are proven real; goals carry across chats.
+- **Other:** model setup is easier and faster, first launch is guided, slow steps are visible, Chat can point at the screen, and a recorded task can become a skill draft.
+
+## Goals / Non-goals
+
+- Goals: the seven rows ship, each behind its own setting where it changes behavior, with today's behavior unchanged when the new settings are left at their defaults.
+- Success metric: every acceptance criterion below passes in the installed app. Guardrail metric: the full test suite count of failures stays 0, and the recorder's idle CPU, measured as the mean of 30 one-second `ps -o %cpu= -p <pid>` samples, stays within 10% of the value measured the same way before stage 1.
+- metrics after launch: n/a, one user and no telemetry; checked by the acceptance criteria at each stage.
+- Non-goals: an agent that clicks and types for the user; phone or web access; team logins; autocomplete everywhere; live key-by-key snippet expansion; any change to how search, recording, OCR or transcription work today. Near-misses forbidden: reworking the Agents page layout beyond the new sections; a general automation engine for jobs.
+
+## What is true today
+
+- Local API routes: `/health`, `/search`, `/timeline`, `/tools`, `/tools/:name`, plus `/control/*` [verified: crates/misa-engine/src/server.rs:142-143, 271-280; route list from `grep '.route("'`]. One token check covers every path, `/health` included, with a separate control token for `/control/*` [verified: crates/misa-engine/src/server.rs:282-303].
+- Chat with Ollama runs tools in-process; chat with Claude, Codex or OpenCode starts `misa mcp --only ...` as a separate MCP process [verified: crates/misa-engine/src/chat.rs:823-852].
+- Misa's own non-agent readers also call the API: the window's search calls `/search` [verified: crates/misa-window/src/search.rs:74]; the daily note job reads `/timeline` [verified: crates/misa-engine/src/daily_records.rs:75]; outside plugins call built-in tools over HTTP [verified: crates/misa-engine/src/outside_plugins.rs:59].
+- A job file may name its own runner, which wins over `notes_runner` [verified: crates/misa-jobs/src/scheduler.rs:87-88].
+- Three ways agents read: the MCP server and the `misa search` command call the API through `LocalApiClient` [verified: crates/misa-engine/src/local_api_client.rs:178-236; crates/misa-engine/src/cli/search.rs:15]. The MCP server maps `search` and `timeline` to `/search` and `/timeline` [verified: crates/misa-engine/src/mcp_server.rs:102-103, 155-157]. Chat runs tool handlers in-process [verified: crates/misa-engine/src/chat.rs:925-934], from `registry.tools()` [verified: crates/misa-engine/src/chat.rs:963]. The built-in `search` and `timeline` tool handlers themselves call `/search` and `/timeline` over HTTP [verified: crates/misa-engine/src/plugins.rs:120-136]; `get_note` reads the notes folder in-process [verified: crates/misa-engine/src/mcp_server.rs:157].
+- Chat records its own tool calls in the chat file [verified: crates/misa-engine/src/chat.rs:915]. No other read is recorded: no audit log exists (`grep -rn "audit" crates` finds none).
+- No per-agent tool limits exist; plugins are on or off for everyone [verified: crates/misa-config/src/user_config.rs:177 `plugins: BTreeMap<String, bool>`].
+- Chat asks before a cloud runner in the window [verified: crates/misa-window/src/sections/chat.rs:59, 77; crates/misa-engine/src/chat.rs:363]. Jobs use `notes_runner` with no extra confirmation [verified: crates/misa-config/src/user_config.rs:165].
+- Encrypted files: `read_data_text`, `write_data_file`, `lock_path` seal and open files with the data key [verified: crates/misa-db/src/sealed.rs:120, 134, 372].
+- Settings changes go through `ConfigChange` [verified: crates/misa-config/src/user_config.rs:394-411].
+- Call end is announced as a `meeting_ended` event [verified: crates/misa-engine/src/meeting_detector.rs:2584]; the event bus has `send_event` and `subscribe_to_event` [verified: crates/misa-events/src/events_manager.rs:45, 221].
+- Jobs run only at a time of day [verified: crates/misa-jobs/src/job_file.rs:17 `schedule: NaiveTime`].
+- `excluded_apps` joins the ignored windows and the UI recorder's live ignore list [verified: crates/misa-engine/src/recording_config.rs:277-282].
+- The device tier already picks a speech engine [verified: crates/misa-config/src/defaults.rs:185-191].
+- Not in Misa today (each grep over `crates` finds no match): notifications (`UNUserNotification`, `NSUserNotification`), global shortcuts (`RegisterEventHotKey`), selected-text reading (`AXSelectedText`), speech output (`AVSpeechSynthesizer`), quiet hours.
+
+```
+agent (MCP, misa search, chat)
+   |
+   +-- MCP / CLI --> HTTP token check --> /search, /timeline, /tools/:name --> handlers
+   |
+   +-- chat -------> run_tool (in-process) --> tool handler --+--> HTTP /search, /timeline
+                                                              +--> notes folder (get_note)
+   no record of reads outside the chat file; no per-agent limits
+```
+
+## Options considered (stage 1, where the read gate lives)
+
+| | A: one gate at the two entry points (HTTP data paths and chat's run_tool) | B: log inside each handler | C: only at the HTTP layer |
+| --- | --- | --- | --- |
+| How it works | One `agent_reads` module decides allow/deny and records; HTTP middleware on `/search`, `/timeline`, `/tools/*` calls it with the caller name from a header; chat's `run_tool` calls it with caller `chat` | Each of search, timeline, each plugin tool writes its own record | Middleware only |
+| Fits our code | Two entry points already exist and every read passes one of them | Every new tool must remember to log | Chat's `get_note` never crosses HTTP, so it is missed |
+| Gives up | Caller names are self-declared, like today's token | One place to change | Chat reads |
+| Cost | Small | Small now, grows with tools | Small |
+| Fails when | A caller lies about its name (any token holder can already read all data) | A tool forgets | Chat reads notes |
+| Completeness | 9/10 | 6/10 | 6/10 |
+
+RECOMMENDATION: A, because every agent read passes exactly one of those two entry points, so one rule covers them all, and new tools are covered without extra code.
+
+## Decision
+
+- [decided] Stage 1 uses option A, in two layers:
+  - **Tool layer (log and limits):** `/tools/:name` and chat's Ollama `run_tool`. The MCP server sends every tool call through `/tools/:name` (it already does for `get_note`), so MCP `search` and `timeline` reach the gate too. Chat with a cloud runner starts `misa mcp --agent chat`, and that name overrides `clientInfo`.
+  - **Data routes (log only, never limited):** `/search` and `/timeline` record each call with its caller name. The window sends `misa-window`, the daily note job `misa-notes`, the CLI `misa-cli`. Built-in tool handlers and the outside plugin host run inside the recorder, so they prove they are internal with a per-launch secret held only in memory (never written to disk); those hops are not recorded twice. A request without a name is recorded as `unknown`.
+  - Structural reason: "agent tool" exists only at the tool layer, so limits live there; every token holder's raw data read still leaves a line, and no header value can hide a read, because the internal mark needs the in-memory secret.
+  - Limits apply per entry tool, not per piece of data: an outside plugin tool that reads notes is limited by its own name. A refused tool is also hidden from that caller's `tools/list`.
+- [decided] Caller names: the MCP server sends the `clientInfo.name` from the MCP `initialize` request; `misa search` sends `misa-cli`; chat is `chat`; a request without a name is `unknown`. Limit: names are self-declared. The gate is a control for the owner's own agents, not a security boundary; the token stays the boundary, as today.
+- [decided] The log is one sealed JSON-lines file per day under `~/.misa/agent-reads/`, kept 30 days. Each line holds time, caller, tool, allowed or refused, and the query cut to 200 characters. Reason: no database schema change; sealed like notes and chats.
+- [decided] Per-agent tool limits are a new additive config map `agent_tools` (agent name to a list of refused tools); a missing agent may use every tool, as today.
+- [decided] The cloud-runner yes moves to stage 3, where the first job Misa creates by itself (the call summary) appears. Rule: a runner the owner wrote (`notes_runner`, or `runner:` in a job file) is consent, read live, so every existing job runs exactly as today. Only jobs Misa creates itself need `cloud_runners_allowed`. Reason: refusing an owner-written runner would stop today's daily notes.
+- Later stages: each decision is written here, tagged, when its stage starts.
+
+## Cost and scope
+
+- Effort (no exact record of similar features; estimates are assumptions from past stages in this repo, which took 0.5 to 2 days each):
+  - Stage 1 agent trust: best 4 h, likely 8 h, worst 14 h.
+  - Stage 2 per-app rules: 4 h / 8 h / 14 h.
+  - Stage 3 call summary and notifications: 6 h / 12 h / 24 h (notifications from an unsandboxed app bundle are the unknown; a short trial comes first).
+  - Stage 4 voice: 8 h / 16 h / 32 h (global shortcut and paste trial first).
+  - Stage 5 selected text: 6 h / 12 h / 24 h.
+  - Stage 6 memory and goals: 6 h / 12 h / 20 h.
+  - Stage 7 other: 10 h / 20 h / 40 h.
+  - Total: 44 h to 168 h, likely about 88 h.
+- Cut first if time runs out: guide mode, then task-to-skill, then spoken replies.
+- The assumption that moves the estimate most: that macOS lets the unsandboxed, self-signed app post notifications and register global shortcuts without extra entitlements.
+- Risk: a gate bug could refuse reads every agent relies on. Mitigation: default allows all, and tests cover the default.
+- Blast radius of stage 1: every agent read path (MCP, `misa search`, chat tools, plugin tools). Undo: revert the stage commit; the new files and config keys are ignored by the old build.
+
+## Design (stage 1)
+
+- `crates/misa-engine/src/agent_reads.rs` (new): `check_and_record(data_dir, caller, tool, query) -> Result<(), Refused>`. It reads the live config's `agent_tools`, decides, appends one line to today's sealed file under a path lock, and returns the decision. A failed write is logged as an error and does not block the read (the read itself is not at risk; the log line is). Pruning older than 30 days runs with retention.
+- HTTP: a middleware on `/search`, `/timeline`, `/tools/:name` reads the `X-Misa-Agent` header. Refused answers 403 with "the owner turned off <tool> for <agent>".
+- Chat: `run_tool` calls the gate with `chat` before running the handler; a refusal is returned to the model as an error text, like other tool errors.
+- `LocalApiClient` gains a caller name; the MCP server sets it from `initialize`, the CLI sets `misa-cli`, the built-in handlers set `misa-internal`.
+- Control routes: `GET /control/agent-reads?days=N` (most recent first, at most 500 lines) and the agent tool limits through `ConfigChange::AgentToolAllowed { agent, tool, allowed }`.
+- Window: the Agents page gets "Recent reads" and, per agent seen, a toggle per tool.
+- Config: `agent_tools` and `cloud_runners_allowed`, both optional; parse of a config without them gives today's behavior.
+- Edge cases: empty or missing header is `unknown`; a corrupt log file is skipped when listing and a new file is started; concurrent writes are serialized by the path lock; whether a line is sealed or plain follows the store's state, as `write_data_file` already decides, so the gate adds no rule of its own.
+- Design files read: `references/design.md`, `references/design/craft.md` (Agents page change).
+
+## Risks and mitigations
+
+| Risk | Likelihood | Impact | Mitigation | Noticed by |
+| --- | --- | --- | --- | --- |
+| Gate refuses reads by default | low | high | default allow, test for config without `agent_tools` | test, `misa search` end-to-end check |
+| Double records from internal calls | medium | low | `misa-internal` skipped, test | test counting lines per call |
+| Log grows large | low | low | 30-day pruning, 200-char query cut | file size check in test |
+| Notifications or shortcuts refused by macOS (later stages) | medium | high | trial part first in stages 3 and 4 | trial done condition |
+
+## Acceptance criteria (stage 1)
+
+- Given no `agent_tools` in config, when the MCP server, `misa search`, and chat each run `search`, then all three succeed and three lines are recorded with callers `<client name>`, `misa-cli`, `chat`.
+- Given `agent_tools = { codex = ["search"] }`, when a caller named `codex` calls `/search`, then it gets 403 and a refused line is recorded; when `claude-code` calls it, it succeeds.
+- Given a built-in tool handler calls `/search` internally, then no extra line is recorded.
+- Given a log file older than 30 days, when retention runs, then it is removed.
+- Given chat on a cloud runner and `agent_tools = { claude-code = ["search"] }`, when chat calls `search`, then it succeeds and is recorded as `chat`.
+- Given a request to `/search` with `X-Misa-Agent: misa-internal` but no internal secret, then it is recorded (as `misa-internal`), not skipped.
+- Given the window searches, then one line with `misa-window` is recorded and no limit applies to it.
+- Given a refused tool, then `GET /control/agent-reads` shows the refused line and the 403 body names the tool, the agent, and the Agents page.
+- Given `ConfigChange::AgentToolAllowed`, then `config.toml` keeps every other key unchanged.
+
+## Rollout and rollback
+
+- No flag: defaults keep today's behavior. Each stage is one commit on misa-v1, installed, then pushed to main.
+- Undo: revert the stage commit and reinstall the previous app from `~/.misa-backup-2026-12-24/`. Side effects a rollback cannot undo: new files under `~/.misa` and new config keys; the old build ignores both.
+
+## Parts
+
+| Path | Change | Why |
+| --- | --- | --- |
+| crates/misa-engine/src/agent_reads.rs | create | the read gate and log |
+| crates/misa-engine/src/server.rs | change | middleware on data paths |
+| crates/misa-engine/src/chat.rs | change | gate in run_tool |
+| crates/misa-engine/src/local_api_client.rs | change | caller name header |
+| crates/misa-engine/src/mcp_server.rs, cli/search.rs, plugins.rs | change | set caller names |
+| crates/misa-engine/src/routes/control.rs | change | agent-reads route |
+| crates/misa-engine/src/retention.rs | change | prune old logs |
+| crates/misa-config/src/user_config.rs | change | `agent_tools`, `cloud_runners_allowed`, change kinds |
+| crates/misa-window/src/sections/agents.rs | change | reads list and tool toggles |
+| tests in each crate | create/change | red before green |
+
+### Stage 1: agent trust
+
+- [x] Gate and log with tests (done: tests for allow, refuse, internal secret skip, forged internal name recorded, prune pass)
+- [x] Caller names from MCP, CLI, window, daily job, chat on each runner kind (done: end-to-end tests; real `clientInfo.name` of each agent CLI read from its MCP initialize, not guessed)
+- [x] Config keys and change kinds (done: parse tests, old config parses the same)
+- [x] Agents page sections (done: picture tests show the list, the empty state "No agent reads yet", the error state, and toggles reachable by keyboard)
+- [ ] Full suite, build, bundle check, install, live check with `misa search`, commit, push
+
+### Stage 2: per-app rules
+Detailed when the stage starts.
+
+### Stage 3: call summary and notifications
+Detailed when the stage starts; first part is a notification trial.
+
+### Stage 4: voice
+Detailed when the stage starts; first part is a shortcut and paste trial.
+
+### Stage 5: selected text and snippets
+Detailed when the stage starts.
+
+### Stage 6: memory and goals
+Detailed when the stage starts.
+
+### Stage 7: other items
+Detailed when the stage starts.
+
+## Independent check
+
+independent, 1 round (minimal mode). A fresh reader with only the files found 2 blocking, 4 must-verify, 3 notes. Each was checked against the code and handled:
+
+- Blocking: chat on cloud runners bypasses `run_tool` -> chat passes `--agent chat` to `misa mcp`; test per runner kind.
+- Blocking: the cloud-runner rule could stop a job file's own runner -> moved to stage 3; owner-written runners are consent.
+- Must-verify: `/health` is token-checked -> corrected.
+- Must-verify: a `misa-internal` header could hide reads -> internal mark needs an in-memory per-launch secret.
+- Must-verify: window, daily job and outside plugins also read -> named callers; limits only at the tool layer.
+- Must-verify: CPU guardrail unmeasurable, missing criteria -> `ps` sampling, five new criteria.
+- Notes: real client names verified during build; per-entry-tool limits and hidden refused tools stated; empty, error and keyboard states added.
+
+No finding left open.
+
+## Changes made
+
+- After the independent check: two-layer gate, internal secret, cloud-runner rule moved to stage 3, criteria and guardrail made measurable.
+- Stage 1: the search and note tools inside the recorder call the search routes in process, not over HTTP. Reason: the HTTP hop went to a port that tests do not listen on, and it would have logged and limited each read twice.
+- Stage 1: old read logs are pruned on the first write of each new day, in `agent_reads.rs`, not in `retention.rs`. Reason: the log owns its files; the retention loop handles database rows and media.
+- Stage 1: real client names, read from the installed programs: Codex 0.180.0 sends `codex-mcp-client`, OpenCode sends `opencode`. No agent prompt was run.
+- Stage 1: a refused read shows in the danger colour, not bold. Reason: the shared-style guard bans page-picked font weights.
+
+## Open questions
+
+None.

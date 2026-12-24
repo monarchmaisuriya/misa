@@ -77,6 +77,15 @@ one server be shared across projects, as the OpenCode MCP docs advise:
 }
 ```
 
+## What each agent may read
+
+Misa names each agent by the `clientInfo` name its MCP client sends when it connects. Codex 0.180.0 sends `codex-mcp-client` and OpenCode sends `opencode`. To set a name yourself, add `--agent <name>` after `mcp`, for example `misa mcp --agent codex`. The Agents page in the window lists recent reads and has one switch per agent and tool. The setting lives in `config.toml` under `[agent_tools]`, as the tools each agent may not use:
+
+```toml
+[agent_tools]
+codex = ["search"]
+```
+
 ## Notes runners
 
 When `[notes] runner` in `~/.misa/config.toml` is `claude`, `codex` or

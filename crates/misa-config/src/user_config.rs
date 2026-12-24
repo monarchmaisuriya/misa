@@ -175,9 +175,17 @@ pub struct UserConfig {
     /// `[plugins] <id> = true|false`. A plugin missing here uses its
     /// manifest's default.
     pub plugins: BTreeMap<String, bool>,
+    /// `[agent_tools] <agent> = ["tool", ..]`: tools each agent may not use.
+    /// An agent missing here may use every tool.
+    pub agent_tools: BTreeMap<String, Vec<String>>,
 }
 
 impl UserConfig {
+    /// False only when `[agent_tools]` refuses `tool` to `agent`.
+    pub fn agent_may_use(&self, agent: &str, tool: &str) -> bool {
+        !self.agent_tools.get(agent).is_some_and(|refused| refused.iter().any(|t| t == tool))
+    }
+
     /// Time between captures in continuous mode; None in changes mode.
     pub fn continuous_interval_ms(&self) -> Option<u64> {
         match self.capture_mode {
@@ -218,6 +226,7 @@ impl Default for UserConfig {
             menu_bar_icon_active: MenuBarIcon::Misa,
             menu_bar_icon_inactive: MenuBarIcon::MisaDimmed,
             plugins: BTreeMap::new(),
+            agent_tools: BTreeMap::new(),
         }
     }
 }
@@ -234,7 +243,7 @@ pub fn load_user_config(data_dir: &Path) -> Result<UserConfig, String> {
 
 /// Keys config.toml may hold. This module is the file's only reader, so any
 /// other key is a typo and is refused rather than silently ignored.
-const KNOWN_KEYS: [&str; 14] = [
+const KNOWN_KEYS: [&str; 15] = [
     "keep_media_days",
     "keep_text_days",
     "capture_mode",
@@ -249,6 +258,7 @@ const KNOWN_KEYS: [&str; 14] = [
     "menu_bar_icon_inactive",
     "notes",
     "plugins",
+    "agent_tools",
 ];
 
 /// A plugin id: a lowercase letter, then up to 63 lowercase letters, digits,
@@ -259,6 +269,35 @@ pub fn is_valid_plugin_id(id: &str) -> bool {
     matches!(chars.next(), Some('a'..='z'))
         && id.len() <= 64
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '.'))
+}
+
+/// An agent name or tool name as stored: a lowercase letter, then up to 63
+/// lowercase letters, digits, `-`, `_` or `.`.
+pub fn is_valid_agent_or_tool_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('a'..='z'))
+        && name.len() <= 64
+        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '_' | '.'))
+}
+
+/// The one spelling of an agent's self-declared name ("Claude Code" and
+/// "claude-code" are the same agent): lowercase, other characters become
+/// `-`, at most 64 characters. An empty name is `unknown`.
+pub fn agent_name(raw: &str) -> String {
+    let mut name: String = raw
+        .trim()
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .map(|c| if matches!(c, 'a'..='z' | '0'..='9' | '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    if name.is_empty() {
+        return "unknown".to_string();
+    }
+    if !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+        name.insert_str(0, "agent-");
+    }
+    name.truncate(64);
+    name
 }
 
 /// Validates config.toml text.
@@ -385,6 +424,24 @@ pub fn parse_user_config(text: &str) -> Result<UserConfig, String> {
         }
     }
 
+    if let Some(value) = table.get("agent_tools") {
+        let agents = value.as_table().ok_or("agent_tools must be a table of agent names set to lists of tool names")?;
+        for (agent, tools) in agents {
+            if !is_valid_agent_or_tool_name(agent) {
+                return Err(format!("agent_tools.{agent}: not a valid agent name"));
+            }
+            let list = tools.as_array().ok_or_else(|| format!("agent_tools.{agent} must be a list of tool names"))?;
+            let mut refused = Vec::new();
+            for tool in list {
+                match tool.as_str() {
+                    Some(tool) if is_valid_agent_or_tool_name(tool) => refused.push(tool.to_string()),
+                    _ => return Err(format!("agent_tools.{agent}: {tool} is not a valid tool name")),
+                }
+            }
+            config.agent_tools.insert(agent.clone(), refused);
+        }
+    }
+
     Ok(config)
 }
 
@@ -409,6 +466,9 @@ pub enum ConfigChange {
     SearchByMeaning(bool),
     /// Turns one plugin on or off under `[plugins]`; other plugin keys are kept.
     PluginEnabled { id: String, enabled: bool },
+    /// Lets one agent use one tool, or refuses it, under `[agent_tools]`;
+    /// other agents' lists are kept.
+    AgentToolAllowed { agent: String, tool: String, allowed: bool },
 }
 
 /// The file every settings save holds an exclusive lock on, so two saves
@@ -553,6 +613,33 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
                 Some(other) => return Err(format!("plugins must be a table, not {}", other.type_name())),
             };
             ("plugins", plugins)
+        }
+        ConfigChange::AgentToolAllowed { agent, tool, allowed } => {
+            if !is_valid_agent_or_tool_name(&agent) {
+                return Err(format!("{agent} is not a valid agent name"));
+            }
+            if !is_valid_agent_or_tool_name(&tool) {
+                return Err(format!("{tool} is not a valid tool name"));
+            }
+            let mut table = match doc.get("agent_tools") {
+                None => toml_edit::Table::new(),
+                Some(toml_edit::Item::Table(table)) => table.clone(),
+                Some(other) => return Err(format!("agent_tools must be a table, not {}", other.type_name())),
+            };
+            let mut refused = match table.get(&agent) {
+                None => toml_edit::Array::new(),
+                Some(item) => item.as_array().cloned().ok_or_else(|| format!("agent_tools.{agent} must be a list of tool names"))?,
+            };
+            refused.retain(|known| known.as_str() != Some(tool.as_str()));
+            if !allowed {
+                refused.push(tool.as_str());
+            }
+            if refused.is_empty() {
+                table.remove(&agent);
+            } else {
+                table[agent.as_str()] = toml_edit::value(refused);
+            }
+            ("agent_tools", toml_edit::Item::Table(table))
         }
     };
     doc[key] = value;
@@ -1113,5 +1200,55 @@ mod tests {
         let message = load_user_config(dir.path()).unwrap_err();
         assert!(message.contains("config.toml"), "{message}");
         assert!(message.ends_with("keep_media_days must be 1 to 3650, or forever"), "{message}");
+    }
+
+    #[test]
+    fn a_config_without_agent_tools_lets_every_agent_use_every_tool() {
+        let config = parse_user_config("").unwrap();
+        assert!(config.agent_tools.is_empty());
+        assert!(config.agent_may_use("claude-code", "search"));
+    }
+
+    #[test]
+    fn refused_tools_are_read_per_agent() {
+        let config = parse_user_config("[agent_tools]\ncodex = [\"search\", \"get_note\"]\n").unwrap();
+        assert!(!config.agent_may_use("codex", "search"));
+        assert!(!config.agent_may_use("codex", "get_note"));
+        assert!(config.agent_may_use("codex", "timeline"));
+        assert!(config.agent_may_use("claude-code", "search"));
+    }
+
+    #[test]
+    fn bad_agent_tools_are_refused_with_the_key() {
+        assert!(parse_user_config("agent_tools = 3\n").unwrap_err().contains("agent_tools"));
+        assert!(parse_user_config("[agent_tools]\ncodex = \"search\"\n").unwrap_err().contains("agent_tools.codex"));
+        assert!(parse_user_config("[agent_tools]\n\"Bad Name\" = []\n").unwrap_err().contains("agent_tools"));
+        assert!(parse_user_config("[agent_tools]\ncodex = [\"../x\"]\n").unwrap_err().contains("agent_tools.codex"));
+    }
+
+    #[test]
+    fn agent_names_are_normalized_to_one_spelling() {
+        assert_eq!(agent_name("Claude Code"), "claude-code");
+        assert_eq!(agent_name("  "), "unknown");
+        assert_eq!(agent_name("codex-mcp-client"), "codex-mcp-client");
+        assert_eq!(agent_name(&"x".repeat(100)).len(), 64);
+        assert_eq!(agent_name("9lives"), "agent-9lives");
+    }
+
+    #[test]
+    fn a_tool_switch_is_saved_per_agent_and_keeps_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "# mine\nkeep_media_days = 7\n[agent_tools]\nclaude-code = [\"timeline\"]\n").unwrap();
+        let saved = save_config_change(dir.path(), ConfigChange::AgentToolAllowed { agent: "codex".into(), tool: "search".into(), allowed: false }).unwrap();
+        assert!(!saved.agent_may_use("codex", "search"));
+        assert!(!saved.agent_may_use("claude-code", "timeline"));
+        assert_eq!(saved.keep_media_days, KeepDays::Days(7));
+        let again = save_config_change(dir.path(), ConfigChange::AgentToolAllowed { agent: "codex".into(), tool: "search".into(), allowed: false }).unwrap();
+        assert_eq!(again.agent_tools.get("codex").map(|t| t.len()), Some(1));
+        let back = save_config_change(dir.path(), ConfigChange::AgentToolAllowed { agent: "codex".into(), tool: "search".into(), allowed: true }).unwrap();
+        assert!(back.agent_may_use("codex", "search"));
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("# mine"));
+        assert!(save_config_change(dir.path(), ConfigChange::AgentToolAllowed { agent: "Bad Name".into(), tool: "search".into(), allowed: false }).is_err());
     }
 }

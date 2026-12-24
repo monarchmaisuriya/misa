@@ -42,6 +42,9 @@ pub async fn handle_mcp_command(args: &McpArgs) -> Result<()> {
     if let Some(names) = &args.only {
         server = server.only(names.clone());
     }
+    if let Some(agent) = &args.agent {
+        server = server.agent(agent);
+    }
     server
         .serve(tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout())
         .await
@@ -64,7 +67,7 @@ fn client_and_filter(args: &MomentFilterArgs) -> Result<(LocalApiClient, MomentF
     )?;
     let data_dir = data_dir_or_default(&args.data_dir);
     let port = resolve_api_port(&data_dir, args.port)?;
-    Ok((LocalApiClient::over_http(data_dir, port)?, filter))
+    Ok((LocalApiClient::over_http(data_dir, port)?.named(crate::agent_reads::MISA_CLI), filter))
 }
 
 fn print_response(response: &SearchResponse, query: Option<&str>, json: bool) -> Result<()> {

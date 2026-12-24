@@ -159,6 +159,7 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
         .route("/control/plugins/:id/:action", post(control::switch_plugin))
         .route("/control/jobs", get(control::list_jobs))
         .route("/control/jobs/:id/:action", post(control::act_on_job))
+        .route("/control/agent-reads", get(control::agent_reads))
 }
 
 /// The Models page's routes, added by the models plugin.
@@ -257,6 +258,8 @@ impl SCServer {
                 Err(e) => tracing::error!("outside plugins were not loaded: {e:#}"),
             }
         }
+        let reads_dir = self.data_dir.clone();
+        let tools_dir = self.data_dir.clone();
         let plugin_routes = live_routes(&registry);
         registry.start_all();
         // Plugin routes change while Misa runs, so each request reads the
@@ -270,17 +273,25 @@ impl SCServer {
             .with_state(app_state)
             .route("/tools", get({
                 let registry = registry.clone();
-                move || list_tools(registry.clone())
+                move |headers: axum::http::HeaderMap| list_tools(registry.clone(), headers)
             }))
             .route("/tools/:name", post(
                 move |axum::extract::Path(name): axum::extract::Path<String>,
+                      headers: axum::http::HeaderMap,
                       axum::Json(input): axum::Json<serde_json::Value>| {
-                    call_tool(registry.clone(), name, input)
+                    call_tool(registry.clone(), tools_dir.clone(), headers, name, input)
                 },
             ))
             .fallback_service(plugin_api)
             .layer(axum::middleware::from_fn(
                 crate::routes::timezone::timestamp_middleware,
+            ))
+            // Inside the token check: only authorized reads are logged.
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    log_data_read(&req, reads_dir.clone());
+                    next.run(req)
+                },
             ))
             .layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
@@ -317,10 +328,42 @@ impl SCServer {
     }
 }
 
+/// Logs a read of `/search` or `/timeline` with its caller. These routes
+/// are recorded but never limited: the window and the daily note job read
+/// through them, and agents reach them only through `/tools/{name}`.
+fn log_data_read(req: &axum::extract::Request, data_dir: Option<PathBuf>) {
+    let tool = match req.uri().path() {
+        "/search" => "search",
+        "/timeline" => "timeline",
+        _ => return,
+    };
+    let Some(caller) = crate::agent_reads::caller_of(req.headers()) else { return };
+    let pairs: Vec<(String, String)> = req
+        .uri()
+        .query()
+        .and_then(|q| reqwest::Url::parse(&format!("http://local/?{q}")).ok())
+        .map(|url| url.query_pairs().into_owned().collect())
+        .unwrap_or_default();
+    let value = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
+    let query = if tool == "search" { value("q") } else { format!("{}..{}", value("start_time"), value("end_time")) };
+    crate::agent_reads::record_in_background(data_dir, caller, tool, query);
+}
+
 /// `GET /tools`: the agent tools of plugins that are on, in MCP's
 /// `tools/list` shape.
-async fn list_tools(registry: Arc<EngineRegistry>) -> axum::Json<serde_json::Value> {
-    let tools: Vec<_> = registry.tools().into_iter().map(|tool| tool.spec).collect();
+async fn list_tools(registry: Arc<EngineRegistry>, headers: axum::http::HeaderMap) -> axum::Json<serde_json::Value> {
+    // A tool the owner turned off for this caller is not offered to it.
+    let caller = crate::agent_reads::caller_of(&headers);
+    let config = crate::live_settings::current_config();
+    let tools: Vec<_> = registry
+        .tools()
+        .into_iter()
+        .map(|tool| tool.spec)
+        .filter(|spec| match (&caller, &config) {
+            (Some(caller), Some(config)) => config.agent_may_use(caller, &spec.name),
+            _ => true,
+        })
+        .collect();
     axum::Json(serde_json::json!({ "tools": tools }))
 }
 
@@ -330,6 +373,8 @@ async fn list_tools(registry: Arc<EngineRegistry>) -> axum::Json<serde_json::Val
 /// the two apart.
 async fn call_tool(
     registry: Arc<EngineRegistry>,
+    data_dir: Option<PathBuf>,
+    headers: axum::http::HeaderMap,
     name: String,
     input: serde_json::Value,
 ) -> axum::response::Response {
@@ -340,6 +385,18 @@ async fn call_tool(
             &format!("no plugin that is on offers the tool {name:?}"),
         );
     };
+    if let Some(caller) = crate::agent_reads::caller_of(&headers) {
+        let query = input.to_string();
+        let decision = tokio::task::spawn_blocking(move || {
+            crate::agent_reads::check_and_record(data_dir.as_deref(), &caller, &name, &query, true)
+        })
+        .await;
+        match decision {
+            Ok(Ok(())) => {}
+            Ok(Err(refused)) => return json_error(axum::http::StatusCode::FORBIDDEN, &refused.0),
+            Err(e) => return json_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, &format!("the tool check stopped: {e}")),
+        }
+    }
     match (tool.handler)(input).await {
         Ok(result) => axum::Json(serde_json::json!({ "result": result })).into_response(),
         Err(e) => json_error(axum::http::StatusCode::UNPROCESSABLE_ENTITY, &format!("{e:#}")),

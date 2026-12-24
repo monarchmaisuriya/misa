@@ -146,6 +146,12 @@ pub struct LocalApiClient {
     data_dir: PathBuf,
     port: u16,
     transport: Box<dyn ApiTransport>,
+    /// The name sent in `x-misa-agent`, which the agent-read log records and
+    /// per-agent tool limits read.
+    caller: std::sync::RwLock<String>,
+    /// Send the recorder's per-launch secret, so a hop inside the recorder
+    /// is not logged a second time. Only the recorder holds the secret.
+    internal: bool,
 }
 
 impl LocalApiClient {
@@ -171,7 +177,39 @@ impl LocalApiClient {
             data_dir,
             port,
             transport,
+            caller: std::sync::RwLock::new("unknown".to_string()),
+            internal: false,
         }
+    }
+
+    /// Names the caller in every request (see `agent_reads`).
+    pub fn named(self, caller: &str) -> Self {
+        self.set_caller(caller);
+        self
+    }
+
+    /// Changes the caller name, for an MCP server that learns its client's
+    /// name from `initialize`.
+    pub fn set_caller(&self, caller: &str) {
+        *self.caller.write().unwrap_or_else(|e| e.into_inner()) = misa_config::agent_name(caller);
+    }
+
+    /// Marks every request as the recorder's own internal hop. Use only
+    /// inside the recorder process.
+    pub fn internal(mut self) -> Self {
+        self.internal = true;
+        self
+    }
+
+    fn request(&self, route: &str, params: Vec<(&str, String)>) -> Result<reqwest::Request> {
+        let mut request = authorized_get(&self.data_dir, self.port, route, params)?;
+        let headers = request.headers_mut();
+        let caller = self.caller.read().unwrap_or_else(|e| e.into_inner()).clone();
+        headers.insert(crate::agent_reads::AGENT_HEADER, caller.parse().context("caller name is not a valid header value")?);
+        if self.internal {
+            headers.insert(crate::agent_reads::INTERNAL_HEADER, crate::agent_reads::internal_secret().parse()?);
+        }
+        Ok(request)
     }
 
     /// Full-text search over screen text and transcripts.
@@ -217,7 +255,7 @@ impl LocalApiClient {
 
     /// The agent tools of Misa's plugins that are on, from `GET /tools`.
     pub async fn tools(&self) -> Result<serde_json::Value> {
-        let request = authorized_get(&self.data_dir, self.port, "/tools", Vec::new())?;
+        let request = self.request("/tools", Vec::new())?;
         let (status, body) = self.transport.send(request).await?;
         ensure!(status == 200, "Misa answered {status} for its tool list");
         let answer: serde_json::Value =
@@ -233,7 +271,7 @@ impl LocalApiClient {
     /// means Misa could not be asked; the inner one is the tool's own
     /// failure, which an agent can read and act on.
     pub async fn call_tool(&self, name: &str, input: &serde_json::Value) -> Result<std::result::Result<serde_json::Value, String>> {
-        let mut request = authorized_get(&self.data_dir, self.port, &format!("/tools/{name}"), Vec::new())?;
+        let mut request = self.request(&format!("/tools/{name}"), Vec::new())?;
         *request.method_mut() = reqwest::Method::POST;
         request.headers_mut().insert(
             reqwest::header::CONTENT_TYPE,
@@ -247,7 +285,8 @@ impl LocalApiClient {
         match status {
             200 => answer.get("result").cloned().map(Ok).context("Misa's tool answer has no result"),
             404 => Err(anyhow!("unknown tool: {name}")),
-            422 => Ok(Err(message())),
+            // 403: the owner turned this tool off for this agent.
+            403 | 422 => Ok(Err(message())),
             _ => Err(anyhow!("Misa answered {status} for the tool {name}: {}", message())),
         }
     }
@@ -265,7 +304,7 @@ impl LocalApiClient {
         // Keep timestamps in UTC; callers convert to local time for display.
         params.push(("timezone", "utc".to_string()));
 
-        let request = authorized_get(&self.data_dir, self.port, route, params)?;
+        let request = self.request(route, params)?;
 
         let (status, body) = self.transport.send(request).await?;
         match status {

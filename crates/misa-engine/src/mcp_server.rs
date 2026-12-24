@@ -29,11 +29,21 @@ pub struct McpServer {
     /// When set, the only tool names this server lists and runs. Chat turns
     /// use it, so an agent CLI reaches Misa's own tools and nothing else.
     only: Option<Vec<String>>,
+    /// Set by `--agent`: the caller name sent to Misa, which then ignores
+    /// the client's own name from `initialize`.
+    agent: Option<String>,
 }
 
 impl McpServer {
     pub fn new(api: LocalApiClient) -> Self {
-        Self { api, only: None }
+        Self { api, only: None, agent: None }
+    }
+
+    /// Names every request with `agent`, whatever the client calls itself.
+    pub fn agent(mut self, agent: &str) -> Self {
+        self.api.set_caller(agent);
+        self.agent = Some(agent.to_string());
+        self
     }
 
     /// Lists and runs only `names`; any other call is refused.
@@ -80,7 +90,16 @@ impl McpServer {
         let id = message.get("id").cloned()?;
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
-            "initialize" => Ok(initialize_result(&params)),
+            "initialize" => {
+                // The client's name is what the agent-read log records and
+                // per-agent tool limits read, unless `--agent` fixed it.
+                if self.agent.is_none() {
+                    if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+                        self.api.set_caller(name);
+                    }
+                }
+                Ok(initialize_result(&params))
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(self.list_tools().await),
             "tools/call" => self.call_tool(&params).await,
@@ -95,15 +114,16 @@ impl McpServer {
     async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        if !self.current_tools().await.iter().any(|tool| tool.get("name").and_then(Value::as_str) == Some(name)) {
+        // Misa alone decides what exists and who may use it: it answers 404
+        // for a tool no plugin offers and 403 for one the owner turned off
+        // for this agent, and logs the attempt.
+        if !self.offers(name) {
             return Err((INVALID_PARAMS, format!("unknown tool: {name}")));
         }
-        let outcome = match name {
-            "search" => search_tool(&self.api, &args).await,
-            "timeline" => timeline_tool(&self.api, &args).await,
-            // get_note and every plugin tool run in Misa, which holds the
-            // data key that encrypted notes need.
-            _ => match self.api.call_tool(name, &args).await {
+        // Every tool runs in Misa, through `/tools/{name}`: that is where the
+        // agent-read log and per-agent limits live, and Misa holds the data
+        // key that encrypted notes need.
+        let outcome = match self.api.call_tool(name, &args).await {
                 Ok(Ok(Value::String(text))) => Ok(text),
                 Ok(Ok(value)) => Ok(value.to_string()),
                 Ok(Err(message)) => Err(anyhow::anyhow!(message)),
@@ -111,7 +131,6 @@ impl McpServer {
                     return Err((INVALID_PARAMS, e.to_string()))
                 }
                 Err(e) => Err(e),
-            },
         };
         // Tool failures go back as a result the agent can read and act on.
         Ok(match outcome {

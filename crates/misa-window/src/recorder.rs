@@ -60,6 +60,9 @@ pub struct SettingsState {
     pub continuous_interval_seconds: u32,
     pub search_by_meaning: bool,
     pub api_port: u16,
+    /// The tools each agent may not use; an agent missing here may use all.
+    #[serde(default)]
+    pub agent_tools: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// `Ok(None)` when Misa is not running, or has not loaded its config yet.
@@ -75,6 +78,32 @@ pub async fn settings(data_dir: &Path) -> Result<Option<SettingsState>> {
 /// and values `/control/settings` takes.
 pub async fn set_setting(data_dir: &Path, kind: &str, value: serde_json::Value) -> Result<()> {
     change(data_dir, "settings", serde_json::json!({ "kind": kind, "value": value })).await
+}
+
+/// One agent read from Misa's read log.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentRead {
+    /// RFC 3339, UTC.
+    pub at: String,
+    pub caller: String,
+    pub tool: String,
+    pub allowed: bool,
+    pub query: String,
+}
+
+/// The newest agent reads of the last `days` days, newest first. `Ok(None)`
+/// when Misa is not running.
+pub async fn agent_reads(data_dir: &Path, days: u32) -> Result<Option<Vec<AgentRead>>> {
+    #[derive(Deserialize)]
+    struct Reads {
+        reads: Vec<AgentRead>,
+    }
+    Ok(read::<Reads>(data_dir, &format!("agent-reads?days={days}")).await?.map(|reads| reads.reads))
+}
+
+/// Lets `agent` use `tool`, or stops it.
+pub async fn allow_agent_tool(data_dir: &Path, agent: &str, tool: &str, allowed: bool) -> Result<()> {
+    set_setting(data_dir, "agent_tool_allowed", serde_json::json!({ "agent": agent, "tool": tool, "allowed": allowed })).await
 }
 
 /// The menu's "Choose image..." for one state ("active" or "inactive").

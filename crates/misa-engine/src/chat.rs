@@ -838,6 +838,8 @@ async fn answer_turn(
             env.data_dir.display().to_string(),
             "--port".to_string(),
             env.api_port.to_string(),
+            "--agent".to_string(),
+            crate::agent_reads::CHAT.to_string(),
         ],
         names,
     };
@@ -910,7 +912,7 @@ async fn ollama_turn(
         for call in calls {
             let name = call["function"]["name"].as_str().unwrap_or("").to_string();
             let arguments = call["function"]["arguments"].clone();
-            let result = run_tool(tools, &name, arguments.clone()).await;
+            let result = run_tool(&env.data_dir, tools, &name, arguments.clone()).await;
             let use_ = ToolUse { name: name.clone(), summary: shorten(&arguments.to_string(), 120) };
             note_tool_use(&env.data_dir, turn, use_.clone()).await;
             used.push(use_);
@@ -922,7 +924,12 @@ async fn ollama_turn(
 
 /// A tool's result as text for the model. An error goes back to the model
 /// too, so it can try another way.
-async fn run_tool(tools: &[Tool], name: &str, arguments: Value) -> String {
+async fn run_tool(data_dir: &std::path::Path, tools: &[Tool], name: &str, arguments: Value) -> String {
+    // Ollama's tool calls run here, not through `/tools/{name}`, so chat's
+    // reads are logged and limited here the same way.
+    if let Err(refused) = crate::agent_reads::check_and_record(Some(data_dir), crate::agent_reads::CHAT, name, &arguments.to_string(), true) {
+        return format!("Error: {}", refused.0);
+    }
     let Some(tool) = tools.iter().find(|t| t.spec.name == name) else {
         return format!("Error: there is no tool named {name:?}");
     };

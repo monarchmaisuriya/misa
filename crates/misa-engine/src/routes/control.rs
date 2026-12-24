@@ -35,10 +35,11 @@ pub const CONTROL_ROUTES: &[&str] = &[
     "/control/models",
     "/control/models/speech",
     "/control/chats",
+    "/control/agent-reads",
 ];
 
 /// The `kind` names `/control/settings` accepts, one per `ConfigChange` kind.
-pub const SETTING_KINDS: [&str; 13] = [
+pub const SETTING_KINDS: [&str; 14] = [
     "capture_mode",
     "keep_media_days",
     "keep_text_days",
@@ -52,6 +53,7 @@ pub const SETTING_KINDS: [&str; 13] = [
     "excluded_apps_removed",
     "continuous_interval_seconds",
     "search_by_meaning",
+    "agent_tool_allowed",
 ];
 
 #[derive(Debug, Serialize)]
@@ -288,6 +290,8 @@ pub struct Settings {
     pub built_in_excluded_apps: &'static [&'static str],
     pub continuous_interval_seconds: u32,
     pub search_by_meaning: bool,
+    /// Tools each agent may not use.
+    pub agent_tools: std::collections::BTreeMap<String, Vec<String>>,
     /// The port this server listens on. Read-only: a change in config.toml
     /// takes effect after a restart.
     pub api_port: u16,
@@ -313,6 +317,7 @@ impl Settings {
             built_in_excluded_apps: DEFAULT_EXCLUDED_APPS,
             continuous_interval_seconds: config.continuous_interval_s,
             search_by_meaning: config.search_by_meaning,
+            agent_tools: config.agent_tools.clone(),
             api_port,
         }
     }
@@ -320,6 +325,27 @@ impl Settings {
 
 /// The database facts `misa status` and `misa doctor` show, read with the key
 /// this process holds, so those commands never read the keychain while Misa runs.
+#[derive(Deserialize)]
+pub struct AgentReadsQuery {
+    days: Option<i64>,
+}
+
+/// `GET /control/agent-reads?days=N`: the newest reads of the last N days
+/// (default 7), at most 500.
+pub async fn agent_reads(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<AgentReadsQuery>,
+) -> Response {
+    let Some(dir) = state.recorder_control.as_ref().map(|control| control.data_dir.clone()) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "this program keeps no agent-read log").into_response();
+    };
+    let days = query.days.unwrap_or(7);
+    match tokio::task::spawn_blocking(move || crate::agent_reads::recent(&dir, days, 500)).await {
+        Ok(reads) => Json(serde_json::json!({ "reads": reads })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("reading the agent-read log stopped: {e}")).into_response(),
+    }
+}
+
 pub async fn data_facts(State(state): State<Arc<AppState>>) -> Result<Json<crate::data_facts::DataFacts>, (StatusCode, String)> {
     let failed = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     let mut conn = state.db.pool.acquire().await.map_err(|e| failed(e.into()))?;
@@ -574,6 +600,15 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
                 .ok_or_else(|| format!("{kind} must be 1 to 60"))?,
         ),
         "search_by_meaning" => ConfigChange::SearchByMeaning(flag()?),
+        "agent_tool_allowed" => {
+            let field = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+            let message = || format!("{kind} must be {{\"agent\": name, \"tool\": name, \"allowed\": true or false}}");
+            ConfigChange::AgentToolAllowed {
+                agent: field("agent").ok_or_else(message)?,
+                tool: field("tool").ok_or_else(message)?,
+                allowed: value.get("allowed").and_then(Value::as_bool).ok_or_else(message)?,
+            }
+        }
         _ => return Err(format!("unknown setting kind {kind}")),
     })
 }
@@ -611,6 +646,11 @@ mod tests {
             ("excluded_apps_removed", json!("Signal"), ConfigChange::ExcludedAppsRemoved("Signal".into())),
             ("continuous_interval_seconds", json!(5), ConfigChange::ContinuousIntervalSeconds(5)),
             ("search_by_meaning", json!(false), ConfigChange::SearchByMeaning(false)),
+            (
+                "agent_tool_allowed",
+                json!({"agent": "codex-mcp-client", "tool": "search", "allowed": false}),
+                ConfigChange::AgentToolAllowed { agent: "codex-mcp-client".into(), tool: "search".into(), allowed: false },
+            ),
         ];
         let kinds: Vec<&str> = cases.iter().map(|(kind, _, _)| *kind).collect();
         assert_eq!(kinds, SETTING_KINDS);

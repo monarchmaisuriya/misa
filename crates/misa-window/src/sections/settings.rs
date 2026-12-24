@@ -249,6 +249,7 @@ fn from_file(config: &UserConfig) -> SettingsState {
         continuous_interval_seconds: config.continuous_interval_s,
         search_by_meaning: config.search_by_meaning,
         api_port: config.api_port.unwrap_or(misa_config::DEFAULT_API_PORT),
+        agent_tools: config.agent_tools.clone(),
     }
 }
 

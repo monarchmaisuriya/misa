@@ -260,7 +260,8 @@ async fn daily_records_list_the_local_day_oldest_first() {
 
 /// A call, then 300 screen moments one second apart, captured the way the
 /// recorder stores them: the text comes from the accessibility tree.
-async fn call_then_busy_screen() -> Router {
+/// The running recorder always has a data folder; its agent tools need it.
+async fn call_then_busy_screen(data_dir: &Path) -> Router {
     let db = Arc::new(
         DatabaseManager::new("sqlite::memory:", Default::default())
             .await
@@ -306,13 +307,13 @@ async fn call_then_busy_screen() -> Router {
         .await
         .unwrap();
     }
-    router_for(db).await
+    router_reading(db, Some(data_dir)).await
 }
 
 #[tokio::test]
 async fn a_mixed_answer_is_full_and_says_what_it_leaves_out() {
     let dir = data_dir_with_token(TOKEN);
-    let api = client_for(dir.path(), call_then_busy_screen().await);
+    let api = client_for(dir.path(), call_then_busy_screen(dir.path()).await);
     let day = |app, limit| filter("2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z", app, None, Some(limit));
 
     for response in [
@@ -360,7 +361,7 @@ async fn an_answer_with_everything_mentions_nothing_left_out() {
 #[tokio::test]
 async fn mcp_tells_the_agent_what_an_answer_leaves_out() {
     let dir = data_dir_with_token(TOKEN);
-    let server = McpServer::new(client_for(dir.path(), call_then_busy_screen().await));
+    let server = McpServer::new(client_for(dir.path(), call_then_busy_screen(dir.path()).await));
     let day = json!({ "since": "2026-12-20T00:00:00Z", "until": "2026-12-21T00:00:00Z", "limit": 50 });
     let replies = mcp_session(&server, &[call(1, "timeline", day)]).await;
     let (answer, failed) = tool_text(&replies[0]);
