@@ -1,7 +1,7 @@
 # Rewrite the Misa window in Dioxus with Rust/UI components and the shadcn look
 
 - Date: 2026-12-24 21:22
-- Status: in progress (part 2 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
+- Status: in progress (part 3 of 9 done); approved (the task brief below is the sign-off); full, because the whole window is rewritten and a framework is replaced
 - Repos: misa (branch `dioxus-window`, checkout `/Users/monarchmaisuriya/Experiment/misa-dioxus`)   Folders: `crates/misa-window`, `app`, `scripts`, `docs`   Files: see the file table under Parts
 - Subagents: none for the foundation and Chat; one per page for the parts marked so under Parts
 
@@ -393,9 +393,9 @@ No flag. Side effects a rollback cannot undo: none; no stored format changes. La
 
 ### Part 3: Chat
 
-- [ ] `markdown.rs` drawing as elements; link rule. Done: the existing parse tests pass; a render test shows no Markdown marks and no raw HTML.
-- [ ] Chat view and container: every row of Today section 3.3. Done: tests for send, first message, cloud confirm once per service, refusal, retry, stop, voice, spoken replies, delete of the open chat.
-- [ ] `parts.rs` walked through six pages on paper, then frozen.
+- [x] `markdown.rs` drawing as elements; link rule. Done: the existing parse tests pass; a render test shows no Markdown marks and no raw HTML.
+- [x] Chat view and container: every row of Today section 3.3. Done: tests for send, first message, cloud confirm once per service, refusal, retry, stop, voice, spoken replies, delete of the open chat.
+- [x] `parts.rs` walked through six pages on paper, then frozen.
 
 ### Part 4: Calls, Notes, Get started (one subagent each allowed)
 
@@ -488,6 +488,21 @@ VERIFY: ran `cargo test -p misa-window --lib` with `default_open: false` before 
 VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 53 passed)
 VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
 VERIFY: ran the window as a scratch app bundle on a fake data folder, dark mode, 1200 x 800: PASS (open on Chat: one sidebar, Chat marked; collapsed on Agents: icons only, Settings icon marked; open on Agents: eight settings pages, Agents marked)
+
+### Part 3: Chat
+
+- `src/markdown.rs` draws parsed Markdown as elements. A link is a focusable `span` that opens only web and mail addresses through `/usr/bin/open`; any other address shows as plain text.
+- `src/pages/chat.rs` splits the page in three: `Talk` holds every rule (send, first message, the cloud question once per service, refusal, retry, stop, the mic, spoken replies), `ChatView` draws one state, and `ChatPage` joins them to Misa. The Chat page stays mounted and hidden while another page shows, so an answer still arrives and typed text stays.
+- `src/parts.rs` holds the parts every later page uses: `Page`, `Group`, `Row`, `Says`, `Failed`, `Confirm` and `RunResult`. Walked through Chat, Notes, Recording, Agents, Plugins and Maintenance: each state of those pages in the Today file maps to one of these parts. Chat's cloud question and refusal line use `Confirm` and `Failed`.
+- `src/fake_misa.rs` is a test-only stand-in for the recorder's local API, so the tests send real requests.
+- Changed behaviour, shown to the user at the end: a message sent while a chosen chat is still loading goes to that chat (the old window made a new chat); a late read of a chat the reader left is dropped; pressing Send always stops the voice.
+- The copied composer text area takes an accessible name and an id; the Chat page sets it to full width.
+- Not checked in this part, left for the Part 9 run with a fake recorder: a live send, the 1 s reading of an answering chat, focus and scroll, the mic and the voice.
+
+VERIFY: ran `cargo test -p misa-window --lib` with four rules broken on purpose (link rule, cloud question, late read, empty first chat): FAIL (exit 101; the 7 tests that name those rules failed)
+VERIFY: ran `cargo test -p misa-window --lib`: PASS (exit 0; 98 passed)
+VERIFY: ran `cargo build --workspace -p misa-window`: PASS (exit 0)
+VERIFY: ran the window as a scratch app bundle on a fake data folder, dark mode, 1200 x 800, Chat page: PASS after one fix (the composer was drawn narrow and centered; it now fills its box)
 
 ## Open questions
 

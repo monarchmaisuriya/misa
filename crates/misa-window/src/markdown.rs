@@ -1,17 +1,13 @@
-//! Draws Markdown: chat answers and notes. Both pages call `markdown` so a
+//! Draws Markdown: chat answers and notes. Both pages use `Markdown` so a
 //! heading, a list or a piece of code looks the same in each, and no
 //! Markdown marker (`**`, a leading `#`, a code fence) reaches the screen.
+//! Every piece is drawn as an element with text inside it; nothing here
+//! hands the page a string of HTML, so a note cannot add markup of its own.
 
 use std::ops::Range;
 
-use gpui::{
-    div, prelude::*, relative, AnyElement, Div, ElementId, Role, FontStyle, FontWeight, HighlightStyle, InteractiveText,
-    SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
-};
+use dioxus::prelude::*;
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-
-use crate::fonts::MONO;
-use crate::theme::{Theme, Type};
 
 /// How a piece of running text is set.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -24,7 +20,7 @@ struct Look {
 }
 
 /// One line of running text: its words, and the looks and links over them.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct Inline {
     pub text: String,
     looks: Vec<(Range<usize>, Look)>,
@@ -50,7 +46,7 @@ impl Inline {
 }
 
 /// A block of a Markdown text, in the order it is read.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Paragraph(Inline),
     Heading(u8, Inline),
@@ -299,8 +295,6 @@ fn heading_level(level: HeadingLevel) -> u8 {
     }
 }
 
-/// Draws a Markdown text as a column of blocks. `id` keeps the element ids
-/// of two texts on one page apart.
 /// The words of `text` without Markdown marks, one block per line, for
 /// reading aloud. Code blocks are left out: read aloud they are noise.
 pub fn spoken(text: &str) -> String {
@@ -326,94 +320,90 @@ fn pieces(blocks: &[Block], with_code: bool) -> Vec<String> {
     out
 }
 
-pub fn markdown(id: impl Into<SharedString>, text: &str, theme: Theme) -> Div {
-    let id: SharedString = id.into();
-    let mut counter = 0;
-    column(&id, &blocks(text), theme, &mut counter).line_height(relative(1.6))
-}
-
-fn column(id: &SharedString, blocks: &[Block], theme: Theme, counter: &mut usize) -> Div {
-    div().flex().flex_col().gap_3().min_w_0().children(blocks.iter().map(|block| draw(id, block, theme, counter)))
-}
-
-fn draw(id: &SharedString, block: &Block, theme: Theme, counter: &mut usize) -> AnyElement {
-    match block {
-        Block::Paragraph(line) => div().text_color(theme.text).child(words(id, line, theme, counter)).into_any_element(),
-        Block::Heading(level, line) => {
-            *counter += 1;
-            let heading = div().id(ElementId::Name(format!("{id}-heading-{counter}").into())).role(Role::Heading).aria_level(*level as usize).text_color(theme.text).pt_1();
-            let heading = match level {
-                1 => heading.title(),
-                2 => heading.heading(),
-                _ => heading.label(),
-            };
-            heading.child(words(id, line, theme, counter)).into_any_element()
+/// A Markdown text as a column of blocks.
+#[component]
+pub fn Markdown(text: String, #[props(into, optional)] class: Option<String>) -> Element {
+    let class = class.unwrap_or_default();
+    rsx! {
+        div { "data-name": "Markdown", class: "flex min-w-0 flex-col gap-3 text-sm leading-relaxed {class}",
+            Column { blocks: blocks(&text) }
         }
-        Block::List { start, items } => div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(items.iter().enumerate().map(|(index, item)| {
-                let marker = match start {
-                    Some(first) => format!("{}.", first + index as u64),
-                    None => "•".to_string(),
-                };
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().flex_none().min_w_4().text_color(theme.muted).child(marker))
-                    .child(column(id, item, theme, counter).gap_1().flex_1())
-            }))
-            .into_any_element(),
-        Block::Code(code) => div()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(theme.hover)
-            .text_color(theme.text)
-            .code()
-            .line_height(relative(1.5))
-            .child(code.clone())
-            .into_any_element(),
-        Block::Quote(inside) => div()
-            .pl_3()
-            .border_l_2()
-            .border_color(theme.line)
-            .text_color(theme.muted)
-            .child(column(id, inside, theme, counter))
-            .into_any_element(),
-        Block::Rule => div().h_px().bg(theme.line).into_any_element(),
-        Block::Table { align, head, rows } => {
-            let width = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
-            let row = |cells: &[Inline], strong: bool, counter: &mut usize| {
-                div()
-                    .flex()
-                    .gap_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.line)
-                    .children((0..width).map(|at| {
-                        let cell = div().flex_1().min_w_0().text_color(if strong { theme.muted } else { theme.text });
-                        let cell = if strong { cell.label() } else { cell };
-                        let cell = match align.get(at) {
-                            Some(Alignment::Right) => cell.text_right(),
-                            Some(Alignment::Center) => cell.text_center(),
-                            _ => cell,
-                        };
-                        match cells.get(at) {
-                            Some(line) => cell.child(words(id, line, theme, counter)),
-                            None => cell,
-                        }
-                    }))
+    }
+}
+
+#[component]
+fn Column(blocks: Vec<Block>) -> Element {
+    rsx! {
+        for block in blocks {
+            Drawn { block }
+        }
+    }
+}
+
+#[component]
+fn Drawn(block: Block) -> Element {
+    match block {
+        Block::Paragraph(line) => rsx! { p { class: "wrap-break-word", Words { line } } },
+        Block::Heading(level, line) => {
+            let class = match level {
+                1 => "mt-2 text-xl font-semibold tracking-tight",
+                2 => "mt-2 text-base font-semibold tracking-tight",
+                _ => "mt-1 text-sm font-semibold",
             };
-            let mut table = div().flex().flex_col();
-            if !head.is_empty() {
-                table = table.child(row(head, true, counter));
+            rsx! { div { role: "heading", "aria-level": "{level}", class: "{class}", Words { line } } }
+        }
+        Block::List { start, items } => rsx! {
+            div { role: "list", class: "flex flex-col gap-1",
+                for (index, item) in items.into_iter().enumerate() {
+                    div { role: "listitem", class: "flex gap-2",
+                        span { class: "min-w-4 shrink-0 text-muted-foreground",
+                            match start {
+                                Some(first) => format!("{}.", first + index as u64),
+                                None => "\u{2022}".to_string(),
+                            }
+                        }
+                        div { class: "flex min-w-0 flex-1 flex-col gap-1", Column { blocks: item } }
+                    }
+                }
             }
-            for cells in rows {
-                table = table.child(row(cells, false, counter));
+        },
+        Block::Code(code) => rsx! {
+            pre { class: "overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs leading-normal", "{code}" }
+        },
+        Block::Quote(inside) => rsx! {
+            div { class: "flex flex-col gap-3 border-l-2 pl-3 text-muted-foreground", Column { blocks: inside } }
+        },
+        Block::Rule => rsx! { div { role: "separator", class: "h-px bg-border" } },
+        Block::Table { align, head, rows } => {
+            let side = move |at: usize| match align.get(at) {
+                Some(Alignment::Right) => "text-right",
+                Some(Alignment::Center) => "text-center",
+                _ => "text-left",
+            };
+            rsx! {
+                div { class: "overflow-x-auto",
+                    table { class: "w-full text-sm",
+                        if !head.is_empty() {
+                            thead {
+                                tr { class: "border-b",
+                                    for (at, line) in head.into_iter().enumerate() {
+                                        th { class: "px-2 py-1.5 font-medium text-muted-foreground {side(at)}", Words { line } }
+                                    }
+                                }
+                            }
+                        }
+                        tbody {
+                            for cells in rows {
+                                tr { class: "border-b last:border-0",
+                                    for (at, line) in cells.into_iter().enumerate() {
+                                        td { class: "px-2 py-1.5 align-top {side(at)}", Words { line } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            table.into_any_element()
         }
     }
 }
@@ -421,59 +411,124 @@ fn draw(id: &SharedString, block: &Block, theme: Theme, counter: &mut usize) -> 
 /// Only web and mail links open; anything else (a file, an app's own link)
 /// stays as text, because a note or an answer could hold any link.
 fn opens(url: &str) -> bool {
-    let url = url.trim().to_ascii_lowercase();
-    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+    crate::open::is_safe_link(url)
 }
 
-fn words(id: &SharedString, line: &Inline, theme: Theme, counter: &mut usize) -> AnyElement {
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = line
+/// One line of running text. Each run of one look is its own span; a run
+/// under a link that may open is a link the keyboard can reach.
+#[component]
+fn Words(line: Inline) -> Element {
+    let runs: Vec<(String, Look, Option<String>)> = line
         .looks
         .iter()
-        .filter(|(_, look)| *look != Look::default())
         .map(|(range, look)| {
-            let mut style = HighlightStyle::default();
-            if look.strong {
-                style.font_weight = Some(FontWeight::SEMIBOLD);
-            }
-            if look.emphasis {
-                style.font_style = Some(FontStyle::Italic);
-            }
-            if look.code {
-                style.background_color = Some(theme.hover);
-            }
-            if look.struck {
-                style.strikethrough = Some(StrikethroughStyle { thickness: gpui::px(1.), color: Some(theme.muted) });
-            }
-            if look.link {
-                style.color = Some(theme.focus);
-                style.underline = Some(UnderlineStyle { thickness: gpui::px(1.), color: Some(theme.focus), wavy: false });
-            }
-            (range.clone(), style)
+            let link = line
+                .links
+                .iter()
+                .find(|(over, url)| over.start <= range.start && range.end <= over.end && opens(url))
+                .map(|(_, url)| url.clone());
+            (line.text[range.clone()].to_string(), *look, link)
         })
         .collect();
-    let mono: Vec<(Range<usize>, SharedString)> =
-        line.looks.iter().filter(|(_, look)| look.code).map(|(range, _)| (range.clone(), MONO.into())).collect();
-    let text = StyledText::new(line.text.clone()).with_highlights(highlights).with_font_family_overrides(mono);
-    let links: Vec<(Range<usize>, String)> = line.links.iter().filter(|(_, url)| opens(url)).cloned().collect();
-    if links.is_empty() {
-        return text.into_any_element();
-    }
-    *counter += 1;
-    let element_id = ElementId::Name(format!("{id}-link-{counter}").into());
-    let ranges = links.iter().map(|(range, _)| range.clone()).collect();
-    let urls: Vec<String> = links.into_iter().map(|(_, url)| url).collect();
-    InteractiveText::new(element_id, text)
-        .on_click(ranges, move |index, _, cx| {
-            if let Some(url) = urls.get(index) {
-                cx.open_url(url);
+    rsx! {
+        for (words, look, link) in runs {
+            if let Some(url) = link {
+                span {
+                    role: "link",
+                    tabindex: "0",
+                    title: "{url}",
+                    class: "cursor-pointer underline underline-offset-4 {look.class()}",
+                    onclick: { let url = url.clone(); move |_| follow(&url) },
+                    onkeydown: move |event| {
+                        if event.key() == Key::Enter {
+                            follow(&url);
+                        }
+                    },
+                    "{words}"
+                }
+            } else if look == Look::default() {
+                "{words}"
+            } else {
+                span { class: "{look.class()}", "{words}" }
             }
-        })
-        .into_any_element()
+        }
+    }
+}
+
+fn follow(url: &str) {
+    if let Err(error) = crate::open::open_link(url) {
+        eprintln!("could not open the link: {error:#}");
+    }
+}
+
+impl Look {
+    fn class(self) -> String {
+        let mut class = Vec::new();
+        if self.strong {
+            class.push("font-semibold");
+        }
+        if self.emphasis {
+            class.push("italic");
+        }
+        if self.code {
+            class.push("rounded bg-muted px-1 py-0.5 font-mono text-xs");
+        }
+        if self.struck {
+            class.push("line-through decoration-muted-foreground");
+        }
+        if self.link {
+            class.push("underline-offset-4");
+        }
+        class.join(" ")
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn html(text: &str) -> String {
+        let mut dom = VirtualDom::new_with_props(Markdown, MarkdownProps { text: text.to_string(), class: None });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn the_page_shows_no_markdown_marks() {
+        let page = html(LONG_NOTE);
+        for mark in ["**", "```", "## ", "](", "| ---"] {
+            assert!(!page.contains(mark), "{mark} reached the page");
+        }
+        assert!(page.contains("aria-level=\"2\""), "{page}");
+        assert!(page.contains("<table"), "{page}");
+        assert!(page.contains("role=\"listitem\""), "{page}");
+    }
+
+    #[test]
+    fn markup_inside_the_text_is_shown_as_text() {
+        let page = html("Hello <script>alert(1)</script> and <img src=x onerror=alert(1)>\n\n<div onclick=\"x()\">block</div>");
+        assert!(!page.contains("<script"), "{page}");
+        assert!(!page.contains("<img"), "{page}");
+        assert!(!page.contains("<div onclick"), "{page}");
+        assert!(page.contains("&#60;script&#62;alert(1)"), "the text is shown, escaped: {page}");
+    }
+
+    #[test]
+    fn only_a_web_or_mail_link_is_drawn_as_a_link() {
+        let page = html("[site](https://example.com/a) and [file](file:///etc/passwd) and [code](javascript:alert(1))");
+        assert_eq!(page.matches("role=\"link\"").count(), 1, "{page}");
+        assert!(page.contains("title=\"https://example.com/a\""), "{page}");
+        assert!(!page.contains("file:///"), "{page}");
+        assert!(!page.contains("javascript:"), "{page}");
+        assert!(!page.contains("href"), "the page never navigates; links go through open_link: {page}");
+        assert!(page.contains("file") && page.contains("code"), "the words of a refused link stay: {page}");
+    }
+
+    #[test]
+    fn a_right_aligned_column_is_drawn_on_the_right() {
+        let page = html("| Name | Count |\n| :--- | ---: |\n| a | 1 |");
+        assert_eq!(page.matches("text-right").count(), 2, "{page}");
+    }
 
     /// Every piece of text a reader would see, in order.
     fn shown(blocks: &[Block]) -> Vec<String> {

@@ -7,11 +7,17 @@
 pub mod app;
 mod cli;
 mod day;
+#[cfg(test)]
+mod fake_misa;
 #[allow(dead_code, unused)]
 mod hooks;
 mod local_api;
+mod markdown;
 pub mod open;
 pub mod page;
+mod pages;
+#[allow(dead_code)]
+mod parts;
 mod recorder;
 mod search;
 mod sidebar;

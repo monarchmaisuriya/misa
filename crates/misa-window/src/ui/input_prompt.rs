@@ -1,5 +1,6 @@
 // Copied from Rust/UI (https://github.com/rust-ui/ui), MIT licence: app_crates/registry/src/ui/input_prompt.rs
-// Changes: none.
+// Changes: the textarea takes `aria_label` and `id`; the submit button takes `onclick`,
+// `aria_label` and `title`, because the copied one could not be clicked or named.
 
 use dioxus::prelude::*;
 use tw_merge::tw_merge;
@@ -35,6 +36,8 @@ pub fn InputPromptTextarea(
     value: Signal<String>,
     #[props(into, optional)] placeholder: Option<String>,
     #[props(into, optional)] class: Option<String>,
+    #[props(into, optional)] aria_label: Option<String>,
+    #[props(into, optional)] id: Option<String>,
     #[props(optional)] on_submit: Option<EventHandler<()>>,
 ) -> Element {
     let placeholder = placeholder.unwrap_or_else(|| "Write a message...".to_string());
@@ -48,6 +51,8 @@ pub fn InputPromptTextarea(
     rsx! {
         textarea {
             "data-slot": "input-group-control",
+            id: id,
+            "aria-label": aria_label,
             class: "{merged}",
             placeholder: "{placeholder}",
             value: "{value()}",
@@ -80,12 +85,15 @@ pub fn InputPromptFooter(#[props(into, optional)] class: Option<String>, childre
 pub fn InputPromptSubmit(
     #[props(optional)] disabled: bool,
     #[props(into, optional)] class: Option<String>,
+    #[props(optional)] onclick: Option<EventHandler<MouseEvent>>,
+    #[props(into, optional)] aria_label: Option<String>,
+    #[props(into, optional)] title: Option<String>,
     children: Element,
 ) -> Element {
     let merged = tw_merge!("size-8 rounded-full", class.as_deref().unwrap_or(""));
 
     rsx! {
-        Button { size: ButtonSize::Icon, class: merged, button_type: "button", disabled: disabled,
+        Button { size: ButtonSize::Icon, class: merged, button_type: "button", disabled: disabled, onclick: onclick, aria_label: aria_label, title: title,
             {children}
         }
     }

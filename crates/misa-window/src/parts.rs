@@ -1,0 +1,217 @@
+//! The parts every page is built from, so each page has the same frame, rows
+//! and words for the same thing.
+
+use dioxus::prelude::*;
+use icons::CircleAlert;
+
+use crate::cli::Outcome;
+use crate::ui::alert::{Alert, AlertDescription};
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+
+/// A page: its title, an optional line about it and an optional action at the
+/// right, then the body in one reading column that scrolls.
+#[component]
+pub fn Page(title: String, about: Option<String>, action: Option<Element>, children: Element) -> Element {
+    rsx! {
+        div { class: "min-h-0 flex-1 overflow-y-auto scrollbar-thin",
+            div { class: "mx-auto flex w-full max-w-3xl flex-col gap-8 px-6 py-8",
+                header { class: "flex flex-wrap items-start justify-between gap-x-4 gap-y-2",
+                    div { class: "flex min-w-0 flex-col gap-1",
+                        h1 { class: "text-2xl font-semibold tracking-tight", "{title}" }
+                        if let Some(about) = about {
+                            p { class: "text-sm text-muted-foreground", "{about}" }
+                        }
+                    }
+                    if let Some(action) = action {
+                        div { class: "flex shrink-0 items-center gap-2", {action} }
+                    }
+                }
+                {children}
+            }
+        }
+    }
+}
+
+/// A titled group of rows inside a page.
+#[component]
+pub fn Group(title: String, about: Option<String>, children: Element) -> Element {
+    rsx! {
+        section { class: "flex flex-col gap-3", "aria-label": "{title}",
+            div { class: "flex flex-col gap-1",
+                h2 { class: "text-sm font-medium", "{title}" }
+                if let Some(about) = about {
+                    p { class: "text-sm text-muted-foreground", "{about}" }
+                }
+            }
+            div { class: "flex flex-col divide-y rounded-lg border", {children} }
+        }
+    }
+}
+
+/// One row of a group: what it is at the left, its control at the right.
+/// `below` holds anything that belongs to the row and needs its full width.
+#[component]
+pub fn Row(label: String, hint: Option<String>, below: Option<Element>, children: Element) -> Element {
+    rsx! {
+        div { class: "flex flex-col gap-3 px-4 py-3",
+            div { class: "flex flex-wrap items-center justify-between gap-x-4 gap-y-2",
+                div { class: "flex min-w-40 flex-1 flex-col gap-0.5",
+                    div { class: "text-sm font-medium", "{label}" }
+                    if let Some(hint) = hint {
+                        p { class: "text-sm text-muted-foreground", "{hint}" }
+                    }
+                }
+                div { class: "flex shrink-0 flex-wrap items-center justify-end gap-2", {children} }
+            }
+            {below}
+        }
+    }
+}
+
+/// A quiet line for reading, empty and stopped states.
+#[component]
+pub fn Says(children: Element) -> Element {
+    rsx! { p { role: "status", class: "text-sm text-muted-foreground", {children} } }
+}
+
+/// A line that says what went wrong.
+#[component]
+pub fn Failed(children: Element) -> Element {
+    rsx! {
+        p { role: "alert", class: "flex items-start gap-2 text-sm text-destructive",
+            CircleAlert { class: "mt-0.5 size-4 shrink-0" }
+            span { class: "min-w-0 wrap-break-word", {children} }
+        }
+    }
+}
+
+/// A question asked in place, before something is sent or removed.
+#[component]
+pub fn Confirm(
+    question: String,
+    yes: String,
+    /// The yes button's spoken name, when its label alone does not say enough.
+    yes_name: Option<String>,
+    #[props(default)] destructive: bool,
+    on_yes: EventHandler<()>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    rsx! {
+        Alert {
+            AlertDescription { "{question}" }
+            div { class: "col-start-2 mt-3 flex justify-end gap-2",
+                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_cancel.call(()), "Cancel" }
+                Button {
+                    variant: if destructive { ButtonVariant::Destructive } else { ButtonVariant::Default },
+                    size: ButtonSize::Sm,
+                    aria_label: yes_name,
+                    onclick: move |_| on_yes.call(()),
+                    "{yes}"
+                }
+            }
+        }
+    }
+}
+
+/// A command the window started, and how it ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Run {
+    Running,
+    Finished(Outcome),
+}
+
+/// What a run has to say: one line, whether that line is a failure, and the
+/// command's own lines.
+pub fn run_words(name: &str, run: &Run) -> (Option<String>, bool, String) {
+    match run {
+        Run::Running => (Some(format!("{name} is running.")), false, String::new()),
+        Run::Finished(Outcome::Done { output }) => (None, false, output.clone()),
+        Run::Finished(Outcome::Failed { code: Some(code), last_lines }) => {
+            (Some(format!("Failed. Ended with exit code {code}.")), true, last_lines.clone())
+        }
+        Run::Finished(Outcome::Failed { code: None, last_lines }) => (Some("Failed. Couldn't run.".into()), true, last_lines.clone()),
+        Run::Finished(Outcome::TimedOut { last_lines }) => {
+            (Some("Failed. Ran for 10 minutes and was stopped.".into()), true, last_lines.clone())
+        }
+    }
+}
+
+/// Shows a run under the row that started it.
+#[component]
+pub fn RunResult(name: String, run: Run) -> Element {
+    let (line, failed, lines) = run_words(&name, &run);
+    rsx! {
+        div { role: "status", class: "flex flex-col gap-2",
+            if let Some(line) = line {
+                if failed {
+                    Failed { "{line}" }
+                } else {
+                    p { class: "text-sm text-muted-foreground", "{line}" }
+                }
+            }
+            if !lines.is_empty() {
+                pre { class: "overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs whitespace-pre-wrap wrap-break-word", "{lines}" }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[component]
+    fn Sample(run: Run) -> Element {
+        rsx! {
+            Page { title: "Maintenance", about: "Checks and repairs.", action: rsx! { Button { "Check all" } },
+                Group { title: "Checks", about: "Read-only.",
+                    Row { label: "Doctor", hint: "Looks for what is wrong.", below: rsx! { RunResult { name: "Doctor", run } },
+                        Button { "Run" }
+                    }
+                }
+                Says { "Reading settings" }
+                Confirm { question: "Remove the Misa skill from Codex?", yes: "Remove", yes_name: "Remove from Codex", destructive: true, on_yes: |_| {}, on_cancel: |_| {} }
+            }
+        }
+    }
+
+    fn html(run: Run) -> String {
+        let mut dom = VirtualDom::new_with_props(Sample, SampleProps { run });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn a_page_has_one_title_and_named_groups() {
+        let html = html(Run::Running);
+        assert_eq!(html.matches("<h1").count(), 1, "{html}");
+        assert!(html.contains(">Maintenance</h1>") && html.contains("Checks and repairs."));
+        assert!(html.contains("aria-label=\"Checks\"") && html.contains(">Checks</h2>"));
+        assert!(html.contains(">Doctor<") && html.contains("Looks for what is wrong."));
+        assert!(html.contains("Check all"));
+        assert!(html.contains("Remove the Misa skill from Codex?") && html.contains("aria-label=\"Remove from Codex\""));
+        assert!(html.contains(">Cancel<"));
+    }
+
+    #[test]
+    fn a_run_says_how_it_ended_and_shows_the_commands_lines() {
+        let running = html(Run::Running);
+        assert!(running.contains("Doctor is running.") && !running.contains("<pre"), "{running}");
+
+        let done = html(Run::Finished(Outcome::Done { output: "all good\n<b>".into() }));
+        assert!(done.contains("all good") && done.contains("&#60;b&#62;") && !done.contains("Failed."), "{done}");
+
+        let quiet = html(Run::Finished(Outcome::Done { output: String::new() }));
+        assert!(!quiet.contains("<pre"));
+
+        for (outcome, words) in [
+            (Outcome::Failed { code: Some(2), last_lines: "bad".into() }, "Failed. Ended with exit code 2."),
+            (Outcome::Failed { code: None, last_lines: String::new() }, "Failed. Couldn&#39;t run."),
+            (Outcome::TimedOut { last_lines: "slow".into() }, "Failed. Ran for 10 minutes and was stopped."),
+        ] {
+            let html = html(Run::Finished(outcome));
+            assert!(html.contains(words) || html.contains(&words.replace("&#39;", "'")), "{words}: {html}");
+            assert!(html.contains("role=\"alert\""));
+        }
+    }
+}

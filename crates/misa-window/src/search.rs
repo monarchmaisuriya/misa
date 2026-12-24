@@ -103,6 +103,17 @@ pub fn cloud_service(runner: &str) -> Option<&'static str> {
     }
 }
 
+/// A runner's name as the window shows it.
+pub fn runner_label(runner: &str) -> String {
+    match runner {
+        "opencode" => "OpenCode".into(),
+        other => {
+            let mut letters = other.chars();
+            letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+        }
+    }
+}
+
 /// Asks the notes runner a question about the recordings, through the
 /// control token. `Ok(None)` when Misa is not running; Misa's own words come
 /// back as the error when it refuses.

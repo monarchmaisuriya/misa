@@ -310,6 +310,8 @@ pub struct Shell {
     pub chats: Signal<Chats>,
     /// Changes when the chat list must be read again.
     pub chats_changed: Signal<u32>,
+    /// Goes up each time the reader asks for a new chat, so the Chat page clears its composer.
+    pub new_chat_asked: Signal<u32>,
     /// Changes when the Timeline's search field should take the keyboard.
     pub search_asked: Signal<u32>,
 }
@@ -326,6 +328,7 @@ impl Shell {
             chat: Signal::new(None),
             chats: Signal::new(Chats::Reading),
             chats_changed: Signal::new(0),
+            new_chat_asked: Signal::new(0),
             search_asked: Signal::new(0),
         }
     }
@@ -499,6 +502,7 @@ fn Frame() -> Element {
     let data_dir = start.data_dir.clone();
     let delete_dir = start.data_dir.clone();
     let open = (shell.nav)().open;
+    let chat_hidden = hidden(Section::Chat, shell.reading.read().plugins_off());
     rsx! {
         Sidebar {
             state,
@@ -518,8 +522,9 @@ fn Frame() -> Element {
                 }
             },
             on_new_chat: move |_| {
-                let mut chat = shell.chat;
+                let (mut chat, mut asked) = (shell.chat, shell.new_chat_asked);
                 chat.set(None);
+                asked += 1;
                 shell.show(Section::Chat);
             },
             on_open_chat: move |id: String| {
@@ -553,8 +558,16 @@ fn Frame() -> Element {
                 ondoubleclick: move |_| dioxus::desktop::window().toggle_maximized(),
             }
             main { class: "flex min-h-0 flex-1 flex-col", "data-section": open.argument(),
-                div { class: "flex flex-1 items-center justify-center text-sm text-muted-foreground",
-                    "{open.name()} is being rebuilt."
+                if !chat_hidden {
+                    // Kept while another page shows, so an answer still arrives and typed text stays.
+                    div { class: if open == Section::Chat { "flex min-h-0 flex-1 flex-col" } else { "hidden" },
+                        crate::pages::chat::ChatPage {}
+                    }
+                }
+                if open != Section::Chat {
+                    div { class: "flex flex-1 items-center justify-center text-sm text-muted-foreground",
+                        "{open.name()} is being rebuilt."
+                    }
                 }
             }
         }
