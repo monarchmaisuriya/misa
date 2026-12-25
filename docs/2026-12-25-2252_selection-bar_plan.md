@@ -1,7 +1,7 @@
 # Bring More forward and place the action bar above text
 
 - Date: 2026-12-25 22:52
-- Status: in progress, full because this changes desktop behavior
+- Status: released, full because this changes desktop behavior
 - Repo: misa-selection-bar, paths in Parts
 - Subagents: independent checks
 
@@ -43,7 +43,7 @@ Test locally, back up 0.7.2, install the signed bundle, verify recording before 
 
 ### Approved actions
 - [x] Install 0.7.3 at ~/Applications/Misa.app and restart the recorder (standing).
-- [ ] Tag and publish v0.7.3 from selection-bar (once). Leave main unchanged.
+- [x] Tag and publish v0.7.3 from selection-bar (once). Leave main unchanged.
 
 ### Parked
 None.
@@ -56,7 +56,7 @@ None.
 | Cargo.toml, Cargo.lock, README.md | Version and behavior | Workspace and signed install |
 
 - [x] Launch and placement tests
-- [ ] Release checks
+- [x] Release checks
 
 ## Independent check
 Accepted the independent findings. Verify More with synthetic selected text and Chat open, the filter, Escape, and the selection and snippets popups. Check selection on a different display. Follow docs/release.md for clean suite, licences, advisories, bundle, recorder dependencies and installed encryption counts. Restore the backup if recording cannot recover.
@@ -71,6 +71,9 @@ Accepted the independent findings. Verify More with synthetic selected text and 
 - Final clean cargo test --locked --workspace returned 3148 passed, 0 failed and 96 ignored. Name and recorder dependency checks passed.
 - Backed up the previous app and installed 0.7.3. The recorder reported Recording. bash scripts/check-encrypted.sh reported zero plain databases and zero unsealed files.
 - On a 1512 by 982 point display the installed toolbar appeared eight points above a synthetic selection. The first post-click sample caught a different foreground app. A fresh selection and More click with Chat open showed the selected text, Rephrase and Shorten. Typing sho filtered to Shorten. Escape returned focus to the test editor. Multiple displays were tested by geometry, not physical hardware.
+
+- git tag -a v0.7.3 -m "misa 0.7.3", git push -u origin selection-bar and git push origin v0.7.3 published commit 3d0a9c0. The remote tag resolved to that commit and main stayed at edfd0f8.
+- gh release create v0.7.3 --verify-tag --title "Misa 0.7.3" --notes-file "$S/notes.md" used the temporary release notes. gh release view v0.7.3 --json isDraft,isPrerelease,url,tagName confirmed a [published stable release](https://github.com/monarchmaisuriya/misa/releases/tag/v0.7.3).
 
 ## Open questions
 None.
