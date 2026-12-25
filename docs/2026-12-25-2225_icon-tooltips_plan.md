@@ -1,7 +1,7 @@
 # Misa tooltips for icons without visible names
 
 - Date: 2026-12-25 22:25
-- Status: in progress, full because this changes the desktop interface
+- Status: released with the native visual check outstanding
 - Repo: misa-icon-tooltips. Files listed in Parts.
 - Subagents: independent plan and diff checks.
 
@@ -19,7 +19,7 @@ Ship Misa 0.7.2 from a separate branch based on the 0.7.1 release plus its verif
 
 ### Approved actions
 
-- [ ] Tag and publish v0.7.2 on the Misa repository from icon-tooltips (once).
+- [x] Tag and publish v0.7.2 on the Misa repository from icon-tooltips (once).
 - [x] Install the signed bundle at ~/Applications/Misa.app and restart Misa (standing).
 
 ### Parked
@@ -91,7 +91,7 @@ Local test first. Stop for any failed behavior test. Publish after the signed ap
 - [x] Prove the name fallback, explicit precedence, disabled behavior, sidebar deletion, collapsed status dot, Misa reply mark and visible label exclusion with render tests.
 
 ### Release
-- [ ] Run workspace tests, verify the bundle, install and confirm recording. Check the published tag.
+- [x] Run workspace tests, verify the bundle, install and confirm recording. Check the published tag.
 
 ## Independent check
 
@@ -116,3 +116,7 @@ None.
 - bash scripts/check-advisories.sh returned 1 with the same 14 documented advisories, 1084 packages checked and no lookup failures. No external dependency versions changed. See docs/release.md for the existing exceptions.
 - cargo build --release --locked succeeded. All 15 bundle checks passed. The signed app passed codesign --verify --deep --strict and matched the previous signing requirement.
 - Backed up 0.7.1 before installing and launching 0.7.2. Left the existing Chat process alone to preserve any unsent text. The next window launch loads the new controls. bash scripts/check-encrypted.sh returned zero plain databases and zero unsealed files.
+
+- The installed app reported misa 0.7.2. The control state returned Recording with paused false. misa doctor reported the key in the login keychain, an encrypted database and no files awaiting encryption.
+- git tag -a v0.7.2 -m "misa 0.7.2" and git push origin v0.7.2 published the tag. gh release create v0.7.2 --verify-tag --title "Misa 0.7.2" --notes-file "$S/notes.md" published the source release using the temporary release notes.
+- gh release view v0.7.2 --json isDraft,isPrerelease,url,tagName confirmed a published stable [release](https://github.com/monarchmaisuriya/misa/releases/tag/v0.7.2). git ls-remote origin confirmed the tag resolves to c15b635 and main stayed at edfd0f8.
