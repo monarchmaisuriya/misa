@@ -1,5 +1,5 @@
 // Copied from Rust/UI (https://github.com/rust-ui/ui), MIT licence: app_crates/registry/src/ui/alert.rs
-// Changes: none.
+// Changes: an alert fades in.
 
 use dioxus::prelude::*;
 use tw_merge::tw_merge;
@@ -30,7 +30,7 @@ pub fn Alert(
     children: Element,
 ) -> Element {
     let class = tw_merge!(
-        "relative w-full rounded-lg border px-4 py-3 text-sm [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground [&>svg~*]:pl-7",
+        "relative w-full animate-enter-fade rounded-lg border px-4 py-3 text-sm [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground [&>svg~*]:pl-7",
         variant.as_str(),
         class.as_deref().unwrap_or("")
     );

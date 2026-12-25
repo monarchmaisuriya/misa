@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::app::{Section, Shell, Start};
-use crate::parts::{now_ms, Confirm, Failed, Group, Page, Row, Says, TOGGLE};
+use crate::parts::{IconType, now_ms, Confirm, Failed, Group, Page, Row, Says, TOGGLE};
 use crate::recorder::{self, ExtensionList, Learned, WritingState, WritingStats, WritingStatus};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::Input;
@@ -43,6 +43,8 @@ pub struct Field {
     pub label: &'static str,
     pub hint: &'static str,
     pub kind: Kind,
+    /// Drawn beside the label.
+    pub icon: Option<IconType>,
 }
 
 /// One section of the settings, in page order.
@@ -51,22 +53,28 @@ pub struct Part {
     /// The section's name in the settings object.
     pub name: &'static str,
     pub title: &'static str,
+    pub icon: IconType,
     pub about: &'static str,
     pub fields: &'static [Field],
 }
 
 const fn field(path: &'static str, label: &'static str, hint: &'static str, kind: Kind) -> Field {
-    Field { path, label, hint, kind }
+    Field { path, label, hint, kind, icon: None }
+}
+
+const fn with_icon(icon: IconType, field: Field) -> Field {
+    Field { icon: Some(icon), ..field }
 }
 
 const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
     Kind::Number { min, max, unit }
 }
 
-pub const PARTS: [Part; 14] = [
+pub const PARTS: [Part; 15] = [
     Part {
         name: "suggestions",
         title: "Suggestions",
+        icon: IconType::Sparkles,
         about: "Misa suggests the next words as you type, in any app.",
         fields: &[
             field("/suggestions/enabled", "Suggest as I type", "Shows the next words in grey at the cursor.", Kind::Switch),
@@ -82,8 +90,56 @@ pub const PARTS: [Part; 14] = [
         ],
     },
     Part {
+        name: "appearance",
+        title: "Look",
+        icon: IconType::Paintbrush,
+        about: "How a suggestion and the action bar are drawn at the cursor.",
+        fields: &[
+            with_icon(
+                IconType::TextCursorInput,
+                field(
+                    "/appearance/style",
+                    "Suggestion style",
+                    "Inline continues your line in faint text. Label shows the same words in a small filled label.",
+                    Kind::Choice(&[("inline", "Inline"), ("label", "Label")]),
+                ),
+            ),
+            with_icon(
+                IconType::Contrast,
+                field(
+                    "/appearance/opacity",
+                    "Suggestion strength",
+                    "How solid the suggested text is.",
+                    Kind::Choice(&[("0.2", "20%"), ("0.3", "30%"), ("0.45", "45%"), ("0.6", "60%"), ("0.8", "80%")]),
+                ),
+            ),
+            with_icon(
+                IconType::ALargeSmall,
+                field(
+                    "/appearance/text_size",
+                    "Suggestion text size",
+                    "Match the cursor follows the size of the text you are typing. The others are in points.",
+                    Kind::Choice(&[("0", "Match the cursor"), ("11", "11"), ("13", "13"), ("15", "15"), ("18", "18"), ("24", "24")]),
+                ),
+            ),
+            with_icon(
+                IconType::Keyboard,
+                field("/appearance/accept_hint", "Show the accept key", "Names the key that accepts, after the suggestion.", Kind::Switch),
+            ),
+            with_icon(
+                IconType::Timer,
+                field("/appearance/fade_ms", "Fade in", "How long a suggestion or panel takes to appear. 0 shows it at once.", number(0, 500, "ms")),
+            ),
+            with_icon(
+                IconType::Image,
+                field("/appearance/bar_icons", "Icons in the action bar", "Draws an icon beside each action's name.", Kind::Switch),
+            ),
+        ],
+    },
+    Part {
         name: "typos",
         title: "Typos",
+        icon: IconType::SpellCheck,
         about: "",
         fields: &[
             field("/typos/enabled", "Offer typo fixes", "Shows a fix for a misspelled word.", Kind::Switch),
@@ -94,6 +150,7 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "emoji",
         title: "Emoji",
+        icon: IconType::Smile,
         about: "",
         fields: &[
             field("/emoji/enabled", "Emoji by name", "Type a colon and a name, for example :smile, to pick an emoji.", Kind::Switch),
@@ -103,12 +160,14 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "snippets",
         title: "Snippets",
+        icon: IconType::Scissors,
         about: "",
         fields: &[field("/snippets/triggers", "Expand snippet triggers", "Typing a snippet's trigger, for example ;addr, puts in its text. Triggers are set with the snippets, in Settings.", Kind::Switch)],
     },
     Part {
         name: "context",
         title: "Context",
+        icon: IconType::ScanText,
         about: "What the model is given besides the text you are typing.",
         fields: &[
             field("/context/use_clipboard", "Use what I copied", "Gives the model the text you copied last.", Kind::Switch),
@@ -119,6 +178,7 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "personal",
         title: "Personal",
+        icon: IconType::UserRound,
         about: "",
         fields: &[
             field("/personal/learn", "Learn how I write", "Saves phrases you type often and how you spell names, on this Mac only.", Kind::Switch),
@@ -128,7 +188,8 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "keys",
         title: "Keys",
-        about: "Write a key as its parts joined with +, for example Option+Tab. The first four work only while a suggestion or a fix is showing; the others work whenever writing help is on.",
+        icon: IconType::Keyboard,
+        about: "Press a key's button, then the new key. The first four work only while a suggestion or a fix is showing; the others work whenever writing help is on.",
         fields: &[
             field("/keys/accept_word", "Accept the next word", "", Kind::Key),
             field("/keys/accept_all", "Accept the whole suggestion", "", Kind::Key),
@@ -146,6 +207,7 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "action_bar",
         title: "Action bar",
+        icon: IconType::PanelTop,
         about: "A small bar of actions next to the text you select.",
         fields: &[
             field("/action_bar/enabled", "Use the action bar", "", Kind::Switch),
@@ -156,6 +218,7 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "actions",
         title: "Actions",
+        icon: IconType::Zap,
         about: "What can be done with selected text.",
         fields: &[
             field("/actions/translate_to", "Translate to", "The language the translate action writes in.", Kind::Text),
@@ -165,6 +228,7 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "extensions",
         title: "Add-ons",
+        icon: IconType::Puzzle,
         about: "Extra actions from files on this Mac. An add-on runs only after you switch it on.",
         fields: &[
             field("/extensions/enabled", "Use add-ons", "", Kind::Switch),
@@ -174,6 +238,7 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "apps",
         title: "Apps",
+        icon: IconType::AppWindow,
         about: "",
         fields: &[field(
             "/apps/mode",
@@ -185,6 +250,7 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "privacy",
         title: "Privacy",
+        icon: IconType::ShieldCheck,
         about: "",
         fields: &[
             field("/privacy/excluded_apps", "Apps where writing help stays off", "Misa never reads or types in these. Write an app's identifier.", Kind::Words { add: "com.example.app" }),
@@ -195,12 +261,14 @@ pub const PARTS: [Part; 14] = [
     Part {
         name: "stats",
         title: "Statistics",
+        icon: IconType::ChartColumn,
         about: "",
         fields: &[field("/stats/enabled", "Count what writing help does", "Counts only, never text. They stay on this Mac.", Kind::Switch)],
     },
     Part {
         name: "battery",
         title: "Battery",
+        icon: IconType::Battery,
         about: "",
         fields: &[field(
             "/battery/on_battery",
@@ -475,7 +543,14 @@ impl Writing {
                 self.refused = None;
             }
             Act::Pick { path, value } => {
-                self.set(&path, Value::from(value));
+                // A choice among numbers is saved as a number of the same kind.
+                let value = match self.values().pointer(&path) {
+                    Some(Value::Number(now)) if now.is_u64() => value.parse::<u64>().ok().map(Value::from),
+                    Some(Value::Number(_)) => value.parse::<f64>().ok().map(Value::from),
+                    _ => Some(Value::from(value)),
+                };
+                let Some(value) = value else { return Vec::new() };
+                self.set(&path, value);
                 self.refused = None;
             }
             Act::Draft { name, text } => {
@@ -845,24 +920,30 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, d
     let wrong = problem.map(|problem| rsx! { Failed { "{problem}" } });
     match field.kind {
         Kind::Switch => rsx! {
-            Row { label: label.clone(), hint,
+            Row { label: label.clone(), hint, icon: field.icon,
                 Flag { path, label, checked: value.as_bool().unwrap_or(false), on }
             }
         },
         Kind::Number { unit, .. } => rsx! {
-            Row { label, hint, below: wrong,
+            Row { label, hint, icon: field.icon, below: wrong,
                 Typed { path, text, class: "h-8 w-24", on }
                 span { class: "text-sm text-muted-foreground", "{unit}" }
             }
         },
         Kind::Text => rsx! {
-            Row { label, hint,
+            Row { label, hint, icon: field.icon,
                 Typed { path, text, class: "h-8 w-64", on }
             }
         },
         Kind::Key => rsx! {
-            Row { label, hint, below: wrong,
-                Typed { path, text, class: "h-8 w-64 font-mono", placeholder: "Option+Tab".to_string(), on }
+            Row { label: label.clone(), hint, icon: field.icon, below: wrong,
+                crate::key_recorder::KeyRecorder {
+                    id: path.clone(),
+                    label,
+                    saved: text,
+                    needs_modifier: false,
+                    on_key: move |text| on.call(Act::Type { path: path.clone(), text }),
+                }
             }
         },
         Kind::LongText => rsx! {
@@ -881,7 +962,7 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, d
             }
         },
         Kind::Choice(choices) => rsx! {
-            Row { label: label.clone(), hint,
+            Row { label: label.clone(), hint, icon: field.icon,
                 Picks {
                     path,
                     label,
@@ -982,6 +1063,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                         {said("learned")}
                     },
                     Button { id: "forget-learned", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: nothing, onclick: move |_| on.call(Act::Ask(Ask::Forget)),
+                        icons::Trash2 {}
                         "Forget what Misa learned"
                     }
                 }
@@ -1203,6 +1285,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                         {said("stats")}
                     },
                     Button { id: "clear-stats", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: empty, onclick: move |_| on.call(Act::Ask(Ask::ClearStats)),
+                        icons::Eraser {}
                         "Clear counts"
                     }
                 }
@@ -1265,7 +1348,7 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
         if let Some(status) = &status {
             p { id: "writing-status", role: "status", class: "text-sm font-medium", {status_words(status, now)} }
         }
-        Group { title: "Set up", about: "Writing help works once all four are done.".to_string(),
+        Group { title: "Set up", icon: IconType::ListChecks, about: "Writing help works once all four are done.".to_string(),
             for step in steps {
                 Row { key: "{step.label}", label: step.label, hint: step.hint.to_string(),
                     span { class: if step.done { "text-sm text-muted-foreground" } else { "text-sm font-medium" },
@@ -1274,13 +1357,13 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                 }
             }
         }
-        Group { title: "Writing help",
+        Group { title: "Writing help", icon: IconType::PenLine,
             Row { label: "Writing help", hint: "While off, Misa does not listen to the keyboard.".to_string(),
                 Flag { path: "/enabled", label: "Writing help", checked: page.edited.enabled, on }
             }
         }
         for part in PARTS {
-            Group { key: "{part.name}", title: part.title, about: (!part.about.is_empty()).then(|| part.about.to_string()),
+            Group { key: "{part.name}", title: part.title, icon: part.icon, about: (!part.about.is_empty()).then(|| part.about.to_string()),
                 for field in part.fields.iter().copied() {
                     FieldRow {
                         key: "{field.path}",
@@ -1295,13 +1378,16 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                 Extras { name: part.name, page: page.clone(), on }
             }
         }
-        Group { title: "Pause",
+        Group { title: "Pause", icon: IconType::Pause,
             Row {
                 label: "Pause suggestions",
                 hint: "Stops suggestions in every app for a while. Nothing else changes.".to_string(),
                 below: page.said.get("pause").cloned().map(|words| rsx! { Failed { "{words}" } }),
                 if paused {
-                    Button { id: "resume", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Resume), "Resume" }
+                    Button { id: "resume", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Resume),
+                        icons::Play {}
+                        "Resume"
+                    }
                 } else {
                     Drafted {
                         name: "pause_minutes",
@@ -1312,11 +1398,14 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                         on,
                     }
                     span { class: "text-sm text-muted-foreground", "minutes" }
-                    Button { id: "pause", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Pause), "Pause" }
+                    Button { id: "pause", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Pause),
+                        icons::Pause {}
+                        "Pause"
+                    }
                 }
             }
         }
-        Group { title: "Try it",
+        Group { title: "Try it", icon: IconType::FlaskConical,
             Row {
                 label: "Practice field",
                 hint: "Type here to try writing help with the saved settings. Nothing typed here is kept.".to_string(),
@@ -1345,8 +1434,14 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                         }
                     }
                     div { class: "flex items-center gap-2",
-                        Button { id: "discard", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: page.saving, onclick: move |_| on.call(Act::Discard), "Discard" }
-                        Button { id: "save", size: ButtonSize::Sm, disabled: page.saving || wrong || !page.unsaved(), onclick: move |_| on.call(Act::Save), "Save" }
+                        Button { id: "discard", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: page.saving, onclick: move |_| on.call(Act::Discard),
+                            icons::Undo2 {}
+                            "Discard"
+                        }
+                        Button { id: "save", size: ButtonSize::Sm, disabled: page.saving || wrong || !page.unsaved(), onclick: move |_| on.call(Act::Save),
+                            icons::Save {}
+                            "Save"
+                        }
                     }
                 }
                 if let Some(refused) = &page.refused {

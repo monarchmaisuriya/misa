@@ -5,32 +5,11 @@
 #[cfg(target_os = "macos")]
 pub use macos::{open_popup, start, sync};
 
-/// The same key written the way the global shortcut library reads it. Only
-/// the names that differ between the two are listed.
-pub fn hotkey_text(key: misa_writing::keys::KeyCombo) -> String {
-    key.to_string()
-        .split('+')
-        .map(|part| match part {
-            "Grave" => "Backquote",
-            "Return" => "Enter",
-            "LeftBracket" => "BracketLeft",
-            "RightBracket" => "BracketRight",
-            "Delete" => "Backspace",
-            other => other,
-        })
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::hotkey_text;
-    use crate::shortcuts::{Slot, Synced};
-    use global_hotkey::hotkey::HotKey;
+    use crate::shortcuts::Slot;
     use global_hotkey::HotKeyState;
-    use misa_writing::keys::KeyCombo;
     use std::path::{Path, PathBuf};
-    use std::str::FromStr;
     use tracing::warn;
 
     /// Registers what the three popup shortcuts do. Call once at startup.
@@ -71,55 +50,15 @@ mod macos {
         }
     }
 
-    pub(super) fn hotkey_for(key: KeyCombo) -> Result<HotKey, String> {
-        HotKey::from_str(&hotkey_text(key)).map_err(|e| format!("{key} can't be a global shortcut: {e}"))
-    }
-
     /// Makes the registered shortcuts match the settings. Must run on the
     /// main thread.
     pub fn sync(shortcuts: &misa_config::Shortcuts) {
-        for (what, slot, on, key) in [
-            ("selected-text popup", Slot::Selection, shortcuts.selection_popup, shortcuts.selection_popup_key),
-            ("snippet picker", Slot::Snippets, shortcuts.snippet_picker, shortcuts.snippet_picker_key),
-            ("action palette", Slot::Palette, shortcuts.palette, shortcuts.palette_key),
+        for (slot, on, key) in [
+            (Slot::Selection, shortcuts.selection_popup, shortcuts.selection_popup_key),
+            (Slot::Snippets, shortcuts.snippet_picker, shortcuts.snippet_picker_key),
+            (Slot::Palette, shortcuts.palette, shortcuts.palette_key),
         ] {
-            let hotkey = match on.then(|| hotkey_for(key)).transpose() {
-                Ok(hotkey) => hotkey,
-                Err(e) => {
-                    crate::shortcuts::sync(slot, None);
-                    warn!("{what}: {e}");
-                    continue;
-                }
-            };
-            match crate::shortcuts::sync(slot, hotkey) {
-                Synced::Unchanged => {}
-                Synced::Off => tracing::info!("{what}: shortcut off"),
-                Synced::Registered => tracing::info!("{what}: shortcut {key}"),
-                Synced::Taken(e) => warn!("{what}: {key} is taken by another app: {e}"),
-                Synced::SetupFailed(e) => warn!("{what}: the shortcut could not be set up: {e}"),
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use misa_writing::keys::key_names;
-
-        #[test]
-        fn every_key_misa_names_can_be_a_global_shortcut() {
-            for name in key_names() {
-                let key = KeyCombo::parse(&format!("Control+Option+{name}")).unwrap();
-                hotkey_for(key).unwrap_or_else(|e| panic!("{name}: {e}"));
-            }
-        }
-
-        #[test]
-        fn the_default_shortcuts_convert() {
-            let d = misa_config::Shortcuts::default();
-            for key in [d.selection_popup_key, d.snippet_picker_key, d.palette_key] {
-                hotkey_for(key).unwrap();
-            }
+            crate::shortcuts::sync(slot, on.then_some(key));
         }
     }
 }

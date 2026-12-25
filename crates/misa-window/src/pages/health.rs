@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::app::{Section, Shell, Start};
 use crate::cli::{self, Outcome};
-use crate::parts::{Confirm, Failed, Group, Page, Row, Run, RunResult, Says};
+use crate::parts::{IconType, Confirm, Failed, Group, Page, Row, Run, RunResult, Says};
 use crate::recorder::{self, Timings};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 
@@ -326,7 +326,13 @@ fn CommandRow(command: Command, run: Option<Run>, asking: bool, on: EventHandler
                 disabled: running,
                 aria_label: format!("{}: {}", command.name(), command.button()),
                 onclick: move |_| on.call(Act::Press(command)),
-                if running { "Running…" } else { "{command.button()}" }
+                if running {
+                    crate::ui::spinner::Spinner {}
+                    "Running…"
+                } else {
+                    icons::Play {}
+                    "{command.button()}"
+                }
             }
         }
     }
@@ -350,9 +356,9 @@ pub fn HealthView(page: Health, on: EventHandler<Act>) -> Element {
     };
     rsx! {
         Page { title: "Maintenance", about: "Each button runs the misa command line, as a terminal would.",
-            Group { title: "Checks", about: "These read, or save a copy. Nothing is deleted.", {rows(Command::CHECKS)} }
+            Group { title: "Checks", icon: IconType::Stethoscope, about: "These read, or save a copy. Nothing is deleted.", {rows(Command::CHECKS)} }
             if let Some(timings) = &page.timings {
-                Group { title: "Timings", about: "How long each step takes on average in the running Misa.",
+                Group { title: "Timings", icon: IconType::Timer, about: "How long each step takes on average in the running Misa.",
                     match timings {
                         Ok(timings) => rsx! {
                             for (label , value) in timing_rows(timings) {
@@ -367,7 +373,7 @@ pub fn HealthView(page: Health, on: EventHandler<Act>) -> Element {
                     }
                 }
             }
-            Group { title: "Repair", about: "For a database that is locked or damaged.",
+            Group { title: "Repair", icon: IconType::Wrench, about: "For a database that is locked or damaged.",
                 {rows(Command::REPAIRS)}
                 if let Some(note) = page.repairs_note() {
                     Says { "{note}" }

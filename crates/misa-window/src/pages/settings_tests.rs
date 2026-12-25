@@ -25,6 +25,12 @@ pub(crate) fn settings_json(port: u16) -> Value {
         "notifications": {"enabled": true, "quiet_start": "22:00", "quiet_end": "08:00"},
         "voice": {"shortcut": "ctrl+option+space", "spoken_replies": false},
         "shortcuts": {"selection_popup": true, "snippet_picker": true},
+        "shortcut_status": {
+            "dictation": {"key": "Control+Option+Space", "state": "ok", "message": ""},
+            "selection_popup": {"key": "Control+Option+S", "state": "taken", "message": "Another app already uses this key."},
+            "snippet_picker": {"key": "Control+Option+V", "state": "owned_by_macos", "message": "macOS already uses this key (Finder search window)"},
+            "palette": {"key": "Option+Command+C", "state": "ok", "message": ""},
+        },
     })
 }
 
@@ -59,11 +65,21 @@ fn setting(sent: Option<Send>) -> Value {
 fn html(page: SettingsPage, settings: Settings) -> String {
     #[component]
     fn Shown(page: SettingsPage, settings: Settings) -> Element {
-        rsx! { SettingsView { page, settings, on: |_| {} } }
+        rsx! { SettingsView { page, settings, appearance: rsx! { p { id: "appearance-stand-in" } }, on: |_| {} } }
     }
     let mut dom = VirtualDom::new_with_props(Shown, ShownProps { page, settings });
     dom.rebuild_in_place();
-    dioxus_ssr::render(&dom)
+    crate::page::keep_sample(dioxus_ssr::render(&dom))
+}
+
+#[test]
+fn the_app_page_alone_shows_the_windows_appearance_whatever_misa_says() {
+    let states = [Shown::Reading, Shown::Failed("no answer".into()), Shown::Live(values()), Shown::FromFile(values())];
+    for shown in states {
+        let settings = Settings { shown, ..Settings::default() };
+        assert!(html(SettingsPage::App, settings.clone()).contains("appearance-stand-in"), "{:?}", settings.shown);
+        assert!(!html(SettingsPage::Recording, settings).contains("appearance-stand-in"));
+    }
 }
 
 /// Whether the element whose text starts `tag` cannot be pressed.
@@ -125,8 +141,6 @@ fn each_control_sends_its_kind_and_value() {
         ("notifications:quiet_start:21:00", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"21:00"}})),
         ("notifications:quiet_start:off", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"08:00"}})),
         ("notifications:quiet_end:07:00", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"07:00","quiet_start":"22:00"}})),
-        ("voice:shortcut:ctrl+option+d", json!({"kind":"voice","value":{"shortcut":"ctrl+option+d","spoken_replies":false}})),
-        ("voice:shortcut:off", json!({"kind":"voice","value":{"shortcut":"off","spoken_replies":false}})),
         ("voice:spoken_replies", json!({"kind":"voice","value":{"shortcut":"ctrl+option+space","spoken_replies":true}})),
         ("shortcuts:selection_popup", json!({"kind":"shortcuts","value":shortcuts(json!({"selection_popup":false}))})),
         ("shortcuts:snippet_picker", json!({"kind":"shortcuts","value":shortcuts(json!({"snippet_picker":false}))})),
@@ -222,38 +236,90 @@ fn a_snippet_s_trigger_is_optional_and_checked_before_it_is_sent() {
 }
 
 #[test]
-fn a_popup_key_is_checked_then_sent_with_the_whole_shortcuts_table() {
+fn a_recorded_popup_key_is_checked_then_sent_with_the_whole_shortcuts_table() {
     let misa = misa(Some("Command+K"));
     let mut settings = live();
-    let drawn = html(SettingsPage::NotesMemory, settings.clone());
-    for saved in ["Control+Option+S", "Control+Option+V", "Option+Command+C"] {
-        assert!(drawn.contains(&format!("value=\"{saved}\"")), "{saved} is not in a field");
+    let drawn = html(SettingsPage::App, settings.clone());
+    for kind in ["voice", "selection_popup_key", "snippet_picker_key", "palette_key"] {
+        assert!(drawn.contains(&format!("id=\"key:{kind}\"")), "{kind} has no recorder");
     }
-    // A key that has not been changed sends nothing.
-    assert_eq!(settings.act(Act::SaveShortcutKey("palette_key")), None);
-    settings.act(Act::Type(Field::ShortcutKey("palette_key"), "Option+Banana".into()));
-    assert_eq!(settings.act(Act::SaveShortcutKey("palette_key")), None);
+    assert!(drawn.contains("Action list: Option+Command+C. Press to record another key."));
+    // The key already saved sends nothing, in any spelling.
+    assert_eq!(settings.act(Act::RecordKey("palette_key", "cmd+option+c".into())), None);
+    assert_eq!(settings.act(Act::RecordKey("palette_key", "Option+Banana".into())), None);
     let problem = settings.refused.get("palette_key").cloned().unwrap();
     assert!(problem.contains("\"Banana\" is not a key name"), "{problem}");
-    let drawn = html(SettingsPage::NotesMemory, settings.clone());
-    assert!(drawn.contains("is not a key name") && drawn.contains("value=\"Option+Banana\""), "the typed key and its problem stay");
-    // A bare key would fire while typing, so a popup key needs a modifier.
-    settings.act(Act::Type(Field::ShortcutKey("palette_key"), "k".into()));
-    assert_eq!(settings.act(Act::SaveShortcutKey("palette_key")), None);
-    assert_eq!(settings.refused.get("palette_key").map(String::as_str), Some("Add Control, Option or Command, so the key does not fire while you type."));
-    // A good key is sent in its plain spelling; a refusal keeps what was typed.
-    settings.act(Act::Type(Field::ShortcutKey("palette_key"), " cmd + k ".into()));
-    let change = settings.act(Act::SaveShortcutKey("palette_key")).unwrap();
+    assert!(html(SettingsPage::App, settings.clone()).contains("is not a key name"), "the problem shows under the row");
+    // A bare key would fire while typing, so a global shortcut needs a modifier; so does switching a popup's key off.
+    for bare in ["K", "Shift+K", "off"] {
+        assert_eq!(settings.act(Act::RecordKey("palette_key", bare.into())), None);
+        assert!(settings.refused.contains_key("palette_key"), "{bare}");
+    }
+    assert_eq!(settings.act(Act::RecordKey("palette_key", "K".into())), None);
+    assert_eq!(settings.refused.get("palette_key").map(String::as_str), Some(crate::key_recorder::NEEDS_MODIFIER));
+    // A good key is sent in its plain spelling with the rest of the table.
+    let change = settings.act(Act::RecordKey("palette_key", "Command+K".into())).unwrap();
     assert_eq!(settings.refused.get("palette_key"), None);
     assert_eq!(change, Send::ShortcutKey { name: "palette_key", value: shortcuts(json!({"palette_key": "Command+K"})) });
     let ended = run(send(&misa.data_dir(), change.clone()));
     assert_eq!(misa.sent(), ("post".into(), "/control/settings".into(), json!({"kind": "shortcuts", "value": shortcuts(json!({"palette_key": "Command+K"}))})));
     assert!(!settings.sent(change.kind(), ended));
-    assert_eq!(settings.typed.shortcut_keys.get("palette_key").map(String::as_str), Some(" cmd + k "));
     assert!(settings.refused.contains_key("palette_key"));
-    // An accepted key clears the typed text, so the field shows what Misa saved.
-    assert!(settings.sent("palette_key", Ok(())));
-    assert_eq!(settings.typed.shortcut_keys.get("palette_key"), None);
+}
+
+#[test]
+fn the_dictation_key_is_recorded_or_switched_off_and_keeps_the_spoken_replies_switch() {
+    let mut settings = live();
+    assert_eq!(settings.act(Act::RecordKey("voice", "Control+Option+Space".into())), None, "the saved key in another spelling");
+    assert_eq!(settings.act(Act::RecordKey("voice", "Space".into())), None);
+    assert_eq!(settings.refused.get("voice").map(String::as_str), Some(crate::key_recorder::NEEDS_MODIFIER));
+    let voice = |shortcut: &str| Send::Setting { kind: "voice", value: json!({"shortcut": shortcut, "spoken_replies": false}) };
+    assert_eq!(settings.act(Act::RecordKey("voice", "Control+Option+D".into())), Some(voice("Control+Option+D")));
+    assert_eq!(settings.refused.get("voice"), None);
+    assert_eq!(settings.act(Act::RecordKey("voice", "off".into())), Some(voice("off")));
+    let drawn = html(SettingsPage::App, settings);
+    assert!(drawn.contains("id=\"key:voice:off\""), "dictation can be switched off");
+    assert!(!drawn.contains("id=\"key:palette_key:off\""), "a popup is switched off by its switch");
+}
+
+#[test]
+fn each_shortcut_says_whether_it_works_in_words() {
+    use crate::recorder::ShortcutStatusState;
+    let status = |key: &str, state: &str, message: &str| ShortcutStatusState { key: key.into(), state: state.into(), message: message.into() };
+    let key = "Control+Option+S";
+    assert_eq!(shortcut_check(key, true, &status("ctrl+option+s", "ok", "")), ShortcutCheck::Works);
+    assert_eq!(shortcut_check(key, true, &status(key, "taken", "Another app already uses this key.")), ShortcutCheck::Broken("Another app already uses this key.".into()));
+    assert_eq!(shortcut_check(key, true, &status(key, "failed", "")), ShortcutCheck::Broken("This shortcut is not working.".into()));
+    // Misa checks a new key a few seconds after it is saved; until then its answer is about the old one.
+    assert_eq!(shortcut_check(key, true, &status("Control+Option+X", "ok", "")), ShortcutCheck::Checking);
+    assert_eq!(shortcut_check(key, true, &status(key, "off", "")), ShortcutCheck::Checking);
+    assert_eq!(shortcut_check(key, false, &status(key, "taken", "x")), ShortcutCheck::Quiet);
+    assert_eq!(shortcut_check("off", true, &status("off", "off", "")), ShortcutCheck::Quiet);
+    assert_eq!(shortcut_check(key, true, &ShortcutStatusState::default()), ShortcutCheck::Quiet, "a Misa that sends no status");
+
+    let drawn = html(SettingsPage::App, live());
+    let line = |kind: &str| {
+        let from = drawn.find(&format!("id=\"status:{kind}\"")).unwrap_or_else(|| panic!("{kind} has no status line"));
+        drawn[from..from + drawn[from..].find("</p>").unwrap()].to_string()
+    };
+    assert!(line("voice").contains("data-name=\"Check\"") && line("voice").contains("This shortcut works."));
+    assert!(line("selection_popup_key").contains("data-name=\"TriangleAlert\"") && line("selection_popup_key").contains("Another app already uses this key."));
+    assert!(line("snippet_picker_key").contains("macOS already uses this key (Finder search window)"));
+    for icon in ["Mic", "TextSelect", "ClipboardList", "Command"] {
+        assert!(drawn.contains(&format!("data-name=\"{icon}\"")), "no {icon} icon on a shortcut row");
+    }
+    // Each row has its switch beside the recorder; dictation has none.
+    for switch in ["shortcuts:selection_popup", "shortcuts:snippet_picker", "shortcuts:palette"] {
+        assert!(drawn.contains(&format!("id=\"{switch}\"")), "{switch}");
+    }
+    // Read from config.toml, nothing is checked and nothing can be recorded.
+    let mut from_file = live();
+    from_file.shown = Shown::FromFile(values());
+    if let Shown::FromFile(values) = &mut from_file.shown {
+        values.shortcut_status = Default::default();
+    }
+    let drawn = html(SettingsPage::App, from_file);
+    assert!(!drawn.contains("id=\"status:") && !drawn.contains("key:voice:off"));
 }
 
 #[test]
@@ -519,7 +585,8 @@ fn without_misa_the_settings_come_from_config_toml_and_cannot_be_changed() {
         Act::SaveGoals,
         Act::SaveSnippet,
         Act::RemoveSnippet("Address".into()),
-        Act::SaveShortcutKey("palette_key"),
+        Act::RecordKey("palette_key", "Command+K".into()),
+        Act::RecordKey("voice", "off".into()),
         Act::SaveInstructions("Slack".into()),
     ] {
         settings.typed.app = "Signal".into();

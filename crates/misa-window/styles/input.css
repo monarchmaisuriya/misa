@@ -60,6 +60,112 @@
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
 }
+/* An accent colours primary buttons, switches and focus rings. Each keeps
+   4.5:1 against its own text and against the page, which a test measures.
+   The page's root carries the chosen one; a swatch carries its own. */
+[data-accent="blue"] {
+  --primary: oklch(0.488 0.243 264.376);
+  --primary-foreground: oklch(0.985 0 0);
+  --ring: oklch(0.488 0.243 264.376);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.488 0.243 264.376);
+}
+[data-accent="violet"] {
+  --primary: oklch(0.491 0.27 292.581);
+  --primary-foreground: oklch(0.985 0 0);
+  --ring: oklch(0.491 0.27 292.581);
+  --sidebar-primary: oklch(0.491 0.27 292.581);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.491 0.27 292.581);
+}
+[data-accent="rose"] {
+  --primary: oklch(0.514 0.222 16.935);
+  --primary-foreground: oklch(0.985 0 0);
+  --ring: oklch(0.514 0.222 16.935);
+  --sidebar-primary: oklch(0.514 0.222 16.935);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.514 0.222 16.935);
+}
+[data-accent="orange"] {
+  --primary: oklch(0.553 0.195 38.402);
+  --primary-foreground: oklch(0.985 0 0);
+  --ring: oklch(0.553 0.195 38.402);
+  --sidebar-primary: oklch(0.553 0.195 38.402);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.553 0.195 38.402);
+}
+[data-accent="green"] {
+  --primary: oklch(0.527 0.154 150.069);
+  --primary-foreground: oklch(0.985 0 0);
+  --ring: oklch(0.527 0.154 150.069);
+  --sidebar-primary: oklch(0.527 0.154 150.069);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.527 0.154 150.069);
+}
+[data-accent="teal"] {
+  --primary: oklch(0.511 0.096 186.391);
+  --primary-foreground: oklch(0.985 0 0);
+  --ring: oklch(0.511 0.096 186.391);
+  --sidebar-primary: oklch(0.511 0.096 186.391);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.511 0.096 186.391);
+}
+.dark [data-accent="blue"], .dark[data-accent="blue"] {
+  --primary: oklch(0.707 0.165 254.624);
+  --primary-foreground: oklch(0.205 0 0);
+  --ring: oklch(0.707 0.165 254.624);
+  --sidebar-primary: oklch(0.707 0.165 254.624);
+  --sidebar-primary-foreground: oklch(0.205 0 0);
+  --sidebar-ring: oklch(0.707 0.165 254.624);
+}
+.dark [data-accent="violet"], .dark[data-accent="violet"] {
+  --primary: oklch(0.702 0.183 293.541);
+  --primary-foreground: oklch(0.205 0 0);
+  --ring: oklch(0.702 0.183 293.541);
+  --sidebar-primary: oklch(0.702 0.183 293.541);
+  --sidebar-primary-foreground: oklch(0.205 0 0);
+  --sidebar-ring: oklch(0.702 0.183 293.541);
+}
+.dark [data-accent="rose"], .dark[data-accent="rose"] {
+  --primary: oklch(0.712 0.194 13.428);
+  --primary-foreground: oklch(0.205 0 0);
+  --ring: oklch(0.712 0.194 13.428);
+  --sidebar-primary: oklch(0.712 0.194 13.428);
+  --sidebar-primary-foreground: oklch(0.205 0 0);
+  --sidebar-ring: oklch(0.712 0.194 13.428);
+}
+.dark [data-accent="orange"], .dark[data-accent="orange"] {
+  --primary: oklch(0.75 0.183 55.934);
+  --primary-foreground: oklch(0.205 0 0);
+  --ring: oklch(0.75 0.183 55.934);
+  --sidebar-primary: oklch(0.75 0.183 55.934);
+  --sidebar-primary-foreground: oklch(0.205 0 0);
+  --sidebar-ring: oklch(0.75 0.183 55.934);
+}
+.dark [data-accent="green"], .dark[data-accent="green"] {
+  --primary: oklch(0.792 0.209 151.711);
+  --primary-foreground: oklch(0.205 0 0);
+  --ring: oklch(0.792 0.209 151.711);
+  --sidebar-primary: oklch(0.792 0.209 151.711);
+  --sidebar-primary-foreground: oklch(0.205 0 0);
+  --sidebar-ring: oklch(0.792 0.209 151.711);
+}
+.dark [data-accent="teal"], .dark[data-accent="teal"] {
+  --primary: oklch(0.777 0.152 181.912);
+  --primary-foreground: oklch(0.205 0 0);
+  --ring: oklch(0.777 0.152 181.912);
+  --sidebar-primary: oklch(0.777 0.152 181.912);
+  --sidebar-primary-foreground: oklch(0.205 0 0);
+  --sidebar-ring: oklch(0.777 0.152 181.912);
+}
+:root { color-scheme: light; }
+.dark { color-scheme: dark; }
+:root[data-text-size="small"] { font-size: 93.75%; }
+:root[data-text-size="large"] { font-size: 112.5%; }
+/* Rows and pages multiply their spacing by this. */
+:root { --density: 1; }
+:root[data-density="compact"] { --density: 0.6; }
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -103,11 +209,24 @@
   --radius-2xl: calc(var(--radius) * 1.8);
   --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, monospace;
+  --spacing-row: calc(0.75rem * var(--density));
+  --spacing-page: calc(2rem * var(--density));
 }
 /* The window can be 720px wide, so "md" must start below that or the sidebar
    would disappear at the smallest size. */
 @theme {
   --breakpoint-md: 40rem;
+  /* Every transition utility runs this long and eases out, unless it says otherwise. */
+  --default-transition-duration: 150ms;
+  --default-transition-timing-function: cubic-bezier(0, 0, 0.2, 1);
+  --animate-enter-rise: enter-rise 180ms cubic-bezier(0, 0, 0.2, 1);
+  --animate-enter-fade: enter-fade 160ms cubic-bezier(0, 0, 0.2, 1);
+  @keyframes enter-rise {
+    from { opacity: 0; transform: translateY(4px); }
+  }
+  @keyframes enter-fade {
+    from { opacity: 0; }
+  }
 }
 :root {
   /* shadcn's width of a sidebar collapsed to icons. */
@@ -144,10 +263,32 @@
   scrollbar-width: none;
   &::-webkit-scrollbar { display: none; }
 }
+@layer components {
+  /* A group's card: whatever is put in it, a row, a note or a question, gets
+     the same room, so nothing touches the card's edge. */
+  .card-rows > * { padding: var(--spacing-row) 1rem; }
+}
 @layer base {
   * { @apply border-border outline-ring/50; }
   body { @apply bg-background text-foreground font-sans antialiased; }
   /* The page is an app window: it never scrolls or bounces as a whole. */
   html, body, #main { height: 100%; overflow: hidden; overscroll-behavior: none; }
   body { cursor: default; }
+}
+/* Motion off, or the Mac's Reduce motion unless motion is switched on: nothing
+   moves except a spinner, which shows that work goes on. Unlayered, so it wins
+   over every utility. */
+:root[data-motion="off"] *:not(.animate-spin),
+:root[data-motion="off"] *::before,
+:root[data-motion="off"] *::after {
+  transition: none !important;
+  animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="on"]) *:not(.animate-spin),
+  :root:not([data-motion="on"]) *::before,
+  :root:not([data-motion="on"]) *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }

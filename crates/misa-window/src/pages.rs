@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod calls;
 pub mod agents;
+pub mod appearance;
 pub mod models;
 pub mod health;
 pub mod plugins;

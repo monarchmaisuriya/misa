@@ -12,7 +12,7 @@ use icons::Cpu;
 use serde_json::json;
 
 use crate::app::{Section, Shell, Start};
-use crate::parts::{Failed, Group, Page, Row, Says};
+use crate::parts::{IconType, Failed, Group, Page, Row, Says};
 use crate::recorder::{self, ModelsState};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 
@@ -88,17 +88,20 @@ pub fn GetStartedView(
             title: "Get started",
             about: "Two choices worth a look before Misa records your day.",
             action: rsx! {
-                Button { size: ButtonSize::Sm, onclick: move |_| on_done.call(()), "Done" }
+                Button { size: ButtonSize::Sm, onclick: move |_| on_done.call(()),
+                    icons::Check {}
+                    "Done"
+                }
             },
             if let Some(failed) = failed {
                 Failed { "{failed}" }
             }
-            Group { title: "Speech",
+            Group { title: "Speech", icon: IconType::AudioLines,
                 if let Speech::Failed(error) = &speech {
-                    div { class: "px-4 py-3", Failed { "{error}" } }
+                    Failed { "{error}" }
                 }
                 if let Some(line) = speech.line() {
-                    div { class: "px-4 py-3", Says { "{line}" } }
+                    Says { "{line}" }
                 }
                 if let Some(engine) = speech.offer().map(str::to_string) {
                     Row {
@@ -108,12 +111,13 @@ pub fn GetStartedView(
                             variant: ButtonVariant::Outline,
                             size: ButtonSize::Sm,
                             onclick: move |_| on_use.call(engine.clone()),
+                            icons::Check {}
                             "Use"
                         }
                     }
                 }
             }
-            Group { title: "AI models",
+            Group { title: "AI models", icon: IconType::Cpu,
                 Row {
                     label: "Notes and chat",
                     hint: "Choose which agent and model write notes and answer in chat.",
@@ -175,7 +179,7 @@ mod tests {
         }
         let mut dom = VirtualDom::new_with_props(Shown, ShownProps { speech, failed });
         dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+        crate::page::keep_sample(dioxus_ssr::render(&dom))
     }
 
     fn live(engine: &str, suggested: Option<&str>) -> Speech {

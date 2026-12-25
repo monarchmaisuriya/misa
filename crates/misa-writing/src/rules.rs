@@ -64,6 +64,15 @@ pub fn may_read(settings: &WritingSettings, app_id: &str, private_window: bool) 
         && !(private_window && settings.privacy.skip_private_windows)
 }
 
+/// Whether the app that owns the field may be asked to build its text tree,
+/// which is a write to that app: never for a password field, a terminal, or
+/// an app whose text may not be read.
+pub fn may_ask_for_text_tree(settings: &WritingSettings, field: FieldFacts<'_>) -> bool {
+    !field.secure
+        && may_read(settings, field.app_id, field.private_window)
+        && !is_terminal(settings, field.app_id)
+}
+
 /// `paused` is true while suggestions are paused in this app; `on_battery`
 /// while the Mac runs on battery.
 pub fn allowed(
@@ -354,5 +363,19 @@ mod tests {
         assert!(pauses.toggle(MAIL, 60_000, 1), "an ended pause starts again");
         pauses.forget_ended(200_000);
         assert_eq!(pauses, Pauses::default());
+    }
+    #[test]
+    fn the_text_tree_is_asked_for_only_where_typing_may_be_read() {
+        let mut s = WritingSettings::default();
+        s.enabled = true;
+        let facts = |app_id| FieldFacts { app_id, secure: false, private_window: false };
+        assert!(may_ask_for_text_tree(&s, facts("com.example.chat")));
+        assert!(!may_ask_for_text_tree(&s, FieldFacts { secure: true, ..facts("com.example.chat") }), "a password field");
+        assert!(!may_ask_for_text_tree(&s, FieldFacts { private_window: true, ..facts("com.example.chat") }));
+        assert!(!may_ask_for_text_tree(&s, facts("com.apple.Terminal")), "a terminal");
+        assert!(!may_ask_for_text_tree(&s, facts("com.bitwarden.desktop")), "an excluded app");
+        assert!(!may_ask_for_text_tree(&s, facts("")), "an unknown app");
+        s.enabled = false;
+        assert!(!may_ask_for_text_tree(&s, facts("com.example.chat")));
     }
 }

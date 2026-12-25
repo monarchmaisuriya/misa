@@ -75,6 +75,8 @@ pub struct SettingsState {
     pub voice: VoiceState,
     #[serde(default)]
     pub shortcuts: ShortcutsState,
+    #[serde(default)]
+    pub shortcut_status: ShortcutStatusesState,
     #[serde(default = "on")]
     pub memory_notes: bool,
 }
@@ -119,6 +121,27 @@ impl Default for ShortcutsState {
             palette_key: palette_key(),
         }
     }
+}
+
+/// What each global shortcut is doing, the way Misa sends it as
+/// `shortcut_status` in the settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct ShortcutStatusesState {
+    pub dictation: ShortcutStatusState,
+    pub selection_popup: ShortcutStatusState,
+    pub snippet_picker: ShortcutStatusState,
+    pub palette: ShortcutStatusState,
+}
+
+/// One global shortcut's key and whether it works.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct ShortcutStatusState {
+    /// The key in the settings; `off` for dictation switched off.
+    pub key: String,
+    /// `ok`, `off`, `taken`, `owned_by_macos`, `invalid` or `failed`.
+    pub state: String,
+    /// Why the shortcut does not work; empty for `ok` and `off`.
+    pub message: String,
 }
 
 /// `[voice]`, with the shortcut's config name, the way `voice` takes it.
@@ -932,6 +955,29 @@ mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         std::fs::write(dir.path().join("config.toml"), format!("api_port = {port}\n")).unwrap();
         assert_eq!(state(dir.path()).await.unwrap(), None);
+    }
+
+    #[test]
+    fn each_shortcut_s_status_reads_with_its_key_state_and_message() {
+        let sent = r#"{
+            "dictation": {"key": "Control+Option+Space", "state": "owned_by_macos", "message": "macOS already uses this key (Finder search window)"},
+            "selection_popup": {"key": "Control+Option+S", "state": "ok", "message": ""},
+            "snippet_picker": {"key": "Control+Option+V", "state": "off", "message": ""},
+            "palette": {"key": "Option+Command+C", "state": "taken", "message": "Another app already uses this key (HotKey already registered)"}
+        }"#;
+        let read: ShortcutStatusesState = serde_json::from_str(sent).unwrap();
+        assert_eq!(
+            read.dictation,
+            ShortcutStatusState {
+                key: "Control+Option+Space".into(),
+                state: "owned_by_macos".into(),
+                message: "macOS already uses this key (Finder search window)".into(),
+            }
+        );
+        assert_eq!(read.selection_popup.state, "ok");
+        assert_eq!(read.snippet_picker.state, "off");
+        assert_eq!(read.palette.state, "taken");
+        assert_eq!(ShortcutStatusesState::default().dictation.message, "");
     }
 
     #[test]

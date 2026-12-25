@@ -6,6 +6,7 @@
 // trigger look for the open state in their parents (`try_consume_context`), not only in their own
 // component, so they work when another component sits between them and the wrapper.
 // Collapsed, a menu button keeps its padding (`p-2!`, as in shadcn/ui), so its icon is centred and its label is cut off whole.
+// Transitions ease out and name the properties they change.
 
 use dioxus::document::eval;
 use dioxus::prelude::*;
@@ -183,7 +184,7 @@ pub fn SidenavGroupContent(
 #[component]
 pub fn SidenavGroupLabel(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
     let merged_class = tw_merge!(
-        "text-sidenav-foreground/70 ring-sidenav-ring flex h-8 shrink-0 items-center rounded-md px-2 text-xs font-medium outline-hidden transition-[margin,opacity] duration-200 ease-linear focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0 group-data-[collapsible=Icon]:-mt-8 group-data-[collapsible=Icon]:opacity-0",
+        "text-sidenav-foreground/70 ring-sidenav-ring flex h-8 shrink-0 items-center rounded-md px-2 text-xs font-medium outline-hidden transition-[margin,opacity] duration-200 ease-out focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0 group-data-[collapsible=Icon]:-mt-8 group-data-[collapsible=Icon]:opacity-0",
         class.as_deref().unwrap_or("")
     );
     rsx! { div { "data-name": "SidenavGroupLabel", class: "{merged_class}", {children} } }
@@ -442,7 +443,7 @@ pub fn Sidenav(
         }
     } else {
         let gap_class = tw_merge!(
-            "relative w-(--sidenav-width) bg-transparent transition-[width] duration-200 ease-linear group-data-[collapsible=Offcanvas]:w-0 group-data-[side=Right]:rotate-180",
+            "relative w-(--sidenav-width) bg-transparent transition-[width] duration-200 ease-out group-data-[collapsible=Offcanvas]:w-0 group-data-[side=Right]:rotate-180",
             match variant {
                 SidenavVariant::Sidenav => "group-data-[collapsible=Icon]:w-(--sidenav-width-icon)",
                 SidenavVariant::Floating | SidenavVariant::Inset => {
@@ -451,7 +452,7 @@ pub fn Sidenav(
             }
         );
         let container_class = tw_merge!(
-            "fixed inset-y-0 z-10 hidden h-svh w-(--sidenav-width) transition-[left,right,width] duration-200 ease-linear md:flex",
+            "fixed inset-y-0 z-10 hidden h-svh w-(--sidenav-width) transition-[left,right,width] duration-200 ease-out md:flex",
             class_value,
             match data_side {
                 SidenavSide::Left => "left-0 group-data-[collapsible=Offcanvas]:left-[calc(var(--sidenav-width)*-1)]",
@@ -499,7 +500,7 @@ pub fn SidenavTrigger(
             "data-name": "SidenavTrigger",
             "aria-label": aria_label,
             title,
-            class: "inline-flex gap-2 justify-center items-center -ml-1 text-sm font-medium whitespace-nowrap rounded-md transition-all outline-none disabled:opacity-50 disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 aria-invalid:ring-destructive/20 aria-invalid:border-destructive size-7 dark:aria-invalid:ring-destructive/40 dark:hover:bg-accent/50 hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
+            class: "inline-flex gap-2 justify-center items-center -ml-1 text-sm font-medium whitespace-nowrap rounded-md transition outline-none disabled:opacity-50 disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 aria-invalid:ring-destructive/20 aria-invalid:border-destructive size-7 dark:aria-invalid:ring-destructive/40 dark:hover:bg-accent/50 hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
             onclick: move |_| {
                 if let Some(c) = ctx {
                     c.toggle();
@@ -518,7 +519,7 @@ fn SidenavToggleRail() -> Element {
             "data-name": "SidenavToggleRail",
             "aria-label": "Toggle Sidenav",
             tabindex: "-1",
-            class: "hidden absolute inset-y-0 z-20 w-4 transition-all ease-linear -translate-x-1/2 sm:flex group-data-[side=Left]:-right-4 group-data-[side=Right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] in-data-[side=Left]:cursor-w-resize in-data-[side=Right]:cursor-e-resize [[data-side=Left][data-state=Collapsed]_&]:cursor-e-resize [[data-side=Right][data-state=Collapsed]_&]:cursor-w-resize group-data-[collapsible=Offcanvas]:translate-x-0 group-data-[collapsible=Offcanvas]:after:left-full [[data-side=Left][data-collapsible=Offcanvas]_&]:-right-2 [[data-side=Right][data-collapsible=Offcanvas]_&]:-left-2 hover:after:bg-sidenav-border hover:group-data-[collapsible=Offcanvas]:bg-sidenav",
+            class: "hidden absolute inset-y-0 z-20 w-4 transition ease-out -translate-x-1/2 sm:flex group-data-[side=Left]:-right-4 group-data-[side=Right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] in-data-[side=Left]:cursor-w-resize in-data-[side=Right]:cursor-e-resize [[data-side=Left][data-state=Collapsed]_&]:cursor-e-resize [[data-side=Right][data-state=Collapsed]_&]:cursor-w-resize group-data-[collapsible=Offcanvas]:translate-x-0 group-data-[collapsible=Offcanvas]:after:left-full [[data-side=Left][data-collapsible=Offcanvas]_&]:-right-2 [[data-side=Right][data-collapsible=Offcanvas]_&]:-left-2 hover:after:bg-sidenav-border hover:group-data-[collapsible=Offcanvas]:bg-sidenav",
             onclick: move |_| {
                 if let Some(c) = ctx {
                     c.toggle();

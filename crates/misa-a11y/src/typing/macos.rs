@@ -1,12 +1,14 @@
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cidre::{arc, ax, cf, cg, ns};
 
 use super::{
-    is_own_event, split_at_utf16, FocusedField, Held, ScreenRect, TapEvent, Verdict,
-    OWN_EVENT_MARK,
+    caret_from_bounds, estimated_caret, is_own_event, split_at_utf16, text_tree_ask, web_engine_at,
+    FocusedField, Held, ScreenRect, TapEvent, Verdict, OWN_EVENT_MARK,
 };
 use crate::incognito::window::is_element_private;
 use crate::tree::macos_lines::AXUIElementCopyParameterizedAttributeValue;
@@ -78,11 +80,7 @@ fn bounds_for_range(element: &ax::UiElement, location: isize, length: isize) -> 
         return None;
     }
     let out = out?;
-    let rect = screen_rect(ax_value(&out)?.cg_rect()?);
-    // Some apps answer with an empty rectangle at the screen corner when
-    // they cannot place the range.
-    let placed = rect.height > 0.0 && (rect.x != 0.0 || rect.y != 0.0);
-    placed.then_some(rect)
+    Some(screen_rect(ax_value(&out)?.cg_rect()?))
 }
 
 fn frame_of(element: &ax::UiElement) -> Option<ScreenRect> {
@@ -97,22 +95,78 @@ fn frame_of(element: &ax::UiElement) -> Option<ScreenRect> {
     })
 }
 
-fn caret_of(element: &ax::UiElement, location: usize) -> Option<ScreenRect> {
-    let location = location as isize;
-    if let Some(rect) = bounds_for_range(element, location, 0) {
-        return Some(ScreenRect { width: 0.0, ..rect });
+/// Apps already asked for their text tree. Asking again makes a web app
+/// rebuild the tree, which can type a half-composed word into the field
+/// twice, so each process is asked once. A process is its id and its start
+/// time, because macOS gives a finished process's id to a later one.
+static ASKED_FOR_TEXT_TREE: Mutex<Option<HashMap<i32, ProcessStart>>> = Mutex::new(None);
+
+/// Seconds and microseconds since 1970 at which a process started.
+type ProcessStart = (u64, u64);
+
+fn process_start(pid: i32) -> Option<ProcessStart> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is one `proc_bsdinfo`, and its size is passed.
+    let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    (filled == size).then(|| {
+        // SAFETY: the call filled the whole struct.
+        let info = unsafe { info.assume_init() };
+        (info.pbi_start_tvsec, info.pbi_start_tvusec)
+    })
+}
+
+/// True the first time a process is seen, and never again for it.
+fn first_ask(asked: &mut HashMap<i32, ProcessStart>, pid: i32, start: ProcessStart) -> bool {
+    asked.insert(pid, start) != Some(start)
+}
+
+fn is_on(app: &ax::UiElement, attr: &ax::Attr) -> bool {
+    app.attr_value(attr).is_ok_and(|value| {
+        value.get_type_id() == cf::Boolean::type_id()
+            && unsafe { std::mem::transmute::<&cf::Type, &cf::Boolean>(&value) }.value()
+    })
+}
+
+/// Asks the app `pid` to build its text tree, once per process. Web apps
+/// build it only for a program that asks, and give no cursor place without
+/// it. A switch that is already on is left alone, and none is ever set off.
+///
+/// This writes to the other app: the caller decides whether it may, and
+/// passes the app's `compatibility` rule.
+pub fn ask_for_text_tree(pid: i32, compatibility: bool) {
+    let Some(start) = process_start(pid) else {
+        return;
+    };
+    let mut asked = ASKED_FOR_TEXT_TREE.lock().unwrap_or_else(|e| e.into_inner());
+    if !first_ask(asked.get_or_insert_with(HashMap::new), pid, start) {
+        return;
     }
-    // The end of the character before the cursor is the cursor's place.
-    if location > 0 {
-        if let Some(rect) = bounds_for_range(element, location - 1, 1) {
-            return Some(ScreenRect {
-                x: rect.x + rect.width,
-                width: 0.0,
-                ..rect
-            });
+    drop(asked);
+    let engine = cidre::objc::ar_pool(|| {
+        ns::RunningApp::with_pid(pid)
+            .and_then(|app| app.bundle_url())
+            .and_then(|url| url.path())
+            .map(|path| web_engine_at(Path::new(&path.to_string())))
+    });
+    let Some(engine) = engine else {
+        return;
+    };
+    let ask = text_tree_ask(engine, compatibility);
+    let mut app = ax::UiElement::with_app_pid(pid);
+    let _ = app.set_messaging_timeout_secs(ANSWER_WITHIN_SECS);
+    for (wanted, name) in [
+        (ask.manual, "AXManualAccessibility"),
+        (ask.enhanced, "AXEnhancedUserInterface"),
+    ] {
+        let name = cf::String::from_str(name);
+        let attr = ax::Attr::with_string(&name);
+        if wanted && !is_on(&app, attr) {
+            if let Err(e) = app.set_attr(attr, cf::Boolean::value_true()) {
+                tracing::debug!("typing: pid {pid} did not take the text tree request: {e:?}");
+            }
         }
     }
-    frame_of(element)
 }
 
 fn last_chars(text: &str, most: usize) -> &str {
@@ -148,7 +202,7 @@ pub fn front_app_id() -> String {
 
 /// `may_read` is asked with the app's bundle identifier and whether the
 /// window is private, before any text is read. When it says no, the field
-/// comes back with no text, no selection and no cursor place.
+/// comes back with no text, no selection, no cursor place and no frame.
 pub fn read_focused_field(
     most_chars: usize,
     may_read: &dyn Fn(&str, bool) -> bool,
@@ -189,11 +243,15 @@ pub fn read_focused_field(
         after: String::new(),
         selected: String::new(),
         caret: None,
+        caret_estimated: false,
+        frame: None,
     };
     if secure || !may_read(&field.app_id, field.private_window) {
         return Some(field);
     }
-    field.caret = frame_of(element);
+    field.frame = frame_of(element);
+    field.caret = field.frame.map(estimated_caret);
+    field.caret_estimated = field.caret.is_some();
 
     let range = element
         .attr_value(ax::attr::selected_text_range())
@@ -217,8 +275,15 @@ pub fn read_focused_field(
     field.before = last_chars(before, most_chars).to_string();
     field.selected = selected.to_string();
     field.after = first_chars(after, most_chars).to_string();
-    if let Some(caret) = caret_of(element, location + length) {
+    let exact = caret_from_bounds(
+        selected.chars().last().or_else(|| before.chars().last()),
+        after.chars().next(),
+        location + length,
+        &mut |at, units| bounds_for_range(element, at as isize, units as isize),
+    );
+    if let Some(caret) = exact {
         field.caret = Some(caret);
+        field.caret_estimated = false;
     }
     Some(field)
 }
@@ -410,6 +475,24 @@ pub fn run_key_tap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_asked_once_however_long_it_runs_and_a_reused_id_is_asked_again() {
+        let mut asked = HashMap::new();
+        assert!(first_ask(&mut asked, 7, (100, 5)));
+        assert!(!first_ask(&mut asked, 7, (100, 5)));
+        assert!(!first_ask(&mut asked, 7, (100, 5)));
+        assert!(first_ask(&mut asked, 8, (100, 5)));
+        assert!(first_ask(&mut asked, 7, (900, 0)), "a later process with the same id");
+        assert!(!first_ask(&mut asked, 7, (900, 0)));
+    }
+
+    #[test]
+    fn this_process_has_a_start_time_and_a_missing_one_has_none() {
+        let own = process_start(std::process::id() as i32).expect("own start time");
+        assert!(own.0 > 1_600_000_000);
+        assert_eq!(process_start(i32::MAX), None);
+    }
 
     #[test]
     fn text_near_the_cursor_is_capped_by_characters() {

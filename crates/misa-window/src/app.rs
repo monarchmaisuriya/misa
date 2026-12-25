@@ -433,10 +433,29 @@ async fn read_chats(data_dir: &Path) -> Chats {
     }
 }
 
+/// The window's saved choices, one copy for every part to read and change.
+/// Each change is shown on the page at once and written to window.json.
+fn use_saved_prefs(data_dir: std::path::PathBuf) -> Signal<WindowPrefs> {
+    let prefs = use_context_provider(|| Signal::new(WindowPrefs::load(&data_dir)));
+    let mut saved = use_signal(|| *prefs.peek());
+    use_effect(move || {
+        let chosen = prefs();
+        if *saved.peek() != chosen {
+            saved.set(chosen);
+            document::eval(&crate::page::show_appearance(&chosen));
+            if let Err(error) = chosen.save(&data_dir) {
+                eprintln!("could not save window.json: {error}");
+            }
+        }
+    });
+    prefs
+}
+
 /// The main window: the sidebar, and the open page beside it.
 pub fn main_window() -> Element {
     let start = use_context::<Start>();
-    let collapsed = use_hook(|| WindowPrefs::load(&start.data_dir).sidebar_collapsed);
+    let prefs = use_saved_prefs(start.data_dir.clone());
+    let collapsed = use_hook(|| prefs.peek().sidebar_collapsed);
     rsx! {
         SidenavWrapper { default_open: !collapsed, Frame {} }
     }
@@ -510,15 +529,11 @@ fn Frame() -> Element {
     });
 
     // The sidebar is reopened the way it was left.
-    let data_dir = start.data_dir.clone();
-    let mut saved_open = use_signal(|| *sidenav.open.peek());
+    let mut prefs = use_context::<Signal<WindowPrefs>>();
     use_effect(move || {
-        let open = (sidenav.open)();
-        if *saved_open.peek() != open {
-            saved_open.set(open);
-            if let Err(error) = (WindowPrefs { sidebar_collapsed: !open }).save(&data_dir) {
-                eprintln!("could not save window.json: {error}");
-            }
+        let collapsed = !(sidenav.open)();
+        if prefs.peek().sidebar_collapsed != collapsed {
+            prefs.write().sidebar_collapsed = collapsed;
         }
     });
 
@@ -600,12 +615,12 @@ fn Frame() -> Element {
             main { class: "flex min-h-0 flex-1 flex-col", "data-section": open.argument(),
                 if !chat_hidden {
                     // Kept while another page shows, so an answer still arrives and typed text stays.
-                    div { class: shown(Section::Chat),
+                    div { class: "{shown(Section::Chat)} animate-enter-rise",
                         crate::pages::chat::ChatPage {}
                     }
                 }
                 // Kept too, so a running export finishes and the open call stays open.
-                div { class: shown(Section::Timeline), crate::pages::timeline_view::TimelinePage {} }
+                div { class: "{shown(Section::Timeline)} animate-enter-rise", crate::pages::timeline_view::TimelinePage {} }
                 div { class: shown(Section::Calls), crate::pages::calls::CallsPage {} }
                 if !notes_hidden {
                     div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }

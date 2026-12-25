@@ -491,6 +491,7 @@ pub fn ChatView(
                                         size: ButtonSize::Sm,
                                         class: "h-auto rounded-full py-1.5 font-normal whitespace-normal",
                                         onclick: move |_| composer.set(example.to_string()),
+                                        icons::Sparkles {}
                                         "{example}"
                                     }
                                 }
@@ -1308,7 +1309,7 @@ mod tests {
     fn html(look: ChatLook) -> String {
         let mut dom = VirtualDom::new_with_props(Shown, ShownProps { look, typed: String::new() });
         dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+        crate::page::keep_sample(dioxus_ssr::render(&dom))
     }
 
     /// The opening tag of the button with this label.

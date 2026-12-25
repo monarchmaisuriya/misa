@@ -312,7 +312,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
         continuous_interval_s: 7,
         call_summary: false,
         notifications: misa_config::Notifications { enabled: true, quiet_start: 21 * 60 + 30, quiet_end: 7 * 60 },
-        voice: misa_config::Voice { shortcut: misa_config::VoiceShortcut::Off, spoken_replies: true },
+        voice: misa_config::Voice { shortcut: misa_config::DictationKey::OFF, spoken_replies: true },
         shortcuts: misa_config::Shortcuts { selection_popup: false, snippet_picker: true, palette_key: "Option+Command+P".parse().unwrap(), ..Default::default() },
         ..UserConfig::default()
     });
@@ -326,6 +326,8 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
     assert_eq!(settings["call_summary"], false, "{settings}");
     assert_eq!(settings["notifications"], json!({"enabled": true, "quiet_start": "21:30", "quiet_end": "07:00"}), "{settings}");
     assert_eq!(settings["voice"], json!({"shortcut": "off", "spoken_replies": true}), "{settings}");
+    assert_eq!(settings["shortcut_status"]["dictation"], json!({"key": "off", "state": "off", "message": ""}), "{settings}");
+    assert_eq!(settings["shortcut_status"]["palette"], json!({"key": "Option+Command+P", "state": "off", "message": ""}), "{settings}");
     assert_eq!(
         settings["shortcuts"],
         json!({
@@ -896,6 +898,50 @@ async fn writing_settings_start_off_and_a_bad_value_saves_nothing() {
     assert_eq!(read["settings"]["keys"]["accept_all"], "Control+Return");
     assert_eq!(read["settings"]["extensions"]["allowed"], serde_json::json!({}), "a settings save cannot switch an add-on on");
     assert!(dir.path().join("writing.toml").exists());
+}
+
+#[tokio::test]
+async fn the_suggestion_look_is_read_and_saved_with_the_writing_settings() {
+    let (dir, router) = writing_router().await;
+    let first = json(get(&router, "/control/writing", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(
+        first["settings"]["appearance"],
+        serde_json::json!({
+            "style": "inline",
+            "opacity": 0.45,
+            "text_size": 0,
+            "accept_hint": true,
+            "fade_ms": 60,
+            "bar_icons": true,
+        }),
+        "{first}"
+    );
+
+    let mut bad = first["settings"].clone();
+    bad["appearance"]["opacity"] = 0.95.into();
+    let refused = put(&router, "/control/writing", CONTROL_TOKEN, serde_json::json!({ "settings": bad })).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(!dir.path().join("writing.toml").exists(), "a refused save writes nothing");
+
+    let mut good = first["settings"].clone();
+    good["appearance"] = serde_json::json!({
+        "style": "label",
+        "opacity": 0.6,
+        "text_size": 14,
+        "accept_hint": false,
+        "fade_ms": 0,
+        "bar_icons": false,
+    });
+    let saved = put(&router, "/control/writing", CONTROL_TOKEN, serde_json::json!({ "settings": good.clone() })).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let read = json(get(&router, "/control/writing", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(read["settings"]["appearance"], good["appearance"]);
+
+    // A window built before the look settings sends no such section.
+    let mut older = good.clone();
+    older.as_object_mut().unwrap().remove("appearance");
+    let saved = put(&router, "/control/writing", CONTROL_TOKEN, serde_json::json!({ "settings": older })).await;
+    assert_eq!(saved.status(), StatusCode::OK);
 }
 
 #[tokio::test]

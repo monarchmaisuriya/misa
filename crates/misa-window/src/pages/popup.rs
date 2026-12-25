@@ -531,8 +531,14 @@ fn SelectionView(popup: Selection, on: EventHandler<Act>) -> Element {
             onmounted: focus,
         }
         div { class: "flex gap-2", onkeydown: leave_enter_to_the_button,
-            Button { id: "ask", disabled: busy, onclick: move |_| on.call(Act::Ask), "Ask" }
-            Button { id: "search", variant: ButtonVariant::Outline, disabled: busy, onclick: move |_| on.call(Act::Search), "Search Misa" }
+            Button { id: "ask", disabled: busy, onclick: move |_| on.call(Act::Ask),
+                icons::Sparkles {}
+                "Ask"
+            }
+            Button { id: "search", variant: ButtonVariant::Outline, disabled: busy, onclick: move |_| on.call(Act::Search),
+                icons::Search {}
+                "Search Misa"
+            }
         }
         if let Some(service) = popup.asking_to_send {
             div { onkeydown: leave_enter_to_the_button,

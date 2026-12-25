@@ -15,7 +15,7 @@ fn html(agents: Agents) -> String {
     }
     let mut dom = VirtualDom::new_with_props(Shown, ShownProps { agents });
     dom.rebuild_in_place();
-    dioxus_ssr::render(&dom)
+    crate::page::keep_sample(dioxus_ssr::render(&dom))
 }
 
 fn run<T>(work: impl std::future::Future<Output = T>) -> T {

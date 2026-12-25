@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::app::{Section, Shell, Start};
 use crate::cli::{self, Outcome};
 use crate::pages::models::runner_label;
-use crate::parts::{capitalised, now_ms, Confirm, Failed, Group, Page, Row, Run, RunResult, Says};
+use crate::parts::{IconType, capitalised, now_ms, Confirm, Failed, Group, Page, Row, Run, RunResult, Says};
 use crate::recorder::{self, AgentRead, AskState, SkillDraft};
 use crate::search::cloud_service;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -443,7 +443,7 @@ impl Agents {
 /// A quiet line inside a group's border.
 #[component]
 fn Line(children: Element) -> Element {
-    rsx! { div { class: "px-4 py-3", Says { {children} } } }
+    rsx! { Says { {children} } }
 }
 
 #[component]
@@ -454,12 +454,12 @@ fn Skills(agents: Agents, on: EventHandler<Act>) -> Element {
         _ => None,
     };
     rsx! {
-        Group { title: "Misa's skill", about: "The skill tells an agent how to search what Misa recorded.",
+        Group { title: "Misa's skill", icon: IconType::BookOpen, about: "The skill tells an agent how to search what Misa recorded.",
             if reading {
                 Line { "Reading each agent's skill…" }
             }
             if let Some(run) = failed {
-                div { class: "px-4 py-3", RunResult { name: "misa install-skills --list", run } }
+                RunResult { name: "misa install-skills --list", run }
             }
             for skill in agents.skills.clone() {
                 Row {
@@ -495,7 +495,7 @@ fn Skills(agents: Agents, on: EventHandler<Act>) -> Element {
                 }
             }
             if let Some((what, run)) = agents.change.clone() {
-                div { class: "px-4 py-3", RunResult { name: what, run } }
+                RunResult { name: what, run }
             }
         }
     }
@@ -506,7 +506,7 @@ fn Token(agents: Agents, on: EventHandler<Act>) -> Element {
     let shown = agents.token.is_some();
     let value = agents.token.clone().unwrap_or_else(|| HIDDEN_TOKEN.to_string());
     rsx! {
-        Group { title: "API token",
+        Group { title: "API token", icon: IconType::KeyRound,
             Row {
                 label: "API token",
                 hint: "Agents send this to Misa's local API. Anyone who has it can search your recordings.",
@@ -515,10 +515,19 @@ fn Token(agents: Agents, on: EventHandler<Act>) -> Element {
                         div { class: "flex items-center gap-2",
                             code { id: "token", class: "min-w-0 flex-1 truncate rounded-md bg-muted px-2 py-1.5 font-mono text-xs", "{value}" }
                             if shown {
-                                Button { id: "token-copy", variant: ButtonVariant::Outline, size: ButtonSize::Sm, aria_label: "Copy the API token", onclick: move |_| on.call(Act::CopyToken), "Copy" }
-                                Button { id: "token-hide", variant: ButtonVariant::Outline, size: ButtonSize::Sm, aria_label: "Hide the API token", onclick: move |_| on.call(Act::HideToken), "Hide" }
+                                Button { id: "token-copy", variant: ButtonVariant::Outline, size: ButtonSize::Sm, aria_label: "Copy the API token", onclick: move |_| on.call(Act::CopyToken),
+                                    icons::Copy {}
+                                    "Copy"
+                                }
+                                Button { id: "token-hide", variant: ButtonVariant::Outline, size: ButtonSize::Sm, aria_label: "Hide the API token", onclick: move |_| on.call(Act::HideToken),
+                                    icons::EyeOff {}
+                                    "Hide"
+                                }
                             } else {
-                                Button { id: "token-show", variant: ButtonVariant::Outline, size: ButtonSize::Sm, aria_label: "Show the API token", onclick: move |_| on.call(Act::ShowToken), "Show" }
+                                Button { id: "token-show", variant: ButtonVariant::Outline, size: ButtonSize::Sm, aria_label: "Show the API token", onclick: move |_| on.call(Act::ShowToken),
+                                    icons::Eye {}
+                                    "Show"
+                                }
                             }
                         }
                         if let Some(note) = agents.token_note.clone() {
@@ -534,7 +543,7 @@ fn Token(agents: Agents, on: EventHandler<Act>) -> Element {
 #[component]
 fn Reads(agents: Agents) -> Element {
     rsx! {
-        Group { title: "Recent reads", about: "Each search, timeline or note an agent read in the last {READ_DAYS} days.",
+        Group { title: "Recent reads", icon: IconType::History, about: "Each search, timeline or note an agent read in the last {READ_DAYS} days.",
             match &agents.trust {
                 Trust::Reading => rsx! { Line { "Reading the read log…" } },
                 Trust::NotRunning => rsx! { Line { "Misa is not running, so its read log can't be shown." } },
@@ -544,7 +553,7 @@ fn Reads(agents: Agents) -> Element {
                 },
                 Trust::Live { reads, .. } => rsx! {
                     for (index, read) in reads.iter().take(SHOWN_READS).enumerate() {
-                        div { key: "{index}", "data-read": "{read.caller}", class: "flex flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-2 text-sm",
+                        div { key: "{index}", "data-read": "{read.caller}", class: "flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm",
                             span { class: "shrink-0 text-xs text-muted-foreground tabular-nums", {local_time(&read.at)} }
                             span { class: "shrink-0 font-medium", "{read.caller}" }
                             span { class: "shrink-0", "{read.tool}" }
@@ -566,7 +575,7 @@ fn Tools(agents: Agents, on: EventHandler<Act>) -> Element {
     let tools = known_tools(reads, refused);
     let limited = limited_agents(reads, refused);
     rsx! {
-        Group { title: "Tools each agent may use",
+        Group { title: "Tools each agent may use", icon: IconType::Wrench,
             if limited.is_empty() {
                 Line { "Switches show for each agent after its first read." }
             }
@@ -595,7 +604,7 @@ fn Tools(agents: Agents, on: EventHandler<Act>) -> Element {
                 }
             }
             if let Some(note) = agents.trust_note.clone() {
-                div { id: "tool-note", class: "px-4 py-3", Failed { "{note}" } }
+                div { id: "tool-note", Failed { "{note}" } }
             }
         }
     }
@@ -607,8 +616,9 @@ fn DraftSkill(agents: Agents, on: EventHandler<Act>) -> Element {
     rsx! {
         Group {
             title: "Draft a skill",
+            icon: IconType::WandSparkles,
             about: "Misa sends what it recorded in that time to chat's model, which writes a SKILL.md for the task.",
-            div { class: "flex flex-col gap-3 px-4 py-3",
+            div { class: "flex flex-col gap-row",
                 div { class: "flex flex-wrap items-center gap-2",
                     Input {
                         id: "draft-name",
@@ -625,6 +635,7 @@ fn DraftSkill(agents: Agents, on: EventHandler<Act>) -> Element {
                             size: ButtonSize::Sm,
                             disabled: busy,
                             onclick: move |_| on.call(Act::Draft(minutes)),
+                            icons::WandSparkles {}
                             "{label}"
                         }
                     }
@@ -645,7 +656,7 @@ fn DraftSkill(agents: Agents, on: EventHandler<Act>) -> Element {
                 }
             }
         }
-        Group { title: "Saved drafts",
+        Group { title: "Saved drafts", icon: IconType::Files,
             match &agents.drafts {
                 Drafts::Reading => rsx! { Line { "Reading saved drafts…" } },
                 Drafts::NotRunning => rsx! { Line { "Misa is not running, so saved drafts can't be shown." } },
@@ -660,6 +671,7 @@ fn DraftSkill(agents: Agents, on: EventHandler<Act>) -> Element {
                                 size: ButtonSize::Sm,
                                 aria_label: "Copy the {draft.name} draft",
                                 onclick: move |_| on.call(Act::CopyDraft(index)),
+                                icons::Copy {}
                                 "Copy"
                             }
                         }

@@ -231,7 +231,7 @@ impl Notifications {
 /// are read aloud.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Voice {
-    pub shortcut: VoiceShortcut,
+    pub shortcut: DictationKey,
     pub spoken_replies: bool,
 }
 
@@ -329,32 +329,40 @@ fn parse_shortcuts(value: &toml::Value) -> Result<Shortcuts, String> {
     Ok(s)
 }
 
-/// The keys held down to dictate. `Off` turns dictation off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VoiceShortcut {
-    #[default]
-    CtrlOptionSpace,
-    CtrlOptionD,
-    CtrlShiftSpace,
-    Off,
+/// The key held down to dictate; `None` turns dictation off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictationKey(pub Option<KeyCombo>);
+
+// Not Control+Option+Space: a macOS keyboard shortcut (the Finder search
+// window) can hold that key, and then a hot key on it never reaches Misa.
+const DICTATION_KEY: &str = "Control+Option+D";
+
+impl Default for DictationKey {
+    fn default() -> Self {
+        DictationKey(Some(default_key(DICTATION_KEY)))
+    }
 }
 
-impl VoiceShortcut {
-    pub const ALL: [VoiceShortcut; 4] =
-        [VoiceShortcut::CtrlOptionSpace, VoiceShortcut::CtrlOptionD, VoiceShortcut::CtrlShiftSpace, VoiceShortcut::Off];
+impl DictationKey {
+    pub const OFF: DictationKey = DictationKey(None);
 
-    /// The name stored in config.toml and sent to the window.
-    pub fn name(self) -> &'static str {
-        match self {
-            VoiceShortcut::CtrlOptionSpace => "ctrl+option+space",
-            VoiceShortcut::CtrlOptionD => "ctrl+option+d",
-            VoiceShortcut::CtrlShiftSpace => "ctrl+shift+space",
-            VoiceShortcut::Off => "off",
+    /// Reads a key such as `Control+Option+Space`, or `off`. The key is
+    /// taken from every app while Misa runs, so it needs Control, Option or
+    /// Command.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text.trim().eq_ignore_ascii_case("off") {
+            return Ok(DictationKey::OFF);
         }
+        let key = KeyCombo::parse(text)?;
+        if !key.mods.any_command_modifier() {
+            return Err(format!("\"{key}\" needs Control, Option or Command, or it would take the key from every app"));
+        }
+        Ok(DictationKey(Some(key)))
     }
 
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.name() == name)
+    /// The text stored in config.toml and sent to the window.
+    pub fn name(self) -> String {
+        self.0.map_or_else(|| "off".into(), |key| key.to_string())
     }
 }
 
@@ -364,10 +372,10 @@ fn parse_voice(value: &toml::Value) -> Result<Voice, String> {
     for (key, value) in table {
         match key.as_str() {
             "shortcut" => {
-                v.shortcut = value.as_str().and_then(VoiceShortcut::from_name).ok_or_else(|| {
-                    let names: Vec<&str> = VoiceShortcut::ALL.iter().map(|s| s.name()).collect();
-                    format!("voice.shortcut must be one of: {}", names.join(", "))
-                })?
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("voice.shortcut must be text such as \"{DICTATION_KEY}\", or \"off\""))?;
+                v.shortcut = DictationKey::parse(text).map_err(|e| format!("voice.shortcut: {e}"))?
             }
             "spoken_replies" => {
                 v.spoken_replies = value.as_bool().ok_or("voice.spoken_replies must be true or false")?
@@ -1404,17 +1412,40 @@ mod tests {
     #[test]
     fn voice_defaults_to_the_shortcut_with_spoken_replies_off_and_is_checked() {
         let v = parse_user_config("").unwrap().voice;
-        assert_eq!(v, Voice { shortcut: VoiceShortcut::CtrlOptionSpace, spoken_replies: false });
+        assert_eq!(v.shortcut.name(), "Control+Option+D");
+        assert!(!v.spoken_replies);
         let v = parse_user_config("[voice]\nshortcut = \"off\"\nspoken_replies = true").unwrap().voice;
-        assert_eq!(v, Voice { shortcut: VoiceShortcut::Off, spoken_replies: true });
-        for name in ["ctrl+option+space", "ctrl+option+d", "ctrl+shift+space", "off"] {
-            let text = format!("[voice]\nshortcut = \"{name}\"");
-            assert_eq!(parse_user_config(&text).unwrap().voice.shortcut.name(), name);
-        }
+        assert_eq!(v, Voice { shortcut: DictationKey::OFF, spoken_replies: true });
+        assert_eq!(v.shortcut.name(), "off");
         assert_eq!(
-            error_for("[voice]\nshortcut = \"cmd+v\""),
-            "voice.shortcut must be one of: ctrl+option+space, ctrl+option+d, ctrl+shift+space, off"
+            error_for("[voice]\nshortcut = 3"),
+            "voice.shortcut must be text such as \"Control+Option+D\", or \"off\""
         );
+        assert!(error_for("[voice]\nshortcut = \"Control+Nope\"").starts_with("voice.shortcut: key \"Control+Nope\""));
+    }
+
+    #[test]
+    fn dictation_takes_any_key_with_a_modifier_and_the_names_older_versions_stored() {
+        for (stored, key) in [
+            ("ctrl+option+space", "Control+Option+Space"),
+            ("ctrl+option+d", "Control+Option+D"),
+            ("ctrl+shift+space", "Control+Shift+Space"),
+            ("cmd+shift+F5", "Shift+Command+F5"),
+            ("Option+Grave", "Option+Grave"),
+        ] {
+            let text = format!("[voice]\nshortcut = \"{stored}\"");
+            assert_eq!(parse_user_config(&text).unwrap().voice.shortcut.name(), key);
+        }
+        for bare in ["Space", "Shift+D"] {
+            assert_eq!(
+                error_for(&format!("[voice]\nshortcut = \"{bare}\"")),
+                format!("voice.shortcut: \"{bare}\" needs Control, Option or Command, or it would take the key from every app")
+            );
+        }
+    }
+
+    #[test]
+    fn the_rest_of_voice_is_checked() {
         assert_eq!(error_for("[voice]\nspoken_replies = 1"), "voice.spoken_replies must be true or false");
         assert_eq!(error_for("[voice]\nvolume = 3"), "voice: unknown key `volume`; allowed: shortcut, spoken_replies");
         assert_eq!(error_for("voice = 1"), "voice must be a table");
@@ -1478,11 +1509,12 @@ mod tests {
     fn saving_voice_replaces_its_table_and_keeps_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE_NAME), "capture_mode = \"continuous\"\n").unwrap();
-        let want = Voice { shortcut: VoiceShortcut::CtrlShiftSpace, spoken_replies: true };
+        let want = Voice { shortcut: DictationKey::parse("ctrl+shift+space").unwrap(), spoken_replies: true };
         let saved = save_config_change(dir.path(), ConfigChange::Voice(want)).unwrap();
         assert_eq!(saved.voice, want);
         assert_eq!(load_user_config(dir.path()).unwrap().voice, want);
         let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(text.contains("shortcut = \"Control+Shift+Space\""), "{text}");
         assert!(text.contains("capture_mode = \"continuous\""), "{text}");
     }
 

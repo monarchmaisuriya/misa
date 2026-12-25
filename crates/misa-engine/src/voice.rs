@@ -173,7 +173,7 @@ pub fn should_restore_clipboard(count_after_our_write: isize, count_now: isize) 
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{hotkey_for, start_service, sync_shortcut};
+pub use macos::{start_service, sync_shortcut};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -183,24 +183,14 @@ mod macos {
 
     use anyhow::{anyhow, bail, Context, Result};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
     use global_hotkey::HotKeyState;
     use misa_audio::audio_manager::AudioManager;
-    use misa_config::VoiceShortcut;
-    use tracing::{info, warn};
+    use misa_config::DictationKey;
+    use tracing::warn;
 
-    use crate::shortcuts::{Slot, Synced};
+    use crate::shortcuts::Slot;
 
     use super::{Caller, Clip, Dictation, Microphone, Recording, Speech, LONGEST_CLIP};
-
-    pub fn hotkey_for(shortcut: VoiceShortcut) -> Option<HotKey> {
-        match shortcut {
-            VoiceShortcut::CtrlOptionSpace => Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space)),
-            VoiceShortcut::CtrlOptionD => Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyD)),
-            VoiceShortcut::CtrlShiftSpace => Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space)),
-            VoiceShortcut::Off => None,
-        }
-    }
 
     /// Starts dictation once per process: the recorder shared by the shortcut
     /// and the chat mic, and the thread that answers shortcut presses.
@@ -236,14 +226,8 @@ mod macos {
 
     /// Registers the configured shortcut. Call on the main thread; it only
     /// re-registers when the setting changes.
-    pub fn sync_shortcut(shortcut: VoiceShortcut) {
-        match crate::shortcuts::sync(Slot::Dictation, hotkey_for(shortcut)) {
-            Synced::Unchanged => {}
-            Synced::Off => info!("dictation: shortcut off"),
-            Synced::Registered => info!("dictation: shortcut {}", shortcut.name()),
-            Synced::Taken(e) => warn!("dictation: {} is taken by another app: {e}", shortcut.name()),
-            Synced::SetupFailed(e) => warn!("dictation: the shortcut could not be set up: {e}"),
-        }
+    pub fn sync_shortcut(shortcut: DictationKey) {
+        crate::shortcuts::sync(Slot::Dictation, shortcut.0);
     }
 
     /// The Mac's default input device.
@@ -542,20 +526,5 @@ mod tests {
     fn the_old_clipboard_returns_only_if_nothing_else_wrote_to_it() {
         assert!(should_restore_clipboard(7, 7));
         assert!(!should_restore_clipboard(7, 8));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn each_shortcut_setting_maps_to_its_keys_and_off_to_none() {
-        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-        use misa_config::VoiceShortcut;
-        let ctrl_opt = Some(Modifiers::CONTROL | Modifiers::ALT);
-        assert_eq!(hotkey_for(VoiceShortcut::CtrlOptionSpace), Some(HotKey::new(ctrl_opt, Code::Space)));
-        assert_eq!(hotkey_for(VoiceShortcut::CtrlOptionD), Some(HotKey::new(ctrl_opt, Code::KeyD)));
-        assert_eq!(
-            hotkey_for(VoiceShortcut::CtrlShiftSpace),
-            Some(HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space))
-        );
-        assert_eq!(hotkey_for(VoiceShortcut::Off), None);
     }
 }

@@ -151,12 +151,12 @@ The Maintenance page's **Timings** group shows the average time to read text fro
 
 ## Dictation
 
-Hold Ctrl Option Space (the `[voice] shortcut`), speak, and let go. Misa turns the speech into text with its own speech model, on this Mac, in the transcript language, and types it into the app in front.
+Hold Ctrl Option D (the `[voice] shortcut`), speak, and let go. Misa turns the speech into text with its own speech model, on this Mac, in the transcript language, and types it into the app in front.
 
 - To type, Misa puts the text on the clipboard, presses Cmd-V, and half a second later puts back what the clipboard held, unless something else changed it meanwhile.
 - Pressing Cmd-V needs Accessibility. Without it, the text stays on the clipboard to paste yourself.
 - A press shorter than 0.3 seconds, or one with no words, types nothing. One clip lasts at most 2 minutes.
-- If another app already uses the shortcut, Misa cannot take it: the log says so, and you can pick another in Settings.
+- If macOS or another app already uses the shortcut, Misa cannot take it: Settings shows which one owns it beside the shortcut, and you can record another key there.
 - The mic button in Chat uses the same recorder: click to start, click again to put the words in the message box. It calls `POST /control/voice/start` and `POST /control/voice/stop` with the window's control token.
 - Failures are written to Misa's log; there is no notification for them yet.
 
@@ -320,7 +320,7 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `[notes] call_summary` | `true` | `true` or `false`. About 30 seconds after a call ends, the notes runner writes a summary with action items and decisions to `~/.misa/notes/calls/`. Needs a runner other than `"none"`. Calls that ended in the last 24 hours without a summary are summarized when Misa starts. |
 | `[notifications] enabled` | `true` | `true` or `false`. Misa shows a macOS notification when a call summary is ready. macOS asks once for permission. |
 | `[notifications] quiet_start`, `quiet_end` | `"22:00"`, `"08:00"` | Times as `"HH:MM"`. Notifications wait until quiet hours end, and until a call ends. Equal times mean no quiet hours. |
-| `[voice] shortcut` | `"ctrl+option+space"` | `"ctrl+option+space"`, `"ctrl+option+d"`, `"ctrl+shift+space"`, or `"off"`. Hold it to dictate (see Dictation). |
+| `[voice] shortcut` | `"Control+Option+D"` | Any key with Control, Option or Command, such as `"Control+Option+D"`, or `"off"`. A key macOS or another app already uses is not registered, and Settings > Shortcuts says which one owns it. Hold it to dictate (see Dictation). |
 | `[voice] spoken_replies` | `false` | `true` or `false`. The window reads each finished Chat answer aloud with the Mac's system voice. |
 | `[shortcuts] selection_popup` | `true` | `true` or `false`. Ctrl Option S opens the selected-text popup (see Selected text and snippets). |
 | `[shortcuts] snippet_picker` | `true` | `true` or `false`. Ctrl Option V opens the snippet picker. |

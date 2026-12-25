@@ -185,6 +185,7 @@ pub fn Sidebar(
                                                 let id = chat.id.clone();
                                                 move |_| on_open_chat.call(id.clone())
                                             },
+                                            icons::MessageSquare { class: "size-4 shrink-0" }
                                             span { class: "flex-1 truncate", "{chat.title}" }
                                             if chat.answering {
                                                 span { class: "shrink-0 text-xs text-muted-foreground", "Answering" }

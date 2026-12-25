@@ -5,6 +5,7 @@ use dioxus::desktop::{Config, WindowBuilder};
 use misa_core::{WINDOW_APP_NAME, WINDOW_KEY_FROM_INPUT};
 use misa_window::app::{main_window, popup_window, Mode, Section, Start};
 use misa_window::readers::Readers;
+use misa_window::window_prefs::WindowPrefs;
 use misa_window::{open, page, reopen_with_key};
 use std::path::PathBuf;
 
@@ -89,11 +90,11 @@ fn set_key(key: misa_db::DataKey, data_dir: &std::path::Path) -> anyhow::Result<
     Ok(())
 }
 
-/// What every window gets: the styles and fonts, no page but its own, and
-/// no web menu on right click.
-fn window_config(window: WindowBuilder) -> Config {
+/// What every window gets: the styles and fonts, the appearance saved in
+/// `data_dir`, no page but its own, and no web menu on right click.
+fn window_config(window: WindowBuilder, data_dir: &std::path::Path) -> Config {
     Config::new()
-        .with_custom_head(page::head())
+        .with_custom_head(page::head(&WindowPrefs::load(data_dir)))
         .with_navigation_handler(open::is_own_page)
         .with_disable_context_menu(true)
         .with_window(window.with_title(WINDOW_APP_NAME))
@@ -105,7 +106,7 @@ fn main() -> anyhow::Result<()> {
         // A popup is small, in front of the app the reader is in, and needs no data key.
         let window = WindowBuilder::new().with_inner_size(LogicalSize::new(560.0, 420.0)).with_resizable(false);
         dioxus::LaunchBuilder::desktop()
-            .with_cfg(window_config(window))
+            .with_cfg(window_config(window, &arguments.data_dir))
             .with_context(mode)
             .with_context(arguments.data_dir)
             .launch(popup_window);
@@ -138,7 +139,7 @@ fn main() -> anyhow::Result<()> {
     let readers = Readers::default();
     let open = readers.clone();
     // The process ends right after this event, so the readers close inside it.
-    let config = window_config(window).with_custom_event_handler(move |event, _| {
+    let config = window_config(window, &data_dir).with_custom_event_handler(move |event, _| {
         if matches!(event, Event::LoopDestroyed) {
             open.close_before_exit();
         }

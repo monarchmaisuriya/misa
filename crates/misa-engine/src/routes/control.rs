@@ -497,6 +497,8 @@ pub struct Settings {
     pub voice: VoiceSetting,
     /// `[shortcuts]`: which of the selected-text and snippet shortcuts are on.
     pub shortcuts: ShortcutsSetting,
+    /// What each of the four global shortcuts is doing now.
+    pub shortcut_status: ShortcutStatuses,
     /// The port this server listens on. Read-only: a change in config.toml
     /// takes effect after a restart.
     pub api_port: u16,
@@ -521,8 +523,43 @@ pub struct ShortcutsSetting {
 
 #[derive(Debug, Serialize)]
 pub struct VoiceSetting {
-    pub shortcut: &'static str,
+    pub shortcut: String,
     pub spoken_replies: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShortcutStatuses {
+    pub dictation: ShortcutStatus,
+    pub selection_popup: ShortcutStatus,
+    pub snippet_picker: ShortcutStatus,
+    pub palette: ShortcutStatus,
+}
+
+/// One global shortcut's key and whether it works.
+#[derive(Debug, Serialize)]
+pub struct ShortcutStatus {
+    /// The key in the settings; `off` for dictation switched off.
+    pub key: String,
+    /// `ok`, `off`, `taken`, `owned_by_macos`, `invalid` or `failed`.
+    pub state: &'static str,
+    /// Why the shortcut does not work; empty for `ok` and `off`.
+    pub message: String,
+}
+
+impl ShortcutStatus {
+    fn new(key: String, status: crate::shortcuts::Status) -> Self {
+        use crate::shortcuts::Status;
+        let (state, message) = match status {
+            Status::Registered => ("ok", String::new()),
+            Status::Off => ("off", String::new()),
+            Status::Taken(e) => ("taken", format!("Another app already uses this key ({e})")),
+            Status::TakenByMisa(other) => ("taken", format!("Misa's {other} shortcut already uses this key")),
+            Status::OwnedBySystem(owner) => ("owned_by_macos", format!("macOS already uses this key ({owner})")),
+            Status::Invalid(e) => ("invalid", e),
+            Status::SetupFailed(e) => ("failed", format!("Global shortcuts could not be set up ({e})")),
+        };
+        ShortcutStatus { key, state, message }
+    }
 }
 
 /// One app's rule as the window reads it.
@@ -535,7 +572,22 @@ pub struct AppRuleSetting {
 }
 
 impl Settings {
-    fn from_config(config: &UserConfig, api_port: u16) -> Self {
+    fn from_config(
+        config: &UserConfig,
+        api_port: u16,
+        mut status: impl FnMut(crate::shortcuts::Slot, Option<misa_writing::keys::KeyCombo>) -> crate::shortcuts::Status,
+    ) -> Self {
+        use crate::shortcuts::Slot;
+        let shortcuts = &config.shortcuts;
+        let mut popup = |slot, on: bool, key: misa_writing::keys::KeyCombo| {
+            ShortcutStatus::new(key.to_string(), status(slot, on.then_some(key)))
+        };
+        let shortcut_status = ShortcutStatuses {
+            selection_popup: popup(Slot::Selection, shortcuts.selection_popup, shortcuts.selection_popup_key),
+            snippet_picker: popup(Slot::Snippets, shortcuts.snippet_picker, shortcuts.snippet_picker_key),
+            palette: popup(Slot::Palette, shortcuts.palette, shortcuts.palette_key),
+            dictation: ShortcutStatus::new(config.voice.shortcut.name(), status(Slot::Dictation, config.voice.shortcut.0)),
+        };
         let keep = |days: KeepDays| days.days().map_or(Value::from("forever"), Value::from);
         Settings {
             capture_mode: match config.capture_mode {
@@ -584,6 +636,7 @@ impl Settings {
                 snippet_picker_key: config.shortcuts.snippet_picker_key.to_string(),
                 palette_key: config.shortcuts.palette_key.to_string(),
             },
+            shortcut_status,
             api_port,
         }
     }
@@ -652,7 +705,7 @@ pub async fn control_state(State(state): State<Arc<AppState>>) -> Json<ControlSt
         }),
         last_note_failure: live_settings::last_note_failure(),
         settings: live_settings::current_config()
-            .map(|config| Settings::from_config(&config, state.api_port)),
+            .map(|config| Settings::from_config(&config, state.api_port, crate::shortcuts::status)),
         ask: state.recorder_control.as_ref().map(|control| {
             let (runner, _, blocked) = job_readiness(&control.data_dir, ModelJob::Ask);
             AskReadiness { runner: runner.name(), blocked }
@@ -960,14 +1013,10 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
             })
         }
         "voice" => {
-            let names: Vec<&str> = misa_config::VoiceShortcut::ALL.iter().map(|s| s.name()).collect();
-            let message = || format!("{kind} must be {{\"shortcut\": one of {}, \"spoken_replies\": true or false}}", names.join(", "));
+            let message = || format!("{kind} must be {{\"shortcut\": a key such as \"Control+Option+D\" or \"off\", \"spoken_replies\": true or false}}");
+            let shortcut = value.get("shortcut").and_then(Value::as_str).ok_or_else(message)?;
             ConfigChange::Voice(misa_config::Voice {
-                shortcut: value
-                    .get("shortcut")
-                    .and_then(Value::as_str)
-                    .and_then(misa_config::VoiceShortcut::from_name)
-                    .ok_or_else(message)?,
+                shortcut: misa_config::DictationKey::parse(shortcut).map_err(|e| format!("{kind}.shortcut: {e}"))?,
                 spoken_replies: value.get("spoken_replies").and_then(Value::as_bool).ok_or_else(message)?,
             })
         }
@@ -1067,7 +1116,7 @@ mod tests {
                 "voice",
                 json!({"shortcut": "ctrl+option+d", "spoken_replies": true}),
                 ConfigChange::Voice(misa_config::Voice {
-                    shortcut: misa_config::VoiceShortcut::CtrlOptionD,
+                    shortcut: misa_config::DictationKey::parse("Control+Option+D").unwrap(),
                     spoken_replies: true,
                 }),
             ),
@@ -1082,6 +1131,78 @@ mod tests {
         for (kind, value, expected) in cases {
             assert_eq!(config_change(kind, &value), Ok(expected), "{kind}");
         }
+    }
+
+    #[test]
+    fn the_dictation_shortcut_is_any_key_with_a_modifier_or_off() {
+        let voice = |shortcut: &str| config_change("voice", &json!({"shortcut": shortcut, "spoken_replies": false}));
+        let saved = |shortcut: &str| match voice(shortcut) {
+            Ok(ConfigChange::Voice(voice)) => voice.shortcut.name(),
+            other => panic!("{shortcut}: {other:?}"),
+        };
+        assert_eq!(saved("Shift+Command+F5"), "Shift+Command+F5");
+        assert_eq!(saved("ctrl+shift+space"), "Control+Shift+Space");
+        assert_eq!(saved("off"), "off");
+        assert_eq!(
+            voice("Space"),
+            Err("voice.shortcut: \"Space\" needs Control, Option or Command, or it would take the key from every app".to_string())
+        );
+        assert!(voice("Control+Nope").unwrap_err().starts_with("voice.shortcut: key \"Control+Nope\""));
+        assert_eq!(
+            config_change("voice", &json!({"shortcut": 1, "spoken_replies": false})),
+            Err("voice must be {\"shortcut\": a key such as \"Control+Option+D\" or \"off\", \"spoken_replies\": true or false}".to_string())
+        );
+    }
+
+    #[test]
+    fn the_settings_say_what_each_shortcut_is_doing() {
+        use crate::shortcuts::{Slot, Status};
+        let config = UserConfig {
+            shortcuts: misa_config::Shortcuts { snippet_picker: false, ..Default::default() },
+            ..UserConfig::default()
+        };
+        let mut asked = Vec::new();
+        let settings = Settings::from_config(&config, 1, |slot, key| {
+            asked.push((slot, key.map(|key| key.to_string())));
+            match slot {
+                Slot::Dictation => Status::OwnedBySystem("Finder search window".into()),
+                Slot::Selection => Status::Registered,
+                Slot::Snippets => Status::Off,
+                Slot::Palette => Status::Taken("HotKey already registered".into()),
+            }
+        });
+        assert_eq!(
+            serde_json::to_value(&settings.shortcut_status).unwrap(),
+            json!({
+                "dictation": {"key": "Control+Option+D", "state": "owned_by_macos", "message": "macOS already uses this key (Finder search window)"},
+                "selection_popup": {"key": "Control+Option+S", "state": "ok", "message": ""},
+                "snippet_picker": {"key": "Control+Option+V", "state": "off", "message": ""},
+                "palette": {"key": "Option+Command+C", "state": "taken", "message": "Another app already uses this key (HotKey already registered)"},
+            })
+        );
+        assert_eq!(
+            asked,
+            [
+                (Slot::Selection, Some("Control+Option+S".to_string())),
+                (Slot::Snippets, None),
+                (Slot::Palette, Some("Option+Command+C".to_string())),
+                (Slot::Dictation, Some("Control+Option+D".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shortcut_that_cannot_be_set_says_why() {
+        use crate::shortcuts::Status;
+        let said = |status| {
+            let status = ShortcutStatus::new("Control+Option+S".into(), status);
+            (status.state, status.message)
+        };
+        assert_eq!(said(Status::Invalid("it can't be a global shortcut".into())), ("invalid", "it can't be a global shortcut".to_string()));
+        assert_eq!(
+            said(Status::SetupFailed("no event loop".into())),
+            ("failed", "Global shortcuts could not be set up (no event loop)".to_string())
+        );
     }
 
     #[test]

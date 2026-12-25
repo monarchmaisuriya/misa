@@ -14,7 +14,7 @@ use misa_time::{DateTime, Local, NaiveDate, Utc};
 
 use crate::app::{Section, Shell, Start};
 use crate::cli::{self, Outcome};
-use crate::parts::{Failed, Page, Says, capitalised, date_in_words};
+use crate::parts::{Failed, Page, Says, capitalised, date_in_words, LIST_ROW};
 use crate::readers::Readers;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
@@ -288,7 +288,7 @@ fn CallList(calls: Calls, on_open: EventHandler<i64>, on_older: EventHandler<()>
                                     li { key: "{call.id}",
                                         button {
                                             r#type: "button",
-                                            class: "flex w-full items-center gap-3 px-4 py-3 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent",
+                                            class: LIST_ROW,
                                             onclick: {
                                                 let id = call.id;
                                                 move |_| on_open.call(id)
@@ -297,6 +297,7 @@ fn CallList(calls: Calls, on_open: EventHandler<i64>, on_older: EventHandler<()>
                                             span { class: "shrink-0 font-medium", "{capitalised(&call.app)}" }
                                             span { class: "min-w-0 flex-1 truncate text-muted-foreground", {call.title.clone().unwrap_or_default()} }
                                             span { class: "shrink-0 text-muted-foreground", "{length(call)}" }
+                                            icons::ChevronRight { class: "size-4 shrink-0 text-muted-foreground" }
                                         }
                                     }
                                 }
@@ -305,7 +306,10 @@ fn CallList(calls: Calls, on_open: EventHandler<i64>, on_older: EventHandler<()>
                     }
                     if calls.more {
                         div {
-                            Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_older.call(()), "Show older calls" }
+                            Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_older.call(()),
+                                icons::History {}
+                                "Show older calls"
+                            }
                         }
                     }
                 },
@@ -501,7 +505,7 @@ mod tests {
         }
         let mut dom = VirtualDom::new_with_props(Shown, ShownProps { calls });
         dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+        crate::page::keep_sample(dioxus_ssr::render(&dom))
     }
 
     async fn read(folder: &tempfile::TempDir, readers: &Readers) -> Calls {

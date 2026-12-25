@@ -31,6 +31,7 @@ pub struct WritingSettings {
     pub privacy: Privacy,
     pub stats: StatsSettings,
     pub battery: Battery,
+    pub appearance: Appearance,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -394,6 +395,46 @@ pub struct Battery {
     pub on_battery: BatteryMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionStyle {
+    /// Faint text that continues the line at the cursor.
+    #[default]
+    Inline,
+    /// The same text in a small filled label near the cursor.
+    Label,
+}
+
+/// How a suggestion and the panels at the cursor are drawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Appearance {
+    pub style: SuggestionStyle,
+    /// How solid the suggestion's text is, from 0.2 to 0.8.
+    pub opacity: f64,
+    /// Text size in points. 0 follows the height of the cursor.
+    pub text_size: u32,
+    /// Show the name of the accept key after the suggestion.
+    pub accept_hint: bool,
+    /// How long a suggestion or panel takes to fade in. 0 shows it at once.
+    pub fade_ms: u64,
+    /// Draw an icon beside each action-bar title.
+    pub bar_icons: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            style: SuggestionStyle::Inline,
+            opacity: 0.45,
+            text_size: 0,
+            accept_hint: true,
+            fade_ms: 60,
+            bar_icons: true,
+        }
+    }
+}
+
 fn in_range<T: PartialOrd + std::fmt::Display>(
     name: &str,
     value: T,
@@ -529,6 +570,20 @@ impl WritingSettings {
 
         id_list("privacy.excluded_apps", &self.privacy.excluded_apps)?;
         id_list("privacy.terminal_apps", &self.privacy.terminal_apps)?;
+
+        let look = &self.appearance;
+        // A value that is not a number passes every comparison.
+        if look.opacity.is_nan() {
+            return Err("appearance.opacity is not a number".to_string());
+        }
+        in_range("appearance.opacity", look.opacity, 0.2, 0.8)?;
+        if look.text_size != 0 && !(9..=40).contains(&look.text_size) {
+            return Err(format!(
+                "appearance.text_size is {}; it must be 0 or from 9 to 40",
+                look.text_size
+            ));
+        }
+        in_range("appearance.fade_ms", look.fade_ms, 0, 500)?;
         Ok(())
     }
 
@@ -706,6 +761,56 @@ mod tests {
         let mut settings = WritingSettings::default();
         settings.suggestions.max_words = 0;
         assert!(settings.to_toml().is_err());
+    }
+
+    #[test]
+    fn the_suggestion_look_starts_as_faint_inline_text_with_a_short_fade() {
+        let look = WritingSettings::default().appearance;
+        assert_eq!(look.style, SuggestionStyle::Inline);
+        assert_eq!(look.opacity, 0.45);
+        assert_eq!(look.text_size, 0, "0 follows the height of the cursor");
+        assert!(look.accept_hint && look.bar_icons);
+        assert_eq!(look.fade_ms, 60);
+    }
+
+    #[test]
+    fn a_file_written_before_the_look_settings_still_loads() {
+        let old = "enabled = true\n[suggestions]\nmax_words = 5\n";
+        assert_eq!(WritingSettings::from_toml(old).unwrap().appearance, Appearance::default());
+        let part = WritingSettings::from_toml("[appearance]\nstyle = \"label\"\n").unwrap().appearance;
+        assert_eq!(part, Appearance { style: SuggestionStyle::Label, ..Appearance::default() });
+    }
+
+    #[test]
+    fn the_look_settings_survive_a_write_and_a_read() {
+        let mut settings = WritingSettings::default();
+        settings.appearance = Appearance {
+            style: SuggestionStyle::Label,
+            opacity: 0.7,
+            text_size: 14,
+            accept_hint: false,
+            fade_ms: 0,
+            bar_icons: false,
+        };
+        let text = settings.to_toml().unwrap();
+        assert_eq!(WritingSettings::from_toml(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn a_look_setting_outside_its_limits_is_refused_with_the_limits() {
+        let error = changed(|s| s.appearance.opacity = 0.1).unwrap_err();
+        assert_eq!(error, "appearance.opacity is 0.1; it must be from 0.2 to 0.8");
+        assert!(changed(|s| s.appearance.opacity = 0.81).is_err());
+        assert!(changed(|s| s.appearance.opacity = f64::NAN).is_err());
+        assert!(changed(|s| s.appearance.opacity = 0.2).is_ok());
+        assert!(changed(|s| s.appearance.opacity = 0.8).is_ok());
+        assert!(changed(|s| s.appearance.fade_ms = 501).is_err());
+        assert!(changed(|s| s.appearance.fade_ms = 500).is_ok());
+        let error = changed(|s| s.appearance.text_size = 8).unwrap_err();
+        assert_eq!(error, "appearance.text_size is 8; it must be 0 or from 9 to 40");
+        assert!(changed(|s| s.appearance.text_size = 41).is_err());
+        assert!(changed(|s| s.appearance.text_size = 9).is_ok());
+        assert!(WritingSettings::from_toml("[appearance]\nstyle = \"bubble\"\n").is_err());
     }
 
     #[test]

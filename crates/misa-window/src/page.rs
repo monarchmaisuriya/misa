@@ -1,6 +1,7 @@
 //! What every window's page starts with: the compiled styles, the bundled
-//! fonts, and the script that follows the Mac's light or dark setting.
+//! fonts, and the script that applies the window's appearance settings.
 
+use crate::window_prefs::WindowPrefs;
 use base64::Engine;
 
 /// Tailwind's output for the classes in `src`, built by `styles/build.sh`.
@@ -21,12 +22,21 @@ const CONTENT_RULES: &str = "<meta http-equiv=\"Content-Security-Policy\" conten
 script-src 'unsafe-inline' 'unsafe-eval' dioxus:; style-src 'unsafe-inline'; img-src dioxus: data:; \
 font-src data:; connect-src dioxus: ws://127.0.0.1:*; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\">";
 
-/// Adds or removes the `dark` class as the Mac's setting changes.
-const FOLLOW_SYSTEM: &str = "<script>(function(){var m=window.matchMedia('(prefers-color-scheme: dark)');\
-function a(){document.documentElement.classList.toggle('dark',m.matches)}a();m.addEventListener('change',a)})()</script>";
+/// Defines `showAppearance`, which puts the appearance attributes on the root
+/// element, and keeps the `dark` class right: on for the dark theme, and for
+/// the system theme while the Mac is dark.
+const APPEARANCE: &str = "(function(){var m=window.matchMedia('(prefers-color-scheme: dark)'),r=document.documentElement;\
+function d(){var t=r.getAttribute('data-theme');r.classList.toggle('dark',t==='dark'||(t!=='light'&&m.matches))}\
+window.showAppearance=function(a){for(var k in a)r.setAttribute(k,a[k]);d()};m.addEventListener('change',d)})();";
 
-/// The text put inside the page's `<head>`.
-pub fn head() -> String {
+/// The script that makes the page look as `prefs` says, at once.
+pub fn show_appearance(prefs: &WindowPrefs) -> String {
+    let attributes: Vec<String> = prefs.attributes().iter().map(|(name, value)| format!("\"{name}\":\"{value}\"")).collect();
+    format!("window.showAppearance({{{}}})", attributes.join(","))
+}
+
+/// The text put inside the page's `<head>`. The page is drawn with `prefs` from its first picture on.
+pub fn head(prefs: &WindowPrefs) -> String {
     let mut fonts = String::new();
     for (family, weight, bytes) in FONTS {
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -34,7 +44,20 @@ pub fn head() -> String {
             "@font-face{{font-family:\"{family}\";font-weight:{weight};font-style:normal;src:url(data:font/otf;base64,{data}) format(\"opentype\")}}"
         ));
     }
-    format!("{CONTENT_RULES}<style>{fonts}</style><style>{CSS}</style>{FOLLOW_SYSTEM}")
+    format!("{CONTENT_RULES}<style>{fonts}</style><style>{CSS}</style><script>{APPEARANCE}{}</script>", show_appearance(prefs))
+}
+
+/// Keeps a test's page as a whole document in the folder `MISA_WINDOW_SAMPLES`
+/// names, one file per test, so it can be opened and looked at. Without that
+/// variable it only hands the page back.
+#[cfg(test)]
+pub fn keep_sample(body: String) -> String {
+    if let Some(folder) = std::env::var_os("MISA_WINDOW_SAMPLES") {
+        let test = std::thread::current().name().unwrap_or("page").replace("::", ".");
+        let page = format!("<!doctype html><html><head><meta charset=\"utf-8\">{}</head><body>{body}</body></html>", head(&WindowPrefs::default()));
+        std::fs::write(std::path::Path::new(&folder).join(format!("{test}.html")), page).unwrap();
+    }
+    body
 }
 
 #[cfg(test)]
@@ -125,12 +148,101 @@ mod tests {
 
     #[test]
     fn the_head_carries_the_styles_the_fonts_and_the_content_rules() {
-        let head = head();
+        let head = head(&WindowPrefs::default());
         assert!(head.starts_with("<meta http-equiv=\"Content-Security-Policy\""));
         assert_eq!(head.matches("@font-face").count(), 6);
         assert!(head.contains("--background:oklch(100% 0 0)"));
         for loads in ["url(http", "url(\"http", "url('http", "@import", "src=\"http", "href=\"http"] {
             assert!(!head.contains(loads), "the page must load nothing from the network, found {loads}");
         }
+    }
+
+    #[test]
+    fn the_page_starts_with_the_saved_appearance_and_a_change_is_one_script() {
+        use crate::window_prefs::{Accent, Density, Motion, TextSize, Theme};
+        let chosen = WindowPrefs {
+            theme: Theme::Dark,
+            accent: Accent::Blue,
+            text_size: TextSize::Large,
+            density: Density::Compact,
+            motion: Motion::Off,
+            ..WindowPrefs::default()
+        };
+        let script = show_appearance(&chosen);
+        assert_eq!(
+            script,
+            r#"window.showAppearance({"data-theme":"dark","data-accent":"blue","data-text-size":"large","data-density":"compact","data-motion":"off"})"#
+        );
+        let head = head(&chosen);
+        assert!(head.contains("window.showAppearance=function") && head.ends_with(&format!("{script}</script>")));
+        assert!(show_appearance(&WindowPrefs::default()).contains(r#""data-theme":"system""#));
+    }
+
+    /// A custom property's value in one block of the compiled CSS.
+    fn token(selector: &str, name: &str) -> String {
+        let block = block(selector);
+        let start = block.find(&format!("{name}:")).unwrap_or_else(|| panic!("{selector} has no {name}")) + name.len() + 1;
+        block[start..].split(';').next().unwrap().to_string()
+    }
+
+    /// How bright an `oklch(L% C H)` colour is, as WCAG counts it.
+    fn luminance(colour: &str) -> f64 {
+        let numbers: Vec<f64> = colour
+            .trim_start_matches("oklch(")
+            .trim_end_matches(')')
+            .split_whitespace()
+            .map(|part| part.trim_end_matches('%').parse().unwrap_or_else(|_| panic!("{colour}")))
+            .collect();
+        let (l, c, h) = (numbers[0] / 100.0, numbers[1], numbers[2].to_radians());
+        let (a, b) = (c * h.cos(), c * h.sin());
+        let cube = |x: f64| x * x * x;
+        let (l_, m_, s_) = (
+            cube(l + 0.3963377774 * a + 0.2158037573 * b),
+            cube(l - 0.1055613458 * a - 0.0638541728 * b),
+            cube(l - 0.0894841775 * a - 1.2914855480 * b),
+        );
+        let red = 4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_;
+        let green = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_;
+        let blue = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_;
+        0.2126 * red.clamp(0.0, 1.0) + 0.7152 * green.clamp(0.0, 1.0) + 0.0722 * blue.clamp(0.0, 1.0)
+    }
+
+    fn contrast(one: &str, other: &str) -> f64 {
+        let (one, other) = (luminance(one), luminance(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    #[test]
+    fn every_accent_keeps_text_readable_in_both_themes() {
+        use crate::window_prefs::Accent;
+        assert!((contrast("oklch(100% 0 0)", "oklch(0% 0 0)") - 21.0).abs() < 0.1);
+        for accent in Accent::ALL.iter().filter(|accent| **accent != Accent::Neutral) {
+            for (theme, background) in [("", token(":root", "--background")), (".dark", token(".dark", "--background"))] {
+                let selector = format!("{theme}[data-accent={}]", accent.name());
+                let primary = token(&selector, "--primary");
+                // Text on a primary button, and primary-coloured text on the page.
+                for (pair, against) in [("its text", token(&selector, "--primary-foreground")), ("the page", background)] {
+                    let ratio = contrast(&primary, &against);
+                    assert!(ratio >= 4.5, "{selector}: primary against {pair} is {ratio:.2}:1");
+                }
+                assert_eq!(token(&selector, "--sidebar-primary"), primary);
+                assert_eq!(token(&selector, "--ring"), primary);
+            }
+        }
+    }
+
+    #[test]
+    fn text_size_density_and_motion_each_have_their_rule() {
+        for rule in [
+            ":root[data-text-size=small]{font-size:",
+            ":root[data-text-size=large]{font-size:",
+            ":root[data-density=compact]{--density:",
+            ":root[data-motion=off] :not(.animate-spin)",
+            "prefers-reduced-motion",
+        ] {
+            assert!(CSS.contains(rule), "the compiled CSS lacks {rule}");
+        }
+        // A spinner shows that work goes on, so it turns even with motion off.
+        assert!(CSS.contains(":not(.animate-spin)"));
     }
 }

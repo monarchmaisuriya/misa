@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::app::{Reading, Section, Shell, Start};
-use crate::parts::{capitalised, Failed, Group, Page, Row as PageRow, Says};
+use crate::key_recorder::KeyRecorder;
+use crate::parts::{capitalised, IconType, Failed, Group, Page, Row as PageRow, Says};
 use crate::recorder::{self, AppRuleState, DailyNote, SettingsState, Snippet};
 use crate::ui::alert::{Alert, AlertDescription};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -62,9 +63,29 @@ impl SettingsPage {
         match self {
             SettingsPage::Recording => &["Capture", "Keep", "Privacy", "Apps"],
             SettingsPage::CallsVoice => &["Calls", "Voice", "Notifications"],
-            SettingsPage::NotesMemory => &["Notes", "Memory and goals", "Selected text and snippets"],
-            SettingsPage::App => &["Menu bar", "Misa"],
+            SettingsPage::NotesMemory => &["Notes", "Memory and goals", "Snippets"],
+            SettingsPage::App => &["Menu bar", "Shortcuts", "Misa"],
         }
+    }
+
+    /// The icon beside a group's title.
+    fn group_icon(title: &str) -> Option<IconType> {
+        Some(match title {
+            "Capture" => IconType::Camera,
+            "Keep" => IconType::Archive,
+            "Privacy" => IconType::ShieldCheck,
+            "Apps" => IconType::AppWindow,
+            "Calls" => IconType::Phone,
+            "Voice" => IconType::Mic,
+            "Notifications" => IconType::Bell,
+            "Notes" => IconType::NotebookPen,
+            "Memory and goals" => IconType::Brain,
+            "Snippets" => IconType::TextCursorInput,
+            "Shortcuts" => IconType::Keyboard,
+            "Menu bar" => IconType::PanelTop,
+            "Misa" => IconType::Settings,
+            _ => return None,
+        })
     }
 }
 
@@ -103,8 +124,9 @@ pub enum Control {
     AppRules(Vec<AppRuleRow>),
     /// The saved snippets, then fields to add or change one.
     Snippets,
-    /// One popup's key as text, by its name in `[shortcuts]`, with its Save button.
-    ShortcutKey { name: &'static str, saved: String },
+    /// One global shortcut: its key, the switch a popup has, and what Misa
+    /// says the key is doing. `kind` is `voice` or the key's name in `[shortcuts]`.
+    Shortcut { kind: &'static str, key: String, switch: Option<Pick>, status: recorder::ShortcutStatusState },
     /// The goals field and its Save button.
     Goals,
     /// The daily note job's switch, time and instructions.
@@ -147,8 +169,6 @@ pub enum Field {
     SnippetName,
     SnippetText,
     SnippetTrigger,
-    /// One popup's key, by its name in `[shortcuts]`.
-    ShortcutKey(&'static str),
     Goals,
     DailyTime,
     DailyInstructions,
@@ -169,7 +189,8 @@ pub enum Act {
     EditSnippet(String),
     SaveSnippet,
     RemoveSnippet(String),
-    SaveShortcutKey(&'static str),
+    /// A key recorded for one global shortcut, by its `Control::Shortcut` kind; `off` for none.
+    RecordKey(&'static str, String),
     SaveInstructions(String),
     /// Opens the file dialog; the picked file comes back through `use_image`.
     ChooseImage { state: &'static str, kind: &'static str },
@@ -225,8 +246,6 @@ pub struct Typed {
     pub snippet_name: String,
     pub snippet_text: String,
     pub snippet_trigger: String,
-    /// Each popup key once edited, by its name in `[shortcuts]`.
-    pub shortcut_keys: BTreeMap<&'static str, String>,
     pub goals: String,
     pub daily_time: String,
     pub daily_instructions: String,
@@ -347,10 +366,7 @@ impl Settings {
     /// are read again; a refused one keeps Misa's words.
     pub fn sent(&mut self, kind: &'static str, sent: anyhow::Result<()>) -> bool {
         match sent {
-            Ok(()) => {
-                self.typed.shortcut_keys.remove(kind);
-                true
-            }
+            Ok(()) => true,
             Err(error) => {
                 self.refused.insert(kind, error.to_string());
                 false
@@ -387,7 +403,7 @@ impl Settings {
             }
             Act::SaveSnippet => self.save_snippet(),
             Act::RemoveSnippet(name) => self.remove_snippet(&name),
-            Act::SaveShortcutKey(name) => self.save_shortcut_key(name),
+            Act::RecordKey(kind, key) => self.record_key(kind, &key),
             Act::SaveInstructions(app) => self.save_instructions(&app),
             Act::ChooseImage { .. } => None,
             Act::Quit => self.live().map(|_| Send::Quit),
@@ -403,9 +419,6 @@ impl Settings {
             Field::SnippetName => typed.snippet_name = text,
             Field::SnippetText => typed.snippet_text = text,
             Field::SnippetTrigger => typed.snippet_trigger = text,
-            Field::ShortcutKey(name) => {
-                typed.shortcut_keys.insert(name, text);
-            }
             Field::Goals => typed.goals = text,
             Field::DailyTime => typed.daily_time = text,
             Field::DailyInstructions => typed.daily_instructions = text,
@@ -510,30 +523,35 @@ impl Settings {
         Some(Send::Snippets(list))
     }
 
-    /// The typed key for one popup, in its plain spelling, with the rest of
-    /// `[shortcuts]` as it is. A key that cannot be read is said under its
-    /// field and nothing is sent.
-    fn save_shortcut_key(&mut self, name: &'static str) -> Option<Send> {
-        let mut shortcuts = self.live()?.shortcuts.clone();
-        let typed = self.typed.shortcut_keys.get(name)?.trim().to_string();
-        self.refused.remove(name);
-        let key = match misa_writing::keys::KeyCombo::parse(&typed) {
+    /// The recorded key in its plain spelling, with the rest of its table as
+    /// it is. A key that cannot be used is said under its row and nothing is
+    /// sent. Only dictation takes `off`; a popup has its switch.
+    fn record_key(&mut self, kind: &'static str, recorded: &str) -> Option<Send> {
+        let values = self.live()?;
+        let (voice, mut shortcuts) = (values.voice.clone(), values.shortcuts.clone());
+        self.refused.remove(kind);
+        let key = match misa_writing::keys::KeyCombo::parse(recorded) {
+            _ if kind == "voice" && recorded == "off" => recorded.to_string(),
             Ok(key) if key.mods.any_command_modifier() => key.to_string(),
             Ok(_) => {
-                self.refused.insert(name, "Add Control, Option or Command, so the key does not fire while you type.".into());
+                self.refused.insert(kind, crate::key_recorder::NEEDS_MODIFIER.into());
                 return None;
             }
             Err(problem) => {
-                self.refused.insert(name, problem);
+                self.refused.insert(kind, problem);
                 return None;
             }
         };
-        let saved = shortcut_key(&mut shortcuts, name);
-        if *saved == key {
+        let saved = if kind == "voice" { &voice.shortcut } else { &*shortcut_key(&mut shortcuts, kind) };
+        if same_key(saved, &key) {
             return None;
         }
-        *saved = key;
-        Some(Send::ShortcutKey { name, value: serde_json::to_value(shortcuts).expect("shortcuts settings serialize") })
+        if kind == "voice" {
+            let value = serde_json::to_value(recorder::VoiceState { shortcut: key, ..voice }).expect("voice settings serialize");
+            return Some(Send::Setting { kind, value });
+        }
+        *shortcut_key(&mut shortcuts, kind) = key;
+        Some(Send::ShortcutKey { name: kind, value: serde_json::to_value(shortcuts).expect("shortcuts settings serialize") })
     }
 
     fn remove_snippet(&self, name: &str) -> Option<Send> {
@@ -596,6 +614,7 @@ pub fn from_file(config: &UserConfig) -> SettingsState {
             quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
         },
         voice: recorder::VoiceState { shortcut: config.voice.shortcut.name().into(), spoken_replies: config.voice.spoken_replies },
+        shortcut_status: recorder::ShortcutStatusesState::default(),
         shortcuts: recorder::ShortcutsState {
             selection_popup: config.shortcuts.selection_popup,
             snippet_picker: config.shortcuts.snippet_picker,
@@ -604,29 +623,37 @@ pub fn from_file(config: &UserConfig) -> SettingsState {
     }
 }
 
-/// The shortcut choices. Each sends the whole `[voice]` table with only the
-/// shortcut changed, so the spoken-replies switch keeps its value.
-fn shortcut_picks(values: &SettingsState) -> Control {
-    let v = &values.voice;
-    let picks = misa_config::VoiceShortcut::ALL
-        .iter()
-        .map(|shortcut| {
-            let name = shortcut.name();
-            let mut changed = v.clone();
-            changed.shortcut = name.into();
-            let value = serde_json::to_value(changed).expect("voice settings serialize");
-            pick(format!("voice:shortcut:{name}"), shortcut_label(*shortcut), "voice", value, v.shortcut == name, true)
-        })
-        .collect();
-    Control::Choices(picks)
+/// True when two key texts name one combination, whatever their spelling.
+fn same_key(one: &str, other: &str) -> bool {
+    use misa_writing::keys::KeyCombo;
+    match (KeyCombo::parse(one), KeyCombo::parse(other)) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => one.eq_ignore_ascii_case(other),
+    }
 }
 
-fn shortcut_label(shortcut: misa_config::VoiceShortcut) -> &'static str {
-    match shortcut {
-        misa_config::VoiceShortcut::CtrlOptionSpace => "Ctrl Option Space",
-        misa_config::VoiceShortcut::CtrlOptionD => "Ctrl Option D",
-        misa_config::VoiceShortcut::CtrlShiftSpace => "Ctrl Shift Space",
-        misa_config::VoiceShortcut::Off => "Off",
+/// What to say under a global shortcut's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutCheck {
+    /// Switched off, or Misa sent no status: nothing to say.
+    Quiet,
+    /// Misa's answer is still about another key, or from before the switch.
+    Checking,
+    Works,
+    Broken(String),
+}
+
+pub fn shortcut_check(key: &str, on: bool, status: &recorder::ShortcutStatusState) -> ShortcutCheck {
+    if status.state.is_empty() || !on || key.eq_ignore_ascii_case("off") {
+        return ShortcutCheck::Quiet;
+    }
+    if status.state == "off" || !same_key(&status.key, key) {
+        return ShortcutCheck::Checking;
+    }
+    match (status.state.as_str(), status.message.as_str()) {
+        ("ok", _) => ShortcutCheck::Works,
+        (_, "") => ShortcutCheck::Broken("This shortcut is not working.".into()),
+        (_, message) => ShortcutCheck::Broken(message.into()),
     }
 }
 
@@ -914,39 +941,12 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
         (
             "Voice",
             vec![
-                Row {
-                    label: "Dictation shortcut",
-                    hint: Some("Hold to talk, release to type the words into the app in front. Needs Accessibility."),
-                    control: shortcut_picks(values),
-                    kinds: &["voice"],
-                },
                 Row { label: "Speak chat replies", hint: Some("Reads each finished Chat answer aloud."), control: spoken_replies, kinds: &[] },
             ],
         ),
         (
-            "Selected text and snippets",
+            "Snippets",
             vec![
-                Row {
-                    label: "Selected text popup",
-                    hint: Some("Search Misa for the selected text, ask about it or summarize it."),
-                    control: shortcut_switch(values, "shortcuts:selection_popup", "Selected text popup", |s| &mut s.selection_popup),
-                    kinds: &["shortcuts"],
-                },
-                shortcut_key_row(values, "Selected text popup key", "selection_popup_key"),
-                Row {
-                    label: "Snippet picker",
-                    hint: Some("Pick a saved snippet and paste it into the app in front."),
-                    control: shortcut_switch(values, "shortcuts:snippet_picker", "Snippet picker", |s| &mut s.snippet_picker),
-                    kinds: &[],
-                },
-                shortcut_key_row(values, "Snippet picker key", "snippet_picker_key"),
-                Row {
-                    label: "Action list",
-                    hint: Some("Pick an action to run on the selected text, such as rephrase or fix grammar."),
-                    control: shortcut_switch(values, "shortcuts:palette", "Action list", |s| &mut s.palette),
-                    kinds: &[],
-                },
-                shortcut_key_row(values, "Action list key", "palette_key"),
                 Row {
                     label: "Snippets",
                     hint: Some("Pick one to change it. Saving a name that exists replaces its text. A trigger is optional: typing it anywhere pastes the snippet."),
@@ -998,6 +998,7 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
                 kinds: &["app_rule", "app_rule_removed"],
             }],
         ),
+        ("Shortcuts", shortcut_rows(values)),
         (
             "Misa",
             vec![
@@ -1015,12 +1016,59 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
 
 /// A switch that sends the whole `[shortcuts]` table with one value flipped,
 /// so the other shortcut keeps its value.
-fn shortcut_switch(values: &SettingsState, id: &str, label: &str, field: fn(&mut recorder::ShortcutsState) -> &mut bool) -> Control {
+fn shortcut_switch(values: &SettingsState, id: &str, label: &str, field: fn(&mut recorder::ShortcutsState) -> &mut bool) -> Pick {
     let mut flipped = values.shortcuts.clone();
     let on = *field(&mut flipped);
     *field(&mut flipped) = !on;
     let value = serde_json::to_value(flipped).expect("shortcuts settings serialize");
-    Control::Switch(pick(id.into(), label, "shortcuts", value, on, true))
+    pick(id.into(), label, "shortcuts", value, on, true)
+}
+
+/// The four keys that work in every app. A problem with a key, and Misa's
+/// refusal of a change, show under its row.
+fn shortcut_rows(values: &SettingsState) -> Vec<Row> {
+    let (shortcuts, status) = (&values.shortcuts, &values.shortcut_status);
+    vec![
+        Row {
+            label: "Dictation",
+            hint: Some("Hold to talk, release to type the words into the app in front. Needs Accessibility."),
+            control: Control::Shortcut { kind: "voice", key: values.voice.shortcut.clone(), switch: None, status: status.dictation.clone() },
+            kinds: &["voice"],
+        },
+        Row {
+            label: "Selected text popup",
+            hint: Some("Search Misa for the selected text, ask about it or summarize it."),
+            control: Control::Shortcut {
+                kind: "selection_popup_key",
+                key: shortcuts.selection_popup_key.clone(),
+                switch: Some(shortcut_switch(values, "shortcuts:selection_popup", "Selected text popup", |s| &mut s.selection_popup)),
+                status: status.selection_popup.clone(),
+            },
+            kinds: &["shortcuts", "selection_popup_key"],
+        },
+        Row {
+            label: "Snippet picker",
+            hint: Some("Pick a saved snippet and paste it into the app in front."),
+            control: Control::Shortcut {
+                kind: "snippet_picker_key",
+                key: shortcuts.snippet_picker_key.clone(),
+                switch: Some(shortcut_switch(values, "shortcuts:snippet_picker", "Snippet picker", |s| &mut s.snippet_picker)),
+                status: status.snippet_picker.clone(),
+            },
+            kinds: &["snippet_picker_key"],
+        },
+        Row {
+            label: "Action list",
+            hint: Some("Pick an action to run on the selected text, such as rephrase or fix grammar."),
+            control: Control::Shortcut {
+                kind: "palette_key",
+                key: shortcuts.palette_key.clone(),
+                switch: Some(shortcut_switch(values, "shortcuts:palette", "Action list", |s| &mut s.palette)),
+                status: status.palette.clone(),
+            },
+            kinds: &["palette_key"],
+        },
+    ]
 }
 
 /// The key of one popup, by its name in `[shortcuts]`.
@@ -1032,21 +1080,6 @@ fn shortcut_key<'a>(shortcuts: &'a mut recorder::ShortcutsState, name: &str) -> 
     }
 }
 
-/// A row to change one popup's key. A problem with the key shows under it.
-fn shortcut_key_row(values: &SettingsState, label: &'static str, name: &'static str) -> Row {
-    let saved = shortcut_key(&mut values.shortcuts.clone(), name).clone();
-    Row {
-        label,
-        hint: Some("Control, Option, Shift or Command and one key, joined with +."),
-        control: Control::ShortcutKey { name, saved },
-        kinds: match name {
-            "selection_popup_key" => &["selection_popup_key"],
-            "snippet_picker_key" => &["snippet_picker_key"],
-            _ => &["palette_key"],
-        },
-    }
-}
-
 /// Every pick a control holds.
 pub fn picks(control: Control) -> Vec<Pick> {
     match control {
@@ -1055,7 +1088,8 @@ pub fn picks(control: Control) -> Vec<Pick> {
         Control::Stepper { less, more, .. } => vec![less, more],
         Control::List { items, .. } => items.into_iter().filter_map(|(_, remove)| remove).collect(),
         Control::AppRules(rules) => rules.into_iter().flat_map(|rule| rule.switches.into_iter().chain([rule.remove])).collect(),
-        Control::Snippets | Control::ShortcutKey { .. } | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit => vec![],
+        Control::Shortcut { switch, .. } => switch.into_iter().collect(),
+        Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit => vec![],
     }
 }
 
@@ -1202,6 +1236,7 @@ fn Instructions(app: String, text: String, on: EventHandler<Act>) -> Element {
                 size: ButtonSize::Sm,
                 button_type: "submit",
                 aria_label: "Save instructions for {app}",
+                icons::Save {}
                 "Save"
             }
         }
@@ -1299,6 +1334,7 @@ fn Goals(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
                     size: ButtonSize::Sm,
                     disabled: !settings.goals_changed(),
                     onclick: move |_| on.call(Act::SaveGoals),
+                    icons::Save {}
                     "Save goals"
                 }
             }
@@ -1342,6 +1378,7 @@ fn DailyNoteFields(settings: Settings, live: bool, on: EventHandler<Act>) -> Ele
                     size: ButtonSize::Sm,
                     disabled: !settings.daily_note_changed(),
                     onclick: move |_| on.call(Act::SaveDailyNote),
+                    icons::Save {}
                     "Save daily note"
                 }
             }
@@ -1357,6 +1394,13 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
         for words in refused {
             Failed { "{words}" }
         }
+    };
+    let icon = match &row.control {
+        Control::Shortcut { kind: "voice", .. } => Some(IconType::Mic),
+        Control::Shortcut { kind: "selection_popup_key", .. } => Some(IconType::TextSelect),
+        Control::Shortcut { kind: "snippet_picker_key", .. } => Some(IconType::ClipboardList),
+        Control::Shortcut { .. } => Some(IconType::Command),
+        _ => None,
     };
     let (beside, below) = match row.control.clone() {
         Control::Switch(pick) => (rsx! { Flip { pick, live, on } }, None),
@@ -1389,7 +1433,10 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
         Control::Port(port) => (rsx! { span { class: "font-mono text-sm tabular-nums", "{port}" } }, None),
         Control::Quit => (
             rsx! {
-                Button { id: "quit", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: !live, onclick: move |_| on.call(Act::Quit), "Quit Misa" }
+                Button { id: "quit", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: !live, onclick: move |_| on.call(Act::Quit),
+                    icons::Power {}
+                    "Quit Misa"
+                }
             },
             None,
         ),
@@ -1423,6 +1470,7 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                         "data-state": "off",
                         disabled: !live,
                         onclick: move |_| on.call(Act::ChooseImage { state, kind }),
+                        icons::Image { class: "size-3.5" }
                         "Choose image..."
                     }
                 }
@@ -1458,29 +1506,45 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
         ),
         Control::AppRules(rules) => (rsx! {}, Some(rsx! { AppRules { rules, settings: settings.clone(), live, on } })),
         Control::Snippets => (rsx! {}, Some(rsx! { Snippets { settings: settings.clone(), live, on } })),
-        Control::ShortcutKey { saved, .. } if !live => (rsx! { span { class: "font-mono text-sm", "{saved}" } }, None),
-        Control::ShortcutKey { name, saved } => {
-            let typed = settings.typed.shortcut_keys.get(name).cloned().unwrap_or(saved.clone());
+        Control::Shortcut { kind, key, switch, status } => {
+            let check = shortcut_check(&key, switch.as_ref().is_none_or(|switch| switch.picked), &status);
+            let line = "flex animate-enter-fade items-start gap-2 text-sm";
             (
                 rsx! {
-                    form {
-                        class: "flex items-center gap-2",
-                        onsubmit: move |event| {
-                            event.prevent_default();
-                            on.call(Act::SaveShortcutKey(name));
-                        },
-                        Input {
-                            class: "h-8 w-52 font-mono",
-                            id: "shortcuts:{name}",
-                            value: typed.clone(),
-                            oninput: move |event: FormEvent| on.call(Act::Type(Field::ShortcutKey(name), event.value())),
-                        }
-                        Button { id: "save:{name}", variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit", disabled: typed.trim() == saved,
-                            "Save key"
-                        }
+                    KeyRecorder {
+                        id: "key:{kind}",
+                        label: row.label,
+                        saved: key,
+                        needs_modifier: true,
+                        allow_off: kind == "voice",
+                        disabled: !live,
+                        on_key: move |key| on.call(Act::RecordKey(kind, key)),
+                    }
+                    if let Some(pick) = switch {
+                        Flip { pick, live, on }
                     }
                 },
-                None,
+                match check {
+                    ShortcutCheck::Quiet => None,
+                    ShortcutCheck::Checking => Some(rsx! {
+                        p { id: "status:{kind}", role: "status", class: "{line} text-muted-foreground",
+                            crate::ui::spinner::Spinner { class: "mt-0.5 shrink-0" }
+                            "Checking this key"
+                        }
+                    }),
+                    ShortcutCheck::Works => Some(rsx! {
+                        p { id: "status:{kind}", role: "status", class: "{line} text-muted-foreground",
+                            Check { class: "size-4 shrink-0" }
+                            span { "This shortcut works." }
+                        }
+                    }),
+                    ShortcutCheck::Broken(why) => Some(rsx! {
+                        p { id: "status:{kind}", role: "status", class: line,
+                            icons::TriangleAlert { class: "mt-0.5 size-4 shrink-0 text-destructive" }
+                            span { class: "min-w-0 wrap-break-word", "{why}" }
+                        }
+                    }),
+                },
             )
         }
         Control::Goals => (rsx! {}, Some(rsx! { Goals { settings: settings.clone(), live, on } })),
@@ -1503,6 +1567,7 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
         PageRow {
             label: row.label,
             hint: row.hint.map(str::to_string),
+            icon,
             below: rsx! {
                 {below}
                 {refusals}
@@ -1524,12 +1589,14 @@ pub fn login_item_note(start_at_login: bool, login_item: Option<&str>) -> Option
     }
 }
 
-/// One of the four pages, drawn from `settings`.
+/// One of the four pages, drawn from `settings`. `appearance` is the window's
+/// own group: the App page shows it even when Misa's settings can't be read.
 #[component]
-pub fn SettingsView(page: SettingsPage, settings: Settings, on: EventHandler<Act>) -> Element {
+pub fn SettingsView(page: SettingsPage, settings: Settings, appearance: Element, on: EventHandler<Act>) -> Element {
+    let appearance = (page == SettingsPage::App).then_some(appearance);
     let (values, live) = match &settings.shown {
-        Shown::Reading => return rsx! { Page { title: page.title(), Says { "Reading settings" } } },
-        Shown::Failed(error) => return rsx! { Page { title: page.title(), Failed { "{error}" } } },
+        Shown::Reading => return rsx! { Page { title: page.title(), Says { "Reading settings" } {appearance} } },
+        Shown::Failed(error) => return rsx! { Page { title: page.title(), Failed { "{error}" } {appearance} } },
         Shown::Live(values) => (values, true),
         Shown::FromFile(values) => (values, false),
     };
@@ -1551,12 +1618,13 @@ pub fn SettingsView(page: SettingsPage, settings: Settings, on: EventHandler<Act
                 }
             }
             for (title , rows) in shown {
-                Group { key: "{title}", title,
+                Group { key: "{title}", title, icon: SettingsPage::group_icon(title),
                     for row in rows {
                         SettingRow { key: "{row.label}", row, settings: settings.clone(), live, on }
                     }
                 }
             }
+            {appearance}
         }
     }
 }
@@ -1629,6 +1697,7 @@ pub fn SettingsPages() -> Element {
         SettingsView {
             page,
             settings: settings.read().clone(),
+            appearance: rsx! { crate::pages::appearance::Appearance {} },
             on: move |act: Act| {
                 if let Act::ChooseImage { state, kind } = act {
                     spawn(async move {

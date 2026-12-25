@@ -16,7 +16,7 @@ fn html(page: Writing) -> String {
     }
     let mut dom = VirtualDom::new_with_props(Shown, ShownProps { page });
     dom.rebuild_in_place();
-    dioxus_ssr::render(&dom)
+    crate::page::keep_sample(dioxus_ssr::render(&dom))
 }
 
 fn run<T>(work: impl std::future::Future<Output = T>) -> T {
@@ -134,7 +134,7 @@ fn another(field: &Field, now: &Value) -> String {
             let at = fields().iter().filter(|other| other.kind == Kind::Key).position(|other| other.path == field.path).unwrap();
             format!("Control+Option+{}", (b'A' + at as u8) as char)
         }
-        Kind::Choice(choices) => choices.iter().map(|(value, _)| *value).find(|value| now != value).unwrap().into(),
+        Kind::Choice(choices) => choices.iter().map(|(value, _)| *value).find(|value| now != value && now.to_string() != *value).unwrap().into(),
         _ if field.path == "/actions/search_url" => "https://example.com/find?q={query}".into(),
         _ => "Something else".into(),
     }
@@ -170,7 +170,9 @@ fn a_change_to_every_field_is_saved_as_one_whole_settings_object() {
             }
             Kind::Choice(_) => {
                 let value = another(&field, now);
-                (Act::Pick { path, value: value.clone() }, json!(value))
+                // A choice among numbers is saved as a number, as Misa takes it.
+                let saved = if now.is_number() { serde_json::from_str(&value).unwrap() } else { json!(value) };
+                (Act::Pick { path, value }, saved)
             }
             Kind::Words { .. } => {
                 press(&mut page, draft(field.path, " Fresh entry "), &misa);
@@ -250,6 +252,21 @@ fn a_key_is_checked_as_it_is_typed_and_saved_in_its_one_spelling() {
     press(&mut page, Act::Save, &misa);
     assert_eq!(saved_body(&misa)["settings"]["keys"]["accept_all"], "Command+K");
     assert_eq!(page.text("/keys/accept_all"), "Command+K");
+}
+
+#[test]
+fn each_writing_key_is_recorded_by_pressing_it_and_may_stand_alone() {
+    let misa = misa();
+    let drawn = html(opened(&misa));
+    let keys: Vec<Field> = fields().into_iter().filter(|field| field.kind == Kind::Key).collect();
+    assert_eq!(keys.len(), 10);
+    for field in keys {
+        assert!(drawn.contains(&format!("<button id=\"{}\"", field.path)), "{} has no recorder", field.path);
+        assert!(!drawn.contains(&format!("{}:off", field.path)), "{} cannot be switched off", field.path);
+    }
+    assert!(drawn.contains("Dismiss: Escape. Press to record another key."));
+    // The recorder gives a writing key without asking for a modifier.
+    assert_eq!(crate::key_recorder::hear("Escape", Default::default(), false), crate::key_recorder::Heard::Key("Escape".into()));
 }
 
 #[test]
@@ -487,3 +504,32 @@ fn the_status_line_carries_the_helper_reason_and_the_cloud_notice() {
     status.cloud_notice = None;
     assert_eq!(status_words(&status, NOW), "Writing help is not running.");
 }
+
+#[test]
+fn the_look_group_offers_only_values_misa_takes_and_each_row_has_an_icon() {
+    let look = PARTS.iter().find(|part| part.name == "appearance").expect("a Look group");
+    assert_eq!(look.title, "Look");
+    let misa = misa();
+    for field in look.fields {
+        assert!(field.icon.is_some(), "{} has no icon", field.path);
+        let options: Vec<String> = match field.kind {
+            Kind::Choice(choices) => choices.iter().map(|(value, _)| value.to_string()).collect(),
+            Kind::Number { min, max, .. } => vec![min.to_string(), max.to_string()],
+            _ => continue,
+        };
+        for option in options {
+            let mut page = opened(&misa);
+            let act = match field.kind {
+                Kind::Choice(_) => Act::Pick { path: field.path.into(), value: option.clone() },
+                _ => typed(field.path, &option),
+            };
+            press(&mut page, act, &misa);
+            let settings: WritingSettings = serde_json::from_value(serde_json::to_value(&page.edited).unwrap()).unwrap();
+            assert!(settings.validate().is_ok(), "{} = {option} is refused: {:?}", field.path, settings.validate());
+            assert_eq!(page.text(field.path), option, "{}", field.path);
+        }
+    }
+    let page = html(opened(&misa));
+    assert!(page.contains("aria-label=\"Look\"") && page.contains("id=\"/appearance/opacity:0.45\""), "the Look group is not drawn");
+}
+

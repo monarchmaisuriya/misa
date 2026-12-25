@@ -9,6 +9,7 @@ mod cli;
 mod day;
 #[cfg(test)]
 mod fake_misa;
+mod key_recorder;
 mod local_api;
 mod markdown;
 pub mod open;
@@ -26,7 +27,7 @@ mod sound;
 mod speech;
 #[allow(dead_code, unused)]
 mod ui;
-mod window_prefs;
+pub mod window_prefs;
 
 pub use recorder::reopen_with_key;
 pub use sound::{microphone_in_use, Sound, Speakers};

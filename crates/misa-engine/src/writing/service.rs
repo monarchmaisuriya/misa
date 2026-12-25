@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use misa_a11y::typing::{self, FocusedField, Held, ScreenRect};
+use misa_a11y::typing::{self, FocusedField, Held};
 use misa_jobs::runner::{ollama_complete, CompletionLimits};
 use misa_jobs::RunnerPrograms;
 use misa_writing::clean::{clean_for_insert, clean_suggestion};
@@ -27,7 +27,7 @@ use misa_writing::suggest::{self, Effect, Input, PromptContext, Suggester, Tunin
 use misa_writing::{emoji, typo};
 
 use super::actions::{self, Fault, Outcome, Tools};
-use super::overlay::{self, View};
+use super::overlay::{self, Anchor, View};
 use super::tap::{Panel, Signal, Snapshot, Tap};
 use super::{now_ms, Hub};
 
@@ -254,8 +254,12 @@ impl Session {
         }
     }
 
-    fn caret(&self) -> Option<ScreenRect> {
-        self.field.as_ref().and_then(|field| field.caret)
+    fn anchor(&self) -> Anchor {
+        self.field.as_ref().map(anchor_of).unwrap_or_default()
+    }
+
+    fn show(&self, view: View) {
+        overlay::show(view, self.anchor(), self.hub.settings().appearance.clone(), self.presses.clone());
     }
 
     fn pid(&self) -> Option<i32> {
@@ -280,7 +284,7 @@ impl Session {
     }
 
     fn notice(&mut self, text: &str) {
-        overlay::show(View::Text { text: text.to_string(), dim: false }, self.caret(), self.presses.clone());
+        self.show(View::Text { text: text.to_string() });
         self.notice_until = now_ms() + NOTICE_MS;
         self.bar_text = None;
     }
@@ -290,14 +294,14 @@ impl Session {
         if self.notice_until != 0 || self.bar_text.is_some() {
             return;
         }
-        let text = match (&self.card, self.suggester.showing()) {
-            (Some(Card::Typo { word, fix, .. }), _) => Some((format!("{word} \u{2192} {fix}"), false)),
-            (Some(Card::Emoji { glyph, .. }), _) => Some((glyph.clone(), false)),
-            (None, Some(rest)) => Some((rest.to_string(), true)),
+        let view = match (&self.card, self.suggester.showing()) {
+            (Some(Card::Typo { word, fix, .. }), _) => Some(View::Text { text: format!("{word} \u{2192} {fix}") }),
+            (Some(Card::Emoji { glyph, .. }), _) => Some(View::Text { text: glyph.clone() }),
+            (None, Some(rest)) => Some(suggestion_view(rest, &self.hub.settings())),
             (None, None) => None,
         };
-        match text {
-            Some((text, dim)) => overlay::show(View::Text { text, dim }, self.caret(), self.presses.clone()),
+        match view {
+            Some(view) => self.show(view),
             None => overlay::hide(),
         }
     }
@@ -337,6 +341,12 @@ impl Session {
                 Allowed { actions: rules::allowed(&settings, facts, false, on_battery).actions, ..Default::default() }
             }
         };
+        if let Some(f) = &field {
+            let facts = FieldFacts { app_id: &f.app_id, secure: f.secure, private_window: f.private_window };
+            if self.allowed.watch && rules::may_ask_for_text_tree(&settings, facts) {
+                typing::ask_for_text_tree(f.pid, self.allowed.compatibility);
+            }
+        }
         self.field = field;
         let watching = self.allowed.watch && self.field.as_ref().is_some_and(|f| f.readable);
         if !watching {
@@ -779,7 +789,7 @@ impl Session {
         }
         self.notice_until = 0;
         self.bar_text = Some(selected);
-        overlay::show(View::Bar { items }, self.caret(), self.presses.clone());
+        self.show(View::Bar { items });
     }
 
     fn run_action(&mut self, pid: i32, id: String, text: String, proofread: bool) {
@@ -887,6 +897,17 @@ async fn fill_model_slots(hub: &Hub, tools: &Tools, expanded: &Expanded) -> (Str
         answers.push(answer);
     }
     snippet::insert_ai_answers(expanded, &answers)
+}
+
+fn anchor_of(field: &FocusedField) -> Anchor {
+    Anchor { caret: field.caret, estimated: field.caret_estimated, frame: field.frame }
+}
+
+/// A suggestion as the panel draws it, with the accept key's name after it
+/// when the hint is switched on.
+fn suggestion_view(rest: &str, settings: &WritingSettings) -> View {
+    let accept_key = settings.appearance.accept_hint.then(|| settings.keys.accept_word.to_string());
+    View::Suggestion { text: rest.to_string(), accept_key }
 }
 
 /// The text as it may go into the field: unchanged where line breaks are
@@ -1006,7 +1027,29 @@ mod tests {
             after: String::new(),
             selected: String::new(),
             caret: None,
+            caret_estimated: false,
+            frame: None,
         }
+    }
+
+    #[test]
+    fn a_suggestion_names_the_accept_key_only_while_the_hint_is_on() {
+        let mut s = settings();
+        assert_eq!(
+            suggestion_view("world", &s),
+            View::Suggestion { text: "world".into(), accept_key: Some("Tab".into()) }
+        );
+        s.appearance.accept_hint = false;
+        assert_eq!(suggestion_view("world", &s), View::Suggestion { text: "world".into(), accept_key: None });
+    }
+
+    #[test]
+    fn the_panel_is_told_when_the_cursor_is_only_a_guess() {
+        let frame = misa_a11y::typing::ScreenRect { x: 5.0, y: 90.0, width: 400.0, height: 30.0 };
+        let caret = misa_a11y::typing::estimated_caret(frame);
+        let guessed = FocusedField { caret: Some(caret), caret_estimated: true, frame: Some(frame), ..field(7, "Dear al") };
+        assert_eq!(anchor_of(&guessed), Anchor { caret: Some(caret), estimated: true, frame: Some(frame) });
+        assert_eq!(overlay::beside(&anchor_of(&guessed)), Some(frame));
     }
 
     #[test]

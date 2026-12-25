@@ -2,7 +2,8 @@
 //! and words for the same thing.
 
 use dioxus::prelude::*;
-use icons::CircleAlert;
+use icons::{Check, CircleAlert, CircleHelp, DioxusIcon, Trash2, X};
+pub use icons::IconType;
 use misa_time::{Local, NaiveDate};
 
 use crate::cli::Outcome;
@@ -25,7 +26,10 @@ pub fn date_in_words(date: NaiveDate) -> String {
 }
 
 /// shadcn/ui's outline toggle, small.
-pub const TOGGLE: &str = "inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-md border border-input bg-transparent px-2.5 text-sm font-medium whitespace-nowrap shadow-xs transition-[color,box-shadow] outline-none hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 data-[state=on]:bg-accent data-[state=on]:text-accent-foreground";
+pub const TOGGLE: &str = "inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-md border border-input bg-transparent px-2.5 text-sm font-medium whitespace-nowrap shadow-xs transition outline-none hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98] data-[state=on]:bg-accent data-[state=on]:text-accent-foreground";
+
+/// A row of a list that opens what it names when pressed.
+pub const LIST_ROW: &str = "flex w-full animate-enter-fade items-center gap-3 px-4 py-row text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:bg-accent aria-[current=true]:bg-accent";
 
 /// The clock, in milliseconds since 1970.
 pub fn now_ms() -> i64 {
@@ -38,36 +42,45 @@ pub fn now_ms() -> i64 {
 pub fn Page(title: String, about: Option<String>, action: Option<Element>, children: Element) -> Element {
     rsx! {
         div { class: "min-h-0 flex-1 overflow-y-auto scrollbar-thin",
-            div { class: "mx-auto flex w-full max-w-3xl flex-col gap-8 px-6 py-8",
-                header { class: "flex flex-wrap items-start justify-between gap-x-4 gap-y-2",
-                    div { class: "flex min-w-0 flex-col gap-1",
-                        h1 { class: "text-2xl font-semibold tracking-tight", "{title}" }
-                        if let Some(about) = about {
-                            p { class: "text-sm text-muted-foreground", "{about}" }
+            // Keyed by the title, so a page that takes another's place enters like any other.
+            for title in [title] {
+                div { key: "{title}", class: "mx-auto flex w-full max-w-3xl animate-enter-rise flex-col gap-page px-6 py-page",
+                    header { class: "flex flex-wrap items-start justify-between gap-x-4 gap-y-2",
+                        div { class: "flex min-w-0 flex-col gap-1",
+                            h1 { class: "text-2xl font-semibold tracking-tight", "{title}" }
+                            if let Some(about) = &about {
+                                p { class: "text-sm text-muted-foreground", "{about}" }
+                            }
+                        }
+                        if let Some(action) = action.clone() {
+                            div { class: "flex shrink-0 items-center gap-2", {action} }
                         }
                     }
-                    if let Some(action) = action {
-                        div { class: "flex shrink-0 items-center gap-2", {action} }
-                    }
+                    {children.clone()}
                 }
-                {children}
             }
         }
     }
 }
 
-/// A titled group of rows inside a page.
+/// A titled group of rows inside a page. Whatever is put in its card gets the
+/// card's padding from the `card-rows` style, so nothing pads itself.
 #[component]
-pub fn Group(title: String, about: Option<String>, children: Element) -> Element {
+pub fn Group(title: String, about: Option<String>, icon: Option<IconType>, children: Element) -> Element {
     rsx! {
         section { class: "flex flex-col gap-3", "aria-label": "{title}",
             div { class: "flex flex-col gap-1",
-                h2 { class: "text-sm font-medium", "{title}" }
+                h2 { class: "flex items-center gap-2 text-sm font-medium",
+                    if let Some(icon) = icon {
+                        DioxusIcon { icon, class: "size-4 shrink-0 text-muted-foreground" }
+                    }
+                    "{title}"
+                }
                 if let Some(about) = about {
                     p { class: "text-sm text-muted-foreground", "{about}" }
                 }
             }
-            div { class: "flex flex-col divide-y rounded-lg border", {children} }
+            div { class: "card-rows flex flex-col divide-y rounded-lg border", {children} }
         }
     }
 }
@@ -75,14 +88,19 @@ pub fn Group(title: String, about: Option<String>, children: Element) -> Element
 /// One row of a group: what it is at the left, its control at the right.
 /// `below` holds anything that belongs to the row and needs its full width.
 #[component]
-pub fn Row(label: String, hint: Option<String>, below: Option<Element>, children: Element) -> Element {
+pub fn Row(label: String, hint: Option<String>, icon: Option<IconType>, below: Option<Element>, children: Element) -> Element {
     rsx! {
-        div { class: "flex flex-col gap-3 px-4 py-3",
+        div { class: "flex animate-enter-fade flex-col gap-row",
             div { class: "flex flex-wrap items-center justify-between gap-x-4 gap-y-2",
-                div { class: "flex min-w-40 flex-1 flex-col gap-0.5",
-                    div { class: "text-sm font-medium", "{label}" }
-                    if let Some(hint) = hint {
-                        p { class: "text-sm text-muted-foreground", "{hint}" }
+                div { class: "flex min-w-40 flex-1 items-start gap-3",
+                    if let Some(icon) = icon {
+                        DioxusIcon { icon, class: "mt-0.5 size-4 shrink-0 text-muted-foreground" }
+                    }
+                    div { class: "flex min-w-0 flex-col gap-0.5",
+                        div { class: "text-sm font-medium", "{label}" }
+                        if let Some(hint) = hint {
+                            p { class: "text-sm text-muted-foreground", "{hint}" }
+                        }
                     }
                 }
                 div { class: "flex shrink-0 flex-wrap items-center justify-end gap-2", {children} }
@@ -95,14 +113,14 @@ pub fn Row(label: String, hint: Option<String>, below: Option<Element>, children
 /// A quiet line for reading, empty and stopped states.
 #[component]
 pub fn Says(children: Element) -> Element {
-    rsx! { p { role: "status", class: "text-sm text-muted-foreground", {children} } }
+    rsx! { p { role: "status", class: "animate-enter-fade text-sm text-muted-foreground", {children} } }
 }
 
 /// A line that says what went wrong.
 #[component]
 pub fn Failed(children: Element) -> Element {
     rsx! {
-        p { role: "alert", class: "flex items-start gap-2 text-sm text-destructive",
+        p { role: "alert", class: "flex animate-enter-fade items-start gap-2 text-sm text-destructive",
             CircleAlert { class: "mt-0.5 size-4 shrink-0" }
             span { class: "min-w-0 wrap-break-word", {children} }
         }
@@ -122,14 +140,23 @@ pub fn Confirm(
 ) -> Element {
     rsx! {
         Alert {
+            CircleHelp { class: "size-4" }
             AlertDescription { "{question}" }
-            div { class: "col-start-2 mt-3 flex justify-end gap-2",
-                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_cancel.call(()), "Cancel" }
+            div { class: "mt-3 flex justify-end gap-2",
+                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_cancel.call(()),
+                    X {}
+                    "Cancel"
+                }
                 Button {
                     variant: if destructive { ButtonVariant::Destructive } else { ButtonVariant::Default },
                     size: ButtonSize::Sm,
                     aria_label: yes_name,
                     onclick: move |_| on_yes.call(()),
+                    if destructive {
+                        Trash2 {}
+                    } else {
+                        Check {}
+                    }
                     "{yes}"
                 }
             }
@@ -224,7 +251,35 @@ mod tests {
         assert!(html.contains(">Doctor<") && html.contains("Looks for what is wrong."));
         assert!(html.contains("Check all"));
         assert!(html.contains("Remove the Misa skill from Codex?") && html.contains("aria-label=\"Remove from Codex\""));
-        assert!(html.contains(">Cancel<"));
+        assert!(html.contains("Cancel</button>"));
+    }
+
+    #[component]
+    fn Card() -> Element {
+        rsx! {
+            Group { title: "Repair", icon: IconType::Wrench,
+                Row { label: "Rebuild", icon: IconType::Hammer, Button { "Run" } }
+                Says { "Nothing to repair." }
+                Failed { "Could not read." }
+                Confirm { question: "Rebuild?", yes: "Rebuild", on_yes: |_| {}, on_cancel: |_| {} }
+            }
+        }
+    }
+
+    #[test]
+    fn whatever_sits_in_a_groups_card_is_padded_by_the_card() {
+        let mut dom = VirtualDom::new(Card);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        let card = html.split_once("<div class=\"card-rows ").unwrap_or_else(|| panic!("{html}")).1;
+        // The note, the failure and the question are the card's own children, beside the row.
+        for child in ["><p role=\"status\"", "</p><p role=\"alert\"", "</p><div role=\"alert\""] {
+            assert!(card.contains(child), "{child}: {card}");
+        }
+        // Nothing inside pads itself against the card's edge: the card's style does, at any density.
+        assert!(card.starts_with("flex flex-col divide-y rounded-lg border\"><div class=\"flex animate-enter-fade flex-col gap-row\">"), "{card}");
+        assert!(crate::page::CSS.contains(".card-rows>*{padding:var(--spacing-row) 1rem}"), "the card's padding rule is missing");
+        assert!(html.contains("data-name=\"Wrench\"") && html.contains("data-name=\"Hammer\""), "{html}");
     }
 
     #[test]

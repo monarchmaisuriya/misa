@@ -12,7 +12,7 @@ use misa_time::NaiveDate;
 
 use crate::app::{Section, Shell, Start};
 use crate::markdown::Markdown;
-use crate::parts::{Failed, Page, capitalised, date_in_words};
+use crate::parts::{Failed, Page, capitalised, date_in_words, LIST_ROW};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 
@@ -159,13 +159,16 @@ pub fn NotesView(
                                 button {
                                     r#type: "button",
                                     "aria-current": if notes.open.as_ref() == Some(&listed.path) { "true" },
-                                    class: "flex w-full items-center justify-between gap-3 px-4 py-3 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent aria-[current=true]:bg-accent",
+                                    class: "{LIST_ROW} justify-between",
                                     onclick: {
                                         let path = listed.path.clone();
                                         move |_| on_pick.call(path.clone())
                                     },
                                     span { class: "font-medium", "{date_in_words(listed.date)}" }
-                                    span { class: "min-w-0 truncate text-muted-foreground", "{capitalised(&listed.job)}" }
+                                    span { class: "flex min-w-0 items-center gap-2 text-muted-foreground",
+                                        span { class: "truncate", "{capitalised(&listed.job)}" }
+                                        icons::ChevronRight { class: "size-4 shrink-0" }
+                                    }
                                 }
                             }
                         }
@@ -259,7 +262,7 @@ mod tests {
         }
         let mut dom = VirtualDom::new_with_props(Shown, ShownProps { notes, folder_failed });
         dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+        crate::page::keep_sample(dioxus_ssr::render(&dom))
     }
 
     #[test]

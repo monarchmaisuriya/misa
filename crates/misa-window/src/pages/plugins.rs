@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::app::{Section, Shell, Start};
-use crate::parts::{capitalised, now_ms, Failed, Group, Page, Row, Says, TOGGLE};
+use crate::parts::{IconType, capitalised, now_ms, Failed, Group, Page, Row, Says, TOGGLE};
 use crate::recorder::{self, Job, Plugin};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::switch::Switch;
@@ -403,13 +403,13 @@ pub fn PluginsView(page: Plugins, now: i64, on: EventHandler<Act>) -> Element {
     };
     rsx! {
         Page { title: "Plugins and jobs",
-            Group { title: "Plugins", about: "Each plugin adds one part of Misa. Turn off what you don't use.",
+            Group { title: "Plugins", icon: IconType::Blocks, about: "Each plugin adds one part of Misa. Turn off what you don't use.",
                 for plugin in plugins {
                     PluginRow { key: "{plugin.id}", plugin, page: page.clone(), on }
                 }
             }
-            Group { title: "Background jobs", about: "The newest work Misa did or queued away from the window.",
-                div { role: "group", "aria-label": "Show jobs", class: "flex flex-wrap gap-2 px-4 py-3",
+            Group { title: "Background jobs", icon: IconType::ListChecks, about: "The newest work Misa did or queued away from the window.",
+                div { role: "group", "aria-label": "Show jobs", class: "flex flex-wrap gap-2",
                     for (label, filter) in FILTERS {
                         button {
                             key: "{label}",
@@ -419,12 +419,15 @@ pub fn PluginsView(page: Plugins, now: i64, on: EventHandler<Act>) -> Element {
                             "data-state": if page.filter == filter { "on" } else { "off" },
                             "aria-pressed": "{page.filter == filter}",
                             onclick: move |_| on.call(Act::Filter(filter)),
+                            if page.filter == filter {
+                                icons::Check { class: "size-3.5" }
+                            }
                             "{label}"
                         }
                     }
                 }
                 if jobs.is_empty() {
-                    div { class: "px-4 py-3", Says { "{no_jobs}" } }
+                    Says { "{no_jobs}" }
                 }
                 for job in jobs {
                     JobRow {

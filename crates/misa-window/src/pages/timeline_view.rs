@@ -166,6 +166,7 @@ fn Stage(moment: MomentShown, on_do: EventHandler<Do>) -> Element {
                 class: "tabular-nums",
                 aria_label: "Speed {player.speed}",
                 onclick: move |_| on_do.call(Do::NextSpeed),
+                icons::Gauge {}
                 "{player.speed}×"
             }
             Button {
@@ -174,6 +175,7 @@ fn Stage(moment: MomentShown, on_do: EventHandler<Do>) -> Element {
                 class: "max-w-48",
                 aria_label: "Show: {player.filter}",
                 onclick: move |_| on_do.call(Do::ChooseFilter),
+                icons::ListFilter {}
                 if player.choosing {
                     "Show"
                 } else {
@@ -259,7 +261,10 @@ fn Results(results: ResultsShown, on_do: EventHandler<Do>) -> Element {
                 ReplyShown::Confirm(warning) => rsx! {
                     div { role: "alert", class: "flex flex-col items-start gap-2 rounded-md border p-3",
                         p { class: "text-sm", "{warning}" }
-                        Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_do.call(Do::CancelAsk), "Cancel" }
+                        Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_do.call(Do::CancelAsk),
+                            icons::X {}
+                            "Cancel"
+                        }
                     }
                 },
                 ReplyShown::Answered { question, text } => rsx! {
@@ -353,6 +358,7 @@ pub fn TimelineView(shown: Shown, on_do: EventHandler<Do>) -> Element {
                         size: ButtonSize::Sm,
                         class: if !shown.ask_usable { "opacity-50" },
                         onclick: move |_| on_do.call(Do::Ask),
+                        icons::Sparkles {}
                         "Ask"
                     }
                 }
@@ -371,13 +377,19 @@ pub fn TimelineView(shown: Shown, on_do: EventHandler<Do>) -> Element {
                         Body::NoRecordings => rsx! { Message { title: "Nothing recorded yet. Start Misa from the menu bar." } },
                         Body::Failed => rsx! {
                             Message { title: "This day could not be read.",
-                                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_do.call(Do::TryAgain), "Try again" }
+                                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_do.call(Do::TryAgain),
+                                    icons::RotateCw {}
+                                    "Try again"
+                                }
                             }
                         },
                         Body::Empty { go_to } => rsx! {
                             Message { title: "Nothing recorded on this day.",
                                 if let Some(go_to) = go_to {
-                                    Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_do.call(Do::GoBefore), "{go_to}" }
+                                    Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_do.call(Do::GoBefore),
+                                        icons::History {}
+                                        "{go_to}"
+                                    }
                                 } else {
                                     EmptyDescription { "Moments show here as Misa records them." }
                                 }

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use crate::app::{Section, Shell, Start};
-use crate::parts::{capitalised, Failed, Group, Page, Row, Says, TOGGLE};
+use crate::parts::{IconType, capitalised, Failed, Group, Page, Row, Says, TOGGLE};
 use crate::recorder::{self, JobModels, ModelsState};
 use crate::ui::button::{Button, ButtonSize};
 use crate::ui::input::Input;
@@ -338,6 +338,7 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
                             button_type: "submit",
                             aria_label: "Save {label} model",
                             disabled: !can_save,
+                            icons::Save {}
                             "Save"
                         }
                     }
@@ -364,12 +365,12 @@ pub fn ModelsView(models: Models, on: EventHandler<Act>) -> Element {
     let speech_refused = models.refused.get("speech").cloned();
     rsx! {
         Page { title: "AI models",
-            Group { title: "Agent jobs",
+            Group { title: "Agent jobs", icon: IconType::Bot,
                 for job in JOBS {
                     JobRow { key: "{job}", job, models: models.clone(), on }
                 }
             }
-            Group { title: "Speech",
+            Group { title: "Speech", icon: IconType::AudioLines,
                 Row {
                     label: "Speech to text",
                     hint: "Misa uses the new engine after it restarts.",
@@ -383,7 +384,7 @@ pub fn ModelsView(models: Models, on: EventHandler<Act>) -> Element {
                     },
                 }
             }
-            Group { title: "Search",
+            Group { title: "Search", icon: IconType::Search,
                 Row { label: "Search by meaning", hint: "Fixed: another model would need every moment indexed again.",
                     span { id: "meaning-model", class: "font-mono text-sm text-muted-foreground", "{live.meaning_model}" }
                 }
