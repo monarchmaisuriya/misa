@@ -153,6 +153,16 @@ pub struct JobRow {
     pub finished_at_ms: Option<i64>,
 }
 
+/// What `retry` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retried {
+    Queued,
+    /// The job is not failed or cancelled, or does not exist.
+    NotRetryable,
+    /// This unfinished job already does the same work.
+    HeldBy(i64),
+}
+
 /// What `fail` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailOutcome {
@@ -181,7 +191,9 @@ impl Queue {
         self.wake.clone()
     }
 
-    /// Adds a job, unless an unfinished job has the same dedupe key.
+    /// Adds a job, unless an unfinished job has the same dedupe key. A failed
+    /// or cancelled job with that key is replaced: the new job is the same
+    /// work tried again, so a key never has more than one row to retry.
     pub async fn enqueue(&self, job: &NewJob, now_ms: i64) -> Result<Enqueued> {
         if job.max_attempts == 0 {
             bail!("job {:?}: max_attempts must be at least 1", job.kind);
@@ -213,6 +225,14 @@ impl Queue {
         .bind(now_ms)
         .fetch_one(&mut **tx.conn())
         .await?;
+        if let Some(key) = &job.dedupe_key {
+            // After the insert, so the replaced job is only gone once the
+            // new one exists.
+            sqlx::query("DELETE FROM jobs WHERE dedupe_key = ? AND state IN ('failed', 'cancelled')")
+                .bind(key)
+                .execute(&mut **tx.conn())
+                .await?;
+        }
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(Enqueued::Added(id))
@@ -382,9 +402,18 @@ impl Queue {
     }
 
     /// Queues a failed or cancelled job again with a fresh set of runs.
-    /// Errors when another unfinished job holds its dedupe key.
-    pub async fn retry(&self, id: i64, now_ms: i64) -> Result<bool> {
+    pub async fn retry(&self, id: i64, now_ms: i64) -> Result<Retried> {
         let mut tx = self.db.begin_immediate_with_retry().await?;
+        let held: Option<i64> = sqlx::query_scalar(
+            "SELECT other.id FROM jobs job JOIN jobs other ON other.dedupe_key = job.dedupe_key
+              WHERE job.id = ? AND other.id <> job.id AND other.state IN ('queued', 'running')",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx.conn())
+        .await?;
+        if let Some(other) = held {
+            return Ok(Retried::HeldBy(other));
+        }
         let n = sqlx::query(
             "UPDATE jobs SET state = 'queued', attempts = 0, run_after = ?, last_error = NULL,
                     result = NULL, updated_at = ?, finished_at = NULL
@@ -394,14 +423,14 @@ impl Queue {
         .bind(now_ms)
         .bind(id)
         .execute(&mut **tx.conn())
-        .await
-        .context("another unfinished job has the same dedupe key")?
+        .await?
         .rows_affected();
         tx.commit().await?;
-        if n == 1 {
-            self.wake.notify_waiters();
+        if n == 0 {
+            return Ok(Retried::NotRetryable);
         }
-        Ok(n == 1)
+        self.wake.notify_waiters();
+        Ok(Retried::Queued)
     }
 
     /// Puts running jobs whose lease ran out back in the queue. Returns how many.
@@ -503,6 +532,22 @@ impl Queue {
             .execute(&mut **tx.conn())
             .await?
             .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// Deletes failed and cancelled jobs whose work a newer job with the same
+    /// dedupe key took over. Returns how many. `enqueue` keeps this true for
+    /// new jobs; this clears rows written before it did.
+    pub async fn delete_superseded(&self) -> Result<u64> {
+        let mut tx = self.db.begin_immediate_with_retry().await?;
+        let n = sqlx::query(
+            "DELETE FROM jobs WHERE state IN ('failed', 'cancelled') AND dedupe_key IS NOT NULL
+               AND EXISTS (SELECT 1 FROM jobs newer WHERE newer.dedupe_key = jobs.dedupe_key AND newer.id > jobs.id)",
+        )
+        .execute(&mut **tx.conn())
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(n)
     }
@@ -696,7 +741,7 @@ mod tests {
         let id = q.enqueue(&job("k", None, 3), 0).await.unwrap().id();
         let old = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
         assert!(q.cancel(id, 1_001).await.unwrap());
-        assert!(q.retry(id, 1_002).await.unwrap());
+        assert_eq!(q.retry(id, 1_002).await.unwrap(), Retried::Queued);
         let new = q.claim("k", 1, LEASE, 1_003).await.unwrap().unwrap();
         assert_eq!(new.attempts, old.attempts, "the retry reset the run count");
         // The first claim's late writes are refused; the new owner keeps it.
@@ -771,10 +816,10 @@ mod tests {
         let id = q.enqueue(&job("k", Some("x"), 1), 0).await.unwrap().id();
         let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
         q.fail(&c, "boom", RetryPolicy::ONCE, false, 1_000).await.unwrap();
-        assert!(q.retry(id, 5_000).await.unwrap());
+        assert_eq!(q.retry(id, 5_000).await.unwrap(), Retried::Queued);
         let again = q.claim("k", 1, LEASE, 5_000).await.unwrap().unwrap();
         assert_eq!((again.id, again.attempts), (id, 1));
-        assert!(!q.retry(id, 6_000).await.unwrap(), "running jobs are not retried");
+        assert_eq!(q.retry(id, 6_000).await.unwrap(), Retried::NotRetryable, "running jobs are not retried");
     }
 
     #[tokio::test]
@@ -783,8 +828,97 @@ mod tests {
         let id = q.enqueue(&job("k", Some("x"), 1), 0).await.unwrap().id();
         let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
         q.fail(&c, "boom", RetryPolicy::ONCE, false, 1_000).await.unwrap();
+        let newer = failed_row_beside_a_newer_job(&q, id).await;
+        assert_eq!(q.retry(id, 3_000).await.unwrap(), Retried::HeldBy(newer));
+        assert_eq!(q.state_of(id).await.unwrap(), Some(JobState::Failed), "the refused job stays failed");
+    }
+
+    /// Puts `failed` (a failed job keyed "x") beside a newer queued job with
+    /// the same key, as queues written before `enqueue` replaced failed jobs
+    /// hold. Returns the newer job's id.
+    async fn failed_row_beside_a_newer_job(q: &Queue, failed: i64) -> i64 {
+        let mut tx = q.db.begin_immediate_with_retry().await.unwrap();
+        let newer: i64 = sqlx::query_scalar(
+            "INSERT INTO jobs (kind, payload, state, max_attempts, run_after, dedupe_key, created_at, updated_at)
+             VALUES ('k', '{}', 'queued', 1, 0, 'x', 0, 0) RETURNING id",
+        )
+        .fetch_one(&mut **tx.conn())
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert!(newer > failed);
+        newer
+    }
+
+    #[tokio::test]
+    async fn queuing_the_same_work_again_replaces_its_failed_job() {
+        let q = queue().await;
+        let first = q.enqueue(&job("k", Some("x"), 1), 0).await.unwrap().id();
+        let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        q.fail(&c, "boom", RetryPolicy::ONCE, false, 1_000).await.unwrap();
+        let other = q.enqueue(&job("k", Some("y"), 1), 0).await.unwrap().id();
+        let second = q.enqueue(&job("k", Some("x"), 1), 2_000).await.unwrap().id();
+        let mut ids: Vec<i64> = q.list(None, 100).await.unwrap().into_iter().map(|r| r.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![other, second], "the failed job {first} is gone, other work stays");
+    }
+
+    #[tokio::test]
+    async fn the_job_that_replaces_a_failed_job_gets_an_id_never_used_before() {
+        let q = queue().await;
+        let first = q.enqueue(&job("k", Some("x"), 1), 0).await.unwrap().id();
+        assert!(q.cancel(first, 1_000).await.unwrap());
+        let second = q.enqueue(&job("k", Some("x"), 1), 2_000).await.unwrap().id();
+        assert!(second > first, "new job {second} must not reuse the id of replaced job {first}");
+        assert_eq!(q.state_of(first).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_new_job_never_gets_the_id_of_a_cleaned_up_newest_job() {
+        let q = queue().await;
+        let newest = q.enqueue(&job("k", None, 1), 0).await.unwrap().id();
+        let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        q.succeed(&c, None, 1_000).await.unwrap();
+        assert_eq!(q.delete_finished_before(2_000).await.unwrap(), 1);
+        let next = q.enqueue(&job("k", None, 1), 3_000).await.unwrap().id();
+        assert!(next > newest, "new job {next} must not reuse the id of cleaned-up job {newest}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_stays_when_the_same_work_is_queued_again() {
+        let q = queue().await;
+        let first = q.enqueue(&job("k", Some("x"), 1), 0).await.unwrap().id();
+        let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        q.succeed(&c, None, 1_000).await.unwrap();
         q.enqueue(&job("k", Some("x"), 1), 2_000).await.unwrap();
-        assert!(q.retry(id, 3_000).await.is_err());
+        assert_eq!(q.state_of(first).await.unwrap(), Some(JobState::Succeeded));
+    }
+
+    #[tokio::test]
+    async fn only_failed_jobs_with_a_newer_job_for_the_same_work_are_deleted() {
+        let q = queue().await;
+        let old = q.enqueue(&job("k", Some("x"), 1), 0).await.unwrap().id();
+        let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        q.fail(&c, "boom", RetryPolicy::ONCE, false, 1_000).await.unwrap();
+        let alone = q.enqueue(&job("k", Some("alone"), 1), 0).await.unwrap().id();
+        let c = q.claim("k", 1, LEASE, 1_000).await.unwrap().unwrap();
+        q.fail(&c, "boom", RetryPolicy::ONCE, false, 1_000).await.unwrap();
+        let newer = failed_row_beside_a_newer_job(&q, old).await;
+        assert_eq!(q.delete_superseded().await.unwrap(), 1);
+        assert_eq!(q.state_of(old).await.unwrap(), None);
+        assert_eq!(q.state_of(alone).await.unwrap(), Some(JobState::Failed), "a failed job with no newer one keeps its Retry");
+        assert_eq!(q.state_of(newer).await.unwrap(), Some(JobState::Queued));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_with_a_newer_job_for_the_same_work_is_deleted() {
+        let q = queue().await;
+        let old = q.enqueue(&job("k", Some("x"), 1), 0).await.unwrap().id();
+        assert!(q.cancel(old, 1_000).await.unwrap());
+        let newer = failed_row_beside_a_newer_job(&q, old).await;
+        assert_eq!(q.delete_superseded().await.unwrap(), 1);
+        assert_eq!(q.state_of(old).await.unwrap(), None);
+        assert_eq!(q.state_of(newer).await.unwrap(), Some(JobState::Queued));
     }
 
     #[tokio::test]

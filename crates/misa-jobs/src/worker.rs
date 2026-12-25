@@ -238,6 +238,11 @@ impl Worker {
             Ok(recovered) => tracing::info!(recovered, "jobs: put jobs with expired leases back in the queue"),
             Err(e) => tracing::error!("jobs: could not recover expired leases at start: {e:#}"),
         }
+        match self.queue.delete_superseded().await {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "jobs: deleted failed jobs that a newer job replaced"),
+            Err(e) => tracing::error!("jobs: could not delete replaced failed jobs: {e:#}"),
+        }
         let mut next_sweep = tokio::time::Instant::now() + self.timing.sweep_every;
         self.delete_old_finished().await;
         let mut next_cleanup = tokio::time::Instant::now() + self.timing.cleanup_every;
@@ -820,6 +825,35 @@ mod tests {
         on.store(true, std::sync::atomic::Ordering::SeqCst);
         q.wake_signal().notify_one();
         wait_for_state(&q, id, JobState::Succeeded).await;
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_start_deletes_failed_jobs_that_a_newer_job_replaced() {
+        let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+        let q = Queue::new(db.clone());
+        let mut old = new_job("echo", 1);
+        old.dedupe_key = Some("same-work".into());
+        let old = q.enqueue(&old, now_ms()).await.unwrap().id();
+        assert!(q.cancel(old, now_ms()).await.unwrap());
+        // A row written before queuing replaced failed jobs: same work, newer job.
+        sqlx::query(
+            "INSERT INTO jobs (kind, payload, state, max_attempts, run_after, dedupe_key, created_at, updated_at)
+             VALUES ('other-kind', '{}', 'queued', 1, 9000000000000000, 'same-work', 0, 0)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let (stop, task) = start(Worker::new(q.clone(), fast()));
+        for _ in 0..200 {
+            if q.state_of(old).await.unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(q.state_of(old).await.unwrap(), None, "the replaced job is deleted at start");
+        assert_eq!(q.list(None, 100).await.unwrap().len(), 1, "the newer job stays");
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
     }

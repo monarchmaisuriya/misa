@@ -48,6 +48,17 @@ A scan for the same four shapes (one setting worked out in several places, a set
 - **Left as it is:** `api_port` and the daily note's `runner:` line can be changed only in their files. A `config.toml` that cannot be read is still retried by call summary, memory notes and notifications, while the daily note tries it once that day. A daily note that failed on a setting is not written when the setting is fixed: it needs Retry on Plugins and jobs. Doctor's notes check does not read the `runner:` line in the daily note's `job.md`.
 - **Source:** Ollama answers 404 when a model does not exist (https://docs.ollama.com/api/errors).
 
+## Failed rows left behind
+
+- **Seen:** after the fix, Plugins and jobs still listed many failed rows for work that a newer job had already taken over, and Retry on one of them showed a database error (`UNIQUE constraint failed: jobs.dedupe_key`).
+- **Cause:** the queue kept every failed job. The hourly memory check and the start-up call check queue the same work again under the same key, so each failure left one more row. Retry on an older row then met the newer job that holds the key.
+- **Fix:** the queue owns one rule: queuing work again replaces its failed or cancelled job (`crates/misa-jobs/src/queue.rs`, `enqueue`). The worker deletes rows left from before the rule when it starts (`delete_superseded`). Retry returns a typed outcome (`Retried`: queued, not retryable, or held by another job), and the jobs route answers a refusal with status 409 and plain words instead of database text.
+- **Cannot recur because:** from this version on, queuing work never leaves a failed row beside a newer row with the same key, so there is no second row to retry. Rows written by earlier versions go when the worker next starts; until then Retry on one is refused in plain words.
+- **A job id is never given out twice:** `jobs.id` is `AUTOINCREMENT` (migration `crates/misa-db/src/migrations/20261225120000_jobs_ids_never_reused.sql`), so a new job gets an id larger than any id the table ever held, even after the newest row is deleted. A handler still running for a cancelled job, or a chat that stored an old job id, can therefore never act on a newer job. `enqueue` inserts first and deletes the replaced rows after, and `delete_superseded` only deletes rows that have a newer row.
+- **Limit:** SQLite keeps the largest id ever used in its `sqlite_sequence` table. The database recovery path (`copy_missing_tables_on` in `crates/misa-db/src/db.rs`) does not copy that table, so after a recovery the `jobs` table counts on from the largest id still present.
+- **Kept:** finished jobs stay as history, and a failed job with no newer job keeps its Retry button.
+- **Tests:** `queuing_the_same_work_again_replaces_its_failed_job`, `a_finished_job_stays_when_the_same_work_is_queued_again`, `only_failed_jobs_with_a_newer_job_for_the_same_work_are_deleted`, `retry_refuses_when_another_unfinished_job_holds_the_key`, `the_job_that_replaces_a_failed_job_gets_an_id_never_used_before`, `a_cancelled_job_with_a_newer_job_for_the_same_work_is_deleted`, `a_start_deletes_failed_jobs_that_a_newer_job_replaced` (worker), and the route test `retrying_a_job_whose_work_a_newer_job_holds_is_refused_in_plain_words`.
+
 ## In plain terms
 
 - **The problem:** call summaries and memory notes kept failing and asked for a model in a file, while the daily note worked.

@@ -1377,14 +1377,25 @@ pub async fn act_on_job(
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
         }
     }
-    let (done, refusal) = match action.as_str() {
-        "cancel" => (queue.cancel(id, now).await, "is finished or does not exist"),
-        "retry" => (queue.retry(id, now).await, "has not failed or been cancelled, or does not exist"),
+    use misa_jobs::queue::Retried;
+    let refused = match action.as_str() {
+        "cancel" => match queue.cancel(id, now).await {
+            Ok(true) => None,
+            Ok(false) => Some(format!("job {id} is finished or does not exist")),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        },
+        "retry" => match queue.retry(id, now).await {
+            Ok(Retried::Queued) => None,
+            Ok(Retried::NotRetryable) => {
+                Some(format!("job {id} has not failed or been cancelled, or does not exist"))
+            }
+            Ok(Retried::HeldBy(other)) => Some(format!("job {other} is already doing this work")),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        },
         _ => return json_error(StatusCode::NOT_FOUND, "the action must be cancel or retry"),
     };
-    match done {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => json_error(StatusCode::CONFLICT, &format!("job {id} {refusal}")),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    match refused {
+        None => Json(serde_json::json!({ "ok": true })).into_response(),
+        Some(why) => json_error(StatusCode::CONFLICT, &why),
     }
 }

@@ -47,6 +47,14 @@ async fn router(data_dir: &Path) -> (Router, Queue) {
 
 async fn router_with_registry(data_dir: &Path, registry: Option<Arc<EngineRegistry>>) -> (Router, Queue) {
     let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    router_on(db, data_dir, registry).await
+}
+
+async fn router_on(
+    db: Arc<DatabaseManager>,
+    data_dir: &Path,
+    registry: Option<Arc<EngineRegistry>>,
+) -> (Router, Queue) {
     let audio_manager = Arc::new(
         AudioManagerBuilder::new()
             .is_disabled(true)
@@ -172,6 +180,38 @@ async fn a_job_can_be_listed_cancelled_and_retried() {
     assert_eq!(retry.status(), StatusCode::OK);
     let all = json(send(&router, "GET", "/control/jobs", CONTROL_TOKEN).await).await;
     assert_eq!(all["jobs"][0]["state"], "queued");
+    let again = send(&router, "POST", &format!("/control/jobs/{id}/retry"), CONTROL_TOKEN).await;
+    assert_eq!(again.status(), StatusCode::CONFLICT, "a queued job has nothing to retry");
+}
+
+#[tokio::test]
+async fn retrying_a_job_whose_work_a_newer_job_holds_is_refused_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    let (router, queue) = router_on(db.clone(), dir.path(), None).await;
+    let job = NewJob {
+        kind: "test-kind".into(),
+        payload: json!({}),
+        max_attempts: 1,
+        dedupe_key: Some("same-work".into()),
+        run_after_ms: i64::MAX / 2,
+    };
+    let old = queue.enqueue(&job, 0).await.unwrap().id();
+    assert!(queue.cancel(old, 0).await.unwrap());
+    // A row written before queuing replaced failed jobs: same work, newer job.
+    let newer: i64 = sqlx::query_scalar(
+        "INSERT INTO jobs (kind, payload, state, max_attempts, run_after, dedupe_key, created_at, updated_at)
+             VALUES ('other-kind', '{}', 'queued', 1, 9000000000000000, 'same-work', 0, 0) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let retry = send(&router, "POST", &format!("/control/jobs/{old}/retry"), CONTROL_TOKEN).await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    let body = json(retry).await.to_string();
+    assert!(body.contains(&format!("job {newer} is already doing this work")), "{body}");
+    assert!(!body.contains("UNIQUE"), "{body}");
 }
 
 #[tokio::test]
