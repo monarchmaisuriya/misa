@@ -1,7 +1,7 @@
 # Plan: inline suggestion at the cursor in web-based editors, and About easy to find
 
 - Date: 2026-12-25
-- Status: installed, ready for publication
+- Status: done
 - Repos, folders, files: `crates/misa-a11y/src/typing.rs`, `crates/misa-a11y/src/typing/macos.rs`, `crates/misa-window/src/{app.rs,sidebar.rs,pages/settings.rs,pages/settings_tests.rs}`
 - Subagents: one fresh reader for this plan and the brief, one for the diff
 - Evidence: `docs/2026-12-25-2125_inline-suggestion-in-web-editors_research.md`
@@ -12,7 +12,7 @@ Finish the cursor and About changes in the existing task worktree. Resolve the r
 
 ### Approved actions
 
-- [ ] Publish v0.7.1 from the task branch and create its GitHub release (once).
+- [x] Publish v0.7.1 from the task branch and create its GitHub release (once).
 - [x] Replace ~/Applications/Misa.app with the signed 0.7.1 bundle and restart Misa (standing).
 
 ### Parked
@@ -57,7 +57,7 @@ Ship as 0.7.1. Roll back by installing the kept 0.7.0 backup app.
 | --- | --- | --- |
 | Cursor | `typing.rs`, `typing/macos.rs` | - [x] refuse whole-field box, red test seen failing - [x] piece walk with tests - [x] counted split with tests - [x] numbers-only step log |
 | About | `app.rs`, `sidebar.rs`, `pages/settings.rs`, tests | - [x] own section and page - [x] tests updated |
-| Ship | version files, release notes | - [x] full tests - [x] fresh-reader review - [ ] 0.7.1 release |
+| Ship | version files, release notes | - [x] full tests - [x] fresh-reader review - [x] 0.7.1 release |
 
 ## Changes made
 
@@ -74,6 +74,15 @@ Ship as 0.7.1. Roll back by installing the kept 0.7.0 backup app.
 - The recorder quit via its local control API. The old app moved to ~/.misa-backup-2026-12-25/Misa-before-0.7.1.app. The staged app moved to ~/Applications/Misa.app and started with open. The control API reported Recording again.
 - misa doctor reported an encrypted database and no files awaiting encryption. The encryption script reported zero plain databases and zero unsealed files.
 - The About rendering test passed and the installed window started with --section about. Visual inspection of the installed window was unavailable.
+
+### Publication
+
+The published tag resolves to 537f97d43aea81552f1ed7b0b88d8a39b5c1c08a. The release is public and stable. The default branch remains at the earlier release.
+
+- git tag -a v0.7.1 -m "misa 0.7.1"
+- git push origin writing-help-parity-autosave-chat-models
+- git push origin v0.7.1
+- gh release create v0.7.1 --verify-tag --title "Misa 0.7.1" --notes-file "$S/notes071.md"
 
 ## Open questions
 
