@@ -1,7 +1,7 @@
 # Compact writing actions, clear suggestions and complete Quit
 
 - Date: 2026-12-25 23:11
-- Status: approved, full for desktop changes
+- Status: released, 0.7.4
 - Repo: misa-compact-writing, branch compact-writing from c1fcea2
 - Subagents: independent plan and diff checks
 
@@ -46,8 +46,8 @@ Given selected text, More opens a compact keyboard-accessible list. Given a new 
 Follow docs/release.md. Clean workspace tests, dependency checks, signed local install, encryption checks and native checks before publishing. Keep 0.7.3 for rollback if startup or recording fails. Avoid closing unsaved user work for tests. Release publication remains visible after rollback.
 
 ### Approved actions
-- [ ] Install 0.7.4 in ~/Applications/Misa.app and restart (standing).
-- [ ] Publish v0.7.4 from compact-writing (once). Leave main unchanged.
+- [x] Install 0.7.4 in ~/Applications/Misa.app and preserve the stopped recorder.
+- [x] Publish v0.7.4 from compact-writing (once). Leave main unchanged.
 
 ### Parked
 None.
@@ -60,14 +60,23 @@ None.
 | Quit | crates/misa-engine/src/menu_bar.rs, window_launch.rs | Target tests and native quit |
 | Release | README.md, Cargo.toml, Cargo.lock | Signed bundle and tag |
 
-- [ ] Behavior checks
-- [ ] Release checks
+- [x] Behavior checks
+- [x] Release checks
 
 ## Independent check
-The clean checkout will use the local release commit. Independent checks identified stale reads, late replies, full-height fields and helper exit refusal. Keep the last key in a burst behind the same settling interval. Revoke acceptance until a visible panel is reported. Use normal termination and log a refusal. Avoid automatic restart and recorder-only shutdown paths.
+The clean checkout used the local release commit. Independent checks identified stale reads, late replies, full-height fields and helper exit refusal. Keep the last key in a burst behind the same settling interval. Revoke acceptance until a visible panel is reported. Use normal termination and log a refusal. Avoid automatic restart and recorder-only shutdown paths.
 
 ## Changes made
 Reduced the action menu to a single search header, icon rows and a one-line selection. Added edit tracking and an occupied-field label. Explicit menu Quit asks only matching helper apps to terminate. The recorder was already off, so preserve its state during installation.
 
 ## Open questions
 None.
+
+## Release verification
+
+- [verified: clean archive of 8a466bb, cargo test --locked --workspace] 3,157 passed, 0 failed, 96 ignored. The occupied-field and obsolete-answer tests passed. The original Paseo overlap was not reproduced live.
+- [verified: native test with synthetic selection] The 336 by 288 point menu showed seven rows. Eight Down presses selected lowercase. Searching for sho left Shorten. Escape closed the popup.
+- [verified: isolated native probe of quit_windows] Both the main helper and popup exited. The live recorder menu was not clicked.
+- [verified: release scripts] 15 bundle checks passed. Name and recorder dependency checks passed. All 262 licence blocks matched. The scan reported 14 existing advisories in 1,084 packages, unchanged from 0.7.3.
+- [verified: misa --version, codesign and encryption checks] Signed 0.7.4 installed with 0.7.3 backed up. Zero plain databases and zero unsealed files.
+- [verified: git ls-remote and gh release view] [v0.7.4](https://github.com/monarchmaisuriya/misa/releases/tag/v0.7.4) points to 8a466bb. Main stayed at edfd0f8.
