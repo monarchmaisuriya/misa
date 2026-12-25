@@ -46,6 +46,7 @@ fn SectionIcon(section: Section) -> Element {
         Section::Writing => rsx! { icons::PenLine { class } },
         Section::Plugins => rsx! { icons::Puzzle { class } },
         Section::Health => rsx! { icons::Wrench { class } },
+        Section::About => rsx! { icons::Info { class } },
     }
 }
 

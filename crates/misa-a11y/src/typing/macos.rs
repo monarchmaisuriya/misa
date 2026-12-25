@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use cidre::{arc, ax, cf, cg, ns};
 
 use super::{
-    caret_from_bounds, estimated_caret, is_own_event, plausible_bounds, split_at_utf16,
-    text_tree_ask, web_engine_at, CaretLookups, FocusedField, Held, ScreenRect, TapEvent,
-    TextTreeAsk, TextTreeRetry, Verdict, OWN_EVENT_MARK,
+    caret_from_bounds, caret_from_pieces, cursor_in_value, estimated_caret, is_own_event,
+    plausible_bounds, split_at_utf16, text_tree_ask, web_engine_at, CaretLookups, FocusedField,
+    Held, PieceTree, ScreenRect, TapEvent, TextTreeAsk, TextTreeRetry, TreePieces, Unread, Verdict,
+    OWN_EVENT_MARK,
 };
 use crate::incognito::window::is_element_private;
 use crate::tree::macos_lines::AXUIElementCopyParameterizedAttributeValue;
@@ -27,6 +28,12 @@ const UNITS_PER_EVENT: usize = 20;
 const BETWEEN_EVENTS: Duration = Duration::from_millis(2);
 const HELD_MASK: u64 =
     cg::EventFlags::SHIFT.0 | cg::EventFlags::CTRL.0 | cg::EventFlags::ALT.0 | cg::EventFlags::CMD.0;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXTextMarkerRangeGetTypeID() -> usize;
+    fn AXTextMarkerRangeCopyEndMarker(range: &cf::Type) -> Option<arc::R<cf::Type>>;
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C-unwind" {
@@ -84,6 +91,91 @@ fn bounds_for_range(element: &ax::UiElement, location: isize, length: isize) -> 
     Some(screen_rect(ax_value(&out)?.cg_rect()?))
 }
 
+fn string_for_range(element: &ax::UiElement, location: usize, length: usize) -> Option<String> {
+    let range = ax::Value::with_cf_range(&cf::Range {
+        loc: location as isize,
+        len: length as isize,
+    });
+    let parameter: &cf::Type = unsafe { std::mem::transmute(&*range) };
+    text_of(&*param_value(element, ax::param_attr::string_for_range(), parameter)?)
+}
+
+/// Splits `value` at the selection for an app that counts the selection
+/// differently from its value: a web app's editable box leaves out the line
+/// breaks between paragraphs. The app is asked for the text before each end
+/// of the selection, and that text is found in the value.
+fn counted_split<'a>(
+    element: &ax::UiElement,
+    value: &'a str,
+    location: usize,
+    length: usize,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    if !value.contains(['\n', '\u{FFFC}']) {
+        return None;
+    }
+    let start = cursor_in_value(value, &string_for_range(element, 0, location)?)?;
+    let end = match length {
+        0 => start,
+        _ => cursor_in_value(value, &string_for_range(element, 0, location + length)?)?,
+    };
+    (start <= end).then(|| (&value[..start], &value[start..end], &value[end..]))
+}
+
+/// All queries under a field share one timeout, even in a deep editor.
+struct ElementTree {
+    deadline: Instant,
+}
+
+impl ElementTree {
+    fn prepare(&self, node: &ax::UiElement) -> Result<(), Unread> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Unread);
+        }
+        node.set_messaging_timeout_secs(left.as_secs_f32()).map_err(|_| Unread)
+    }
+}
+
+impl PieceTree for ElementTree {
+    type Node = arc::R<ax::UiElement>;
+
+    fn children(&mut self, node: &Self::Node) -> Result<Vec<Self::Node>, Unread> {
+        self.prepare(node)?;
+        match node.children() {
+            Ok(children) => Ok((0..children.len()).map(|i| children[i].retained()).collect()),
+            Err(ax::err::NO_VALUE | ax::err::ATTR_UNSUPPORTED) => Ok(Vec::new()),
+            Err(_) => Err(Unread),
+        }
+    }
+
+    fn role(&mut self, node: &Self::Node) -> Result<String, Unread> {
+        self.prepare(node)?;
+        text_attr(node, ax::attr::role()).ok_or(Unread)
+    }
+
+    fn text(&mut self, node: &Self::Node) -> Result<String, Unread> {
+        self.prepare(node)?;
+        text_attr(node, ax::attr::value()).ok_or(Unread)
+    }
+
+    fn frame(&mut self, node: &Self::Node) -> Result<ScreenRect, Unread> {
+        self.prepare(node)?;
+        let pos = node.attr_value(ax::attr::pos()).map_err(|_| Unread)?;
+        self.prepare(node)?;
+        let size = node.attr_value(ax::attr::size()).map_err(|_| Unread)?;
+        frame_from_values(&pos, &size).ok_or(Unread)
+    }
+
+    fn range_bounds(&mut self, node: &Self::Node, location: usize, length: usize) -> Option<ScreenRect> {
+        self.prepare(node).ok()?;
+        bounds_for_range(node, location as isize, length as isize)
+    }
+
+    fn in_time(&mut self) -> bool {
+        Instant::now() < self.deadline
+    }
+}
+
 fn param_value(
     element: &ax::UiElement,
     name: &cf::String,
@@ -131,6 +223,7 @@ fn selection_bounds_by_marker(element: &ax::UiElement) -> Option<ScreenRect> {
 
 /// Answers the cursor questions from one element.
 struct ElementLookups<'a> {
+    frame: Option<ScreenRect>,
     element: &'a ax::UiElement,
     /// The text marker at the end of the selection, once it was asked for.
     end_marker: Option<Option<arc::R<cf::Type>>>,
@@ -141,17 +234,22 @@ impl<'a> ElementLookups<'a> {
         let element = self.element;
         let marker = self.end_marker.get_or_insert_with(|| {
             let range = selected_marker_range(element)?;
-            param_value(
-                element,
-                cf::str!(c"AXEndTextMarkerForTextMarkerRange"),
-                &range,
-            )
+            // The range itself carries the endpoint even when the app
+            // does not implement AXEndTextMarkerForTextMarkerRange.
+            if range.get_type_id() == unsafe { AXTextMarkerRangeGetTypeID() } {
+                return unsafe { AXTextMarkerRangeCopyEndMarker(&range) };
+            }
+            param_value(element, cf::str!(c"AXEndTextMarkerForTextMarkerRange"), &range)
         });
         Some((element, marker.as_deref()?))
     }
 }
 
 impl CaretLookups for ElementLookups<'_> {
+    fn field_frame(&mut self) -> Option<ScreenRect> {
+        self.frame
+    }
+
     fn range_bounds(&mut self, location: usize, length: usize) -> Option<ScreenRect> {
         bounds_for_range(self.element, location as isize, length as isize)
     }
@@ -185,7 +283,11 @@ impl CaretLookups for ElementLookups<'_> {
 fn frame_of(element: &ax::UiElement) -> Option<ScreenRect> {
     let pos = element.attr_value(ax::attr::pos()).ok()?;
     let size = element.attr_value(ax::attr::size()).ok()?;
-    let (pos, size) = (ax_value(&pos)?.cg_point()?, ax_value(&size)?.cg_size()?);
+    frame_from_values(&pos, &size)
+}
+
+fn frame_from_values(pos: &cf::Type, size: &cf::Type) -> Option<ScreenRect> {
+    let (pos, size) = (ax_value(pos)?.cg_point()?, ax_value(size)?.cg_size()?);
     Some(ScreenRect {
         x: pos.x,
         y: pos.y,
@@ -369,13 +471,19 @@ pub fn read_focused_field(
     may_read: &dyn Fn(&str, bool) -> bool,
 ) -> Option<FocusedField> {
     let field = focused_field(most_chars, may_read)?;
-    tracing::debug!(
-        "typing: pid {} role {} caret step {:?} frame {}",
-        field.pid,
-        field.role,
-        field.caret_step,
-        field.frame.is_some()
-    );
+    // Which question placed the cursor, logged when it changes. No text.
+    static LAST_STEP: Mutex<(i32, &str)> = Mutex::new((0, ""));
+    let mut last = LAST_STEP.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != (field.pid, field.caret_step) {
+        *last = (field.pid, field.caret_step);
+        tracing::info!(
+            "typing: pid {} role {} caret step {:?}",
+            field.pid,
+            field.role,
+            field.caret_step
+        );
+    }
+    drop(last);
     Some(field)
 }
 
@@ -456,18 +564,41 @@ fn focused_field(
         return Some(field);
     };
     field.readable = true;
-    field.before = last_chars(before, most_chars).to_string();
-    field.selected = selected.to_string();
-    field.after = first_chars(after, most_chars).to_string();
-    let exact = caret_from_bounds(
+    let mut lookups = ElementLookups {
+        element,
+        frame: field.frame,
+        end_marker: None,
+    };
+    let mut exact = caret_from_bounds(
         selected.chars().last().or_else(|| before.chars().last()),
         after.chars().next(),
         location + length,
-        &mut ElementLookups {
-            element,
-            end_marker: None,
-        },
+        &mut lookups,
     );
+    // A field that places its own characters counts them as its value does.
+    let places_characters = matches!(exact, Some((_, "before" | "after")));
+    let (before, selected, after) = (!places_characters)
+        .then(|| counted_split(element, &value, location, length))
+        .flatten()
+        .unwrap_or((before, selected, after));
+    field.before = last_chars(before, most_chars).to_string();
+    field.selected = selected.to_string();
+    field.after = first_chars(after, most_chars).to_string();
+    if exact.is_none() {
+        let end = before.len() + selected.len();
+        let tree = ElementTree {
+            deadline: Instant::now() + Duration::from_secs_f32(ANSWER_WITHIN_SECS),
+        };
+        if let Ok(mut pieces) = TreePieces::under(tree, &element.retained()) {
+            if length == 0 && after == "\n" {
+                if let Some((_, marker)) = lookups.end_marker() {
+                    let owner = param_value(element, cf::str!(c"AXUIElementForTextMarker"), marker);
+                    pieces.field_marker = owner.as_deref() == Some(&*focused);
+                }
+            }
+            exact = caret_from_pieces(&value[..end], after, &mut pieces);
+        }
+    }
     if let Some((caret, step)) = exact {
         field.caret = Some(caret);
         field.caret_estimated = false;

@@ -1,4 +1,4 @@
-//! The four Settings pages: every setting the menu and config.toml have. Each
+//! The five Settings pages: every setting the menu and config.toml have. Each
 //! change goes to the running Misa, which saves it the way the menu does, so
 //! the menu and the window cannot disagree.
 
@@ -24,7 +24,7 @@ use crate::ui::textarea::Textarea;
 const KEEP_CHOICES: [KeepDays; 6] =
     [KeepDays::Days(7), KeepDays::Days(14), KeepDays::Days(30), KeepDays::Days(90), KeepDays::Days(365), KeepDays::Forever];
 
-/// The four pages Settings is split into. Each shows some of `layout`'s
+/// The five pages Settings is split into. Each shows some of `layout`'s
 /// groups; together they show every group once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsPage {
@@ -32,19 +32,22 @@ pub enum SettingsPage {
     CallsVoice,
     NotesMemory,
     App,
+    About,
 }
 
 impl SettingsPage {
     #[cfg(test)]
-    pub const ALL: [SettingsPage; 4] = [SettingsPage::Recording, SettingsPage::CallsVoice, SettingsPage::NotesMemory, SettingsPage::App];
+    pub const ALL: [SettingsPage; 5] =
+        [SettingsPage::Recording, SettingsPage::CallsVoice, SettingsPage::NotesMemory, SettingsPage::App, SettingsPage::About];
 
-    /// The page a sidebar section shows, if it is one of these four.
+    /// The page a sidebar section shows, if it is one of these five.
     pub fn of(section: Section) -> Option<Self> {
         match section {
             Section::Recording => Some(SettingsPage::Recording),
             Section::CallsVoice => Some(SettingsPage::CallsVoice),
             Section::NotesMemory => Some(SettingsPage::NotesMemory),
             Section::App => Some(SettingsPage::App),
+            Section::About => Some(SettingsPage::About),
             _ => None,
         }
     }
@@ -55,6 +58,7 @@ impl SettingsPage {
             SettingsPage::CallsVoice => "Calls and voice",
             SettingsPage::NotesMemory => "Notes and memory",
             SettingsPage::App => "App",
+            SettingsPage::About => "About",
         }
     }
 
@@ -64,7 +68,8 @@ impl SettingsPage {
             SettingsPage::Recording => &["Capture", "Keep", "Privacy", "Apps"],
             SettingsPage::CallsVoice => &["Calls", "Voice", "Notifications"],
             SettingsPage::NotesMemory => &["Notes", "Memory and goals", "Snippets"],
-            SettingsPage::App => &["Menu bar", "Shortcuts", "Misa", "About"],
+            SettingsPage::App => &["Menu bar", "Shortcuts", "Misa"],
+            SettingsPage::About => &["About"],
         }
     }
 
@@ -269,7 +274,7 @@ pub struct Typed {
     pub instructions: BTreeMap<String, String>,
 }
 
-/// Everything the four pages show.
+/// Everything the five pages show.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Settings {
     pub shown: Shown,
@@ -1043,9 +1048,9 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
             "About",
             vec![
                 Row {
-                    label: "Misa",
-                    hint: Some("Monarch's Intelligent Service Assistant. A memory of your screen and calls, kept on this Mac, that you and your agents can search."),
-                    control: Control::Words(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                    label: "Version",
+                    hint: Some("Misa is Monarch's Intelligent Service Assistant. A memory of your screen and calls, kept on this Mac, that you and your agents can search."),
+                    control: Control::Words(format!("Misa {}", env!("CARGO_PKG_VERSION"))),
                     kinds: &[],
                 },
                 Row {
@@ -1625,7 +1630,7 @@ pub fn login_item_note(start_at_login: bool, login_item: Option<&str>) -> Option
     }
 }
 
-/// One of the four pages, drawn from `settings`. `appearance` is the window's
+/// One of the five pages, drawn from `settings`. `appearance` is the window's
 /// own group: the App page shows it even when Misa's settings can't be read.
 #[component]
 pub fn SettingsView(page: SettingsPage, settings: Settings, appearance: Element, on: EventHandler<Act>) -> Element {
@@ -1665,7 +1670,7 @@ pub fn SettingsView(page: SettingsPage, settings: Settings, appearance: Element,
     }
 }
 
-/// The four Settings pages. One holder serves all four, so typed text and a
+/// The five Settings pages. One holder serves all five, so typed text and a
 /// refusal stay while the user moves between them.
 #[component]
 pub fn SettingsPages() -> Element {

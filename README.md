@@ -118,6 +118,7 @@ Everything else is under **Settings** in the sidebar (Cmd+,), which lists the se
 | Agents | Install or remove agent skills, the API token, the agent read log, and skill drafts |
 | Plugins and jobs | Turn each plugin on or off, and see background jobs, with Retry or Cancel |
 | Maintenance | Status, timings, doctor, database check, backup, unlock, cleanup and repair |
+| About | What Misa does, the installed version, the author and the source code link |
 
 The sidebar footer shows whether Misa is recording, with a Start or Stop button, or Open Misa when Misa is not running. The window follows the Mac's light or dark appearance.
 

@@ -644,7 +644,7 @@ fn the_running_config_replaces_what_is_shown_and_asks_for_the_rest_once() {
 }
 
 #[test]
-fn the_four_pages_show_every_group_exactly_once() {
+fn the_five_pages_show_every_group_exactly_once() {
     let values = from_file(&misa_config::UserConfig::default());
     let mut shown: Vec<&str> = SettingsPage::ALL.iter().flat_map(|page| page.groups().iter().copied()).collect();
     let mut all: Vec<&str> = layout(&values).into_iter().map(|(title, _)| title).collect();
@@ -665,6 +665,7 @@ fn the_four_pages_show_every_group_exactly_once() {
         (Section::CallsVoice, SettingsPage::CallsVoice),
         (Section::NotesMemory, SettingsPage::NotesMemory),
         (Section::App, SettingsPage::App),
+        (Section::About, SettingsPage::About),
     ] {
         assert_eq!(SettingsPage::of(section), Some(page));
     }
@@ -704,18 +705,19 @@ fn a_refused_press_is_said_on_the_row_that_holds_the_pressed_control_and_on_no_o
 }
 
 #[test]
-fn about_is_the_last_group_of_the_app_page_and_says_what_misa_is_its_version_and_who_made_it() {
-    assert_eq!(SettingsPage::App.groups().last(), Some(&"About"));
+fn about_has_its_own_page_and_says_what_misa_is_its_version_and_who_made_it() {
+    assert_eq!(SettingsPage::About.groups(), ["About"]);
+    assert_eq!(Section::SETTINGS.last(), Some(&Section::About), "About ends the Settings list");
     let (_, rows) = layout(&values()).into_iter().find(|(title, _)| *title == "About").unwrap();
-    assert_eq!(rows.iter().map(|row| row.label).collect::<Vec<_>>(), ["Misa", "Made by", "Source"]);
-    assert_eq!(rows[0].control, Control::Words(format!("Version {}", env!("CARGO_PKG_VERSION"))));
+    assert_eq!(rows.iter().map(|row| row.label).collect::<Vec<_>>(), ["Version", "Made by", "Source"]);
+    assert_eq!(rows[0].control, Control::Words(format!("Misa {}", env!("CARGO_PKG_VERSION"))));
     let links: Vec<&str> = rows.iter().filter_map(|row| if let Control::Link { url, .. } = &row.control { Some(*url) } else { None }).collect();
     assert_eq!(links, ["https://github.com/monarchmaisuriya", env!("CARGO_PKG_REPOSITORY")]);
     assert!(links.iter().all(|link| crate::open::is_safe_link(link)));
     assert!(rows.iter().all(|row| picks(row.control.clone()).is_empty() && row.kinds.is_empty()), "About changes nothing");
-    let drawn = html(SettingsPage::App, live());
-    for words in ["About", "Monarch Maisuriya", concat!("Version ", env!("CARGO_PKG_VERSION")), "MITNC-1.0", "Intelligent Service Assistant"] {
+    let drawn = html(SettingsPage::About, live());
+    for words in ["About", "Monarch Maisuriya", concat!("Misa ", env!("CARGO_PKG_VERSION")), "MITNC-1.0", "Intelligent Service Assistant"] {
         assert!(drawn.contains(words), "{words}");
     }
-    assert!(!html(SettingsPage::Recording, live()).contains("Made by"));
+    assert!(!html(SettingsPage::App, live()).contains("Made by"));
 }

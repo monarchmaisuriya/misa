@@ -35,13 +35,14 @@ pub enum Section {
     Agents,
     Plugins,
     Health,
+    About,
 }
 
 impl Section {
     /// The pages used every day, in sidebar order, which is also Cmd+1 to Cmd+4.
     pub const DAILY: [Section; 4] = [Section::Chat, Section::Timeline, Section::Calls, Section::Notes];
     /// The pages under Settings, in the order its menu lists them.
-    pub const SETTINGS: [Section; 9] = [
+    pub const SETTINGS: [Section; 10] = [
         Section::Recording,
         Section::CallsVoice,
         Section::NotesMemory,
@@ -51,6 +52,7 @@ impl Section {
         Section::Agents,
         Section::Plugins,
         Section::Health,
+        Section::About,
     ];
 
     pub fn all() -> impl Iterator<Item = Section> {
@@ -73,6 +75,7 @@ impl Section {
             Section::Writing => "Writing",
             Section::Plugins => "Plugins and jobs",
             Section::Health => "Maintenance",
+            Section::About => "About",
         }
     }
 
@@ -93,6 +96,7 @@ impl Section {
             Section::Writing => "writing",
             Section::Plugins => "plugins",
             Section::Health => "maintenance",
+            Section::About => "about",
         }
     }
 
@@ -625,7 +629,7 @@ fn Frame() -> Element {
                 if !notes_hidden {
                     div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }
                 }
-                // One holder for the four pages, so typed text stays when moving between them.
+                // One holder for the five pages, so typed text stays when moving between them.
                 div { class: if settings_page && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::settings::SettingsPages {} }
                 div { class: if open == Section::Models && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::models::ModelsPage {} }
                 div { class: if open == Section::Agents && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::agents::AgentsPage {} }
@@ -668,7 +672,7 @@ mod tests {
 
     #[test]
     fn every_section_is_named_by_its_own_argument() {
-        assert_eq!(Section::all().count(), 13);
+        assert_eq!(Section::all().count(), 14);
         for section in Section::all() {
             assert_eq!(Section::from_argument(section.argument()), Some(section));
             assert_eq!(Section::from_argument(&section.argument().to_uppercase()), Some(section));
