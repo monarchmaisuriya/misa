@@ -64,7 +64,7 @@ impl SettingsPage {
             SettingsPage::Recording => &["Capture", "Keep", "Privacy", "Apps"],
             SettingsPage::CallsVoice => &["Calls", "Voice", "Notifications"],
             SettingsPage::NotesMemory => &["Notes", "Memory and goals", "Snippets"],
-            SettingsPage::App => &["Menu bar", "Shortcuts", "Misa"],
+            SettingsPage::App => &["Menu bar", "Shortcuts", "Misa", "About"],
         }
     }
 
@@ -84,6 +84,7 @@ impl SettingsPage {
             "Shortcuts" => IconType::Keyboard,
             "Menu bar" => IconType::PanelTop,
             "Misa" => IconType::Settings,
+            "About" => IconType::Info,
             _ => return None,
         })
     }
@@ -107,9 +108,18 @@ pub struct Pick {
     pub id: String,
     pub label: String,
     pub kind: &'static str,
+    /// The row a refusal of this pick is said on: its kind, unless several
+    /// rows change the one setting.
+    pub under: &'static str,
     pub value: Value,
     pub picked: bool,
     pub allowed: bool,
+}
+
+impl Pick {
+    fn under(self, under: &'static str) -> Pick {
+        Pick { under, ..self }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +143,10 @@ pub enum Control {
     DailyNote,
     Port(u16),
     Quit,
+    /// Words that only say something.
+    Words(String),
+    /// A link macOS opens in the browser.
+    Link { label: &'static str, url: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,7 +214,8 @@ pub enum Act {
 /// One change for the running Misa.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Send {
-    Setting { kind: &'static str, value: Value },
+    /// `under` names the row a refusal is said on.
+    Setting { kind: &'static str, under: &'static str, value: Value },
     /// The whole `[shortcuts]` table with the key `name` changed.
     ShortcutKey { name: &'static str, value: Value },
     Snippets(Vec<Snippet>),
@@ -211,10 +226,11 @@ pub enum Send {
 }
 
 impl Send {
-    /// The kind a refusal of this change is shown under.
+    /// The row name a refusal of this change is shown under.
     pub fn kind(&self) -> &'static str {
         match self {
-            Send::Setting { kind, .. } | Send::IconImage { kind, .. } => kind,
+            Send::Setting { under, .. } => under,
+            Send::IconImage { kind, .. } => kind,
             Send::ShortcutKey { name, .. } => name,
             Send::Snippets(_) => "snippets",
             Send::Goals(_) => "goals",
@@ -227,7 +243,7 @@ impl Send {
 /// Sends one change to the running Misa.
 pub async fn send(data_dir: &Path, send: Send) -> anyhow::Result<()> {
     match send {
-        Send::Setting { kind, value } => recorder::set_setting(data_dir, kind, value).await,
+        Send::Setting { kind, value, .. } => recorder::set_setting(data_dir, kind, value).await,
         Send::ShortcutKey { value, .. } => recorder::set_setting(data_dir, "shortcuts", value).await,
         Send::Snippets(list) => recorder::set_snippets(data_dir, &list).await,
         Send::Goals(text) => recorder::set_goals(data_dir, &text).await,
@@ -388,8 +404,9 @@ impl Settings {
             Act::SaveGoals => self.save_goals(),
             Act::FlipDailyNote => self.daily_saved.as_ref().filter(|saved| saved.problem.is_none()).map(|saved| Send::DailyNote {
                 enabled: !saved.enabled,
-                time: saved.time.clone(),
-                instructions: saved.instructions.clone(),
+                // What is on screen: the saved values would undo an edit sent a moment before this.
+                time: self.typed.daily_time.clone(),
+                instructions: self.typed.daily_instructions.clone(),
             }),
             Act::SaveDailyNote => {
                 let enabled = self.daily_saved.as_ref()?.enabled;
@@ -439,7 +456,14 @@ impl Settings {
             .flat_map(|row| picks(row.control))
             .find(|pick| pick.id == id)
             .filter(|pick| pick.allowed)
-            .map(|pick| Send::Setting { kind: pick.kind, value: pick.value })
+            .map(|mut pick| {
+                // An app's switch sends the instructions on screen: the saved ones would undo an edit sent a moment before this.
+                let typed = pick.value.get("app").and_then(Value::as_str).and_then(|app| self.typed.instructions.get(app));
+                if let (true, Some(typed)) = (pick.kind == "app_rule", typed) {
+                    pick.value["instructions"] = json!(typed.trim());
+                }
+                Send::Setting { kind: pick.kind, under: pick.under, value: pick.value }
+            })
     }
 
     fn add(&mut self, adds: Adds) -> Option<Send> {
@@ -471,7 +495,7 @@ impl Settings {
             Adds::App => self.typed.app.clear(),
             Adds::RuleApp => self.typed.rule_app.clear(),
         }
-        Some(Send::Setting { kind, value })
+        Some(Send::Setting { kind, under: kind, value })
     }
 
     /// The goals as typed, whole, when they differ from the saved ones.
@@ -549,7 +573,7 @@ impl Settings {
         }
         if kind == "voice" {
             let value = serde_json::to_value(recorder::VoiceState { shortcut: key, ..voice }).expect("voice settings serialize");
-            return Some(Send::Setting { kind, value });
+            return Some(Send::Setting { kind, under: kind, value });
         }
         *shortcut_key(&mut shortcuts, kind) = key;
         Some(Send::ShortcutKey { name: kind, value: serde_json::to_value(shortcuts).expect("shortcuts settings serialize") })
@@ -570,7 +594,7 @@ impl Settings {
             return None;
         }
         rule.instructions = typed.to_string();
-        Some(Send::Setting { kind: "app_rule", value: app_rule_value(app, &rule) })
+        Some(Send::Setting { kind: "app_rule", under: "app_rule", value: app_rule_value(app, &rule) })
     }
 
     /// The picked image as the icon for `state`.
@@ -667,7 +691,7 @@ pub fn shortcut_check(key: &str, on: bool, status: &recorder::ShortcutStatusStat
 fn quiet_picks(values: &SettingsState, end: bool) -> Control {
     let n = &values.notifications;
     let (current, hours) = if end { (&n.quiet_end, ["06:00", "07:00", "08:00", "09:00"]) } else { (&n.quiet_start, ["20:00", "21:00", "22:00", "23:00"]) };
-    let field = if end { "quiet_end" } else { "quiet_start" };
+    let (field, under) = if end { ("quiet_end", "notifications:quiet_end") } else { ("quiet_start", "notifications:quiet_start") };
     let off = n.quiet_start == n.quiet_end;
     let with = |time: &str| {
         let mut changed = n.clone();
@@ -681,10 +705,10 @@ fn quiet_picks(values: &SettingsState, end: bool) -> Control {
     }
     let mut picks: Vec<Pick> = times
         .iter()
-        .map(|time| pick(format!("notifications:{field}:{time}"), time, "notifications", with(time), !off && time == current, true))
+        .map(|time| pick(format!("notifications:{field}:{time}"), time, "notifications", with(time), !off && time == current, true).under(under))
         .collect();
     if !end {
-        picks.push(pick("notifications:quiet_start:off".into(), "Off", "notifications", with(&n.quiet_end), off, !off));
+        picks.push(pick("notifications:quiet_start:off".into(), "Off", "notifications", with(&n.quiet_end), off, !off).under(under));
     }
     Control::Choices(picks)
 }
@@ -752,7 +776,7 @@ fn runner_label(runner: NotesRunner) -> &'static str {
 }
 
 fn pick(id: String, label: impl Into<String>, kind: &'static str, value: Value, picked: bool, allowed: bool) -> Pick {
-    Pick { id, label: label.into(), kind, value, picked, allowed }
+    Pick { id, label: label.into(), kind, under: kind, value, picked, allowed }
 }
 
 fn keep_row(label: &'static str, kind: &'static str, values: &SettingsState) -> Row {
@@ -842,7 +866,7 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
         let mut flipped = v.clone();
         flipped.spoken_replies = !v.spoken_replies;
         let value = serde_json::to_value(flipped).expect("voice settings serialize");
-        Control::Switch(pick("voice:spoken_replies".into(), "Speak chat replies", "voice", value, v.spoken_replies, true))
+        Control::Switch(pick("voice:spoken_replies".into(), "Speak chat replies", "voice", value, v.spoken_replies, true).under("voice:spoken_replies"))
     };
 
     vec![
@@ -938,14 +962,14 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
                     control: notifications,
                     kinds: &["notifications"],
                 },
-                Row { label: "Quiet from", hint: None, control: quiet_picks(values, false), kinds: &[] },
-                Row { label: "Quiet until", hint: None, control: quiet_picks(values, true), kinds: &[] },
+                Row { label: "Quiet from", hint: None, control: quiet_picks(values, false), kinds: &["notifications:quiet_start"] },
+                Row { label: "Quiet until", hint: None, control: quiet_picks(values, true), kinds: &["notifications:quiet_end"] },
             ],
         ),
         (
             "Voice",
             vec![
-                Row { label: "Speak chat replies", hint: Some("Reads each finished Chat answer aloud."), control: spoken_replies, kinds: &[] },
+                Row { label: "Speak chat replies", hint: Some("Reads each finished Chat answer aloud."), control: spoken_replies, kinds: &["voice:spoken_replies"] },
             ],
         ),
         (
@@ -1015,17 +1039,40 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
                 Row { label: "Quit Misa", hint: Some("Stops recording until you open Misa again."), control: Control::Quit, kinds: &["quit"] },
             ],
         ),
+        (
+            "About",
+            vec![
+                Row {
+                    label: "Misa",
+                    hint: Some("Monarch's Intelligent Service Assistant. A memory of your screen and calls, kept on this Mac, that you and your agents can search."),
+                    control: Control::Words(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                    kinds: &[],
+                },
+                Row {
+                    label: "Made by",
+                    hint: None,
+                    control: Control::Link { label: "Monarch Maisuriya", url: "https://github.com/monarchmaisuriya" },
+                    kinds: &[],
+                },
+                Row {
+                    label: "Source",
+                    hint: Some("Licence: MITNC-1.0."),
+                    control: Control::Link { label: "GitHub", url: env!("CARGO_PKG_REPOSITORY") },
+                    kinds: &[],
+                },
+            ],
+        ),
     ]
 }
 
 /// A switch that sends the whole `[shortcuts]` table with one value flipped,
-/// so the other shortcut keeps its value.
-fn shortcut_switch(values: &SettingsState, id: &str, label: &str, field: fn(&mut recorder::ShortcutsState) -> &mut bool) -> Pick {
+/// so the other shortcut keeps its value. A refusal is said on the row of `key`.
+fn shortcut_switch(values: &SettingsState, id: &str, label: &str, key: &'static str, field: fn(&mut recorder::ShortcutsState) -> &mut bool) -> Pick {
     let mut flipped = values.shortcuts.clone();
     let on = *field(&mut flipped);
     *field(&mut flipped) = !on;
     let value = serde_json::to_value(flipped).expect("shortcuts settings serialize");
-    pick(id.into(), label, "shortcuts", value, on, true)
+    pick(id.into(), label, "shortcuts", value, on, true).under(key)
 }
 
 /// The four keys that work in every app. A problem with a key, and Misa's
@@ -1045,10 +1092,10 @@ fn shortcut_rows(values: &SettingsState) -> Vec<Row> {
             control: Control::Shortcut {
                 kind: "selection_popup_key",
                 key: shortcuts.selection_popup_key.clone(),
-                switch: Some(shortcut_switch(values, "shortcuts:selection_popup", "Selected text popup", |s| &mut s.selection_popup)),
+                switch: Some(shortcut_switch(values, "shortcuts:selection_popup", "Selected text popup", "selection_popup_key", |s| &mut s.selection_popup)),
                 status: status.selection_popup.clone(),
             },
-            kinds: &["shortcuts", "selection_popup_key"],
+            kinds: &["selection_popup_key"],
         },
         Row {
             label: "Snippet picker",
@@ -1056,7 +1103,7 @@ fn shortcut_rows(values: &SettingsState) -> Vec<Row> {
             control: Control::Shortcut {
                 kind: "snippet_picker_key",
                 key: shortcuts.snippet_picker_key.clone(),
-                switch: Some(shortcut_switch(values, "shortcuts:snippet_picker", "Snippet picker", |s| &mut s.snippet_picker)),
+                switch: Some(shortcut_switch(values, "shortcuts:snippet_picker", "Snippet picker", "snippet_picker_key", |s| &mut s.snippet_picker)),
                 status: status.snippet_picker.clone(),
             },
             kinds: &["snippet_picker_key"],
@@ -1067,7 +1114,7 @@ fn shortcut_rows(values: &SettingsState) -> Vec<Row> {
             control: Control::Shortcut {
                 kind: "palette_key",
                 key: shortcuts.palette_key.clone(),
-                switch: Some(shortcut_switch(values, "shortcuts:palette", "Action list", |s| &mut s.palette)),
+                switch: Some(shortcut_switch(values, "shortcuts:palette", "Action list", "palette_key", |s| &mut s.palette)),
                 status: status.palette.clone(),
             },
             kinds: &["palette_key"],
@@ -1093,7 +1140,7 @@ pub fn picks(control: Control) -> Vec<Pick> {
         Control::List { items, .. } => items.into_iter().filter_map(|(_, remove)| remove).collect(),
         Control::AppRules(rules) => rules.into_iter().flat_map(|rule| rule.switches.into_iter().chain([rule.remove])).collect(),
         Control::Shortcut { switch, .. } => switch.into_iter().collect(),
-        Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit => vec![],
+        Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit | Control::Words(_) | Control::Link { .. } => vec![],
     }
 }
 
@@ -1400,6 +1447,26 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
             None,
         ),
         Control::Port(port) => (rsx! { span { class: "font-mono text-sm tabular-nums", "{port}" } }, None),
+        Control::Words(words) => (rsx! { span { class: "font-mono text-sm tabular-nums text-muted-foreground", "{words}" } }, None),
+        Control::Link { label, url } => (
+            rsx! {
+                span {
+                    role: "link",
+                    tabindex: "0",
+                    title: "{url}",
+                    class: "inline-flex cursor-pointer items-center gap-1.5 text-sm text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline [&_svg]:size-3.5",
+                    onclick: move |_| crate::markdown::follow(url),
+                    onkeydown: move |event| {
+                        if event.key() == Key::Enter {
+                            crate::markdown::follow(url);
+                        }
+                    },
+                    "{label}"
+                    icons::ExternalLink {}
+                }
+            },
+            None,
+        ),
         Control::Quit => (
             rsx! {
                 Button { id: "quit", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: !live, onclick: move |_| on.call(Act::Quit),

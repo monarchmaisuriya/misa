@@ -133,7 +133,11 @@ pub const PARTS: [Part; 15] = [
             ),
             with_icon(
                 IconType::Image,
-                field("/appearance/bar_icons", "Icons in the action bar", "Draws an icon beside each action's name.", Kind::Switch),
+                field("/appearance/bar_icons", "Icons in the action bar", "Draws an icon on each action's button.", Kind::Switch),
+            ),
+            with_icon(
+                IconType::Type,
+                field("/appearance/bar_labels", "Names in the action bar", "Writes each action's name beside its icon. Off, a button shows its name when the pointer rests on it.", Kind::Switch),
             ),
         ],
     },

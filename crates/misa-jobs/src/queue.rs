@@ -226,8 +226,8 @@ impl Queue {
         .fetch_one(&mut **tx.conn())
         .await?;
         if let Some(key) = &job.dedupe_key {
-            // After the insert, so the replaced job is only gone once the
-            // new one exists.
+            // In the insert's transaction: the failed or cancelled job is
+            // replaced by the new one in one step.
             sqlx::query("DELETE FROM jobs WHERE dedupe_key = ? AND state IN ('failed', 'cancelled')")
                 .bind(key)
                 .execute(&mut **tx.conn())

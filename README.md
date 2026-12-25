@@ -196,7 +196,7 @@ Writing help is off until you switch it on in the window, under Writing. Every o
 
 **On selected text**
 
-- **Action bar.** When "show on selection" is on, a bar with your chosen actions appears at the selection.
+- **Action bar.** When "show on selection" is on, a bar with your chosen actions appears at the selection. Each button is an icon with its name as a tooltip; "Names in the action bar" writes the names beside the icons.
 - **Action palette.** Option+Command+C opens a search box over every action; Option+Shift+` does the same from the keyboard while writing help runs.
 - **Built-in actions:** rephrase, fix grammar, shorten, make formal, make friendly, translate, synonyms, seven case changes, trim spaces, sort lines, count words, calculate, search the web, copy and cut. Switch any of them off, set the translation language and the search address, and add your own actions as a title and an instruction.
 - **Add-ons.** A folder under `~/.misa/extensions/<name>/` with an `extension.json` file adds actions that open a URL, run a shell, AppleScript or JavaScript file, or run an Apple Shortcut. Add-ons are off as a whole until you switch them on, and each one is off until you switch it on. Misa records a digest of `extension.json` and of each script file it names; if one of them changes, the add-on is switched off until you allow it again. A script runs in an empty working folder of its own, not in the add-on's folder, so it cannot use other files there by a short name. It gets the text on standard input and in the file named by `MISA_TEXT_FILE`, never as an argument, and runs with a time limit (10 seconds unless changed). A URL action is different: the text becomes part of the address that opens, so the site you chose receives it.

@@ -116,8 +116,8 @@ enum ResultState {
 }
 
 /// The toolbar's actions when none are picked in the settings.
-const USUAL_BAR: [&str; 8] =
-    ["rephrase", "fix_grammar", "shorten", "tone_formal", "tone_friendly", "translate", "synonyms", "copy"];
+/// The rest are one press away under More.
+const USUAL_BAR: [&str; 4] = ["rephrase", "fix_grammar", "shorten", "translate"];
 /// A selection must stay unchanged this long before the toolbar opens by
 /// itself, so it does not flash while text is still being selected.
 const BAR_WAIT_MS: u64 = 350;
@@ -1255,7 +1255,10 @@ fn anchor_of(field: &FocusedField) -> Anchor {
 fn panel_of(floating: &Floating, showing: bool) -> Panel {
     match floating {
         Floating::Bar { active: true, ids, .. } => Panel::Bar { count: ids.len() },
-        Floating::Result(card) => Panel::Result { ready: matches!(card.state, ResultState::Ready(_)) },
+        Floating::Result(card) => {
+            let (retry, copy, replace) = result_offers(&card.state);
+            Panel::Result { replace, retry, copy }
+        }
         _ if showing => Panel::Showing,
         _ => Panel::None,
     }
@@ -1322,7 +1325,7 @@ fn replaces_selection(same_app: bool, selected: &str, source: &str) -> bool {
 }
 
 fn may_retry(state: &ResultState) -> bool {
-    *state != ResultState::Working
+    result_offers(state).0
 }
 
 /// No line is continued under a card or while text is selected.
@@ -1345,16 +1348,29 @@ fn result_state(result: Result<Outcome, Fault>) -> Option<ResultState> {
     }
 }
 
+/// Which of Try Again, Copy and Replace a result card offers. Its buttons
+/// and its keys both come from here.
+fn result_offers(state: &ResultState) -> (bool, bool, bool) {
+    match state {
+        ResultState::Working => (false, false, false),
+        ResultState::Ready(_) => (true, true, true),
+        ResultState::Shown(_) => (false, true, false),
+        ResultState::Failed(_) => (true, false, false),
+    }
+}
+
 fn result_view(card: &ResultCard) -> View {
     let button = |id: &str, title: &str| (id.to_string(), title.to_string());
     let retry = button(RESULT_RETRY, "Try Again \u{2318}R");
     let copy = button(RESULT_COPY, "Copy \u{2318}C");
-    let (body, quiet, mut buttons) = match &card.state {
-        ResultState::Working => ("Working\u{2026}".to_string(), true, Vec::new()),
-        ResultState::Ready(text) => (text.clone(), false, vec![retry, copy, button(RESULT_REPLACE, "Replace \u{21A9}")]),
-        ResultState::Shown(text) => (text.clone(), false, vec![copy]),
-        ResultState::Failed(message) => (message.clone(), true, vec![retry]),
+    let (body, quiet) = match &card.state {
+        ResultState::Working => ("Working\u{2026}".to_string(), true),
+        ResultState::Ready(text) | ResultState::Shown(text) => (text.clone(), false),
+        ResultState::Failed(message) => (message.clone(), true),
     };
+    let offers = result_offers(&card.state);
+    let offered = [(offers.0, retry), (offers.1, copy), (offers.2, button(RESULT_REPLACE, "Replace \u{21A9}"))];
+    let mut buttons: Vec<(String, String)> = offered.into_iter().filter(|(on, _)| *on).map(|(_, button)| button).collect();
     buttons.push(button(BAR_CLOSE, "Close"));
     View::Result { title: card.title.clone(), body, quiet, buttons }
 }
@@ -1629,9 +1645,9 @@ mod tests {
     #[test]
     fn the_toolbar_shows_the_usual_actions_when_none_are_picked() {
         let known: Vec<(String, String)> =
-            ["copy", "rephrase", "shorten", "sort_lines"].iter().map(|id| (id.to_string(), id.to_uppercase())).collect();
+            ["copy", "rephrase", "shorten", "sort_lines", "translate", "synonyms"].iter().map(|id| (id.to_string(), id.to_uppercase())).collect();
         let usual: Vec<String> = bar_actions(&[], &known).into_iter().map(|(id, _)| id).collect();
-        assert_eq!(usual, ["rephrase", "shorten", "copy"]);
+        assert_eq!(usual, ["rephrase", "shorten", "translate"], "the rest are under More");
         let picked = ["sort_lines".to_string(), "gone".to_string(), "copy".to_string()];
         let chosen: Vec<String> = bar_actions(&picked, &known).into_iter().map(|(id, _)| id).collect();
         assert_eq!(chosen, ["sort_lines", "copy"], "the picked order, without actions that no longer exist");
@@ -1654,8 +1670,24 @@ mod tests {
         let card = |state| {
             Floating::Result(ResultCard { run: 1, pid: 7, id: "shorten".into(), title: "Shorten".into(), source: "x".into(), state })
         };
-        assert_eq!(panel_of(&card(ResultState::Working), true), Panel::Result { ready: false });
-        assert_eq!(panel_of(&card(ResultState::Ready("y".into())), false), Panel::Result { ready: true });
+        assert_eq!(panel_of(&card(ResultState::Working), true), Panel::Result { replace: false, retry: false, copy: false });
+        assert_eq!(
+            panel_of(&card(ResultState::Ready("y".into())), false),
+            Panel::Result { replace: true, retry: true, copy: true }
+        );
+        // A key is taken exactly when the card shows its button.
+        for state in [ResultState::Working, ResultState::Ready("y".into()), ResultState::Shown("y".into()), ResultState::Failed("no".into())] {
+            let Floating::Result(shown) = card(state.clone()) else { unreachable!() };
+            let View::Result { buttons, .. } = result_view(&shown) else { unreachable!() };
+            let has = |id: &str| buttons.iter().any(|(button, _)| button == id);
+            let keys = Panel::Result { replace: has(RESULT_REPLACE), retry: has(RESULT_RETRY), copy: has(RESULT_COPY) };
+            assert_eq!(panel_of(&card(state), false), keys);
+        }
+        assert_eq!(
+            panel_of(&card(ResultState::Failed("no".into())), false),
+            Panel::Result { replace: false, retry: true, copy: false },
+            "a failed card takes Command-R"
+        );
     }
 
     #[test]

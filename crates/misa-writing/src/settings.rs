@@ -418,8 +418,11 @@ pub struct Appearance {
     pub accept_hint: bool,
     /// How long a suggestion or panel takes to fade in. 0 shows it at once.
     pub fade_ms: u64,
-    /// Draw an icon beside each action-bar title.
+    /// Draw an icon on each action-bar button.
     pub bar_icons: bool,
+    /// Write each action's name beside its icon. Without it a button with
+    /// an icon shows its name when the pointer rests on it.
+    pub bar_labels: bool,
 }
 
 impl Default for Appearance {
@@ -431,6 +434,7 @@ impl Default for Appearance {
             accept_hint: true,
             fade_ms: 60,
             bar_icons: true,
+            bar_labels: false,
         }
     }
 }
@@ -796,6 +800,7 @@ mod tests {
             accept_hint: false,
             fade_ms: 0,
             bar_icons: false,
+            bar_labels: true,
         };
         let text = settings.to_toml().unwrap();
         assert_eq!(WritingSettings::from_toml(&text).unwrap(), settings);

@@ -15,8 +15,8 @@ pub enum Panel {
     Showing,
     /// The action toolbar, opened by its shortcut: digits pick an action.
     Bar { count: usize },
-    /// An action's result card. Its keys work once the result is `ready`.
-    Result { ready: bool },
+    /// An action's result card, with a key for each button it shows.
+    Result { replace: bool, retry: bool, copy: bool },
 }
 
 /// What the tap may do right now. The service replaces it after every read
@@ -166,9 +166,9 @@ impl Tap {
                     return Decision::take(Signal::BarPick(place));
                 }
             }
-            Panel::Result { ready: true } if plain && code == RETURN => return Decision::take(Signal::ResultReplace),
-            Panel::Result { ready: true } if only_command && code == KEY_R => return Decision::take(Signal::ResultRetry),
-            Panel::Result { ready: true } if only_command && code == KEY_C => return Decision::take(Signal::ResultCopy),
+            Panel::Result { replace: true, .. } if plain && code == RETURN => return Decision::take(Signal::ResultReplace),
+            Panel::Result { retry: true, .. } if only_command && code == KEY_R => return Decision::take(Signal::ResultRetry),
+            Panel::Result { copy: true, .. } if only_command && code == KEY_C => return Decision::take(Signal::ResultCopy),
             _ => {}
         }
         if snapshot.watching && snapshot.panel == Panel::Showing {
@@ -244,13 +244,17 @@ mod tests {
     #[test]
     fn a_result_card_takes_its_keys_only_once_the_result_is_ready() {
         let command = Held { command: true, ..none() };
-        let ready = snapshot(Panel::Result { ready: true });
+        let ready = snapshot(Panel::Result { replace: true, retry: true, copy: true });
         let mut tap = Tap::default();
         assert_eq!(tap.decide(&ready, key(RETURN, none())), Decision::take(Signal::ResultReplace));
         assert_eq!(tap.decide(&ready, key(KEY_R, command)), Decision::take(Signal::ResultRetry));
         assert_eq!(tap.decide(&ready, key(KEY_C, command)), Decision::take(Signal::ResultCopy));
         assert_eq!(tap.decide(&ready, key(ESCAPE, none())), Decision::take(Signal::CloseCard));
-        let working = snapshot(Panel::Result { ready: false });
+        let failed = snapshot(Panel::Result { replace: false, retry: true, copy: false });
+        assert_eq!(tap.decide(&failed, key(KEY_R, command)), Decision::take(Signal::ResultRetry));
+        assert_eq!(tap.decide(&failed, key(RETURN, none())).verdict, Verdict::Pass);
+        assert_eq!(tap.decide(&failed, key(KEY_C, command)).verdict, Verdict::Pass);
+        let working = snapshot(Panel::Result { replace: false, retry: false, copy: false });
         assert_eq!(tap.decide(&working, key(RETURN, none())).verdict, Verdict::Pass);
         assert_eq!(tap.decide(&working, key(KEY_C, command)).verdict, Verdict::Pass);
         assert_eq!(tap.decide(&working, key(ESCAPE, none())), Decision::take(Signal::CloseCard));

@@ -455,7 +455,7 @@ fn Words(line: Inline) -> Element {
     }
 }
 
-fn follow(url: &str) {
+pub(crate) fn follow(url: &str) {
     if let Err(error) = crate::open::open_link(url) {
         eprintln!("could not open the link: {error:#}");
     }

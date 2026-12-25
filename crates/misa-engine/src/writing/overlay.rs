@@ -210,6 +210,12 @@ pub fn ghost_lines(text: &str, first: f64, full: f64, max_lines: usize, width_of
     lines
 }
 
+/// Whether `lines` hold every word of `text`. The accept keys type the
+/// whole suggestion, so one drawn in part is drawn another way.
+pub fn ghost_holds_all(text: &str, lines: &[String]) -> bool {
+    text.split_whitespace().eq(lines.iter().flat_map(|line| line.split_whitespace()))
+}
+
 /// How long the fade-in runs, in seconds. 0 means none.
 pub fn fade_seconds(fade_ms: u64, reduce_motion: bool) -> f64 {
     if reduce_motion {
@@ -220,6 +226,13 @@ pub fn fade_seconds(fade_ms: u64, reduce_motion: bool) -> f64 {
 }
 
 /// The SF Symbol drawn beside an action's title on the bar.
+/// Whether a button writes its title. A toolbar button with an icon is
+/// the icon alone unless names are asked for; a result button always
+/// writes it, and so does a button with no icon.
+pub fn bar_writes_title(toolbar: bool, labels: bool, has_icon: bool) -> bool {
+    !has_icon || !toolbar || labels
+}
+
 pub fn bar_symbol(action_id: &str) -> Option<&'static str> {
     Some(match action_id {
         "rephrase" => "arrow.triangle.2.circlepath",
@@ -488,6 +501,7 @@ mod macos {
         content: &NSView,
         items: &[(String, String)],
         icons: bool,
+        labels: bool,
         toolbar: bool,
         presses: Sender<String>,
         at: (f64, f64),
@@ -520,21 +534,16 @@ mod macos {
             });
             if let Some(symbol) = symbol {
                 button.setImage(Some(&symbol));
-                if closes {
+                if closes || !bar_writes_title(toolbar, labels, true) {
                     button.setTitle(&NSString::from_str(""));
                     button.setImagePosition(NSCellImagePosition::ImageOnly);
+                    button.setToolTip(Some(&NSString::from_str(title)));
                 } else {
                     button.setImagePosition(NSCellImagePosition::ImageLeading);
                 }
             }
             button.sizeToFit();
             let size = button.frame().size;
-            if closes && index > 0 {
-                let line = rounded_box(0.0, &NSColor::separatorColor(), None, mtm);
-                line.setFrame(NSRect::new(NSPoint::new(x + GAP, at.1 + 3.0), NSSize::new(1.0, (tallest.max(size.height) - 6.0).max(1.0))));
-                keep(parts, content, Retained::into_super(line));
-                x += GAP * 2.0 + 1.0;
-            }
             button.setFrameOrigin(NSPoint::new(x, at.1));
             x += size.width + GAP;
             tallest = tallest.max(size.height);
@@ -593,19 +602,28 @@ mod macos {
                 size
             };
             let (backdrop, frame) = match &view {
-                View::Suggestion { text, accept_key } => match (ghost_mode(look.style, text, &anchor), caret) {
-                    (GhostMode::Inline, Some(caret)) => {
-                        let field = anchor.frame.map(|rect| to_appkit(rect, display_height));
-                        let room = ghost_room(caret, field, screen);
-                        let font = NSFont::systemFontOfSize(ghost_size);
-                        let measure = |text: &str| {
-                            let words = label(text, &font, &ghost_colour, mtm);
-                            words.sizeToFit();
-                            words.frame().size
-                        };
-                        let width_of = |text: &str| if text.is_empty() { 0.0 } else { measure(text).width - TEXT_INSET * 2.0 };
-                        let first = (room.right - caret.x).max(0.0);
-                        let lines = ghost_lines(text, first, room.right - room.left, room.max_lines, &width_of);
+                View::Suggestion { text, accept_key } => {
+                    let field = anchor.frame.map(|rect| to_appkit(rect, display_height));
+                    let font = NSFont::systemFontOfSize(ghost_size);
+                    let measure = |text: &str| {
+                        let words = label(text, &font, &ghost_colour, mtm);
+                        words.sizeToFit();
+                        words.frame().size
+                    };
+                    let width_of = |text: &str| if text.is_empty() { 0.0 } else { measure(text).width - TEXT_INSET * 2.0 };
+                    // Inline only when every word fits in the field: the
+                    // accept keys type all of it, seen or not.
+                    let inline = match (ghost_mode(look.style, text, &anchor), caret) {
+                        (GhostMode::Inline, Some(caret)) => {
+                            let room = ghost_room(caret, field, screen);
+                            let first = (room.right - caret.x).max(0.0);
+                            let lines = ghost_lines(text, first, room.right - room.left, room.max_lines, &width_of);
+                            ghost_holds_all(text, &lines).then_some((caret, room, first, lines))
+                        }
+                        _ => None,
+                    };
+                    match inline {
+                    Some((caret, room, first, lines)) => {
                         let within = Rect { x: screen.x, y: screen.y, width: room.right - screen.x, height: screen.height };
                         if lines.len() <= 1 {
                             let Some(line) = lines.first() else {
@@ -643,7 +661,7 @@ mod macos {
                             (Backdrop::Clear, Some(frame))
                         }
                     }
-                    _ => {
+                    None => {
                         // Under a guessed cursor the label is a plain box
                         // with no key drawn: it is not at the text.
                         let exact = caret_is_exact(&anchor);
@@ -656,7 +674,8 @@ mod macos {
                         let (x, y) = place_label(beside, size, screen);
                         (backdrop, Some(Rect { x, y, width: size.0, height: size.1 }))
                     }
-                },
+                    }
+                }
                 View::Text { text } => {
                     let size = padded(parts, Backdrop::Panel(RADIUS), (PAD_X, PAD_Y), &mut |parts| {
                         add_text(parts, &content, text, None, FONT_SIZE, &NSColor::labelColor(), (PAD_X, PAD_Y), false, mtm)
@@ -666,7 +685,7 @@ mod macos {
                 }
                 View::Bar { items } => {
                     let size = padded(parts, Backdrop::Panel(BAR_RADIUS), (PAD_X, PAD_Y), &mut |parts| {
-                        add_bar(parts, &content, items, look.bar_icons, true, presses.clone(), (PAD_X, PAD_Y), mtm)
+                        add_bar(parts, &content, items, look.bar_icons, look.bar_labels, true, presses.clone(), (PAD_X, PAD_Y), mtm)
                     });
                     let (x, y) = place_card(card_at, size, screen);
                     (Backdrop::Panel(BAR_RADIUS), Some(Rect { x, y, width: size.0, height: size.1 }))
@@ -675,7 +694,7 @@ mod macos {
                     // Built from the bottom up: buttons, the text, the title.
                     let shape = add_backdrop(parts, &content, Backdrop::Panel(RESULT_RADIUS), mtm);
                     let inner = RESULT_WIDTH - RESULT_PAD * 2.0;
-                    let row = add_bar(parts, &content, buttons, look.bar_icons, false, presses.clone(), (RESULT_PAD, RESULT_PAD), mtm);
+                    let row = add_bar(parts, &content, buttons, look.bar_icons, true, false, presses.clone(), (RESULT_PAD, RESULT_PAD), mtm);
                     let words = NSTextField::wrappingLabelWithString(&NSString::from_str(body), mtm);
                     words.setSelectable(false);
                     words.setFont(Some(&NSFont::systemFontOfSize(FONT_SIZE)));
@@ -932,6 +951,25 @@ mod tests {
         assert_eq!(card_anchor(&exact), exact.caret);
         let at = Rect { x: 300.0, y: 500.0, width: 90.0, height: 18.0 };
         assert_eq!(place_card(Some(at), (200.0, 24.0), SCREEN), (300.0, 500.0 - 24.0 - 8.0));
+    }
+
+    #[test]
+    fn a_suggestion_cut_short_by_its_field_is_not_drawn_inline() {
+        let ten_a_letter = |text: &str| text.chars().count() as f64 * 10.0;
+        let held = |text: &str, first, full, max| ghost_holds_all(text, &ghost_lines(text, first, full, max, &ten_a_letter));
+        assert!(held(" by adjusting the padding", 130.0, 200.0, 4));
+        assert!(held("adjusting it", 30.0, 200.0, 4), "wrapped to the next line");
+        assert!(!held("one two three four", 70.0, 70.0, 2), "words past the last line");
+        assert!(!held("one two", 35.0, 200.0, 1), "a one-line field with room for one word");
+        assert!(!held("adjusting", 30.0, 200.0, 1), "no word fits");
+    }
+
+    #[test]
+    fn a_toolbar_button_is_its_icon_alone_unless_names_are_asked_for() {
+        assert!(!bar_writes_title(true, false, true));
+        assert!(bar_writes_title(true, true, true), "names asked for");
+        assert!(bar_writes_title(true, false, false), "no icon to stand for it");
+        assert!(bar_writes_title(false, false, true), "a result button");
     }
 
     #[test]

@@ -913,6 +913,7 @@ async fn the_suggestion_look_is_read_and_saved_with_the_writing_settings() {
             "accept_hint": true,
             "fade_ms": 60,
             "bar_icons": true,
+            "bar_labels": false,
         }),
         "{first}"
     );
@@ -931,6 +932,7 @@ async fn the_suggestion_look_is_read_and_saved_with_the_writing_settings() {
         "accept_hint": false,
         "fade_ms": 0,
         "bar_icons": false,
+        "bar_labels": true,
     });
     let saved = put(&router, "/control/writing", CONTROL_TOKEN, serde_json::json!({ "settings": good.clone() })).await;
     assert_eq!(saved.status(), StatusCode::OK);

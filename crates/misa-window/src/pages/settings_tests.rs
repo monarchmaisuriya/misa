@@ -57,7 +57,7 @@ fn daily(enabled: bool, time: &str, instructions: &str) -> DailyNote {
 
 fn setting(sent: Option<Send>) -> Value {
     match sent {
-        Some(Send::Setting { kind, value }) => json!({"kind": kind, "value": value}),
+        Some(Send::Setting { kind, value, .. }) => json!({"kind": kind, "value": value}),
         other => panic!("expected a setting change, got {other:?}"),
     }
 }
@@ -273,7 +273,7 @@ fn the_dictation_key_is_recorded_or_switched_off_and_keeps_the_spoken_replies_sw
     assert_eq!(settings.act(Act::RecordKey("voice", "Control+Option+Space".into())), None, "the saved key in another spelling");
     assert_eq!(settings.act(Act::RecordKey("voice", "Space".into())), None);
     assert_eq!(settings.refused.get("voice").map(String::as_str), Some(crate::key_recorder::NEEDS_MODIFIER));
-    let voice = |shortcut: &str| Send::Setting { kind: "voice", value: json!({"shortcut": shortcut, "spoken_replies": false}) };
+    let voice = |shortcut: &str| Send::Setting { kind: "voice", under: "voice", value: json!({"shortcut": shortcut, "spoken_replies": false}) };
     assert_eq!(settings.act(Act::RecordKey("voice", "Control+Option+D".into())), Some(voice("Control+Option+D")));
     assert_eq!(settings.refused.get("voice"), None);
     assert_eq!(settings.act(Act::RecordKey("voice", "off".into())), Some(voice("off")));
@@ -349,6 +349,9 @@ fn app_rules_send_the_whole_rule_with_one_switch_turned() {
     assert_eq!(press("app_rule:Slack:pictures"), slack(true, false, true, "Work chat"));
     assert_eq!(press("app_rule:Slack:call_audio"), slack(true, true, false, "Work chat"));
     assert_eq!(press("app_rule_removed:Slack"), json!({"kind": "app_rule_removed", "value": "Slack"}));
+    // A switch sends the instructions on screen, so it cannot undo an edit that was saved a moment before it.
+    settings.act(Act::Type(Field::Instructions("Slack".into()), "Team chat".into()));
+    assert_eq!(setting(settings.act(Act::Press("app_rule:Slack:record".into()))), slack(false, true, true, "Team chat"));
 }
 
 #[test]
@@ -505,10 +508,10 @@ fn the_daily_note_s_switch_saves_at_once_and_its_fields_save_when_one_is_left() 
     let mut settings = live();
     assert_eq!(settings.act(Act::SaveDailyNote), None, "nothing changed");
     settings.act(Act::Type(Field::DailyTime, "07:30".into()));
-    // The switch keeps the saved time and instructions, not the ones being typed.
+    // The switch sends the time on screen, so it cannot undo an edit that was saved a moment before it.
     assert_eq!(
         settings.act(Act::FlipDailyNote),
-        Some(Send::DailyNote { enabled: false, time: "18:00".into(), instructions: "Write what I did today.".into() })
+        Some(Send::DailyNote { enabled: false, time: "07:30".into(), instructions: "Write what I did today.".into() })
     );
     settings.act(Act::Type(Field::DailyInstructions, "List my calls.".into()));
     let save = settings.act(Act::SaveDailyNote);
@@ -683,4 +686,36 @@ fn the_app_page_says_when_macos_has_the_login_item_off() {
     }
     // The setting is off, so macOS having no login item is what was asked for.
     assert_eq!(login_item_note(false, Some("off")), None);
+}
+
+#[test]
+fn a_refused_press_is_said_on_the_row_that_holds_the_pressed_control_and_on_no_other() {
+    let rows: Vec<Row> = layout(&values()).into_iter().flat_map(|(_, rows)| rows).collect();
+    let mut pressed = 0;
+    for row in &rows {
+        for pick in picks(row.control.clone()).into_iter().filter(|pick| pick.allowed) {
+            let under = live().act(Act::Press(pick.id.clone())).unwrap_or_else(|| panic!("{} cannot be pressed", pick.id)).kind();
+            let shown_on: Vec<&str> = rows.iter().filter(|row| row.kinds.contains(&under)).map(|row| row.label).collect();
+            assert_eq!(shown_on, [row.label], "a refused press of {} is stored under {under}", pick.id);
+            pressed += 1;
+        }
+    }
+    assert!(pressed > 20, "{pressed}");
+}
+
+#[test]
+fn about_is_the_last_group_of_the_app_page_and_says_what_misa_is_its_version_and_who_made_it() {
+    assert_eq!(SettingsPage::App.groups().last(), Some(&"About"));
+    let (_, rows) = layout(&values()).into_iter().find(|(title, _)| *title == "About").unwrap();
+    assert_eq!(rows.iter().map(|row| row.label).collect::<Vec<_>>(), ["Misa", "Made by", "Source"]);
+    assert_eq!(rows[0].control, Control::Words(format!("Version {}", env!("CARGO_PKG_VERSION"))));
+    let links: Vec<&str> = rows.iter().filter_map(|row| if let Control::Link { url, .. } = &row.control { Some(*url) } else { None }).collect();
+    assert_eq!(links, ["https://github.com/monarchmaisuriya", env!("CARGO_PKG_REPOSITORY")]);
+    assert!(links.iter().all(|link| crate::open::is_safe_link(link)));
+    assert!(rows.iter().all(|row| picks(row.control.clone()).is_empty() && row.kinds.is_empty()), "About changes nothing");
+    let drawn = html(SettingsPage::App, live());
+    for words in ["About", "Monarch Maisuriya", concat!("Version ", env!("CARGO_PKG_VERSION")), "MITNC-1.0", "Intelligent Service Assistant"] {
+        assert!(drawn.contains(words), "{words}");
+    }
+    assert!(!html(SettingsPage::Recording, live()).contains("Made by"));
 }

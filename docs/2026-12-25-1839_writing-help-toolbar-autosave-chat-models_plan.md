@@ -114,7 +114,27 @@ Limits:
 - Not verified: that Ollama stops generating when the client closes the connection. Check: watch `ollama ps` and its log while a request is stopped mid-reply.
 - Not measured: the wait before and after, because a test must not send a real prompt to Ollama.
 
+## Changes after the independent read
+
+- A suggestion is drawn inline only when every word of it fits in its field. Otherwise it is drawn as the label box. Reason: the accept keys insert the whole suggestion, so words that are not drawn would be inserted unseen.
+- A result card takes a key only when it shows that key's button: Command-R on a failed card, Command-C on a shown or ready card, Return on a ready card. One function decides both the buttons and the keys.
+- The daily note switch and an app rule's switches send the text on screen, not the last saved text. Reason: a text edit is sent when its field loses focus, so a switch pressed next would send the old text and undo the edit.
+- A refused change is said on the row that holds the pressed control (quiet hours, spoken replies, each shortcut).
+- Toolbar buttons show an icon alone, with the action's name as a tooltip. "Names in the action bar" on the Writing page writes the names again. The usual toolbar holds four actions (rephrase, fix grammar, shorten, translate); the rest are under More.
+- Settings, App has an About group: what Misa is, its version, its author and its source.
+
+Known and not changed:
+
+- Chat's "speak replies" switch sends the whole voice setting from a reading up to 2 seconds old, so it can overwrite a voice setting changed elsewhere in that time.
+- The spelling check can hold the suggestion stream for up to 300 ms, twice.
+- After Copy on a result card the card closes, so Replace is no longer offered.
+- A model stream that closes without its end marker is taken as complete.
+- On the Writing page one refused value blocks later saves, because the page saves the whole settings object.
+- Return pressed right after clicking away from a ready card can be taken by the card.
+
 ## Not verified
+
+- The icon-only toolbar and its tooltips were not seen in a real app.
 
 - The toolbar, result card and the chat-app caret were not seen in a real app; that needs an installed build.
 - The changed window pages were checked by their rendered HTML in tests, not in a real window.

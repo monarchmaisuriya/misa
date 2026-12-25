@@ -45,7 +45,7 @@ Driver 2 wins over driver 4 where they conflict.
 
 ## Decision
 
-We will declare `jobs.id` as `INTEGER PRIMARY KEY AUTOINCREMENT`, by one migration that rebuilds the table and keeps every row and index, because SQLite assigns ids and is the only layer that can promise an id is new. The queue's code does not change. Not decided here: whether other tables should get the same promise.
+We will declare `jobs.id` as `INTEGER PRIMARY KEY AUTOINCREMENT`, by one migration that rebuilds the table and keeps every row and index, because SQLite assigns ids and is the only layer that can promise an id is new. The queue's code does not change for this decision. The same commit also changed the queue for a separate fault, recorded under "Failed rows left behind" in `docs/2026-12-25-0924_jobs-without-a-model_rca.md`: queueing a key again deletes that key's failed or cancelled row, retry reports why it was refused, and the worker removes replaced rows at start. Not decided here: whether other tables should get the same promise.
 
 ## Consequences
 
