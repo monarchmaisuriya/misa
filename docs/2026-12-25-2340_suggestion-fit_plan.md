@@ -1,7 +1,7 @@
 # Suggestions that fit the current edit
 
 - Date 2026-12-25 23:40
-- Status in progress, full for desktop behavior
+- Status done, full for desktop behavior
 - Repo misa-suggestion-fit from 211bf89. Independent plan and diff review.
 
 ## Context and problem
@@ -50,7 +50,7 @@ Local signed bundle after tests, then publish from suggestion-fit only. Stop for
 | Documentation and version | README.md, Cargo.toml and Cargo.lock |
 - [x] Validate candidates and prompt with writing unit tests.
 - [x] Validate placement and key behavior with engine tests.
-- [ ] Clean workspace tests, review, signed build, local install and v0.7.5 release.
+- [x] Clean workspace tests, review, signed build, local install and v0.7.5 release.
 
 ## Independent check
 Review identified a same-edit race. Bind both tap and queued acceptance to the published preview revision, with stale draw tests. Hold streamed previews when text follows until the whole reply can be checked.
@@ -63,3 +63,12 @@ The independent diff review found a bare marker, a heading inside a draft, and i
 
 ## Open questions
 None.
+
+## Release verification
+- VERIFY: cargo test --locked -p misa-writing passed, 219 passed.
+- VERIFY: cargo test --locked -p misa-engine --lib passed, 743 passed and 6 ignored. The workspace run includes the final punctuation change.
+- VERIFY: cargo test --locked --workspace in a clean archive of 64e99ef passed, 3172 passed, 96 ignored, zero failures.
+- The controlled replay passed twice. The original live editor session was not reproduced. See [the root cause analysis](2026-12-25-2351_suggestion-fit_rca.md).
+- Release checks passed for signing, all 15 bundle cases, names, recorder dependencies and all 262 licence blocks. The advisory scan still reports the 14 entries from 0.7.4 across 1084 packages.
+- Signed 0.7.5 replaced the backed-up 0.7.4 bundle. Recording resumed. The active window was preserved. The database is encrypted with no unsealed files.
+- [Published 0.7.5](https://github.com/monarchmaisuriya/misa/releases/tag/v0.7.5) points to 64e99ef. Main stayed at edfd0f8.
