@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use misa_config::{ModelJob, NotesRunner};
 use misa_jobs::queue::{Enqueued, JobState, NewJob, Queue, RetryPolicy};
-use misa_jobs::runner::{ollama_chat, run_runner_with_tools, McpTools, RunnerPrograms};
+use misa_jobs::runner::{ollama_chat, run_runner_with_tools, McpTools, RunnerFault, RunnerPrograms};
 use misa_jobs::worker::{now_ms, JobContext, JobError, KindSpec};
 use misa_plugin::{Manifest, Plugin, PluginContext, Tool};
 use misa_time::Local;
@@ -686,14 +686,15 @@ async fn run_turn(env: TurnEnv, ctx: JobContext, payload: Value) -> Result<Optio
     let outcome = match answer {
         Err(_) => Err(TOO_SLOW.to_string()),
         Ok(Ok(answer)) => Ok(answer),
-        // An agent CLI that failed gets one more run; Ollama's errors come
-        // from the model or its settings, so they are shown at once.
+        // An agent CLI that failed gets one more run. A fault in a setting
+        // or an install, and Ollama's errors, are shown at once: another run
+        // cannot fix them.
         // The job keeps only a fixed reason: the runner's own error text can
         // quote recorded text, so it lives in the chat file, never the jobs table.
-        Ok(Err(_)) if runner != NotesRunner::Ollama && ctx.attempt < 2 => {
+        Ok(Err(e)) if !e.setup && runner != NotesRunner::Ollama && ctx.attempt < 2 => {
             return Err(JobError::retry(RUNNER_FAILED))
         }
-        Ok(Err(e)) => Err(e),
+        Ok(Err(e)) => Err(e.message),
     };
     let failed = outcome.as_ref().err().cloned();
     finish(&env.data_dir, &turn, outcome).await.map_err(JobError::retry)?;
@@ -823,7 +824,7 @@ async fn answer_turn(
     chat: &Chat,
     runner: NotesRunner,
     model: Option<&str>,
-) -> Result<Answer, String> {
+) -> Result<Answer, RunnerFault> {
     let tools = chat_tools(env);
     let names: Vec<String> = tools.iter().map(|t| t.spec.name.clone()).collect();
     let app_instructions = crate::live_settings::current_config()
@@ -833,7 +834,7 @@ async fn answer_turn(
     let system = system_prompt(&names, &app_instructions, &goals);
     let history = history(chat, &turn.message_id);
     if runner == NotesRunner::Ollama {
-        let model = model.ok_or("Set a model in the daily note job")?;
+        let model = model.ok_or_else(|| RunnerFault::setup("Ollama needs a model: choose one in Settings, AI models"))?;
         return ollama_turn(env, turn, model, &system, &history, &tools).await;
     }
     let work = tempfile::Builder::new()
@@ -891,7 +892,7 @@ async fn ollama_turn(
     system: &str,
     history: &[(Role, String)],
     tools: &[Tool],
-) -> Result<Answer, String> {
+) -> Result<Answer, RunnerFault> {
     let definitions: Vec<Value> = tools
         .iter()
         .map(|t| {
@@ -916,7 +917,7 @@ async fn ollama_turn(
         if calls.is_empty() {
             let text = reply["content"].as_str().unwrap_or("").trim().to_string();
             if text.is_empty() {
-                return Err("the model gave an empty answer".to_string());
+                return Err("the model gave an empty answer".into());
             }
             return Ok(Answer { text, tools: used });
         }
@@ -931,7 +932,7 @@ async fn ollama_turn(
             messages.push(json!({ "role": "tool", "tool_name": name, "content": result }));
         }
     }
-    Err("the model kept calling tools without answering".to_string())
+    Err("the model kept calling tools without answering".into())
 }
 
 /// A tool's result as text for the model. An error goes back to the model

@@ -478,7 +478,7 @@ async fn ask_with_ollama_needs_the_daily_note_model() {
 
     let response = post(&router, "/control/ask", CONTROL_TOKEN, json!({ "question": "anything", "runner": "ollama" })).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(json(response).await["error"], "Set a model in the daily note job");
+    assert_eq!(json(response).await["error"], "Ollama needs a model: choose one in Settings, AI models");
 }
 
 #[tokio::test]
@@ -551,7 +551,7 @@ async fn the_state_says_whether_ask_can_answer_and_why_not() {
 
     use_runner(NotesRunner::Ollama);
     let state = json(get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await).await;
-    assert_eq!(state["ask"], json!({ "runner": "ollama", "blocked": "Set a model in the daily note job" }));
+    assert_eq!(state["ask"], json!({ "runner": "ollama", "blocked": "Ollama needs a model: choose one in Settings, AI models" }));
 
     use_runner(NotesRunner::Claude);
     let state = json(get(&router, "/control/state", &local_host(), CONTROL_TOKEN).await).await;
@@ -778,6 +778,43 @@ async fn goals_are_saved_whole_and_too_long_goals_are_refused() {
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     let still = get(&router, "/control/goals", &local_host(), CONTROL_TOKEN).await;
     assert_eq!(json(still).await, goals);
+}
+
+#[tokio::test]
+async fn the_daily_note_job_is_read_and_saved_without_touching_its_other_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let gone = json(get(&router, "/control/daily-note", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!((&gone["enabled"], &gone["time"], &gone["problem"]), (&json!(false), &json!("18:00"), &json!(null)));
+
+    let file = dir.path().join("jobs/daily-note/job.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "---\nschedule: \"18:00\"\nenabled: true\nmodel: gemma4:12b\n---\nOld.\n").unwrap();
+    let change = json!({"enabled": false, "time": "07:30", "instructions": "Write my note."});
+    let saved = put(&router, "/control/daily-note", CONTROL_TOKEN, change).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let read = json(get(&router, "/control/daily-note", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(read, json!({"enabled": false, "time": "07:30", "instructions": "Write my note.", "problem": null}));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("model: gemma4:12b"));
+
+    for refused in [
+        json!({"enabled": true, "time": "25:00", "instructions": "x"}),
+        json!({"enabled": true, "time": "07:30\"\nrunner: claude", "instructions": "x"}),
+        json!({"enabled": true, "time": "07:30", "instructions": " "}),
+    ] {
+        let response = put(&router, "/control/daily-note", CONTROL_TOKEN, refused).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(json(get(&router, "/control/daily-note", &local_host(), CONTROL_TOKEN).await).await, read);
+
+    std::fs::write(&file, "not a job").unwrap();
+    let broken = json(get(&router, "/control/daily-note", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(broken["problem"], "job.md must start with a --- line");
+    assert_eq!(broken["enabled"], false);
+    // A file that can't be read as a job is never replaced by a save.
+    let response = put(&router, "/control/daily-note", CONTROL_TOKEN, json!({"enabled": true, "time": "07:30", "instructions": "x"})).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a job");
 }
 
 #[tokio::test]

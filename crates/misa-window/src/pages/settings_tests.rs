@@ -41,7 +41,12 @@ fn live() -> Settings {
         Snippet { name: "Sign-off".into(), text: "Thanks".into() },
     ])));
     settings.heard_goals(Ok(Some("Ship the billing page".into())));
+    settings.heard_daily_note(Ok(Some(daily(true, "18:00", "Write what I did today."))));
     settings
+}
+
+fn daily(enabled: bool, time: &str, instructions: &str) -> DailyNote {
+    DailyNote { enabled, time: time.into(), instructions: instructions.into(), problem: None }
 }
 
 fn setting(sent: Option<Send>) -> Value {
@@ -339,6 +344,65 @@ fn each_change_goes_to_its_own_route() {
     );
     settings.act(Act::Type(Field::Goals, "Hire a designer".into()));
     assert_eq!(sent(settings.act(Act::SaveGoals)), ("put".into(), "/control/goals".into(), json!({"text": "Hire a designer"})));
+    assert_eq!(
+        sent(settings.act(Act::FlipDailyNote)),
+        ("put".into(), "/control/daily-note".into(), json!({"enabled": false, "time": "18:00", "instructions": "Write what I did today."}))
+    );
+}
+
+#[test]
+fn the_daily_note_s_switch_saves_at_once_and_its_fields_save_with_the_button() {
+    let mut settings = live();
+    assert_eq!(settings.act(Act::SaveDailyNote), None, "nothing changed");
+    settings.act(Act::Type(Field::DailyTime, "07:30".into()));
+    // The switch keeps the saved time and instructions, not the ones being typed.
+    assert_eq!(
+        settings.act(Act::FlipDailyNote),
+        Some(Send::DailyNote { enabled: false, time: "18:00".into(), instructions: "Write what I did today.".into() })
+    );
+    settings.act(Act::Type(Field::DailyInstructions, "List my calls.".into()));
+    let save = settings.act(Act::SaveDailyNote);
+    assert_eq!(save, Some(Send::DailyNote { enabled: true, time: "07:30".into(), instructions: "List my calls.".into() }));
+    assert_eq!(save.unwrap().kind(), "daily_note");
+
+    // A read while typing keeps the typed fields; an untouched field takes the saved value.
+    let mut settings = live();
+    settings.act(Act::Type(Field::DailyInstructions, "List my calls.".into()));
+    settings.heard_daily_note(Ok(Some(daily(false, "09:00", "Write what I did today."))));
+    assert_eq!((settings.typed.daily_time.as_str(), settings.typed.daily_instructions.as_str()), ("09:00", "List my calls."));
+    assert!(settings.daily_note_changed());
+}
+
+#[test]
+fn the_daily_note_is_drawn_with_its_switch_time_and_instructions() {
+    let page = html(SettingsPage::NotesMemory, live());
+    let switch = page.split(r#"id="daily-note-on""#).nth(1).unwrap().split('>').next().unwrap().to_string();
+    assert!(switch.contains(r#"aria-checked="true""#), "{switch}");
+    let time = page.split(r#"id="daily-note-time""#).nth(1).unwrap().split('>').next().unwrap().to_string();
+    assert!(time.contains(r#"type="time""#) && time.contains(r#"value="18:00""#), "{time}");
+    assert!(page.contains("Write what I did today."));
+    assert!(page.contains("Save daily note"));
+
+    // A refusal shows Misa's words under the row, and a broken job.md is said.
+    let mut settings = live();
+    settings.sent("daily_note", Err(anyhow::anyhow!("the time must be HH:MM, such as 18:00")));
+    let mut broken = daily(false, "18:00", "Write a note.");
+    broken.problem = Some("no schedule line".into());
+    settings.heard_daily_note(Ok(Some(broken)));
+    let page = html(SettingsPage::NotesMemory, settings.clone());
+    assert_eq!(page.matches("the time must be HH:MM, such as 18:00").count(), 1);
+    assert!(page.contains("be read (no schedule line). Misa leaves it as it is."));
+    // A broken file is never saved over: neither control sends anything.
+    settings.act(Act::Type(Field::DailyTime, "07:00".into()));
+    assert_eq!(settings.act(Act::FlipDailyNote), None);
+    assert_eq!(settings.act(Act::SaveDailyNote), None);
+
+    // Without a running Misa the job cannot be read, and the page says so.
+    let mut settings = Settings::default();
+    settings.read(Ok(None), tempfile::tempdir().unwrap().path());
+    let page = html(SettingsPage::NotesMemory, settings);
+    assert!(page.contains("Open Misa to see and change the daily note."));
+    assert!(!page.contains(r#"id="daily-note-on""#));
 }
 
 #[test]

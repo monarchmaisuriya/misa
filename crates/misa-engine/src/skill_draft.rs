@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use misa_config::{load_models_config, model_for, ModelJob};
+use misa_config::ModelJob;
 use misa_jobs::queue::{Enqueued, NewJob};
 use misa_jobs::worker::{JobContext, JobError, KindSpec};
 use misa_plugin::{Manifest, Plugin, PluginContext};
@@ -217,7 +217,7 @@ async fn write_draft(state: &AppState, data_dir: &Path, port: u16, payload: Valu
     }
     // The owner agreed to send the records to this runner; a runner changed
     // since then must not get them.
-    let (runner, _, blocked) = crate::routes::control::job_readiness(data_dir, ModelJob::Chat);
+    let (runner, model, blocked) = crate::routes::control::job_readiness(data_dir, ModelJob::Chat);
     if let Some(reason) = blocked {
         return Err(JobError::permanent(reason));
     }
@@ -238,8 +238,6 @@ async fn write_draft(state: &AppState, data_dir: &Path, port: u16, payload: Valu
     let Some(prompt) = build_skill_prompt(&name, &records) else {
         return Err(JobError::permanent("nothing was recorded in that range"));
     };
-    let models = load_models_config(data_dir).map_err(JobError::retry)?;
-    let model = model_for(runner, models.choice(ModelJob::Chat), None);
     let work_dir = data_dir.join("jobs").join(SKILL_DRAFT_KIND).join("work");
     std::fs::create_dir_all(&work_dir).map_err(|e| JobError::retry(format!("creating {}: {e}", work_dir.display())))?;
     let reply = misa_jobs::runner::run_runner(
@@ -251,7 +249,7 @@ async fn write_draft(state: &AppState, data_dir: &Path, port: u16, payload: Valu
         misa_jobs::RUNNER_TIMEOUT,
     )
     .await
-    .map_err(JobError::retry)?;
+    .map_err(JobError::from)?;
     std::fs::create_dir_all(note.parent().expect("a draft has a folder"))
         .map_err(|e| JobError::retry(format!("creating the draft folder: {e}")))?;
     misa_db::sealed::write_data_file(&note, reply.as_bytes())

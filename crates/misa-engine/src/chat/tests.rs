@@ -254,6 +254,38 @@ async fn a_failed_turn_keeps_its_reason_in_the_chat_and_only_a_fixed_text_in_the
     assert!(chat.messages[0].error.as_deref().unwrap().contains("empty answer"), "{:?}", chat.messages[0].error);
 }
 
+/// Runs a first-attempt Codex turn with `codex` as the program.
+async fn first_codex_turn(data: &Path, codex: PathBuf) -> JobError {
+    use_chat_runner(data, "codex", None);
+    save(data, &chat_with_pending(CHAT_ID, QUESTION_ID, "codex"));
+    let programs = RunnerPrograms { codex, ..RunnerPrograms::default() };
+    let payload = json!({ "chat_id": CHAT_ID, "message_id": QUESTION_ID, "runner": "codex" });
+    let (ctx, _stop) = context(1);
+    run_turn(stub_env(data, programs, Vec::new()), ctx, payload).await.expect_err("the runner must fail")
+}
+
+#[tokio::test]
+async fn a_missing_agent_program_fails_the_turn_at_once_and_names_the_settings_page() {
+    let data = tempfile::tempdir().unwrap();
+    let error = first_codex_turn(data.path(), PathBuf::from("/nonexistent/misa-test-codex")).await;
+    assert!(error.permanent, "a missing program was asked to run again");
+    let chat = load(data.path(), CHAT_ID).unwrap();
+    assert!(chat.pending.is_none());
+    assert!(chat.messages[0].error.as_deref().unwrap().contains("Settings, AI models"), "{:?}", chat.messages[0].error);
+}
+
+#[tokio::test]
+async fn an_agent_program_that_exits_with_an_error_gets_one_more_run() {
+    let data = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let failing = bin.path().join("failing-codex");
+    std::fs::write(&failing, "#!/bin/sh\ncat > /dev/null\nexit 3\n").unwrap();
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = first_codex_turn(data.path(), failing).await;
+    assert!(!error.permanent, "a passing fault was not tried again");
+    assert!(load(data.path(), CHAT_ID).unwrap().pending.is_some());
+}
+
 #[test]
 fn the_model_sees_the_latest_messages_without_unanswered_questions() {
     let mut chat = chat_with_pending(CHAT_ID, QUESTION_ID, "claude");

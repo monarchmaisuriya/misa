@@ -174,6 +174,69 @@ pub fn invocation(
     }
 }
 
+/// Why a runner gave no reply. A `setup` fault lasts until a setting or an
+/// install changes (no model chosen, a program that is not installed, a model
+/// Ollama does not have), so another try cannot fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerFault {
+    pub message: String,
+    pub setup: bool,
+}
+
+impl RunnerFault {
+    pub fn setup(message: impl Into<String>) -> Self {
+        RunnerFault { message: message.into(), setup: true }
+    }
+}
+
+/// A fault with no stated kind may pass by itself, so it may be tried again.
+impl From<String> for RunnerFault {
+    fn from(message: String) -> Self {
+        RunnerFault { message, setup: false }
+    }
+}
+
+impl From<&str> for RunnerFault {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<RunnerFault> for String {
+    fn from(fault: RunnerFault) -> Self {
+        fault.message
+    }
+}
+
+impl std::fmt::Display for RunnerFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The one place that decides whether a job tries again after a runner
+/// fault: a setup fault fails the job at once, any other fault is retried.
+impl From<RunnerFault> for crate::worker::JobError {
+    fn from(fault: RunnerFault) -> Self {
+        if fault.setup {
+            crate::worker::JobError::permanent(fault.message)
+        } else {
+            crate::worker::JobError::retry(fault.message)
+        }
+    }
+}
+
+/// What Ollama's refusal means. 404 is its answer for a model it does not
+/// have (https://docs.ollama.com/api/errors), which only a new choice fixes.
+fn ollama_refusal(status: reqwest::StatusCode, body: &Value, model: &str) -> RunnerFault {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return RunnerFault::setup(format!(
+            "Ollama has no model named {model}: choose another in Settings, AI models, or pull it with `ollama pull {model}`"
+        ));
+    }
+    format!("ollama answered {status}: {}", body["error"].as_str().unwrap_or("")).into()
+}
+
 /// Runs `runner` on `prompt` and returns its reply, or the reason it failed.
 pub async fn run_runner(
     runner: NotesRunner,
@@ -182,11 +245,12 @@ pub async fn run_runner(
     programs: &RunnerPrograms,
     work_dir: &Path,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, RunnerFault> {
     let reply = match runner {
-        NotesRunner::None => return Err("no runner is set".into()),
+        NotesRunner::None => return Err(RunnerFault::setup("no runner is set: choose one in Settings, AI models")),
         NotesRunner::Ollama => {
-            let model = model.ok_or("the ollama runner needs `model: <name>` in job.md")?;
+            let model = model
+                .ok_or_else(|| RunnerFault::setup("Ollama needs a model: choose one in Settings, AI models"))?;
             tokio::time::timeout(timeout, ollama_generate(programs.ollama_port, model, prompt))
                 .await
                 .map_err(|_| format!("ollama timed out after {}s", timeout.as_secs()))??
@@ -197,7 +261,7 @@ pub async fn run_runner(
         }
     };
     if reply.trim().is_empty() {
-        return Err(format!("{} returned an empty reply", runner.name()));
+        return Err(format!("{} returned an empty reply", runner.name()).into());
     }
     Ok(reply)
 }
@@ -310,12 +374,12 @@ pub async fn run_runner_with_tools(
     work_dir: &Path,
     timeout: Duration,
     tools: &McpTools,
-) -> Result<String, String> {
+) -> Result<String, RunnerFault> {
     let call = invocation_with_tools(runner, model, prompt, programs, work_dir, tools)
         .ok_or_else(|| format!("{} cannot be given Misa's tools as an agent CLI", runner.name()))?;
     let reply = run_child(runner.name(), &call, &programs.search_path, work_dir, timeout).await?;
     if reply.trim().is_empty() {
-        return Err(format!("{} returned an empty reply", runner.name()));
+        return Err(format!("{} returned an empty reply", runner.name()).into());
     }
     Ok(reply)
 }
@@ -326,12 +390,12 @@ async fn run_child(
     search_path: &OsStr,
     work_dir: &Path,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, RunnerFault> {
     let mut written = Vec::new();
     let mut result = Ok(String::new());
     for (file, text) in &call.private_files {
         if let Err(e) = write_private_file(file, text) {
-            result = Err(format!("could not write {} for {name}: {e}", file_label(file)));
+            result = Err(format!("could not write {} for {name}: {e}", file_label(file)).into());
             break;
         }
         written.push(file);
@@ -343,7 +407,7 @@ async fn run_child(
     for file in written {
         match std::fs::remove_file(file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                result = result.and(Err(format!("could not remove {} for {name}: {e}", file_label(file))));
+                result = result.and(Err(format!("could not remove {} for {name}: {e}", file_label(file)).into()));
             }
             _ => {}
         }
@@ -385,7 +449,7 @@ async fn spawn_and_wait(
     search_path: &OsStr,
     work_dir: &Path,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, RunnerFault> {
     let mut child = tokio::process::Command::new(&call.program)
         .args(&call.args)
         .env("PATH", search_path)
@@ -396,10 +460,11 @@ async fn spawn_and_wait(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                format!("{} not found; install it or put it on PATH", call.program.display())
-            }
-            _ => format!("could not start {}: {e}", call.program.display()),
+            std::io::ErrorKind::NotFound => RunnerFault::setup(format!(
+                "{} not found: install it, or choose another runner in Settings, AI models",
+                call.program.display()
+            )),
+            _ => format!("could not start {}: {e}", call.program.display()).into(),
         })?;
 
     if let (Some(text), Some(mut stdin)) = (call.stdin.clone(), child.stdin.take()) {
@@ -416,18 +481,18 @@ async fn spawn_and_wait(
         Ok(status) => status.map_err(|e| format!("waiting for {name}: {e}"))?,
         Err(_) => {
             let _ = child.kill().await;
-            return Err(format!("{name} timed out after {}s and was stopped", timeout.as_secs()));
+            return Err(format!("{name} timed out after {}s and was stopped", timeout.as_secs()).into());
         }
     };
     let stdout = stdout.await.unwrap_or_default();
     let stderr = stderr.await.unwrap_or_default();
     if !status.success() {
         let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-        return Err(format!("{name} exited with {status}: {last}"));
+        return Err(format!("{name} exited with {status}: {last}").into());
     }
     match &call.reply_file {
         Some(file) => std::fs::read_to_string(file)
-            .map_err(|e| format!("{name} wrote no reply to {}: {e}", file.display())),
+            .map_err(|e| format!("{name} wrote no reply to {}: {e}", file.display()).into()),
         None => Ok(stdout),
     }
 }
@@ -460,7 +525,7 @@ fn ollama_context_tokens(prompt: &str) -> usize {
 /// `POST /api/generate` with `stream: false`; the reply is the `response`
 /// field. `truncate` and `shift` are off, so a prompt that does not fit is an
 /// error, not a note about part of the day.
-async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String, String> {
+async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String, RunnerFault> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -485,15 +550,15 @@ async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String,
         .await
         .map_err(|e| format!("ollama answered {status} with a body that is not JSON: {e}"))?;
     if !status.is_success() {
-        return Err(format!("ollama answered {status}: {}", body["error"].as_str().unwrap_or("")));
+        return Err(ollama_refusal(status, &body, model));
     }
     if body["done_reason"] == "length" {
-        return Err("ollama ran out of room before the note was finished".to_string());
+        return Err("ollama ran out of room before the note was finished".into());
     }
     body["response"]
         .as_str()
         .map(String::from)
-        .ok_or_else(|| "ollama's answer has no response field".to_string())
+        .ok_or_else(|| "ollama's answer has no response field".into())
 }
 
 /// `POST /api/chat` with `stream: false`, the conversation and the tools the
@@ -519,7 +584,7 @@ pub async fn ollama_model_names(port: u16) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub async fn ollama_chat(port: u16, model: &str, messages: &[Value], tools: &[Value]) -> Result<Value, String> {
+pub async fn ollama_chat(port: u16, model: &str, messages: &[Value], tools: &[Value]) -> Result<Value, RunnerFault> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -546,14 +611,14 @@ pub async fn ollama_chat(port: u16, model: &str, messages: &[Value], tools: &[Va
         .await
         .map_err(|e| format!("ollama answered {status} with a body that is not JSON: {e}"))?;
     if !status.is_success() {
-        return Err(format!("ollama answered {status}: {}", body["error"].as_str().unwrap_or("")));
+        return Err(ollama_refusal(status, &body, model));
     }
     if body["done_reason"] == "length" {
-        return Err("ollama ran out of room before the answer was finished".to_string());
+        return Err("ollama ran out of room before the answer was finished".into());
     }
     match body.get("message") {
         Some(message) if message.is_object() => Ok(message.clone()),
-        _ => Err("ollama's answer has no message field".to_string()),
+        _ => Err("ollama's answer has no message field".into()),
     }
 }
 
@@ -755,7 +820,7 @@ pub(crate) mod tests {
         for runner in [NotesRunner::Ollama, NotesRunner::None] {
             let err = run_runner_with_tools(runner, Some("m"), "q", &programs, dir.path(), RUNNER_TIMEOUT, &misa_tools())
                 .await
-                .unwrap_err();
+                .unwrap_err().message;
             assert!(err.contains("cannot be given Misa's tools"), "{err}");
         }
     }
@@ -859,14 +924,14 @@ pub(crate) mod tests {
         let failing = fake_opencode(dir.path(), "exit 3");
         run_runner(NotesRunner::Opencode, None, TRICKY_PROMPT, &all_fake(&failing), dir.path(), RUNNER_TIMEOUT)
             .await
-            .unwrap_err();
+            .unwrap_err().message;
         assert_eq!(std::fs::read_to_string(dir.path().join("seen")).unwrap(), TRICKY_PROMPT);
         assert!(!dir.path().join(PROMPT_FILE_NAME).exists(), "left behind after a failure");
 
         let hanging = fake_opencode(dir.path(), "exec sleep 30");
         run_runner(NotesRunner::Opencode, None, TRICKY_PROMPT, &all_fake(&hanging), dir.path(), Duration::from_millis(500))
             .await
-            .unwrap_err();
+            .unwrap_err().message;
         assert!(!dir.path().join(PROMPT_FILE_NAME).exists(), "left behind after a timeout");
     }
 
@@ -898,7 +963,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let err = run_runner(NotesRunner::Opencode, None, "Date: x", &all_fake(&hang), dir.path(), Duration::from_millis(500))
             .await
-            .unwrap_err();
+            .unwrap_err().message;
         assert!(err.starts_with("opencode timed out after"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
         let pid = std::fs::read_to_string(&pid_file).unwrap();
@@ -923,8 +988,8 @@ pub(crate) mod tests {
         programs.search_path = finder_path.to_os_string();
         let err = run_runner(NotesRunner::Claude, None, "Date: x", &programs, home.path(), RUNNER_TIMEOUT)
             .await
-            .unwrap_err();
-        assert_eq!(err, "fake-claude-in-home not found; install it or put it on PATH");
+            .unwrap_err().message;
+        assert_eq!(err, "fake-claude-in-home not found: install it, or choose another runner in Settings, AI models");
 
         programs.search_path = search_path(Some(finder_path), Some(home.path()));
         let reply = run_runner(NotesRunner::Claude, None, "Date: x", &programs, home.path(), RUNNER_TIMEOUT).await;
@@ -937,25 +1002,28 @@ pub(crate) mod tests {
         let failing = write_script(dir.path(), "fail", "#!/bin/sh\necho 'not logged in' >&2\nexit 3\n");
         let err = run_runner(NotesRunner::Claude, None, "Date: x", &all_fake(&failing), dir.path(), RUNNER_TIMEOUT)
             .await
-            .unwrap_err();
+            .unwrap_err().message;
         assert_eq!(err, "claude exited with exit status: 3: not logged in");
 
         let silent = write_script(dir.path(), "silent", "#!/bin/sh\ncat > /dev/null\n");
         let err = run_runner(NotesRunner::Claude, None, "Date: x", &all_fake(&silent), dir.path(), RUNNER_TIMEOUT)
             .await
-            .unwrap_err();
+            .unwrap_err().message;
         assert_eq!(err, "claude returned an empty reply");
 
         let missing = dir.path().join("no-such-program");
         let err = run_runner(NotesRunner::Codex, None, "Date: x", &all_fake(&missing), dir.path(), RUNNER_TIMEOUT)
             .await
-            .unwrap_err();
-        assert_eq!(err, format!("{} not found; install it or put it on PATH", missing.display()));
+            .unwrap_err().message;
+        assert_eq!(
+            err,
+            format!("{} not found: install it, or choose another runner in Settings, AI models", missing.display())
+        );
 
         let err = run_runner(NotesRunner::Ollama, None, "Date: x", &all_fake(&missing), dir.path(), RUNNER_TIMEOUT)
             .await
-            .unwrap_err();
-        assert_eq!(err, "the ollama runner needs `model: <name>` in job.md");
+            .unwrap_err().message;
+        assert_eq!(err, "Ollama needs a model: choose one in Settings, AI models");
     }
 
     /// A one-request HTTP server on 127.0.0.1 that answers like Ollama and
@@ -965,6 +1033,10 @@ pub(crate) mod tests {
     }
 
     async fn fake_ollama_answer(body: serde_json::Value) -> (u16, tokio::task::JoinHandle<String>) {
+        fake_ollama_status("200 OK", body).await
+    }
+
+    async fn fake_ollama_status(status: &'static str, body: serde_json::Value) -> (u16, tokio::task::JoinHandle<String>) {
         let body = body.to_string();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -990,7 +1062,7 @@ pub(crate) mod tests {
                 }
             }
             let answer = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(answer.as_bytes()).await.unwrap();
@@ -1018,6 +1090,43 @@ pub(crate) mod tests {
         assert!(ollama_model_names(port).await.is_empty());
     }
 
+    /// A fault only a setting or an install can fix fails a job at once;
+    /// every other fault is tried again.
+    #[tokio::test]
+    async fn only_setup_faults_stop_a_job_from_trying_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |runner, model, programs: RunnerPrograms| {
+            let dir = dir.path().to_path_buf();
+            async move { run_runner(runner, model, "Date: x", &programs, &dir, RUNNER_TIMEOUT).await.unwrap_err() }
+        };
+        let missing = dir.path().join("no-such-program");
+        let failing = write_script(dir.path(), "fail", "#!/bin/sh\nexit 3\n");
+        let unknown = serde_json::json!({ "error": "model 'nope' not found" });
+        let (no_model_port, _a) = fake_ollama_status("404 Not Found", unknown).await;
+        let (busy_port, _b) = fake_ollama_status("500 Internal Server Error", serde_json::json!({ "error": "busy" })).await;
+        let on_port = |port| RunnerPrograms { ollama_port: port, ..RunnerPrograms::default() };
+
+        let setup = [
+            run(NotesRunner::None, None, RunnerPrograms::default()).await,
+            run(NotesRunner::Ollama, None, RunnerPrograms::default()).await,
+            run(NotesRunner::Codex, None, all_fake(&missing)).await,
+            run(NotesRunner::Ollama, Some("nope"), on_port(no_model_port)).await,
+        ];
+        for fault in setup {
+            assert!(fault.setup, "{fault}");
+            assert!(fault.message.contains("Settings, AI models"), "{fault}");
+            assert!(crate::worker::JobError::from(fault).permanent);
+        }
+        let passing = [
+            run(NotesRunner::Claude, None, all_fake(&failing)).await,
+            run(NotesRunner::Ollama, Some("llama3.2"), on_port(busy_port)).await,
+        ];
+        for fault in passing {
+            assert!(!fault.setup, "{fault}");
+            assert!(!crate::worker::JobError::from(fault).permanent);
+        }
+    }
+
     #[tokio::test]
     async fn a_note_ollama_cut_short_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1026,7 +1135,7 @@ pub(crate) mod tests {
         let programs = RunnerPrograms { ollama_port: port, ..RunnerPrograms::default() };
         let err = run_runner(NotesRunner::Ollama, Some("llama3.2"), "Date: x", &programs, dir.path(), RUNNER_TIMEOUT)
             .await
-            .unwrap_err();
+            .unwrap_err().message;
         assert_eq!(err, "ollama ran out of room before the note was finished");
     }
 

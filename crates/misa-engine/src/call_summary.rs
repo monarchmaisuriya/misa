@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt;
-use misa_config::{load_models_config, load_user_config, model_for, ModelJob, NotesRunner};
+use misa_config::{load_user_config, ModelJob, NotesRunner};
 use misa_db::{MeetingRecord, MeetingTranscriptSegment};
 use misa_jobs::queue::{NewJob, Queue};
 use misa_jobs::worker::{JobContext, JobError, KindSpec};
@@ -184,7 +184,10 @@ async fn summarize(state: &AppState, data_dir: Option<&Path>, payload: Value) ->
     if !config.call_summary {
         return skipped("call summaries are off in Misa's settings");
     }
-    let runner = crate::live_settings::current_notes_runner();
+    // The same runner and model as the daily note, so the three notes jobs
+    // can never disagree. A setting that stops the runner fails the job at
+    // once: another try cannot fix it, and Retry is there after the change.
+    let (runner, model, blocked) = crate::routes::control::job_readiness(data_dir, ModelJob::Notes);
     if runner == NotesRunner::None {
         return skipped("no notes runner is set");
     }
@@ -204,8 +207,9 @@ async fn summarize(state: &AppState, data_dir: Option<&Path>, payload: Value) ->
     let Some(prompt) = build_call_prompt(&meeting, &segments, &config.app_instructions()) else {
         return skipped("nobody spoke in this call");
     };
-    let models = load_models_config(data_dir).map_err(JobError::retry)?;
-    let model = model_for(runner, models.choice(ModelJob::Notes), None);
+    if let Some(reason) = blocked {
+        return Err(JobError::permanent(reason));
+    }
     let work_dir = data_dir.join("jobs").join(CALL_SUMMARY_KIND).join("work");
     std::fs::create_dir_all(&work_dir).map_err(|e| JobError::retry(format!("creating {}: {e}", work_dir.display())))?;
     let reply = misa_jobs::runner::run_runner(
@@ -217,7 +221,7 @@ async fn summarize(state: &AppState, data_dir: Option<&Path>, payload: Value) ->
         misa_jobs::RUNNER_TIMEOUT,
     )
     .await
-    .map_err(JobError::retry)?;
+    .map_err(JobError::from)?;
     std::fs::create_dir_all(note.parent().expect("a summary has a folder"))
         .map_err(|e| JobError::retry(format!("creating the calls folder: {e}")))?;
     misa_db::sealed::write_data_file(&note, reply.as_bytes())

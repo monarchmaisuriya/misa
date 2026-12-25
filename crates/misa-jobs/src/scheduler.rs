@@ -18,7 +18,7 @@
 
 use crate::job_file::{ensure_default_jobs, read_jobs, JobFile};
 use crate::queue::{Enqueued, NewJob, Queue, RetryPolicy};
-use crate::runner::{run_runner, RunnerPrograms};
+use crate::runner::{run_runner, RunnerFault, RunnerPrograms};
 use crate::worker::{Handler, JobContext, JobError, KindSpec};
 use misa_time::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use futures::future::BoxFuture;
@@ -230,10 +230,10 @@ pub async fn run_job(
     records: &dyn RecordSource,
     day: NaiveDate,
     skip_if_empty: bool,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, RunnerFault> {
     let runner = settings.runner_for(job);
     if runner == NotesRunner::None {
-        return Err("no runner: set [notes] runner in config.toml or runner in job.md".into());
+        return Err(RunnerFault::setup("no notes runner: choose one in Settings, Notes and memory"));
     }
     let text = records
         .day_records(day)
@@ -242,14 +242,15 @@ pub async fn run_job(
     if skip_if_empty && text.trim().is_empty() {
         return Ok(None);
     }
-    let app_instructions = misa_config::load_user_config(&settings.data_dir)?.app_instructions();
+    let app_instructions = misa_config::load_user_config(&settings.data_dir).map_err(RunnerFault::setup)?.app_instructions();
     let prompt = build_prompt(day, &job.prompt, &text, &app_instructions);
 
     let work_dir = settings.jobs_dir().join(&job.name).join("work");
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| format!("creating {}: {e}", work_dir.display()))?;
-    let models = misa_config::load_models_config(&settings.data_dir)?;
-    let model = misa_config::model_for(runner, models.choice(misa_config::ModelJob::Notes), job.model.as_deref());
+    let models = misa_config::load_models_config(&settings.data_dir).map_err(RunnerFault::setup)?;
+    let file = misa_config::JobFileModel { runner: job.runner, model: job.model.as_deref() };
+    let (runner, model) = misa_config::runner_and_model(misa_config::ModelJob::Notes, &models, settings.config_runner(), file);
     let reply = run_runner(
         runner,
         model.as_deref(),
@@ -525,17 +526,19 @@ impl Scheduler {
                 progress.done.insert(day);
                 progress.tries.remove(&day);
             }
-            Err(reason) => {
-                warn!("job_failed name={} reason={reason}", job.name);
-                (self.report)(JobOutcome::Failed { name: job.name.clone(), reason: reason.clone() });
+            Err(fault) => {
+                warn!("job_failed name={} reason={fault}", job.name);
+                (self.report)(JobOutcome::Failed { name: job.name.clone(), reason: fault.message.clone() });
+                // A setup fault uses up the day's tries: another try cannot
+                // fix it, and the jobs list offers Retry after the change.
                 let tries = progress.tries.entry(day).or_insert((0, 0));
-                *tries = (tries.0 + 1, now.timestamp());
+                *tries = (if fault.setup { MAX_TRIES } else { tries.0 + 1 }, now.timestamp());
             }
         }
         if let Err(reason) = write_whole(&path, &progress.to_json()) {
             self.report_invalid(job.name.clone(), reason);
         }
-        outcome
+        outcome.map_err(String::from)
     }
 
     /// Runs one queued `notes.daily` job. A job whose `job.md` is gone, or
@@ -1090,6 +1093,27 @@ mod tests {
         block_on(restarted.tick());
         assert_eq!(runs(bin.path()), 3, "tried more than 3 times");
         assert!(!data.path().join("notes/daily/2026-12-21.md").exists());
+    }
+
+    #[test]
+    fn a_note_that_fails_on_a_setting_is_tried_once_that_day() {
+        let data = tempfile::tempdir().unwrap();
+        ensure_default_jobs(&data.path().join("jobs")).unwrap();
+        let clock = FakeClock::at("2026-12-21 17:59");
+        let missing = PathBuf::from("/nonexistent/misa-test-runner");
+        let config = settings(data.path(), NotesRunner::Codex, all_fake(&missing));
+        let mut scheduler = Scheduler::new(config, clock.clone(), fixture_records());
+
+        clock.set("2026-12-21 18:00");
+        let (_, logs) = capture_logs(|| block_on(scheduler.tick()));
+        assert!(logs.contains("job_failed name=daily-note"), "{logs}");
+        assert!(logs.contains("Settings, AI models"), "{logs}");
+
+        for later in ["2026-12-21 18:30", "2026-12-21 19:00"] {
+            clock.set(later);
+            let (_, logs) = capture_logs(|| block_on(scheduler.tick()));
+            assert!(!logs.contains("job_failed"), "tried again at {later}: {logs}");
+        }
     }
 
     #[test]

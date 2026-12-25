@@ -221,7 +221,7 @@ Misa logs every search, timeline and note read an agent makes, kept 30 days in `
 
 Misa can write a daily note from what it saw that day. This is **off by default**.
 
-- Turn it on by naming a runner in `~/.misa/config.toml`:
+- Turn it on in the window: Settings, AI models, then pick a program on the "Notes, call summaries and memory" row (or Settings, Notes and memory, "Notes written by"). The same choice in `~/.misa/config.toml`:
 
   ```toml
   [notes]
@@ -229,11 +229,11 @@ Misa can write a daily note from what it saw that day. This is **off by default*
   ```
 
 - Runners:
-  - `ollama`: a local model served by Ollama on `127.0.0.1:11434`. Nothing leaves the Mac. Set the model name with `model:` in the job file, for example `model: gemma4:12b` (a 7.7 GB download with `ollama pull gemma4:12b`). Do not use a model whose name ends in `cloud`: Ollama sends those prompts to its own servers. Misa asks Ollama for enough room to read the whole day; if the day still does not fit, the note fails instead of covering only part of it.
+  - `ollama`: a local model served by Ollama on `127.0.0.1:11434`. Nothing leaves the Mac. Ollama needs a model: pick one on the same row in Settings, AI models, which lists the models Ollama has pulled, for example `gemma4:12b` (a 7.7 GB download with `ollama pull gemma4:12b`). The daily note, call summaries and memory notes all use it. A `model:` line in the daily note's job file is used when no model is picked. Do not use a model whose name ends in `cloud`: Ollama sends those prompts to its own servers. Misa asks Ollama for enough room to read the whole day; if the day still does not fit, the note fails instead of covering only part of it.
   - `claude`, `codex` or `opencode`: the command line tool of that name, which must be installed and logged in. Misa looks for it on PATH, then in `~/.local/bin`, `~/.opencode/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. **These are cloud runners: when a note job runs, that day's screen text and call transcripts are sent to the provider.** Misa writes this notice to its log when it starts. Misa runs each tool with its own tools turned off: Codex may only read, with your Codex settings and MCP servers left out (`--ignore-user-config`), and OpenCode runs as a Misa agent that may only read its prompt and call Misa's tools. Claude Code gets only Misa's tools.
-- The default job, `~/.misa/jobs/daily-note/job.md`, runs at 18:00 and writes `~/.misa/notes/daily/<date>.md`. Edit the file to change the time, the prompt, the runner or the model. Set `enabled: false` in it to pause the daily note, or delete its folder to remove it for good: Misa writes the default job only once. Each folder under `~/.misa/jobs/` with a `job.md` file is a job.
+- The default job, `~/.misa/jobs/daily-note/job.md`, runs at 18:00 and writes `~/.misa/notes/daily/<date>.md`. Settings, Notes and memory, "Daily note" switches it on or off and changes its time and instructions; a save keeps every other line of the file, and a file Misa cannot read as a job is left as it is. The file can also be edited by hand, and a `runner:` line in it wins over the choice in Settings. Delete its folder to remove it for good: Misa writes the default job only once. Each folder under `~/.misa/jobs/` with a `job.md` file is a job.
 - A note is written from every word of your calls and a short preview of each window, listed at most once every 5 minutes. After 200,000 characters the rest of the day is left out.
-- A note missed while the Mac was off or asleep is written later, for its own date, for up to the last 7 days (a missed day with nothing recorded is skipped). Days when the job was disabled, or notes were off, are not made up. A failed note is tried up to 3 times, 30 minutes apart. A note you delete is not written again. The menu shows "Last note failed: <job>" until a later note is written. "Open notes folder" in the menu opens `~/.misa/notes`.
+- A note missed while the Mac was off or asleep is written later, for its own date, for up to the last 7 days (a missed day with nothing recorded is skipped). Days when the job was disabled, or notes were off, are not made up. A failed note is tried up to 3 times, 30 minutes apart; one that fails on a setting (no runner, no model, a runner program that is not installed) is tried once that day, and Retry on Plugins and jobs runs it again after you fix the setting. A note you delete is not written again. The menu shows "Last note failed: <job>" until a later note is written. "Open notes folder" in the menu opens `~/.misa/notes`.
 
 ### Memory notes
 

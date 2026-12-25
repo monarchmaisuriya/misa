@@ -96,45 +96,41 @@ pub struct AskReadiness {
 
 /// The runner and model Ask or chat uses, and why it can't run. The runner
 /// is the one chosen for the job in models.toml, else the live notes runner.
-/// The model follows `misa_config::model_for`.
+/// The model follows `misa_config::runner_and_model`.
 pub(crate) fn job_readiness(data_dir: &Path, job: ModelJob) -> (NotesRunner, Option<String>, Option<&'static str>) {
+    job_readiness_on(data_dir, job, live_settings::current_notes_runner())
+}
+
+/// `job_readiness` with the Settings notes runner given. None of its callers
+/// is the daily note, so job.md's `runner:` line is left out: only the daily
+/// note follows it. job.md's `model:` line still names Ollama's model.
+pub(crate) fn job_readiness_on(data_dir: &Path, job: ModelJob, settings_runner: NotesRunner) -> (NotesRunner, Option<String>, Option<&'static str>) {
     let models = match misa_config::load_models_config(data_dir) {
         Ok(models) => models,
-        Err(_) => return (live_settings::current_notes_runner(), None, Some("models.toml can't be read; fix it in Models")),
+        Err(_) => return (settings_runner, None, Some("models.toml can't be read; choose the models again in Settings, AI models")),
     };
-    let (runner, model) = job_runner_and_model(job, &models, daily_note_job(data_dir).as_ref());
+    let daily_note = daily_note_job(data_dir);
+    let file = misa_config::JobFileModel { runner: None, model: daily_note.as_ref().and_then(|note| note.model.as_deref()) };
+    let (runner, model) = misa_config::runner_and_model(job, &models, settings_runner, file);
     let blocked = match runner {
         NotesRunner::None => Some("Choose a notes runner in Settings"),
-        NotesRunner::Ollama if model.is_none() => Some("Set a model in the daily note job"),
+        NotesRunner::Ollama if model.is_none() => Some("Ollama needs a model: choose one in Settings, AI models"),
         _ => None,
     };
     (runner, model, blocked)
 }
 
-/// The runner and model a job uses now. Notes: job.md's runner, else the
-/// notes runner in Settings. Ask: its own runner, else the notes runner in
-/// Settings. Chat: its own runner and model, else what Ask resolves to. The
-/// model follows `misa_config::model_for`.
+/// The runner and model a job uses now, by `misa_config::runner_and_model`.
 fn job_runner_and_model(
     job: ModelJob,
     models: &ModelsConfig,
     daily_note: Option<&misa_jobs::JobFile>,
 ) -> (NotesRunner, Option<String>) {
-    let choice = models.choice(job);
-    let ollama_model = daily_note.and_then(|note| note.model.as_deref());
-    let runner = match job {
-        ModelJob::Notes => daily_note.and_then(|note| note.runner),
-        ModelJob::Ask => choice.runner,
-        ModelJob::Chat => {
-            let (ask_runner, ask_model) = job_runner_and_model(ModelJob::Ask, models, daily_note);
-            if choice.runner.is_none() && choice.model.is_none() {
-                return (ask_runner, ask_model);
-            }
-            Some(choice.runner.unwrap_or(ask_runner))
-        }
-    }
-    .unwrap_or_else(live_settings::current_notes_runner);
-    (runner, misa_config::model_for(runner, choice, ollama_model))
+    let file = misa_config::JobFileModel {
+        runner: daily_note.and_then(|note| note.runner),
+        model: daily_note.and_then(|note| note.model.as_deref()),
+    };
+    misa_config::runner_and_model(job, models, live_settings::current_notes_runner(), file)
 }
 
 /// One job on the Models page.
@@ -289,6 +285,75 @@ pub async fn replace_goals(State(state): State<Arc<AppState>>, Json(request): Js
         Ok(Ok(text)) => Json(serde_json::json!({ "text": text })).into_response(),
         Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("saving the goals stopped: {e}")),
+    }
+}
+
+/// The daily note job as the window shows it. `problem` holds the reason
+/// when job.md cannot be read; the other fields are then the default job's,
+/// switched off, which is what a save would start from.
+#[derive(Debug, Serialize)]
+pub struct DailyNoteView {
+    pub enabled: bool,
+    /// Local time, `HH:MM`.
+    pub time: String,
+    pub instructions: String,
+    pub problem: Option<String>,
+}
+
+fn daily_note_view(read: Result<Option<misa_jobs::JobFile>, String>) -> DailyNoteView {
+    let (job, off, problem) = match read {
+        Ok(Some(job)) => (job, false, None),
+        Ok(None) => (default_daily_note(), true, None),
+        Err(reason) => (default_daily_note(), true, Some(reason)),
+    };
+    DailyNoteView {
+        enabled: job.enabled && !off,
+        time: job.schedule.format("%H:%M").to_string(),
+        instructions: job.prompt,
+        problem,
+    }
+}
+
+fn default_daily_note() -> misa_jobs::JobFile {
+    misa_jobs::parse_job_file("daily-note", misa_jobs::DAILY_NOTE_JOB).expect("the default job parses")
+}
+
+/// `GET /control/daily-note`: when the daily note is written and from which
+/// instructions.
+pub async fn read_daily_note(State(state): State<Arc<AppState>>) -> Response {
+    let Some(dir) = data_dir_of(&state) else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program writes no daily note");
+    };
+    match tokio::task::spawn_blocking(move || misa_jobs::read_daily_note(&dir.join("jobs"))).await {
+        Ok(read) => Json(daily_note_view(read)).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("reading the daily note job stopped: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DailyNoteRequest {
+    pub enabled: bool,
+    pub time: String,
+    pub instructions: String,
+}
+
+/// `PUT /control/daily-note`: saves the switch, time and instructions into
+/// the job file, which the scheduler reads on its next tick.
+pub async fn replace_daily_note(State(state): State<Arc<AppState>>, Json(request): Json<DailyNoteRequest>) -> Response {
+    let Some(dir) = data_dir_of(&state) else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this program writes no daily note");
+    };
+    let Ok(time) = misa_time::NaiveTime::parse_from_str(&request.time, "%H:%M") else {
+        return json_error(StatusCode::BAD_REQUEST, "the time must be HH:MM, such as 18:00");
+    };
+    let save = move || misa_jobs::save_daily_note(&dir.join("jobs"), time, request.enabled, &request.instructions);
+    match tokio::task::spawn_blocking(save).await {
+        Ok(Ok(job)) => {
+            tracing::info!("control: saved the daily note job, source window");
+            Json(daily_note_view(Ok(Some(job)))).into_response()
+        }
+        Ok(Err(reason)) => json_error(StatusCode::BAD_REQUEST, &reason),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("saving the daily note job stopped: {e}")),
     }
 }
 
@@ -1006,6 +1071,26 @@ mod tests {
     }
 
     #[test]
+    fn a_notes_job_takes_ollama_s_model_from_job_md_but_never_its_runner() {
+        let folder = tempfile::tempdir().unwrap();
+        let job = folder.path().join("jobs/daily-note");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("job.md"), "---\nschedule: \"18:00\"\nenabled: true\nrunner: claude\nmodel: gemma4:12b\n---\nWrite.\n").unwrap();
+
+        assert_eq!(
+            job_readiness_on(folder.path(), ModelJob::Notes, NotesRunner::Ollama),
+            (NotesRunner::Ollama, Some("gemma4:12b".to_string()), None)
+        );
+        let (runner, model, blocked) = job_readiness_on(folder.path(), ModelJob::Notes, NotesRunner::None);
+        assert_eq!((runner, model, blocked.is_some()), (NotesRunner::None, None, true));
+
+        std::fs::remove_file(job.join("job.md")).unwrap();
+        let (runner, model, blocked) = job_readiness_on(folder.path(), ModelJob::Notes, NotesRunner::Ollama);
+        assert_eq!((runner, model), (NotesRunner::Ollama, None));
+        assert_eq!(blocked, Some("Ollama needs a model: choose one in Settings, AI models"));
+    }
+
+    #[test]
     fn a_value_of_the_wrong_type_is_refused() {
         for (kind, value) in [
             ("capture_mode", json!("sometimes")),
@@ -1129,9 +1214,9 @@ pub async fn ask(State(state): State<Arc<AppState>>, Json(request): Json<AskRequ
             Json(serde_json::json!({ "answer": answer.trim(), "data": moments }))
                 .into_response()
         }
-        Err(message) => {
+        Err(fault) => {
             tracing::warn!("control: {} could not answer a question", runner.name());
-            json_error(StatusCode::BAD_GATEWAY, &message)
+            json_error(StatusCode::BAD_GATEWAY, &fault.message)
         }
     }
 }

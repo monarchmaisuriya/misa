@@ -85,7 +85,7 @@ impl Models {
         let Shown::Live(live) = &self.shown else { return };
         self.refused.clear();
         for (index, job) in JOBS.into_iter().enumerate() {
-            let saved = job_of(live, job).and_then(|job| job.chosen_model.clone()).unwrap_or_default();
+            let saved = job_of(live, job).and_then(saved_model).unwrap_or_default();
             if self.typed[index] == self.filled[index] {
                 self.typed[index] = saved.clone();
             }
@@ -105,13 +105,16 @@ impl Models {
                 let pick = picks(self.live()?).into_iter().find(|pick| pick.id == id)?;
                 (!pick.picked).then_some(Send { row: pick.row, route: pick.route, body: pick.body })
             }
-            // The typed model goes with the runner chosen for the job. An
-            // empty field goes back to the runner's default model.
+            // The typed model goes with the runner the job uses now. An empty
+            // field clears a saved model, and sends nothing when none is saved.
             Act::Save(job) => {
-                let chosen = job_of(self.live()?, job)?.chosen_runner.clone()?;
+                let state = job_of(self.live()?, job)?;
                 let typed = self.typed[index_of(job)?].trim();
+                if state.runner == "none" || (typed.is_empty() && saved_model(state).is_none()) {
+                    return None;
+                }
                 let model = if typed.is_empty() { Value::Null } else { json!(typed) };
-                Some(Send { row: job, route: "models", body: json!({ "job": job, "runner": chosen, "model": model }) })
+                Some(Send { row: job, route: "models", body: json!({ "job": job, "runner": state.runner, "model": model }) })
             }
         }
     }
@@ -136,9 +139,20 @@ pub fn job_of<'a>(live: &'a ModelsState, job: &str) -> Option<&'a JobModels> {
     live.jobs.iter().find(|each| each.job == job)
 }
 
+/// The model saved for the runner the job uses now. A model saved for another
+/// runner is not in force, so the field does not show it.
+fn saved_model(job: &JobModels) -> Option<String> {
+    (job.chosen_runner.as_deref() == Some(job.runner.as_str())).then(|| job.chosen_model.clone()).flatten()
+}
+
+/// Whether the job cannot run until a model is chosen.
+pub fn needs_model(job: &JobModels) -> bool {
+    job.runner == "ollama" && job.model.is_none()
+}
+
 fn job_label(job: &str) -> &'static str {
     match job {
-        "notes" => "Daily notes",
+        "notes" => "Notes, call summaries and memory",
         "ask" => "Ask",
         _ => "Chat",
     }
@@ -153,7 +167,10 @@ pub fn runner_label(runner: &str) -> String {
 
 /// What the job uses now, in words.
 pub fn uses(job: &JobModels) -> String {
-    let model = job.model.as_deref().unwrap_or("its default model");
+    if job.runner == "none" {
+        return "Off. Choose a program to switch it on.".into();
+    }
+    let model = job.model.as_deref().unwrap_or(if needs_model(job) { "no model chosen" } else { "its default model" });
     let mut line = format!("Uses {}, {model}.", runner_label(&job.runner));
     if job.runner_from_job_file {
         line.push_str(" The daily note's job.md names its runner, which wins over this choice.");
@@ -161,31 +178,44 @@ pub fn uses(job: &JobModels) -> String {
     line
 }
 
-/// Every choice the page offers. Choosing another runner clears the model,
-/// because a model name belongs to one runner.
+/// Every choice the page offers. The notes row sets the same notes runner as
+/// Settings, so the two pages cannot disagree; Ask and Chat keep their own
+/// choice, and "Default" follows the notes runner. A model is offered for the
+/// runner the job uses now.
 pub fn picks(live: &ModelsState) -> Vec<Pick> {
     let mut picks = Vec::new();
     for job in JOBS {
         let Some(models) = job_of(live, job) else { continue };
-        picks.push(Pick {
-            id: format!("{job}:runner:default"),
-            label: "Default".into(),
-            row: job,
-            route: "models",
-            body: json!({ "job": job, "runner": null, "model": null }),
-            picked: models.chosen_runner.is_none(),
-        });
-        for runner in &live.runners {
-            picks.push(Pick {
-                id: format!("{job}:runner:{runner}"),
-                label: runner_label(runner),
+        let notes = job == "notes";
+        let notes_runner = |runner: &str| json!({ "kind": "notes_runner", "value": runner });
+        picks.push(if notes {
+            Pick {
+                id: format!("{job}:runner:none"),
+                label: "Off".into(),
+                row: job,
+                route: "settings",
+                body: notes_runner("none"),
+                picked: models.runner == "none",
+            }
+        } else {
+            Pick {
+                id: format!("{job}:runner:default"),
+                label: "Default".into(),
                 row: job,
                 route: "models",
-                body: json!({ "job": job, "runner": runner, "model": null }),
-                picked: models.chosen_runner.as_ref() == Some(runner),
-            });
+                body: json!({ "job": job, "runner": null, "model": null }),
+                picked: models.chosen_runner.is_none(),
+            }
+        });
+        for runner in &live.runners {
+            let (route, body, picked) = if notes {
+                ("settings", notes_runner(runner), models.runner == *runner)
+            } else {
+                ("models", json!({ "job": job, "runner": runner, "model": null }), models.chosen_runner.as_ref() == Some(runner))
+            };
+            picks.push(Pick { id: format!("{job}:runner:{runner}"), label: runner_label(runner), row: job, route, body, picked });
         }
-        if models.chosen_runner.as_deref() == Some("ollama") {
+        if models.runner == "ollama" {
             for model in &live.ollama_models {
                 picks.push(Pick {
                     id: format!("{job}:ollama:{model}"),
@@ -193,7 +223,7 @@ pub fn picks(live: &ModelsState) -> Vec<Pick> {
                     row: job,
                     route: "models",
                     body: json!({ "job": job, "runner": "ollama", "model": model }),
-                    picked: models.chosen_model.as_ref() == Some(model),
+                    picked: models.model.as_ref() == Some(model),
                 });
             }
         }
@@ -265,8 +295,10 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
     let Some(state) = job_of(live, job) else { return rsx! {} };
     let all = picks(live);
     let label = job_label(job);
-    let on_ollama = state.chosen_runner.as_deref() == Some("ollama") && !live.ollama_models.is_empty();
-    let can_save = state.chosen_runner.is_some();
+    let on_ollama = state.runner == "ollama";
+    let listed = !live.ollama_models.is_empty();
+    let can_save = state.runner != "none";
+    let in_use = state.model.clone().unwrap_or_else(|| if on_ollama { "A model's name" } else { "The runner's default model" }.into());
     let typed = index_of(job).map(|index| models.typed[index].clone()).unwrap_or_default();
     let refused = models.refused.get(job).cloned();
     rsx! {
@@ -276,7 +308,13 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
             below: rsx! {
                 div { class: "flex flex-col gap-2",
                     Choices { name: "{label} runner", picks: starting(&all, &format!("{job}:runner:")), on }
-                    if on_ollama {
+                    if needs_model(state) {
+                        Failed { "Ollama needs a model. Pick one below or type its name." }
+                    }
+                    if on_ollama && !listed {
+                        p { class: "text-sm text-muted-foreground", "Ollama isn't answering, so its models can't be listed. Type the model's name." }
+                    }
+                    if on_ollama && listed {
                         Choices { name: "{label} Ollama model", picks: starting(&all, &format!("{job}:ollama:")), on }
                     }
                     form {
@@ -288,7 +326,7 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
                         Input {
                             id: "{job}-model",
                             class: "h-8 flex-1 font-mono",
-                            placeholder: "The runner's default model",
+                            placeholder: in_use,
                             value: typed,
                             disabled: !can_save,
                             oninput: move |event: FormEvent| on.call(Act::Type(job, event.value())),
@@ -301,9 +339,6 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
                             disabled: !can_save,
                             "Save"
                         }
-                    }
-                    if !can_save {
-                        p { class: "text-sm text-muted-foreground", "Choose a runner first; a model belongs to one runner." }
                     }
                     if let Some(words) = refused {
                         Failed { "{words}" }

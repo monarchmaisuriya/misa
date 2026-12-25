@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use misa_config::{load_models_config, load_user_config, model_for, ModelJob, NotesRunner};
+use misa_config::{load_user_config, ModelJob, NotesRunner};
 use misa_jobs::queue::{NewJob, Queue};
 use misa_jobs::worker::{JobContext, JobError, KindSpec};
 use misa_jobs::RecordSource;
@@ -249,7 +249,10 @@ async fn remember(
     if !config.memory_notes {
         return skipped("memory notes are off in Misa's settings");
     }
-    let runner = crate::live_settings::current_notes_runner();
+    // The same runner and model as the daily note, so the three notes jobs
+    // can never disagree. A setting that stops the runner fails the job at
+    // once: another try cannot fix it, and Retry is there after the change.
+    let (runner, model, blocked) = crate::routes::control::job_readiness(data_dir, ModelJob::Notes);
     if runner == NotesRunner::None {
         return skipped("no notes runner is set");
     }
@@ -262,8 +265,9 @@ async fn remember(
     let Some(prompt) = build_memory_prompt(day, text) else {
         return skipped("nothing was recorded that day");
     };
-    let models = load_models_config(data_dir).map_err(JobError::retry)?;
-    let model = model_for(runner, models.choice(ModelJob::Notes), None);
+    if let Some(reason) = blocked {
+        return Err(JobError::permanent(reason));
+    }
     let work_dir = data_dir.join("jobs").join(MEMORY_NOTES_KIND).join("work");
     std::fs::create_dir_all(&work_dir).map_err(|e| JobError::retry(format!("creating {}: {e}", work_dir.display())))?;
     let reply = misa_jobs::runner::run_runner(
@@ -275,7 +279,7 @@ async fn remember(
         misa_jobs::RUNNER_TIMEOUT,
     )
     .await
-    .map_err(JobError::retry)?;
+    .map_err(JobError::from)?;
     let items = parse_memory_reply(&reply).ok_or_else(|| JobError::retry("the runner's reply held no JSON list"))?;
     let (kept, dropped) = check_items(items, text);
     std::fs::create_dir_all(note.parent().expect("a memory note has a folder"))

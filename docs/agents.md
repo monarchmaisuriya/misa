@@ -118,12 +118,14 @@ The commands it runs:
 | `claude` | `claude -p --output-format text --no-session-persistence --strict-mcp-config --tools ""`, prompt on stdin | `--tools ""` turns off every built-in tool; `--strict-mcp-config` with no `--mcp-config` loads no MCP server; the session is not saved |
 | `codex` | `codex exec --sandbox read-only --ephemeral --skip-git-repo-check --color never -o <file> -`, prompt on stdin | Commands the model runs cannot write; no session files; the reply is read from `<file>` |
 | `opencode` | `opencode run --agent plan --archived <prompt>` | The built-in `plan` agent does not edit files; the session stays out of session lists |
-| `ollama` | `POST http://127.0.0.1:11434/api/generate` with `stream: false` | Local only; needs `model: <name>` in the job file |
+| `ollama` | `POST http://127.0.0.1:11434/api/generate` with `stream: false` | Local only; needs a model, chosen in Settings, AI models |
 
 Each runner starts in an empty folder, `<data dir>/jobs/<name>/work`, with an
 argument list and no shell, and is stopped after 10 minutes. A failed run logs
 `job_failed name=<job> reason=<why>` and is tried again at most 3 times in
-all, 30 minutes apart. A note missed while Misa was not running (the Mac was off
+all, 30 minutes apart. A run that fails on a setting (no runner, no model,
+a runner program that is not installed) is tried once that day; fix the
+setting, then press Retry on Plugins and jobs. A note missed while Misa was not running (the Mac was off
 or asleep) is written later for its own date, for up to the last 7 days since
 Misa first saw the job; a missed day with nothing recorded is skipped. A day
 whose time passed while the job was disabled, or while `[notes] runner` was

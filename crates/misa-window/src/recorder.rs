@@ -331,6 +331,30 @@ pub async fn set_goals(data_dir: &Path, text: &str) -> Result<()> {
     request(data_dir, reqwest::Method::PUT, "goals", Some(serde_json::json!({ "text": text }))).await.map(|_| ())
 }
 
+/// The daily note job as its job.md holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct DailyNote {
+    pub enabled: bool,
+    /// When it runs each day, as "HH:MM".
+    pub time: String,
+    pub instructions: String,
+    /// Why job.md could not be read; the other fields are then the defaults.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// The daily note job, or `None` when Misa is not running.
+pub async fn daily_note(data_dir: &Path) -> Result<Option<DailyNote>> {
+    read::<DailyNote>(data_dir, "daily-note").await
+}
+
+/// Saves the daily note job's switch, time and instructions. Misa keeps every
+/// other line of job.md, and refuses a bad time or empty instructions.
+pub async fn set_daily_note(data_dir: &Path, enabled: bool, time: &str, instructions: &str) -> Result<()> {
+    let body = serde_json::json!({ "enabled": enabled, "time": time, "instructions": instructions });
+    request(data_dir, reqwest::Method::PUT, "daily-note", Some(body)).await.map(|_| ())
+}
+
 /// A skill draft Misa wrote from a stretch of recording.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SkillDraft {

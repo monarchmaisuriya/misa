@@ -56,21 +56,63 @@ fn speech_choices_say_which_are_on_this_mac_and_which_is_suggested() {
 }
 
 #[test]
-fn a_job_on_ollama_offers_its_pulled_models_and_only_that_job_does() {
-    let mut state = state();
-    state.jobs[1].chosen_runner = Some("ollama".into());
-    state.jobs[1].chosen_model = Some("llama3.3".into());
-    let ollama: Vec<_> = picks(&state).into_iter().filter(|pick| pick.id.contains(":ollama:")).collect();
+fn a_job_running_on_ollama_offers_its_pulled_models_with_the_one_in_use_pressed_in() {
+    // Notes run on Ollama through Settings, with the model from job.md: no choice is saved in models.toml.
+    let ollama: Vec<_> = picks(&state()).into_iter().filter(|pick| pick.id.contains(":ollama:")).collect();
     let ids: Vec<_> = ollama.iter().map(|pick| pick.id.as_str()).collect();
-    assert_eq!(ids, ["ask:ollama:gemma4:12b", "ask:ollama:llama3.3"]);
-    assert_eq!(ollama[1].body, json!({ "job": "ask", "runner": "ollama", "model": "llama3.3" }));
-    assert_eq!(ollama.iter().map(|pick| pick.picked).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(ids, ["notes:ollama:gemma4:12b", "notes:ollama:llama3.3"]);
+    assert_eq!(ollama[1].body, json!({ "job": "notes", "runner": "ollama", "model": "llama3.3" }));
+    assert_eq!(ollama.iter().map(|pick| pick.picked).collect::<Vec<_>>(), [true, false]);
+    assert!(ollama.iter().all(|pick| pick.route == "models"));
 
-    let mut models = Models::default();
-    models.read(Ok(Some(state)));
-    let page = html(models);
-    assert!(page.contains(r#"aria-label="Ask Ollama model""#));
+    let page = html(live());
+    assert!(page.contains(r#"aria-label="Notes, call summaries and memory Ollama model""#));
     assert!(!page.contains(r#"aria-label="Chat Ollama model""#));
+    assert!(!page.contains("Ollama needs a model"));
+}
+
+#[test]
+fn ollama_without_a_model_is_said_on_the_row_and_one_press_fixes_it() {
+    let mut state = state();
+    state.jobs[0].model = None;
+    state.jobs[0].runner_from_job_file = false;
+    assert_eq!(uses(&state.jobs[0]), "Uses Ollama, no model chosen.");
+    let mut models = Models::default();
+    models.read(Ok(Some(state.clone())));
+    let page = html(models.clone());
+    assert_eq!(page.matches("Ollama needs a model. Pick one below or type its name.").count(), 1);
+    assert_eq!(
+        sent(models.act(Act::Press("notes:ollama:llama3.3".into()))),
+        ("models", json!({ "job": "notes", "runner": "ollama", "model": "llama3.3" }))
+    );
+    // With Ollama not answering there is no list, and the page says to type the name.
+    state.ollama_models.clear();
+    models.read(Ok(Some(state)));
+    let page = html(models.clone());
+    assert!(page.contains("answering, so its models can"));
+    models.act(Act::Type("notes", "gemma4:12b".into()));
+    assert_eq!(sent(models.act(Act::Save("notes"))), ("models", json!({ "job": "notes", "runner": "ollama", "model": "gemma4:12b" })));
+}
+
+#[test]
+fn the_notes_row_sets_the_notes_runner_that_settings_sets() {
+    let mut models = live();
+    assert_eq!(
+        sent(models.act(Act::Press("notes:runner:opencode".into()))),
+        ("settings", json!({ "kind": "notes_runner", "value": "opencode" }))
+    );
+    assert_eq!(sent(models.act(Act::Press("notes:runner:none".into()))), ("settings", json!({ "kind": "notes_runner", "value": "none" })));
+    assert_eq!(models.act(Act::Press("notes:runner:ollama".into())), None, "the runner in use sends nothing");
+    assert_eq!(models.act(Act::Press("notes:runner:default".into())), None, "notes have no Default");
+
+    let mut off = state();
+    off.jobs[0].runner = "none".into();
+    off.jobs[0].model = None;
+    off.jobs[0].runner_from_job_file = false;
+    assert_eq!(uses(&off.jobs[0]), "Off. Choose a program to switch it on.");
+    models.read(Ok(Some(off)));
+    models.act(Act::Type("notes", "gemma4:12b".into()));
+    assert_eq!(models.act(Act::Save("notes")), None, "a model is not saved for a job that is off");
 }
 
 #[test]
@@ -89,7 +131,6 @@ fn choosing_a_runner_sends_its_job_and_clears_the_model() {
     let mut models = live();
     for (id, body) in [
         ("ask:runner:claude", json!({ "job": "ask", "runner": "claude", "model": null })),
-        ("notes:runner:opencode", json!({ "job": "notes", "runner": "opencode", "model": null })),
         ("ask:runner:default", json!({ "job": "ask", "runner": null, "model": null })),
     ] {
         assert_eq!(sent(models.act(Act::Press(id.into()))), ("models", body), "{id}");
@@ -144,21 +185,30 @@ fn a_read_after_a_save_keeps_a_model_still_being_typed() {
 }
 
 #[test]
-fn a_model_is_not_sent_for_a_job_without_a_chosen_runner() {
+fn a_model_typed_for_a_job_on_default_is_saved_with_the_runner_it_uses_now() {
     let mut models = live();
-    models.act(Act::Type("chat", "sonnet".into()));
+    // Nothing typed and nothing saved: there is nothing to change.
     assert_eq!(models.act(Act::Save("chat")), None);
-    // Its field and Save button cannot be used, and the page says why.
+    models.act(Act::Type("chat", "sonnet".into()));
+    assert_eq!(sent(models.act(Act::Save("chat"))), ("models", json!({ "job": "chat", "runner": "claude", "model": "sonnet" })));
+    // Every field and Save button can be used, and each empty field shows what is in use.
     let page = html(models);
-    for id in ["chat-model", "chat-model-save"] {
+    for id in ["notes-model", "notes-model-save", "ask-model", "chat-model", "chat-model-save"] {
         let tag = page.split(&format!(r#"id="{id}""#)).nth(1).unwrap().split('>').next().unwrap().to_string();
         let before = page.split(&format!(r#"id="{id}""#)).next().unwrap().rsplit('<').next().unwrap().to_string();
-        assert!(format!("{before}{tag}").contains(" disabled=true"), "{id}");
+        assert!(!format!("{before}{tag}").contains(" disabled=true"), "{id}");
     }
-    let tag = page.split(r#"id="ask-model-save""#).nth(1).unwrap().split('>').next().unwrap().to_string();
-    let before = page.split(r#"id="ask-model-save""#).next().unwrap().rsplit('<').next().unwrap().to_string();
-    assert!(!format!("{before}{tag}").contains(" disabled=true"));
-    assert_eq!(page.matches("Choose a runner first; a model belongs to one runner.").count(), 2);
+    assert!(page.contains(r#"placeholder="gemma4:12b""#), "the model from job.md shows as the one in use");
+}
+
+#[test]
+fn a_model_saved_for_another_runner_is_not_shown_as_this_runner_s() {
+    let mut state = state();
+    state.jobs[0].chosen_runner = Some("claude".into());
+    state.jobs[0].chosen_model = Some("sonnet".into());
+    let mut models = Models::default();
+    models.read(Ok(Some(state)));
+    assert_eq!(models.typed[0], "");
 }
 
 #[test]
@@ -228,7 +278,7 @@ fn draws_every_group_and_the_fixed_search_model() {
     for title in ["Agent jobs", "Speech", "Search"] {
         assert_eq!(page.matches(&format!(r#"aria-label="{title}""#)).count(), 1, "{title}");
     }
-    for label in ["Daily notes", "Ask", "Chat", "Speech to text", "Search by meaning"] {
+    for label in ["Notes, call summaries and memory", "Ask", "Chat", "Speech to text", "Search by meaning"] {
         assert!(page.contains(&format!(">{label}<")), "{label}");
     }
     assert!(page.contains("granite-embedding"));

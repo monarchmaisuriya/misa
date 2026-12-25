@@ -12,6 +12,6 @@ pub mod runner;
 pub mod scheduler;
 pub mod worker;
 
-pub use job_file::{ensure_default_jobs, parse_job_file, JobFile, DAILY_NOTE_JOB};
+pub use job_file::{ensure_default_jobs, parse_job_file, read_daily_note, save_daily_note, JobFile, DAILY_NOTE_JOB};
 pub use runner::{RunnerPrograms, RUNNER_TIMEOUT};
 pub use scheduler::{notes_job, prepare, Clock, CurrentRunner, JobOutcome, JobSettings, NoteJobs, OutcomeReporter, RecordSource, Scheduler, SystemClock, NOTES_JOB_KIND};

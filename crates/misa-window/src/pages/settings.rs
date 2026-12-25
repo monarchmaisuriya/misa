@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::app::{Reading, Section, Shell, Start};
 use crate::parts::{capitalised, Failed, Group, Page, Row as PageRow, Says};
-use crate::recorder::{self, AppRuleState, SettingsState, Snippet};
+use crate::recorder::{self, AppRuleState, DailyNote, SettingsState, Snippet};
 use crate::ui::alert::{Alert, AlertDescription};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::Input;
@@ -105,6 +105,8 @@ pub enum Control {
     Snippets,
     /// The goals field and its Save button.
     Goals,
+    /// The daily note job's switch, time and instructions.
+    DailyNote,
     Port(u16),
     Quit,
 }
@@ -143,6 +145,8 @@ pub enum Field {
     SnippetName,
     SnippetText,
     Goals,
+    DailyTime,
+    DailyInstructions,
     /// One app rule's instructions, by app name.
     Instructions(String),
 }
@@ -154,6 +158,9 @@ pub enum Act {
     Type(Field, String),
     Add(Adds),
     SaveGoals,
+    /// Switches the daily note job on or off, keeping its saved time and instructions.
+    FlipDailyNote,
+    SaveDailyNote,
     EditSnippet(String),
     SaveSnippet,
     RemoveSnippet(String),
@@ -169,6 +176,7 @@ pub enum Send {
     Setting { kind: &'static str, value: Value },
     Snippets(Vec<Snippet>),
     Goals(String),
+    DailyNote { enabled: bool, time: String, instructions: String },
     IconImage { state: &'static str, kind: &'static str, path: PathBuf },
     Quit,
 }
@@ -180,6 +188,7 @@ impl Send {
             Send::Setting { kind, .. } | Send::IconImage { kind, .. } => kind,
             Send::Snippets(_) => "snippets",
             Send::Goals(_) => "goals",
+            Send::DailyNote { .. } => "daily_note",
             Send::Quit => "quit",
         }
     }
@@ -191,6 +200,7 @@ pub async fn send(data_dir: &Path, send: Send) -> anyhow::Result<()> {
         Send::Setting { kind, value } => recorder::set_setting(data_dir, kind, value).await,
         Send::Snippets(list) => recorder::set_snippets(data_dir, &list).await,
         Send::Goals(text) => recorder::set_goals(data_dir, &text).await,
+        Send::DailyNote { enabled, time, instructions } => recorder::set_daily_note(data_dir, enabled, &time, &instructions).await,
         Send::IconImage { state, path, .. } => recorder::use_icon_image(data_dir, state, &path).await,
         Send::Quit => recorder::quit(data_dir).await,
     }
@@ -205,6 +215,8 @@ pub struct Typed {
     pub snippet_name: String,
     pub snippet_text: String,
     pub goals: String,
+    pub daily_time: String,
+    pub daily_instructions: String,
     /// Each app rule's instructions once edited, by app name.
     pub instructions: BTreeMap<String, String>,
 }
@@ -220,6 +232,8 @@ pub struct Settings {
     pub snippets: Option<Vec<Snippet>>,
     /// The goals as Misa last gave them.
     pub goals_saved: Option<String>,
+    /// The daily note job as Misa last gave it.
+    pub daily_saved: Option<DailyNote>,
     pub typed: Typed,
 }
 
@@ -250,6 +264,7 @@ impl Settings {
         if !live {
             self.snippets = None;
             self.goals_saved = None;
+            self.daily_saved = None;
         }
         live
     }
@@ -290,6 +305,29 @@ impl Settings {
         }
     }
 
+    /// Takes the saved daily note job. Each field only takes its saved value
+    /// while it still shows the last saved one, so a read never wipes typing.
+    pub fn heard_daily_note(&mut self, read: anyhow::Result<Option<DailyNote>>) {
+        match read {
+            Ok(Some(note)) => {
+                let was = self.daily_saved.clone().unwrap_or_default();
+                if self.typed.daily_time == was.time {
+                    self.typed.daily_time = note.time.clone();
+                }
+                // Misa saves the instructions trimmed, so a field that differs
+                // from them only by outer blank space counts as saved.
+                if self.typed.daily_instructions == was.instructions || self.typed.daily_instructions.trim() == note.instructions {
+                    self.typed.daily_instructions = note.instructions.clone();
+                }
+                self.daily_saved = Some(note);
+            }
+            Ok(None) => self.daily_saved = None,
+            Err(error) => {
+                self.refused.insert("daily_note", error.to_string());
+            }
+        }
+    }
+
     /// Takes how a change ended. True when Misa accepted it, so the settings
     /// are read again; a refused one keeps Misa's words.
     pub fn sent(&mut self, kind: &'static str, sent: anyhow::Result<()>) -> bool {
@@ -312,6 +350,19 @@ impl Settings {
             }
             Act::Add(adds) => self.add(adds),
             Act::SaveGoals => self.save_goals(),
+            Act::FlipDailyNote => self.daily_saved.as_ref().filter(|saved| saved.problem.is_none()).map(|saved| Send::DailyNote {
+                enabled: !saved.enabled,
+                time: saved.time.clone(),
+                instructions: saved.instructions.clone(),
+            }),
+            Act::SaveDailyNote => {
+                let enabled = self.daily_saved.as_ref()?.enabled;
+                self.daily_note_changed().then(|| Send::DailyNote {
+                    enabled,
+                    time: self.typed.daily_time.clone(),
+                    instructions: self.typed.daily_instructions.clone(),
+                })
+            }
             Act::EditSnippet(name) => {
                 self.edit_snippet(&name);
                 None
@@ -333,6 +384,8 @@ impl Settings {
             Field::SnippetName => typed.snippet_name = text,
             Field::SnippetText => typed.snippet_text = text,
             Field::Goals => typed.goals = text,
+            Field::DailyTime => typed.daily_time = text,
+            Field::DailyInstructions => typed.daily_instructions = text,
             Field::Instructions(app) => {
                 typed.instructions.insert(app, text);
             }
@@ -387,6 +440,13 @@ impl Settings {
     fn save_goals(&self) -> Option<Send> {
         let saved = self.goals_saved.as_ref()?;
         (&self.typed.goals != saved).then(|| Send::Goals(self.typed.goals.clone()))
+    }
+
+    /// Whether the daily note's time or instructions differ from the saved ones.
+    pub fn daily_note_changed(&self) -> bool {
+        self.daily_saved
+            .as_ref()
+            .is_some_and(|saved| saved.problem.is_none() && (saved.time != self.typed.daily_time || saved.instructions != self.typed.daily_instructions.trim()))
     }
 
     /// Whether the goals field differs from the saved goals.
@@ -769,6 +829,12 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
                     control: flag("call_summary", "Summary after each call", values.call_summary),
                     kinds: &["call_summary"],
                 },
+                Row {
+                    label: "Daily note",
+                    hint: Some("Writes one note a day from what Misa recorded, at the time below. Uses the program above."),
+                    control: Control::DailyNote,
+                    kinds: &["daily_note"],
+                },
             ],
         ),
         (
@@ -895,7 +961,7 @@ pub fn picks(control: Control) -> Vec<Pick> {
         Control::Stepper { less, more, .. } => vec![less, more],
         Control::List { items, .. } => items.into_iter().filter_map(|(_, remove)| remove).collect(),
         Control::AppRules(rules) => rules.into_iter().flat_map(|rule| rule.switches.into_iter().chain([rule.remove])).collect(),
-        Control::Snippets | Control::Goals | Control::Port(_) | Control::Quit => vec![],
+        Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit => vec![],
     }
 }
 
@@ -1132,6 +1198,49 @@ fn Goals(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
     }
 }
 
+/// The daily note job: its switch saves at once; the time and instructions
+/// save together with the button.
+#[component]
+fn DailyNoteFields(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
+    let Some(saved) = settings.daily_saved.clone() else {
+        return rsx! { Says { if live { "Reading the daily note" } else { "Open Misa to see and change the daily note." } } };
+    };
+    rsx! {
+        div { class: "flex flex-col gap-2",
+            if let Some(problem) = saved.problem {
+                Failed { "The daily note's file can't be read ({problem}). Misa leaves it as it is. Fix or delete jobs/daily-note/job.md in Misa's data folder, then open this page again." }
+            }
+            label { class: "flex items-center gap-2 text-sm",
+                "Runs every day at"
+                input {
+                    id: "daily-note-time",
+                    r#type: "time",
+                    class: "h-8 rounded-md border border-input bg-transparent px-2 font-mono text-sm tabular-nums",
+                    value: settings.typed.daily_time.clone(),
+                    oninput: move |event: FormEvent| on.call(Act::Type(Field::DailyTime, event.value())),
+                }
+            }
+            Textarea {
+                placeholder: "What the daily note should hold",
+                aria_label: "Daily note instructions",
+                rows: 6,
+                value: settings.typed.daily_instructions.clone(),
+                oninput: move |event: FormEvent| on.call(Act::Type(Field::DailyInstructions, event.value())),
+            }
+            div { class: "flex justify-end",
+                Button {
+                    id: "save-daily-note",
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    disabled: !settings.daily_note_changed(),
+                    onclick: move |_| on.call(Act::SaveDailyNote),
+                    "Save daily note"
+                }
+            }
+        }
+    }
+}
+
 /// One setting: small controls sit at the right of its name, wide ones below it.
 #[component]
 fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
@@ -1242,6 +1351,20 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
         Control::AppRules(rules) => (rsx! {}, Some(rsx! { AppRules { rules, settings: settings.clone(), live, on } })),
         Control::Snippets => (rsx! {}, Some(rsx! { Snippets { settings: settings.clone(), live, on } })),
         Control::Goals => (rsx! {}, Some(rsx! { Goals { settings: settings.clone(), live, on } })),
+        Control::DailyNote => (
+            rsx! {
+                if let Some(saved) = settings.daily_saved.as_ref() {
+                    Switch {
+                        id: "daily-note-on",
+                        checked: saved.enabled,
+                        aria_label: "Daily note",
+                        disabled: !live || saved.problem.is_some(),
+                        onclick: move |_| on.call(Act::FlipDailyNote),
+                    }
+                }
+            },
+            Some(rsx! { DailyNoteFields { settings: settings.clone(), live, on } }),
+        ),
     };
     rsx! {
         PageRow {
@@ -1303,6 +1426,8 @@ pub fn SettingsPages() -> Element {
             settings.write().heard_snippets(snippets);
             let goals = recorder::goals(&dir).await;
             settings.write().heard_goals(goals);
+            let daily = recorder::daily_note(&dir).await;
+            settings.write().heard_daily_note(daily);
         });
     };
     let reload = move || {

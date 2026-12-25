@@ -27,6 +27,8 @@ pub struct DoctorFacts {
     pub port_listening: bool,
     pub ffmpeg_found: bool,
     pub notes_runner: Result<NotesRunner, String>,
+    /// Why notes jobs can't run with the runner and model chosen, if so.
+    pub notes_blocked: Option<String>,
     pub search_by_meaning: Result<SearchByMeaning, String>,
     pub encryption: Encryption,
 }
@@ -135,17 +137,20 @@ pub fn render_doctor(facts: &DoctorFacts) -> (Vec<String>, bool) {
 
     match &facts.notes_runner {
         Ok(NotesRunner::None) => check(
-            "notes runner: none, notes are off (set [notes] runner = \"ollama\" in config.toml for private local notes)"
+            "notes runner: none, notes are off (choose one in Settings, Notes and memory; Ollama keeps notes on this Mac)"
                 .to_string(),
             true,
         ),
         Ok(runner) => check(format!("notes runner: {}", runner.name()), true),
         Err(e) => check(format!("notes runner: config.toml is invalid: {e}"), false),
     }
+    if let Some(reason) = &facts.notes_blocked {
+        check(format!("notes jobs: can't run ({reason})"), false);
+    }
 
     match &facts.search_by_meaning {
         Ok(SearchByMeaning::Off) => check(
-            "search by meaning: off (set search_by_meaning = true in config.toml)".to_string(),
+            "search by meaning: off (turn it on in Settings, Recording)".to_string(),
             true,
         ),
         // Misa downloads the model by itself, so this is not a fault.
@@ -214,6 +219,7 @@ pub async fn gather_doctor_facts(
     from_misa: Option<crate::data_facts::DataFacts>,
 ) -> DoctorFacts {
     let db_path = data_dir.join("db.sqlite");
+    let notes_runner = misa_config::load_user_config(data_dir).map(|c| c.notes_runner);
     let db_exists = db_path.exists();
     let (last_frame, last_audio) = if let Some(facts) = &from_misa {
         (Ok(facts.last_frame.clone()), Ok(facts.last_audio.clone()))
@@ -242,7 +248,10 @@ pub async fn gather_doctor_facts(
         )
         .is_ok(),
         ffmpeg_found: misa_core::find_ffmpeg_path().is_some(),
-        notes_runner: misa_config::load_user_config(data_dir).map(|c| c.notes_runner),
+        notes_runner: notes_runner.clone(),
+        notes_blocked: notes_runner.ok().filter(|runner| *runner != NotesRunner::None).and_then(|runner| {
+            crate::routes::control::job_readiness_on(data_dir, misa_config::ModelJob::Notes, runner).2.map(str::to_string)
+        }),
         search_by_meaning: search_by_meaning(data_dir, &db_path, from_misa.as_ref().map(|f| f.meaning_pending)).await,
         encryption: Encryption {
             key_present: from_misa.as_ref().map_or_else(misa_db::has_data_key, |f| f.key_present),
@@ -336,6 +345,7 @@ mod tests {
             port_listening: true,
             ffmpeg_found: true,
             notes_runner: Ok(NotesRunner::Ollama),
+            notes_blocked: None,
             search_by_meaning: Ok(SearchByMeaning::Ready { waiting: 0 }),
             encryption: Encryption {
                 key_present: true,
@@ -485,7 +495,7 @@ mod tests {
             (Ok(SearchByMeaning::Ready { waiting: 312 }), "ready, 312 moments waiting", true),
             (
                 Ok(SearchByMeaning::Off),
-                "off (set search_by_meaning = true in config.toml)",
+                "off (turn it on in Settings, Recording)",
                 true,
             ),
             (
@@ -507,6 +517,32 @@ mod tests {
     }
 
     #[test]
+    fn notes_jobs_that_cannot_run_fail_the_check_and_name_the_settings_page() {
+        let mut facts = healthy();
+        facts.notes_blocked = Some("Ollama needs a model: choose one in Settings, AI models".to_string());
+        let (lines, ok) = render_doctor(&facts);
+        assert!(!ok);
+        assert_eq!(
+            line_with(&lines, "notes jobs:"),
+            "  notes jobs: can't run (Ollama needs a model: choose one in Settings, AI models)"
+        );
+        assert!(render_doctor(&healthy()).0.iter().all(|line| !line.contains("notes jobs:")));
+    }
+
+    #[tokio::test]
+    async fn ollama_without_a_model_is_found_from_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "[notes]\nrunner = \"ollama\"\n").unwrap();
+        let probe = FakePermissions(Vec::new());
+        let facts = gather_doctor_facts(dir.path(), 9, &probe, None, None).await;
+        assert_eq!(facts.notes_blocked.as_deref(), Some("Ollama needs a model: choose one in Settings, AI models"));
+
+        std::fs::write(dir.path().join("config.toml"), "[notes]\nrunner = \"codex\"\n").unwrap();
+        let facts = gather_doctor_facts(dir.path(), 9, &probe, None, None).await;
+        assert_eq!(facts.notes_blocked, None);
+    }
+
+    #[test]
     fn no_notes_runner_says_notes_are_off() {
         let mut facts = healthy();
         facts.notes_runner = Ok(NotesRunner::None);
@@ -514,7 +550,7 @@ mod tests {
         assert!(ok);
         assert_eq!(
             line_with(&lines, "notes runner:"),
-            "  notes runner: none, notes are off (set [notes] runner = \"ollama\" in config.toml for private local notes)"
+            "  notes runner: none, notes are off (choose one in Settings, Notes and memory; Ollama keeps notes on this Mac)"
         );
         facts.notes_runner = Err("notes.runner must be none, ollama, claude, codex or opencode".to_string());
         let (lines, ok) = render_doctor(&facts);

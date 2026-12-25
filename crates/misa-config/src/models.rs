@@ -66,11 +66,52 @@ impl ModelsConfig {
     }
 }
 
-/// The model to pass to `runner`. The choice's model is used only when it
-/// was chosen for `runner`. Otherwise Ollama gets `ollama_model` (the daily
-/// note job's `model:` line, as before), and an agent CLI gets none, so it
-/// uses its own default model, as before.
-pub fn model_for(runner: NotesRunner, choice: &ModelChoice, ollama_model: Option<&str>) -> Option<String> {
+/// What the daily note's `job.md` says about its runner and model. `runner`
+/// is set only when the daily note itself asks: call summaries and memory
+/// notes run on the Settings runner, and take only `model` from the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobFileModel<'a> {
+    pub runner: Option<NotesRunner>,
+    pub model: Option<&'a str>,
+}
+
+/// The runner and model `job` runs with. Every program that starts a runner
+/// asks here, so two jobs can never disagree about the same choice.
+///
+/// Notes (the daily note, call summaries, memory notes): none while
+/// `settings_runner` is none, so "off" in Settings stops every notes job;
+/// otherwise job.md's runner, else `settings_runner`. Ask: its own runner, else `settings_runner`.
+/// Chat: its own runner and model, else what Ask resolves to. The model is
+/// the job's choice when it was made for that runner; otherwise Ollama gets
+/// job.md's `model:` line and an agent CLI gets none (its own default).
+pub fn runner_and_model(
+    job: ModelJob,
+    models: &ModelsConfig,
+    settings_runner: NotesRunner,
+    daily_note: JobFileModel,
+) -> (NotesRunner, Option<String>) {
+    if job == ModelJob::Notes && settings_runner == NotesRunner::None {
+        return (NotesRunner::None, None);
+    }
+    let choice = models.choice(job);
+    let runner = match job {
+        ModelJob::Notes => daily_note.runner,
+        ModelJob::Ask => choice.runner,
+        ModelJob::Chat => {
+            let (ask_runner, ask_model) = runner_and_model(ModelJob::Ask, models, settings_runner, daily_note);
+            if choice.runner.is_none() && choice.model.is_none() {
+                return (ask_runner, ask_model);
+            }
+            Some(choice.runner.unwrap_or(ask_runner))
+        }
+    }
+    .unwrap_or(settings_runner);
+    (runner, model_for(runner, choice, daily_note.model))
+}
+
+/// The model to pass to `runner`. Private: callers use `runner_and_model`,
+/// which always supplies job.md's model.
+fn model_for(runner: NotesRunner, choice: &ModelChoice, ollama_model: Option<&str>) -> Option<String> {
     match (&choice.model, choice.runner) {
         (Some(model), Some(chosen_for)) if chosen_for == runner => Some(model.clone()),
         _ if runner == NotesRunner::Ollama => ollama_model.map(str::to_string),
@@ -238,6 +279,37 @@ mod tests {
         }
         assert!(parse_models_config("[ask]\nmodel = \"-x\"\n").is_err());
         assert!(!folder.path().join(MODELS_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn every_notes_job_on_ollama_gets_the_daily_note_s_model() {
+        let file = JobFileModel { runner: None, model: Some("gemma4:12b") };
+        let models = ModelsConfig::default();
+        assert_eq!(
+            runner_and_model(ModelJob::Notes, &models, NotesRunner::Ollama, file),
+            (NotesRunner::Ollama, Some("gemma4:12b".to_string()))
+        );
+        // Ask and chat fall back to the same runner and so to the same model.
+        assert_eq!(
+            runner_and_model(ModelJob::Chat, &models, NotesRunner::Ollama, file),
+            (NotesRunner::Ollama, Some("gemma4:12b".to_string()))
+        );
+        // job.md's runner wins over Settings; a model chosen for it wins over job.md's.
+        let file = JobFileModel { runner: Some(NotesRunner::Ollama), model: Some("gemma4:12b") };
+        let mut models = ModelsConfig::default();
+        models.notes = ModelChoice { runner: Some(NotesRunner::Ollama), model: Some("llama3.2".into()) };
+        assert_eq!(
+            runner_and_model(ModelJob::Notes, &models, NotesRunner::Claude, file),
+            (NotesRunner::Ollama, Some("llama3.2".to_string()))
+        );
+    }
+
+    #[test]
+    fn notes_switched_off_in_settings_stay_off_whatever_job_md_says() {
+        let file = JobFileModel { runner: Some(NotesRunner::Claude), model: Some("gemma4:12b") };
+        let mut models = ModelsConfig::default();
+        models.notes = ModelChoice { runner: Some(NotesRunner::Ollama), model: Some("llama3.2".into()) };
+        assert_eq!(runner_and_model(ModelJob::Notes, &models, NotesRunner::None, file), (NotesRunner::None, None));
     }
 
     #[test]

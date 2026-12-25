@@ -199,9 +199,127 @@ pub fn ensure_default_jobs(jobs_dir: &Path) -> std::io::Result<()> {
     std::fs::write(marker, "")
 }
 
+/// `text` (a job.md) with its time, on/off switch and prompt replaced. Every
+/// other header line stays as written, comments included. The result is
+/// parsed before it is returned, so a save never leaves a job that cannot
+/// be read.
+pub fn with_schedule_and_prompt(
+    name: &str,
+    text: &str,
+    schedule: NaiveTime,
+    enabled: bool,
+    prompt: &str,
+) -> Result<String, String> {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return Err("job.md must start with a --- line".into());
+    }
+    let mut header = vec![format!("schedule: \"{}\"", schedule.format("%H:%M")), format!("enabled: {enabled}")];
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        let key = line.split_once(':').map(|(key, _)| key.trim());
+        if !matches!(key, Some("schedule" | "enabled")) {
+            header.push(line.to_string());
+        }
+    }
+    if !closed {
+        return Err("the header has no closing --- line".into());
+    }
+    let new_text = format!("---\n{}\n---\n{}\n", header.join("\n"), prompt.trim());
+    parse_job_file(name, &new_text)?;
+    Ok(new_text)
+}
+
+const DAILY_NOTE: &str = "daily-note";
+
+/// The daily note job: `Ok(None)` when its file is gone, `Err` with the
+/// reason when the file cannot be read as a job.
+pub fn read_daily_note(jobs_dir: &Path) -> Result<Option<JobFile>, String> {
+    match std::fs::read_to_string(jobs_dir.join(DAILY_NOTE).join("job.md")) {
+        Ok(text) => parse_job_file(DAILY_NOTE, &text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Saves the daily note's time, switch and prompt. A job file that is gone
+/// starts again from the default job; a readable one keeps its other header
+/// lines. A file that cannot be read as a job is left as it is and the save
+/// is refused, because it may hold a model, a runner or a prompt that only
+/// its owner can recover. The scheduler reads the file on its next tick.
+pub fn save_daily_note(jobs_dir: &Path, schedule: NaiveTime, enabled: bool, prompt: &str) -> Result<JobFile, String> {
+    let dir = jobs_dir.join(DAILY_NOTE);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {}", dir.display(), e))?;
+    misa_config::with_lock(&dir, ".job.lock", || {
+        let path = dir.join("job.md");
+        let kept = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                parse_job_file(DAILY_NOTE, &text).map_err(|reason| format!("{} is not changed: {reason}", path.display()))?;
+                Some(text)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{} is not changed: {e}", path.display())),
+        };
+        let base = kept.as_deref().unwrap_or(DAILY_NOTE_JOB);
+        let new_text = with_schedule_and_prompt(DAILY_NOTE, base, schedule, enabled, prompt)?;
+        misa_config::write_private_atomically(&dir, "job.md", &new_text)?;
+        parse_job_file(DAILY_NOTE, &new_text)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(hour: u32, minute: u32) -> NaiveTime {
+        NaiveTime::from_hms_opt(hour, minute, 0).unwrap()
+    }
+
+    #[test]
+    fn a_save_changes_the_time_switch_and_prompt_and_keeps_every_other_header_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("daily-note/job.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "---\nschedule: \"18:00\"\n# my comment\nenabled: true\noutput: daily\nmodel: gemma4:12b\n---\nOld prompt.\n").unwrap();
+
+        let saved = save_daily_note(dir.path(), at(7, 5), false, "  New prompt.\n---\nstill the prompt  ").unwrap();
+
+        assert_eq!((saved.schedule, saved.enabled), (at(7, 5), false));
+        assert_eq!(saved.prompt, "New prompt.\n---\nstill the prompt");
+        assert_eq!((saved.model.as_deref(), saved.output.as_str()), (Some("gemma4:12b"), "daily"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("# my comment"), "a header comment was dropped");
+        assert_eq!(read_daily_note(dir.path()).unwrap(), Some(saved));
+    }
+
+    #[test]
+    fn a_missing_daily_note_starts_from_the_default_job_and_an_unreadable_one_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_daily_note(dir.path()), Ok(None));
+        let saved = save_daily_note(dir.path(), at(9, 0), true, "Write it.").unwrap();
+        assert_eq!((saved.schedule, saved.output.as_str()), (at(9, 0), "daily"));
+
+        std::fs::write(dir.path().join("daily-note/job.md"), "---\nshedule: 18:00\n---\nx\n").unwrap();
+        assert!(read_daily_note(dir.path()).unwrap_err().contains("unknown header key"));
+        let broken = "---\nshedule: 18:00\nmodel: gemma4:12b\n---\nMy own prompt.\n";
+        std::fs::write(dir.path().join("daily-note/job.md"), broken).unwrap();
+        let refused = save_daily_note(dir.path(), at(10, 30), true, "Write it again.").unwrap_err();
+        assert!(refused.contains("is not changed") && refused.contains("unknown header key"), "{refused}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("daily-note/job.md")).unwrap(), broken);
+    }
+
+    #[test]
+    fn an_empty_prompt_is_refused_and_the_old_job_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = save_daily_note(dir.path(), at(9, 0), true, "Write it.").unwrap();
+        let refused = save_daily_note(dir.path(), at(11, 0), false, "   ").unwrap_err();
+        assert!(refused.contains("prompt"), "{refused}");
+        assert_eq!(read_daily_note(dir.path()).unwrap(), Some(kept));
+    }
 
     fn job(header: &str) -> Result<JobFile, String> {
         parse_job_file("my-job", &format!("---\n{header}\n---\nSummarise my day.\n"))
