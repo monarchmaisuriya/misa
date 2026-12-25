@@ -21,6 +21,8 @@ pub enum Input<'a> {
     Text { before: &'a str, after: &'a str, now_ms: u64 },
     /// Time passed.
     Tick { now_ms: u64 },
+    /// The start of the answer to request `generation`, in whole words.
+    Partial { generation: u64, text: &'a str, now_ms: u64 },
     /// The model answered request `generation`.
     Reply { generation: u64, text: &'a str, now_ms: u64 },
     /// Request `generation` failed or timed out.
@@ -51,7 +53,9 @@ pub enum Effect {
 enum Phase {
     Idle,
     Waiting { due_ms: u64 },
-    Asked { long: bool, asked_ms: u64 },
+    /// `partial` is the part of the answer that has arrived and is on
+    /// screen; empty until the first words come.
+    Asked { long: bool, asked_ms: u64, partial: String },
     Showing { rest: String, long: bool },
 }
 
@@ -79,6 +83,7 @@ impl Suggester {
     pub fn showing(&self) -> Option<&str> {
         match &self.phase {
             Phase::Showing { rest, .. } => Some(rest),
+            Phase::Asked { partial, .. } if !partial.is_empty() => Some(partial),
             _ => None,
         }
     }
@@ -97,33 +102,61 @@ impl Suggester {
                     self.ask(false, now_ms, &mut effects);
                 }
             }
-            Input::Reply { generation, text, now_ms } => {
-                let Phase::Asked { long, asked_ms } = self.phase else { return effects };
+            Input::Partial { generation, text, now_ms } => {
+                let Phase::Asked { long, asked_ms, partial } = &mut self.phase else { return effects };
                 if generation != self.generation {
                     return effects;
                 }
+                let most = if *long { tuning.draft_max_words } else { tuning.max_words };
+                let rest = clean_suggestion(&self.before, text, most, !*long);
+                if rest.trim().is_empty() || rest == *partial {
+                    return effects;
+                }
+                effects.push(Effect::Show { text: rest.clone() });
+                if partial.is_empty() {
+                    effects.push(Effect::Count(Event::Shown { wait_ms: now_ms.saturating_sub(*asked_ms) }));
+                }
+                *partial = rest;
+            }
+            Input::Reply { generation, text, now_ms } => {
+                let Phase::Asked { long, asked_ms, partial } = &self.phase else { return effects };
+                if generation != self.generation {
+                    return effects;
+                }
+                let (long, asked_ms, was_showing) = (*long, *asked_ms, !partial.is_empty());
                 let most = if long { tuning.draft_max_words } else { tuning.max_words };
                 let rest = clean_suggestion(&self.before, text, most, !long);
                 if rest.trim().is_empty() {
+                    if was_showing {
+                        effects.push(Effect::Hide);
+                    }
                     self.phase = Phase::Idle;
                     return effects;
                 }
                 effects.push(Effect::Show { text: rest.clone() });
-                effects.push(Effect::Count(Event::Shown { wait_ms: now_ms.saturating_sub(asked_ms) }));
+                if !was_showing {
+                    effects.push(Effect::Count(Event::Shown { wait_ms: now_ms.saturating_sub(asked_ms) }));
+                }
                 self.phase = Phase::Showing { rest, long };
             }
             Input::Failed { generation } => {
                 if self.asking() && generation == self.generation {
-                    self.phase = Phase::Idle;
+                    // Words that already arrived stay on screen.
+                    self.keep_partial();
+                    if self.asking() {
+                        self.phase = Phase::Idle;
+                    }
                 }
             }
             Input::AcceptWord { now_ms } => {
+                self.keep_partial();
                 let Phase::Showing { rest, long } = &self.phase else { return effects };
                 let (word, left) = first_word(rest);
                 let (word, left, long) = (word.to_string(), left.to_string(), *long);
                 self.accept(word, left, long, now_ms, tuning, &mut effects);
             }
             Input::AcceptAll { now_ms } => {
+                self.keep_partial();
                 let Phase::Showing { rest, long } = &self.phase else { return effects };
                 let (rest, long) = (rest.clone(), *long);
                 self.accept(rest, String::new(), long, now_ms, tuning, &mut effects);
@@ -146,6 +179,17 @@ impl Suggester {
         effects
     }
 
+    /// Turns the words that have arrived into the suggestion and drops the
+    /// rest of that answer, so a key acts on exactly what is on screen.
+    fn keep_partial(&mut self) {
+        if let Phase::Asked { long, partial, .. } = &self.phase {
+            if !partial.is_empty() {
+                self.phase = Phase::Showing { rest: partial.clone(), long: *long };
+                self.generation += 1;
+            }
+        }
+    }
+
     /// Forgets the suggestion and any request that is out or due.
     fn drop_pending(&mut self, effects: &mut Vec<Effect>) {
         if self.showing().is_some() {
@@ -157,7 +201,7 @@ impl Suggester {
 
     fn ask(&mut self, long: bool, now_ms: u64, effects: &mut Vec<Effect>) {
         self.generation += 1;
-        self.phase = Phase::Asked { long, asked_ms: now_ms };
+        self.phase = Phase::Asked { long, asked_ms: now_ms, partial: String::new() };
         effects.push(Effect::Ask {
             generation: self.generation,
             before: self.before.clone(),
@@ -180,6 +224,7 @@ impl Suggester {
         if before == self.before && after == self.after {
             return;
         }
+        self.keep_partial();
         // Typing the suggestion's own next characters keeps the rest of it
         // on screen, with no new model request.
         if let Phase::Showing { rest, long } = &self.phase {
@@ -319,6 +364,84 @@ mod tests {
         let generation = *generation;
         s.step(Input::Reply { generation, text: reply, now_ms: 450 }, &TUNING);
         generation
+    }
+
+    /// Types `before` and waits until the model is asked. Returns the request number.
+    fn asked(s: &mut Suggester, before: &str) -> u64 {
+        s.step(text(before, 0), &TUNING);
+        let asked = s.step(Input::Tick { now_ms: 300 }, &TUNING);
+        let [Effect::Ask { generation, .. }] = asked.as_slice() else { panic!("{asked:?}") };
+        *generation
+    }
+
+    #[test]
+    fn the_first_words_show_before_the_answer_is_complete() {
+        let mut s = Suggester::default();
+        let generation = asked(&mut s, "Hello th");
+        assert_eq!(
+            s.step(Input::Partial { generation, text: "ere my", now_ms: 380 }, &TUNING),
+            [Effect::Show { text: "ere my".into() }, Effect::Count(Event::Shown { wait_ms: 80 })]
+        );
+        assert_eq!(s.showing(), Some("ere my"));
+        // The same words again draw nothing; more words draw without a second count.
+        assert_eq!(s.step(Input::Partial { generation, text: "ere my", now_ms: 390 }, &TUNING), []);
+        assert_eq!(
+            s.step(Input::Partial { generation, text: "ere my dear", now_ms: 400 }, &TUNING),
+            [Effect::Show { text: "ere my dear".into() }]
+        );
+        assert_eq!(
+            s.step(Input::Reply { generation, text: "ere my dear friend", now_ms: 450 }, &TUNING),
+            [Effect::Show { text: "ere my dear friend".into() }]
+        );
+        assert!(!s.asking());
+        assert_eq!(s.showing(), Some("ere my dear friend"));
+    }
+
+    #[test]
+    fn early_words_for_an_older_request_are_dropped() {
+        let mut s = Suggester::default();
+        let old = asked(&mut s, "Hello th");
+        s.step(text("Hello thx", 310), &TUNING);
+        assert_eq!(s.step(Input::Partial { generation: old, text: "ere", now_ms: 320 }, &TUNING), []);
+        assert_eq!(s.showing(), None);
+    }
+
+    #[test]
+    fn accepting_early_words_inserts_them_and_drops_the_rest_of_that_answer() {
+        let mut s = Suggester::default();
+        let generation = asked(&mut s, "Hello th");
+        s.step(Input::Partial { generation, text: "ere my", now_ms: 380 }, &TUNING);
+        let effects = s.step(Input::AcceptAll { now_ms: 390 }, &TUNING);
+        assert!(effects.contains(&Effect::Insert { text: "ere my".into() }), "{effects:?}");
+        assert_eq!(s.step(Input::Reply { generation, text: "ere my dear friend", now_ms: 450 }, &TUNING), []);
+    }
+
+    #[test]
+    fn typing_the_early_words_keeps_the_rest_of_them_on_screen() {
+        let mut s = Suggester::default();
+        let generation = asked(&mut s, "Hello th");
+        s.step(Input::Partial { generation, text: "ere my", now_ms: 380 }, &TUNING);
+        assert_eq!(s.step(text("Hello the", 390), &TUNING), [Effect::Show { text: "re my".into() }]);
+        assert!(!s.asking());
+    }
+
+    #[test]
+    fn a_failed_answer_keeps_the_words_that_arrived() {
+        let mut s = Suggester::default();
+        let generation = asked(&mut s, "Hello th");
+        s.step(Input::Partial { generation, text: "ere my", now_ms: 380 }, &TUNING);
+        assert_eq!(s.step(Input::Failed { generation }, &TUNING), []);
+        assert_eq!(s.showing(), Some("ere my"));
+        assert!(!s.asking());
+    }
+
+    #[test]
+    fn an_answer_that_cleans_to_nothing_hides_the_early_words() {
+        let mut s = Suggester::default();
+        let generation = asked(&mut s, "Hello th");
+        s.step(Input::Partial { generation, text: "ere", now_ms: 380 }, &TUNING);
+        assert_eq!(s.step(Input::Reply { generation, text: "  ", now_ms: 450 }, &TUNING), [Effect::Hide]);
+        assert_eq!(s.showing(), None);
     }
 
     #[test]

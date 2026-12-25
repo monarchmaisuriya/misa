@@ -27,8 +27,13 @@ pub enum View {
     Suggestion { text: String, accept_key: Option<String> },
     /// A card or a notice.
     Text { text: String },
-    /// Buttons as (action id, title). A press sends the id to the service.
+    /// A toolbar of buttons as (id, title). A press sends the id to the
+    /// service. The ids `bar:more` and `bar:close` are the bar's own.
     Bar { items: Vec<(String, String)> },
+    /// An action's result before it replaces anything: the action's title,
+    /// the text, and buttons as (id, title). `quiet` text is a status or a
+    /// fault, not a result.
+    Result { title: String, body: String, quiet: bool, buttons: Vec<(String, String)> },
 }
 
 /// Where the focused field and its cursor are, measured from the top-left
@@ -39,6 +44,10 @@ pub struct Anchor {
     /// `caret` is a guess from the field's frame.
     pub estimated: bool,
     pub frame: Option<ScreenRect>,
+    /// Where the selected text is, when the app says.
+    pub selection: Option<ScreenRect>,
+    /// The field holds no text.
+    pub empty: bool,
 }
 
 /// How a suggestion is drawn.
@@ -52,6 +61,7 @@ pub enum GhostMode {
 
 const GAP: f64 = 3.0;
 const LABEL_GAP: f64 = 4.0;
+const CARD_GAP: f64 = 8.0;
 
 /// Turns a rectangle measured from the top-left of the main display into
 /// AppKit's bottom-left space.
@@ -83,6 +93,23 @@ pub fn place_label(beside: Option<Rect>, size: (f64, f64), screen: Rect) -> (f64
     under(beside, size, screen, LABEL_GAP)
 }
 
+/// Where the toolbar or a result card goes: under the selected text, above
+/// when there is no room below.
+pub fn place_card(beside: Option<Rect>, size: (f64, f64), screen: Rect) -> (f64, f64) {
+    under(beside, size, screen, CARD_GAP)
+}
+
+/// What the toolbar and a result card are placed beside: the selected text
+/// when the app says where it is, and else what any panel is placed beside.
+pub fn card_anchor(anchor: &Anchor) -> Option<ScreenRect> {
+    anchor.selection.or_else(|| beside(anchor))
+}
+
+/// The app said where the cursor is.
+pub fn caret_is_exact(anchor: &Anchor) -> bool {
+    anchor.caret.is_some() && !anchor.estimated
+}
+
 /// What a panel or label is placed beside: the cursor when the app said
 /// where it is, and else the whole field, since a guessed cursor may be far
 /// from the text being typed.
@@ -94,10 +121,11 @@ pub fn beside(anchor: &Anchor) -> Option<ScreenRect> {
 }
 
 /// A suggestion of more than one line cannot continue a line, and a guessed
-/// cursor is not a place to draw text over the app.
+/// cursor is not a place to draw text over the app's own text. In an empty
+/// field the guess is the field's start, where the first word goes.
 pub fn ghost_mode(style: SuggestionStyle, text: &str, anchor: &Anchor) -> GhostMode {
-    let exact = anchor.caret.is_some() && !anchor.estimated;
-    if style == SuggestionStyle::Inline && exact && !text.contains(['\n', '\r']) {
+    let placed = caret_is_exact(anchor) || (anchor.caret.is_some() && anchor.empty);
+    if style == SuggestionStyle::Inline && placed && !text.contains(['\n', '\r']) {
         GhostMode::Inline
     } else {
         GhostMode::Label
@@ -121,6 +149,65 @@ pub fn inline_frame(caret: Rect, size: (f64, f64), screen: Rect) -> Option<Rect>
     let room = screen.x + screen.width - caret.x;
     let width = width.min(room);
     (width > 0.0).then_some(Rect { x: caret.x, y: caret.y + (caret.height - height) / 2.0, width, height })
+}
+
+/// The room an inline suggestion has: lines after the first run from `left`
+/// to `right`, and there are at most `max_lines` of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhostRoom {
+    pub left: f64,
+    pub right: f64,
+    pub max_lines: usize,
+}
+
+/// The space between a field's edge and its text, when the app does not say.
+const FIELD_INSET: f64 = 8.0;
+const MAX_GHOST_LINES: usize = 4;
+
+/// A suggestion stays inside its field: it ends short of the field's right
+/// edge and wraps to the field's left edge. A field one line tall gets one
+/// line, and no line goes below the screen. With no field it is one line to
+/// the screen's edge.
+pub fn ghost_room(caret: Rect, field: Option<Rect>, screen: Rect) -> GhostRoom {
+    let screen_right = screen.x + screen.width;
+    let Some(field) = field else {
+        return GhostRoom { left: caret.x, right: screen_right, max_lines: 1 };
+    };
+    let line = caret.height.max(1.0);
+    let by_field = if field.height < line * 1.8 { 1 } else { MAX_GHOST_LINES };
+    let by_screen = ((caret.y - screen.y) / line).floor().max(0.0) as usize + 1;
+    GhostRoom {
+        left: (field.x + FIELD_INSET).min(caret.x),
+        right: (field.x + field.width - FIELD_INSET).min(screen_right),
+        max_lines: by_field.min(by_screen),
+    }
+}
+
+/// Splits a suggestion into lines of whole words: the first line has
+/// `first` points of room and later ones `full`. A first word with no room
+/// starts on the next line, leaving the first empty. Words past `max_lines`
+/// are left out. Empty when no word fits.
+pub fn ghost_lines(text: &str, first: f64, full: f64, max_lines: usize, width_of: &dyn Fn(&str) -> f64) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_inclusive(char::is_whitespace) {
+        let room = if lines.len() == 1 { first } else { full };
+        let line = &lines[lines.len() - 1];
+        let longer = format!("{line}{word}");
+        // A word wider than a whole line still goes on its own line.
+        if width_of(longer.trim_end()) <= room || (lines.len() > 1 && line.is_empty()) {
+            let last = lines.len() - 1;
+            lines[last] = longer;
+        } else if lines.len() == max_lines {
+            break;
+        } else {
+            lines.push(word.to_string());
+        }
+    }
+    let mut lines: Vec<String> = lines.iter().map(|line| line.trim_end().to_string()).collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines
 }
 
 /// How long the fade-in runs, in seconds. 0 means none.
@@ -149,6 +236,11 @@ pub fn bar_symbol(action_id: &str) -> Option<&'static str> {
         "search_web" => "magnifyingglass",
         "copy" => "doc.on.doc",
         "cut" => "scissors",
+        "bar:more" => "ellipsis",
+        "bar:close" => "xmark",
+        "result:retry" => "arrow.clockwise",
+        "result:copy" => "doc.on.doc",
+        "result:replace" => "checkmark",
         id if id.starts_with("case_") => "textformat",
         id if id.starts_with("custom:") => "wand.and.stars",
         _ => return None,
@@ -156,7 +248,7 @@ pub fn bar_symbol(action_id: &str) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{correction, hide, show};
+pub use macos::{correction, hide, show, spelled_right};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
@@ -166,9 +258,12 @@ mod other {
     pub fn correction(_word: String, _wait: std::time::Duration) -> Option<String> {
         None
     }
+    pub fn spelled_right(_word: String, _wait: std::time::Duration) -> Option<bool> {
+        None
+    }
 }
 #[cfg(not(target_os = "macos"))]
-pub use other::{correction, hide, show};
+pub use other::{correction, hide, show, spelled_right};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -178,7 +273,8 @@ mod macos {
     use objc2::runtime::AnyObject;
     use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
     use objc2_app_kit::{
-        NSAnimatablePropertyContainer, NSAnimationContext, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSCellImagePosition,
+        NSAnimatablePropertyContainer, NSAnimationContext, NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton,
+        NSCellImagePosition,
         NSColor, NSControl, NSControlSize, NSFont, NSImage, NSPanel, NSPopUpMenuWindowLevel, NSScreen, NSSpellChecker,
         NSTextField, NSTitlePosition, NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
     };
@@ -187,8 +283,14 @@ mod macos {
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
 
-    /// Every card, notice, bar and label shares one corner radius.
+    /// Cards, notices and labels share one corner radius.
     const RADIUS: f64 = 6.0;
+    const BAR_RADIUS: f64 = 10.0;
+    const RESULT_RADIUS: f64 = 12.0;
+    const RESULT_WIDTH: f64 = 440.0;
+    const RESULT_PAD: f64 = 14.0;
+    const RESULT_GAP: f64 = 10.0;
+    const RESULT_LINES: isize = 14;
     const PAD_X: f64 = 8.0;
     const PAD_Y: f64 = 5.0;
     const LABEL_PAD_X: f64 = 6.0;
@@ -207,10 +309,12 @@ mod macos {
     enum Backdrop {
         /// Nothing: the app shows through around the text.
         Clear,
-        /// A plain filled shape, for a suggestion that is not inline.
-        Label,
-        /// A bordered, shadowed shape, for cards, notices and the bar.
-        Panel,
+        /// A plain filled shape with this corner radius, for a suggestion
+        /// that is not inline.
+        Label(f64),
+        /// A bordered, shadowed shape with this corner radius, for cards,
+        /// notices and the bar.
+        Panel(f64),
     }
 
     struct BarState {
@@ -302,8 +406,10 @@ mod macos {
     fn add_backdrop(parts: &mut Parts, content: &NSView, backdrop: Backdrop, mtm: MainThreadMarker) -> Option<Retained<NSBox>> {
         let shape = match backdrop {
             Backdrop::Clear => return None,
-            Backdrop::Label => rounded_box(RADIUS, &NSColor::textBackgroundColor(), None, mtm),
-            Backdrop::Panel => rounded_box(RADIUS, &NSColor::windowBackgroundColor(), Some(&NSColor::separatorColor()), mtm),
+            Backdrop::Label(radius) => rounded_box(radius, &NSColor::textBackgroundColor(), None, mtm),
+            Backdrop::Panel(radius) => {
+                rounded_box(radius, &NSColor::windowBackgroundColor(), Some(&NSColor::separatorColor()), mtm)
+            }
         };
         keep(parts, content, Retained::into_super(shape.clone()));
         Some(shape)
@@ -373,12 +479,16 @@ mod macos {
         (width, height)
     }
 
-    /// Adds the bar's buttons from `at` rightwards and returns their size.
+    /// Adds buttons from `at` rightwards and returns their size. On a
+    /// `toolbar` a button shows its edge only under the pointer, and the
+    /// close button is a lone icon after a divider.
+    #[allow(clippy::too_many_arguments)]
     fn add_bar(
         parts: &mut Parts,
         content: &NSView,
         items: &[(String, String)],
         icons: bool,
+        toolbar: bool,
         presses: Sender<String>,
         at: (f64, f64),
         mtm: MainThreadMarker,
@@ -399,16 +509,32 @@ mod macos {
             button.setTag(index as isize);
             button.setControlSize(NSControlSize::Small);
             button.setFont(Some(&font));
+            let closes = toolbar && id == "bar:close";
+            if toolbar {
+                button.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+                button.setShowsBorderOnlyWhileMouseInside(true);
+            }
             // A symbol this macOS does not have leaves the title alone.
-            let symbol = bar_symbol(id).filter(|_| icons).and_then(|name| {
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+            let symbol = bar_symbol(id).filter(|_| icons || closes).and_then(|name| {
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), Some(&NSString::from_str(title)))
             });
             if let Some(symbol) = symbol {
                 button.setImage(Some(&symbol));
-                button.setImagePosition(NSCellImagePosition::ImageLeading);
+                if closes {
+                    button.setTitle(&NSString::from_str(""));
+                    button.setImagePosition(NSCellImagePosition::ImageOnly);
+                } else {
+                    button.setImagePosition(NSCellImagePosition::ImageLeading);
+                }
             }
             button.sizeToFit();
             let size = button.frame().size;
+            if closes && index > 0 {
+                let line = rounded_box(0.0, &NSColor::separatorColor(), None, mtm);
+                line.setFrame(NSRect::new(NSPoint::new(x + GAP, at.1 + 3.0), NSSize::new(1.0, (tallest.max(size.height) - 6.0).max(1.0))));
+                keep(parts, content, Retained::into_super(line));
+                x += GAP * 2.0 + 1.0;
+            }
             button.setFrameOrigin(NSPoint::new(x, at.1));
             x += size.width + GAP;
             tallest = tallest.max(size.height);
@@ -434,6 +560,7 @@ mod macos {
         let display_height = main_display.frame().size.height;
         let caret = anchor.caret.map(|rect| to_appkit(rect, display_height));
         let beside = beside(&anchor).map(|rect| to_appkit(rect, display_height));
+        let card_at = card_anchor(&anchor).map(|rect| to_appkit(rect, display_height));
         let holds = |screen: &Rect, at: &Rect| {
             at.x >= screen.x && at.x < screen.x + screen.width && at.y >= screen.y && at.y < screen.y + screen.height
         };
@@ -468,40 +595,117 @@ mod macos {
             let (backdrop, frame) = match &view {
                 View::Suggestion { text, accept_key } => match (ghost_mode(look.style, text, &anchor), caret) {
                     (GhostMode::Inline, Some(caret)) => {
-                        let size =
-                            add_text(parts, &content, text, accept_key.as_deref(), ghost_size, &ghost_colour, (0.0, 0.0), true, mtm);
-                        (Backdrop::Clear, inline_frame(caret, size, screen))
+                        let field = anchor.frame.map(|rect| to_appkit(rect, display_height));
+                        let room = ghost_room(caret, field, screen);
+                        let font = NSFont::systemFontOfSize(ghost_size);
+                        let measure = |text: &str| {
+                            let words = label(text, &font, &ghost_colour, mtm);
+                            words.sizeToFit();
+                            words.frame().size
+                        };
+                        let width_of = |text: &str| if text.is_empty() { 0.0 } else { measure(text).width - TEXT_INSET * 2.0 };
+                        let first = (room.right - caret.x).max(0.0);
+                        let lines = ghost_lines(text, first, room.right - room.left, room.max_lines, &width_of);
+                        let within = Rect { x: screen.x, y: screen.y, width: room.right - screen.x, height: screen.height };
+                        if lines.len() <= 1 {
+                            let Some(line) = lines.first() else {
+                                parts.panel.orderOut(None);
+                                return;
+                            };
+                            // The key follows text that leaves room for it.
+                            let key_width = accept_key.as_deref().map_or(0.0, |key| width_of(key) + KEY_GAP + KEY_PAD_X * 2.0);
+                            let key = accept_key.as_deref().filter(|_| width_of(line) + key_width <= first);
+                            let size = add_text(parts, &content, line, key, ghost_size, &ghost_colour, (0.0, 0.0), true, mtm);
+                            (Backdrop::Clear, inline_frame(caret, size, within))
+                        } else {
+                            // One row per line, each as tall as the app's
+                            // own line. A row below the field is over other
+                            // content, so it gets a fill to stay readable.
+                            let row = caret.height.max(1.0);
+                            let text_height = measure("Ag").height;
+                            let bottom = caret.y - row * (lines.len() - 1) as f64;
+                            let field_bottom = field.map_or(f64::MIN, |field| field.y);
+                            for (index, line) in lines.iter().enumerate().filter(|(_, line)| !line.is_empty()) {
+                                let x = if index == 0 { caret.x - room.left } else { 0.0 };
+                                let y = row * (lines.len() - 1 - index) as f64;
+                                if bottom + y < field_bottom {
+                                    let fill = rounded_box(0.0, &NSColor::textBackgroundColor(), None, mtm);
+                                    fill.setFrame(NSRect::new(
+                                        NSPoint::new(0.0, y),
+                                        NSSize::new(width_of(line) + TEXT_INSET * 2.0, row),
+                                    ));
+                                    keep(parts, &content, Retained::into_super(fill));
+                                }
+                                let at = (x, y + (row - text_height) / 2.0);
+                                add_text(parts, &content, line, None, ghost_size, &ghost_colour, at, true, mtm);
+                            }
+                            let frame = Rect { x: room.left, y: bottom, width: room.right - room.left, height: row * lines.len() as f64 };
+                            (Backdrop::Clear, Some(frame))
+                        }
                     }
                     _ => {
+                        // Under a guessed cursor the label is a plain box
+                        // with no key drawn: it is not at the text.
+                        let exact = caret_is_exact(&anchor);
+                        let key = accept_key.as_deref().filter(|_| exact);
+                        let backdrop = Backdrop::Label(if exact { RADIUS } else { 0.0 });
                         let pad = (LABEL_PAD_X, LABEL_PAD_Y);
-                        let size = padded(parts, Backdrop::Label, pad, &mut |parts| {
-                            add_text(parts, &content, text, accept_key.as_deref(), ghost_size, &ghost_colour, pad, false, mtm)
+                        let size = padded(parts, backdrop, pad, &mut |parts| {
+                            add_text(parts, &content, text, key, ghost_size, &ghost_colour, pad, false, mtm)
                         });
                         let (x, y) = place_label(beside, size, screen);
-                        (Backdrop::Label, Some(Rect { x, y, width: size.0, height: size.1 }))
+                        (backdrop, Some(Rect { x, y, width: size.0, height: size.1 }))
                     }
                 },
                 View::Text { text } => {
-                    let size = padded(parts, Backdrop::Panel, (PAD_X, PAD_Y), &mut |parts| {
+                    let size = padded(parts, Backdrop::Panel(RADIUS), (PAD_X, PAD_Y), &mut |parts| {
                         add_text(parts, &content, text, None, FONT_SIZE, &NSColor::labelColor(), (PAD_X, PAD_Y), false, mtm)
                     });
                     let (x, y) = place(beside, size, screen);
-                    (Backdrop::Panel, Some(Rect { x, y, width: size.0, height: size.1 }))
+                    (Backdrop::Panel(RADIUS), Some(Rect { x, y, width: size.0, height: size.1 }))
                 }
                 View::Bar { items } => {
-                    let size = padded(parts, Backdrop::Panel, (PAD_X, PAD_Y), &mut |parts| {
-                        add_bar(parts, &content, items, look.bar_icons, presses.clone(), (PAD_X, PAD_Y), mtm)
+                    let size = padded(parts, Backdrop::Panel(BAR_RADIUS), (PAD_X, PAD_Y), &mut |parts| {
+                        add_bar(parts, &content, items, look.bar_icons, true, presses.clone(), (PAD_X, PAD_Y), mtm)
                     });
-                    let (x, y) = place(beside, size, screen);
-                    (Backdrop::Panel, Some(Rect { x, y, width: size.0, height: size.1 }))
+                    let (x, y) = place_card(card_at, size, screen);
+                    (Backdrop::Panel(BAR_RADIUS), Some(Rect { x, y, width: size.0, height: size.1 }))
+                }
+                View::Result { title, body, quiet, buttons } => {
+                    // Built from the bottom up: buttons, the text, the title.
+                    let shape = add_backdrop(parts, &content, Backdrop::Panel(RESULT_RADIUS), mtm);
+                    let inner = RESULT_WIDTH - RESULT_PAD * 2.0;
+                    let row = add_bar(parts, &content, buttons, look.bar_icons, false, presses.clone(), (RESULT_PAD, RESULT_PAD), mtm);
+                    let words = NSTextField::wrappingLabelWithString(&NSString::from_str(body), mtm);
+                    words.setSelectable(false);
+                    words.setFont(Some(&NSFont::systemFontOfSize(FONT_SIZE)));
+                    let ink = if *quiet { NSColor::secondaryLabelColor() } else { NSColor::labelColor() };
+                    words.setTextColor(Some(&ink));
+                    words.setMaximumNumberOfLines(RESULT_LINES);
+                    words.setPreferredMaxLayoutWidth(inner);
+                    let words_height = words.sizeThatFits(NSSize::new(inner, 600.0)).height;
+                    let words_y = RESULT_PAD + row.1 + RESULT_GAP;
+                    words.setFrame(NSRect::new(NSPoint::new(RESULT_PAD, words_y), NSSize::new(inner, words_height)));
+                    keep(parts, &content, Retained::into_super(Retained::into_super(words)));
+                    let head = label(title, &NSFont::boldSystemFontOfSize(FONT_SIZE - 2.0), &NSColor::secondaryLabelColor(), mtm);
+                    head.sizeToFit();
+                    let head_y = words_y + words_height + RESULT_GAP;
+                    head.setFrameOrigin(NSPoint::new(RESULT_PAD, head_y));
+                    let size = (RESULT_WIDTH, head_y + head.frame().size.height + RESULT_PAD);
+                    keep(parts, &content, Retained::into_super(Retained::into_super(head)));
+                    if let Some(shape) = shape {
+                        shape.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(size.0, size.1)));
+                    }
+                    let (x, y) = place_card(card_at, size, screen);
+                    (Backdrop::Panel(RESULT_RADIUS), Some(Rect { x, y, width: size.0, height: size.1 }))
                 }
             };
             let Some(frame) = frame.filter(|frame| frame.width > 0.0 && frame.height > 0.0) else {
                 parts.panel.orderOut(None);
                 return;
             };
-            parts.panel.setIgnoresMouseEvents(!matches!(view, View::Bar { .. }));
-            parts.panel.setHasShadow(backdrop == Backdrop::Panel);
+            parts.panel.setIgnoresMouseEvents(!matches!(view, View::Bar { .. } | View::Result { .. }));
+            parts.panel.setHasShadow(matches!(backdrop, Backdrop::Panel(_)));
             parts.panel.setFrame_display(
                 NSRect::new(NSPoint::new(frame.x, frame.y), NSSize::new(frame.width, frame.height)),
                 true,
@@ -575,6 +779,19 @@ mod macos {
         });
         answer.recv_timeout(wait).ok().flatten()
     }
+
+    /// Whether macOS finds `word` spelled right, or None when the main
+    /// thread did not answer within `wait`.
+    pub fn spelled_right(word: String, wait: Duration) -> Option<bool> {
+        let (reply, answer) = mpsc::channel();
+        DispatchQueue::main().exec_async(move || {
+            let checker = NSSpellChecker::sharedSpellChecker();
+            let wrong = checker.checkSpellingOfString_startingAt(&NSString::from_str(&word), 0);
+            // The caller may have stopped waiting.
+            let _ = reply.send(wrong.length == 0);
+        });
+        answer.recv_timeout(wait).ok()
+    }
 }
 
 #[cfg(test)]
@@ -632,6 +849,42 @@ mod tests {
         assert_eq!(taller.y, 498.0);
     }
 
+    fn ten_a_letter(text: &str) -> f64 {
+        text.chars().count() as f64 * 10.0
+    }
+
+    #[test]
+    fn a_suggestion_wraps_at_the_field_edge_in_whole_words() {
+        let lines = ghost_lines(" by adjusting the padding", 130.0, 200.0, 4, &ten_a_letter);
+        assert_eq!(lines, [" by adjusting", "the padding"]);
+        // A first word with no room starts on the next line.
+        assert_eq!(ghost_lines("adjusting it", 30.0, 200.0, 4, &ten_a_letter), ["", "adjusting it"]);
+        // Words past the last line are left out, never half a word.
+        assert_eq!(ghost_lines("one two three four", 70.0, 70.0, 2, &ten_a_letter), ["one two", "three"]);
+        assert_eq!(ghost_lines("one two", 35.0, 200.0, 1, &ten_a_letter), ["one"]);
+        assert!(ghost_lines("adjusting", 30.0, 200.0, 1, &ten_a_letter).is_empty());
+        // A word wider than the field still shows, on a line of its own.
+        assert_eq!(ghost_lines("a incomprehensibilities", 50.0, 100.0, 4, &ten_a_letter), ["a", "incomprehensibilities"]);
+    }
+
+    #[test]
+    fn a_suggestion_has_the_room_of_its_field() {
+        let field = Rect { x: 100.0, y: 300.0, width: 400.0, height: 80.0 };
+        let caret = Rect { x: 350.0, y: 340.0, width: 1.0, height: 18.0 };
+        assert_eq!(ghost_room(caret, Some(field), SCREEN), GhostRoom { left: 108.0, right: 492.0, max_lines: 4 });
+        // A field one line tall never wraps.
+        let one_line = Rect { height: 24.0, ..field };
+        assert_eq!(ghost_room(caret, Some(one_line), SCREEN).max_lines, 1);
+        // No line goes below the screen.
+        let low = Rect { y: 20.0, ..caret };
+        assert_eq!(ghost_room(low, Some(field), SCREEN).max_lines, 2);
+        // A field wider than the screen ends at the screen.
+        let wide = Rect { width: 2000.0, ..field };
+        assert_eq!(ghost_room(caret, Some(wide), SCREEN).right, 1000.0);
+        // With no field it is one line from the cursor to the screen's edge.
+        assert_eq!(ghost_room(caret, None, SCREEN), GhostRoom { left: 350.0, right: 1000.0, max_lines: 1 });
+    }
+
     #[test]
     fn inline_text_is_cut_at_the_screen_edge() {
         let near_edge = Rect { x: 950.0, ..CARET };
@@ -655,6 +908,36 @@ mod tests {
             caret: caret.then_some(ScreenRect { x: 10.0, y: 100.0, width: 0.0, height: 20.0 }),
             estimated,
             frame: frame.then_some(ScreenRect { x: 5.0, y: 90.0, width: 400.0, height: 200.0 }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_guessed_cursor_takes_inline_text_only_in_an_empty_field() {
+        use SuggestionStyle::Inline;
+        let empty = Anchor { empty: true, ..anchor(true, true, true) };
+        assert_eq!(ghost_mode(Inline, "world", &empty), GhostMode::Inline);
+        assert_eq!(ghost_mode(Inline, "world", &anchor(true, true, true)), GhostMode::Label, "a field with text");
+        assert_eq!(ghost_mode(Inline, "world", &Anchor { empty: true, ..anchor(false, true, true) }), GhostMode::Label);
+        assert!(!caret_is_exact(&empty));
+        assert!(caret_is_exact(&anchor(true, false, true)));
+    }
+
+    #[test]
+    fn the_toolbar_goes_under_the_selected_text_when_the_app_says_where_it_is() {
+        let selection = ScreenRect { x: 40.0, y: 120.0, width: 90.0, height: 18.0 };
+        let selected = Anchor { selection: Some(selection), ..anchor(true, false, true) };
+        assert_eq!(card_anchor(&selected), Some(selection));
+        let exact = anchor(true, false, true);
+        assert_eq!(card_anchor(&exact), exact.caret);
+        let at = Rect { x: 300.0, y: 500.0, width: 90.0, height: 18.0 };
+        assert_eq!(place_card(Some(at), (200.0, 24.0), SCREEN), (300.0, 500.0 - 24.0 - 8.0));
+    }
+
+    #[test]
+    fn the_toolbar_and_result_buttons_have_icons() {
+        for id in ["bar:more", "bar:close", "result:retry", "result:copy", "result:replace"] {
+            assert!(bar_symbol(id).is_some(), "{id}");
         }
     }
 
@@ -701,6 +984,7 @@ mod tests {
         use objc2_foundation::NSString;
         let mut ids: Vec<String> = misa_writing::actions::built_in().into_iter().map(|action| action.id).collect();
         ids.push("custom:bullets".into());
+        ids.extend(["bar:more", "bar:close", "result:retry", "result:copy", "result:replace"].map(String::from));
         for id in ids {
             let name = bar_symbol(&id).unwrap();
             let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None);

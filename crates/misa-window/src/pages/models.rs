@@ -9,9 +9,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use crate::app::{Section, Shell, Start};
-use crate::parts::{IconType, capitalised, Failed, Group, Page, Row, Says, TOGGLE};
+use crate::parts::{IconType, capitalised, Failed, Group, Page, Row, SaveStatus, Says, Sends, TOGGLE};
 use crate::recorder::{self, JobModels, ModelsState};
-use crate::ui::button::{Button, ButtonSize};
 use crate::ui::input::Input;
 
 /// The agent jobs, in the order the page lists them.
@@ -51,6 +50,7 @@ pub struct Send {
 pub enum Act {
     Press(String),
     Type(&'static str, String),
+    /// The job's model field was left, or Enter was pressed in it.
     Save(&'static str),
 }
 
@@ -65,6 +65,8 @@ pub struct Models {
     /// What each field last showed from Misa. A read fills a field only while
     /// its text still matches, so it never wipes a model being typed.
     filled: [String; 4],
+    /// The changes on their way to Misa, one at a time.
+    pub sends: Sends<Send>,
 }
 
 impl Models {
@@ -106,11 +108,11 @@ impl Models {
                 (!pick.picked).then_some(Send { row: pick.row, route: pick.route, body: pick.body })
             }
             // The typed model goes with the runner the job uses now. An empty
-            // field clears a saved model, and sends nothing when none is saved.
+            // field clears a saved model. The model already saved sends nothing.
             Act::Save(job) => {
                 let state = job_of(self.live()?, job)?;
                 let typed = self.typed[index_of(job)?].trim();
-                if state.runner == "none" || (typed.is_empty() && saved_model(state).is_none()) {
+                if state.runner == "none" || typed == saved_model(state).unwrap_or_default() {
                     return None;
                 }
                 let model = if typed.is_empty() { Value::Null } else { json!(typed) };
@@ -318,29 +320,14 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
                     if on_ollama && listed {
                         Choices { name: "{label} Ollama model", picks: starting(&all, &format!("{job}:ollama:")), on }
                     }
-                    form {
-                        class: "flex items-center gap-2",
-                        onsubmit: move |event| {
-                            event.prevent_default();
-                            on.call(Act::Save(job));
-                        },
-                        Input {
-                            id: "{job}-model",
-                            class: "h-8 flex-1 font-mono",
-                            placeholder: in_use,
-                            value: typed,
-                            disabled: !can_save,
-                            oninput: move |event: FormEvent| on.call(Act::Type(job, event.value())),
-                        }
-                        Button {
-                            id: "{job}-model-save",
-                            size: ButtonSize::Sm,
-                            button_type: "submit",
-                            aria_label: "Save {label} model",
-                            disabled: !can_save,
-                            icons::Save {}
-                            "Save"
-                        }
+                    Input {
+                        id: "{job}-model",
+                        class: "h-8 font-mono",
+                        placeholder: in_use,
+                        value: typed,
+                        disabled: !can_save,
+                        oninput: move |event: FormEvent| on.call(Act::Type(job, event.value())),
+                        oncommit: move |_| on.call(Act::Save(job)),
                     }
                     if let Some(words) = refused {
                         Failed { "{words}" }
@@ -364,7 +351,7 @@ pub fn ModelsView(models: Models, on: EventHandler<Act>) -> Element {
     let speech = starting(&picks(live), "speech:");
     let speech_refused = models.refused.get("speech").cloned();
     rsx! {
-        Page { title: "AI models",
+        Page { title: "AI models", action: rsx! { SaveStatus { state: models.sends.state() } },
             Group { title: "Agent jobs", icon: IconType::Bot,
                 for job in JOBS {
                     JobRow { key: "{job}", job, models: models.clone(), on }
@@ -418,10 +405,16 @@ pub fn ModelsPage() -> Element {
             models: models.read().clone(),
             on: move |act: Act| {
                 let Some(send) = models.write().act(act) else { return };
+                let Some(first) = models.write().sends.start(send) else { return };
                 spawn(async move {
-                    let sent = recorder::change(&data_dir.peek().clone(), send.route, send.body).await;
-                    if models.write().sent(send.row, sent) {
-                        reload();
+                    let mut next = Some(first);
+                    while let Some(send) = next {
+                        let sent = recorder::change(&data_dir.peek().clone(), send.route, send.body).await;
+                        let kept = models.write().sent(send.row, sent);
+                        if kept {
+                            reload();
+                        }
+                        next = models.write().sends.ended(kept);
                     }
                 });
             },

@@ -13,6 +13,10 @@ pub enum Panel {
     None,
     /// A suggestion, a typo card or an emoji row: the panel keys act on it.
     Showing,
+    /// The action toolbar, opened by its shortcut: digits pick an action.
+    Bar { count: usize },
+    /// An action's result card. Its keys work once the result is `ready`.
+    Result { ready: bool },
 }
 
 /// What the tap may do right now. The service replaces it after every read
@@ -52,7 +56,21 @@ pub enum Signal {
     Proofread,
     Toggle,
     PauseApp,
+    /// The toolbar action at this place, counted from zero.
+    BarPick(usize),
+    /// Close the toolbar or the result card.
+    CloseCard,
+    ResultReplace,
+    ResultRetry,
+    ResultCopy,
 }
+
+const ESCAPE: u16 = 0x35;
+const RETURN: u16 = 0x24;
+const KEY_R: u16 = 0x0F;
+const KEY_C: u16 = 0x08;
+/// The key codes of 1 to 9, in that order.
+const DIGITS: [u16; 9] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
@@ -138,6 +156,21 @@ impl Tap {
             };
             return if allowed { Decision::take(signal) } else { Decision::pass(None) };
         }
+        let plain = !(held.control || held.option || held.shift || held.command);
+        let only_command = held.command && !(held.control || held.option || held.shift);
+        match snapshot.panel {
+            _ if snapshot.secure => {}
+            Panel::Bar { .. } | Panel::Result { .. } if plain && code == ESCAPE => return Decision::take(Signal::CloseCard),
+            Panel::Bar { count } if plain => {
+                if let Some(place) = DIGITS.iter().position(|digit| *digit == code).filter(|place| *place < count) {
+                    return Decision::take(Signal::BarPick(place));
+                }
+            }
+            Panel::Result { ready: true } if plain && code == RETURN => return Decision::take(Signal::ResultReplace),
+            Panel::Result { ready: true } if only_command && code == KEY_R => return Decision::take(Signal::ResultRetry),
+            Panel::Result { ready: true } if only_command && code == KEY_C => return Decision::take(Signal::ResultCopy),
+            _ => {}
+        }
         if snapshot.watching && snapshot.panel == Panel::Showing {
             let keys = &snapshot.keys;
             if matches(keys.real_tab) {
@@ -165,7 +198,6 @@ mod tests {
 
     const TAB: u16 = 0x30;
     const GRAVE: u16 = 0x32;
-    const ESCAPE: u16 = 0x35;
     const KEY_A: u16 = 0x00;
 
     fn snapshot(panel: Panel) -> Snapshot {
@@ -195,6 +227,41 @@ mod tests {
         assert_eq!(tap.decide(&showing, key(GRAVE, none())), Decision::take(Signal::AcceptAll));
         assert_eq!(tap.decide(&showing, key(ESCAPE, none())), Decision::take(Signal::Dismiss));
         assert_eq!(tap.decide(&snapshot(Panel::None), key(ESCAPE, none())).verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn the_toolbar_takes_escape_and_the_digits_of_its_actions() {
+        let bar = snapshot(Panel::Bar { count: 2 });
+        let mut tap = Tap::default();
+        assert_eq!(tap.decide(&bar, key(DIGITS[0], none())), Decision::take(Signal::BarPick(0)));
+        assert_eq!(tap.decide(&bar, key(DIGITS[1], none())), Decision::take(Signal::BarPick(1)));
+        assert_eq!(tap.decide(&bar, key(DIGITS[2], none())).verdict, Verdict::Pass);
+        assert_eq!(tap.decide(&bar, key(DIGITS[0], Held { shift: true, ..none() })).verdict, Verdict::Pass);
+        assert_eq!(tap.decide(&bar, key(ESCAPE, none())), Decision::take(Signal::CloseCard));
+        assert_eq!(tap.decide(&bar, key(KEY_A, none())).verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn a_result_card_takes_its_keys_only_once_the_result_is_ready() {
+        let command = Held { command: true, ..none() };
+        let ready = snapshot(Panel::Result { ready: true });
+        let mut tap = Tap::default();
+        assert_eq!(tap.decide(&ready, key(RETURN, none())), Decision::take(Signal::ResultReplace));
+        assert_eq!(tap.decide(&ready, key(KEY_R, command)), Decision::take(Signal::ResultRetry));
+        assert_eq!(tap.decide(&ready, key(KEY_C, command)), Decision::take(Signal::ResultCopy));
+        assert_eq!(tap.decide(&ready, key(ESCAPE, none())), Decision::take(Signal::CloseCard));
+        let working = snapshot(Panel::Result { ready: false });
+        assert_eq!(tap.decide(&working, key(RETURN, none())).verdict, Verdict::Pass);
+        assert_eq!(tap.decide(&working, key(KEY_C, command)).verdict, Verdict::Pass);
+        assert_eq!(tap.decide(&working, key(ESCAPE, none())), Decision::take(Signal::CloseCard));
+    }
+
+    #[test]
+    fn a_password_field_keeps_every_card_key() {
+        let mut secure = snapshot(Panel::Bar { count: 3 });
+        secure.secure = true;
+        assert_eq!(Tap::default().decide(&secure, key(ESCAPE, none())).verdict, Verdict::Pass);
+        assert_eq!(Tap::default().decide(&secure, key(DIGITS[0], none())).verdict, Verdict::Pass);
     }
 
     #[test]

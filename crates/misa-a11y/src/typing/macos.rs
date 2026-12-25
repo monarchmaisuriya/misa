@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cidre::{arc, ax, cf, cg, ns};
 
 use super::{
-    caret_from_bounds, estimated_caret, is_own_event, split_at_utf16, text_tree_ask, web_engine_at,
-    FocusedField, Held, ScreenRect, TapEvent, Verdict, OWN_EVENT_MARK,
+    caret_from_bounds, estimated_caret, is_own_event, plausible_bounds, split_at_utf16,
+    text_tree_ask, web_engine_at, CaretLookups, FocusedField, Held, ScreenRect, TapEvent,
+    TextTreeAsk, TextTreeRetry, Verdict, OWN_EVENT_MARK,
 };
 use crate::incognito::window::is_element_private;
 use crate::tree::macos_lines::AXUIElementCopyParameterizedAttributeValue;
@@ -83,6 +84,104 @@ fn bounds_for_range(element: &ax::UiElement, location: isize, length: isize) -> 
     Some(screen_rect(ax_value(&out)?.cg_rect()?))
 }
 
+fn param_value(
+    element: &ax::UiElement,
+    name: &cf::String,
+    parameter: &cf::Type,
+) -> Option<arc::R<cf::Type>> {
+    let mut out: Option<arc::R<cf::Type>> = None;
+    let status =
+        unsafe { AXUIElementCopyParameterizedAttributeValue(element, name, parameter, &mut out) };
+    if !status.is_ok() {
+        return None;
+    }
+    out
+}
+
+/// The selection as a pair of text markers: values only the app can read,
+/// which web apps use in place of character counts.
+fn selected_marker_range(element: &ax::UiElement) -> Option<arc::R<cf::Type>> {
+    let name = ax::Attr::with_string(cf::str!(c"AXSelectedTextMarkerRange"));
+    element.attr_value(name).ok()
+}
+
+fn marker_range_bounds(element: &ax::UiElement, range: &cf::Type) -> Option<ScreenRect> {
+    let out = param_value(element, cf::str!(c"AXBoundsForTextMarkerRange"), range)?;
+    Some(screen_rect(ax_value(&out)?.cg_rect()?))
+}
+
+fn bounds_between_markers(
+    element: &ax::UiElement,
+    from: &cf::Type,
+    to: &cf::Type,
+) -> Option<ScreenRect> {
+    let pair = cf::Array::from_type_refs(&[from, to])?;
+    let range = param_value(
+        element,
+        cf::str!(c"AXTextMarkerRangeForUnorderedTextMarkers"),
+        &pair,
+    )?;
+    marker_range_bounds(element, &range)
+}
+
+fn selection_bounds_by_marker(element: &ax::UiElement) -> Option<ScreenRect> {
+    marker_range_bounds(element, &*selected_marker_range(element)?)
+        .filter(|rect| plausible_bounds(*rect, false))
+}
+
+/// Answers the cursor questions from one element.
+struct ElementLookups<'a> {
+    element: &'a ax::UiElement,
+    /// The text marker at the end of the selection, once it was asked for.
+    end_marker: Option<Option<arc::R<cf::Type>>>,
+}
+
+impl<'a> ElementLookups<'a> {
+    fn end_marker(&mut self) -> Option<(&'a ax::UiElement, &cf::Type)> {
+        let element = self.element;
+        let marker = self.end_marker.get_or_insert_with(|| {
+            let range = selected_marker_range(element)?;
+            param_value(
+                element,
+                cf::str!(c"AXEndTextMarkerForTextMarkerRange"),
+                &range,
+            )
+        });
+        Some((element, marker.as_deref()?))
+    }
+}
+
+impl CaretLookups for ElementLookups<'_> {
+    fn range_bounds(&mut self, location: usize, length: usize) -> Option<ScreenRect> {
+        bounds_for_range(self.element, location as isize, length as isize)
+    }
+
+    fn line_bounds(&mut self) -> Option<ScreenRect> {
+        let (element, end) = self.end_marker()?;
+        let line = param_value(
+            element,
+            cf::str!(c"AXLineTextMarkerRangeForTextMarker"),
+            end,
+        )?;
+        marker_range_bounds(element, &line)
+    }
+
+    fn marker_bounds(&mut self) -> Option<ScreenRect> {
+        let (element, end) = self.end_marker()?;
+        bounds_between_markers(element, end, end)
+    }
+
+    fn previous_marker_bounds(&mut self) -> Option<ScreenRect> {
+        let (element, end) = self.end_marker()?;
+        let previous = param_value(
+            element,
+            cf::str!(c"AXPreviousTextMarkerForTextMarker"),
+            end,
+        )?;
+        bounds_between_markers(element, &previous, end)
+    }
+}
+
 fn frame_of(element: &ax::UiElement) -> Option<ScreenRect> {
     let pos = element.attr_value(ax::attr::pos()).ok()?;
     let size = element.attr_value(ax::attr::size()).ok()?;
@@ -97,9 +196,34 @@ fn frame_of(element: &ax::UiElement) -> Option<ScreenRect> {
 
 /// Apps already asked for their text tree. Asking again makes a web app
 /// rebuild the tree, which can type a half-composed word into the field
-/// twice, so each process is asked once. A process is its id and its start
-/// time, because macOS gives a finished process's id to a later one.
-static ASKED_FOR_TEXT_TREE: Mutex<Option<HashMap<i32, ProcessStart>>> = Mutex::new(None);
+/// twice, so a request that went through is never repeated. A process is its
+/// id and its start time, because macOS gives a finished process's id to a
+/// later one.
+static ASKED_FOR_TEXT_TREE: Mutex<Option<HashMap<i32, TextTreeRequest>>> = Mutex::new(None);
+
+struct TextTreeRequest {
+    start: ProcessStart,
+    retry: TextTreeRetry,
+    /// The switches the app has not taken yet; `None` until the first try
+    /// worked out which ones it needs.
+    unset: Option<TextTreeAsk>,
+}
+
+impl TextTreeRequest {
+    fn new(start: ProcessStart) -> Self {
+        Self {
+            start,
+            retry: TextTreeRetry::default(),
+            unset: None,
+        }
+    }
+}
+
+/// Milliseconds on a clock that never goes back.
+fn steady_ms() -> u64 {
+    static FIRST_CALL: OnceLock<Instant> = OnceLock::new();
+    FIRST_CALL.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 /// Seconds and microseconds since 1970 at which a process started.
 type ProcessStart = (u64, u64);
@@ -116,21 +240,54 @@ fn process_start(pid: i32) -> Option<ProcessStart> {
     })
 }
 
-/// True the first time a process is seen, and never again for it.
-fn first_ask(asked: &mut HashMap<i32, ProcessStart>, pid: i32, start: ProcessStart) -> bool {
-    asked.insert(pid, start) != Some(start)
+/// True when the process may be asked at `now_ms`: the first time it is
+/// seen, and again after a wait for as long as `TextTreeRetry` allows.
+fn start_ask(
+    asked: &mut HashMap<i32, TextTreeRequest>,
+    pid: i32,
+    start: ProcessStart,
+    now_ms: u64,
+) -> bool {
+    let request = asked
+        .entry(pid)
+        .or_insert_with(|| TextTreeRequest::new(start));
+    if request.start != start {
+        *request = TextTreeRequest::new(start);
+    }
+    request.retry.start_try(now_ms)
 }
 
-fn is_on(app: &ax::UiElement, attr: &ax::Attr) -> bool {
-    app.attr_value(attr).is_ok_and(|value| {
-        value.get_type_id() == cf::Boolean::type_id()
-            && unsafe { std::mem::transmute::<&cf::Type, &cf::Boolean>(&value) }.value()
-    })
+/// Sets one switch on. False only when the app did not answer, which is
+/// what an app that is still starting does; any other refusal is final.
+fn switch_on(app: &mut ax::UiElement, pid: i32, name: &str) -> bool {
+    let name = cf::String::from_str(name);
+    let attr = ax::Attr::with_string(&name);
+    match app.attr_value(attr) {
+        Ok(value)
+            if value.get_type_id() == cf::Boolean::type_id()
+                && unsafe { std::mem::transmute::<&cf::Type, &cf::Boolean>(&value) }.value() =>
+        {
+            return true;
+        }
+        Err(e) if e == ax::err::CANNOT_COMPLETE => return false,
+        _ => {}
+    }
+    match app.set_attr(attr, cf::Boolean::value_true()) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!("typing: pid {pid} did not take the text tree request: {e:?}");
+            e != ax::err::CANNOT_COMPLETE
+        }
+    }
 }
 
-/// Asks the app `pid` to build its text tree, once per process. Web apps
-/// build it only for a program that asks, and give no cursor place without
-/// it. A switch that is already on is left alone, and none is ever set off.
+/// Asks the app `pid` to build its text tree. Web apps build it only for a
+/// program that asks, and give no cursor place without it. A switch that is
+/// already on is left alone, and none is ever set off.
+///
+/// This is called on every read of the focused field and never waits: a
+/// process is asked once, and one that did not answer is asked again by a
+/// later call.
 ///
 /// This writes to the other app: the caller decides whether it may, and
 /// passes the app's `compatibility` rule.
@@ -139,32 +296,36 @@ pub fn ask_for_text_tree(pid: i32, compatibility: bool) {
         return;
     };
     let mut asked = ASKED_FOR_TEXT_TREE.lock().unwrap_or_else(|e| e.into_inner());
-    if !first_ask(asked.get_or_insert_with(HashMap::new), pid, start) {
+    let requests = asked.get_or_insert_with(HashMap::new);
+    if !start_ask(requests, pid, start, steady_ms()) {
         return;
     }
+    let unset = requests.get(&pid).and_then(|request| request.unset);
     drop(asked);
-    let engine = cidre::objc::ar_pool(|| {
-        ns::RunningApp::with_pid(pid)
-            .and_then(|app| app.bundle_url())
-            .and_then(|url| url.path())
-            .map(|path| web_engine_at(Path::new(&path.to_string())))
+    let unset = unset.or_else(|| {
+        cidre::objc::ar_pool(|| {
+            let app = ns::RunningApp::with_pid(pid)?;
+            let engine = web_engine_at(Path::new(&app.bundle_url()?.path()?.to_string()));
+            let bundle_id = app.bundle_id().map(|id| id.to_string()).unwrap_or_default();
+            Some(text_tree_ask(engine, &bundle_id, compatibility))
+        })
     });
-    let Some(engine) = engine else {
-        return;
-    };
-    let ask = text_tree_ask(engine, compatibility);
-    let mut app = ax::UiElement::with_app_pid(pid);
-    let _ = app.set_messaging_timeout_secs(ANSWER_WITHIN_SECS);
-    for (wanted, name) in [
-        (ask.manual, "AXManualAccessibility"),
-        (ask.enhanced, "AXEnhancedUserInterface"),
-    ] {
-        let name = cf::String::from_str(name);
-        let attr = ax::Attr::with_string(&name);
-        if wanted && !is_on(&app, attr) {
-            if let Err(e) = app.set_attr(attr, cf::Boolean::value_true()) {
-                tracing::debug!("typing: pid {pid} did not take the text tree request: {e:?}");
-            }
+    let mut unset = unset.unwrap_or(TextTreeAsk {
+        manual: false,
+        enhanced: false,
+    });
+    if unset.manual || unset.enhanced {
+        let mut app = ax::UiElement::with_app_pid(pid);
+        let _ = app.set_messaging_timeout_secs(ANSWER_WITHIN_SECS);
+        unset.manual = unset.manual && !switch_on(&mut app, pid, "AXManualAccessibility");
+        unset.enhanced = unset.enhanced && !switch_on(&mut app, pid, "AXEnhancedUserInterface");
+    }
+    let mut asked = ASKED_FOR_TEXT_TREE.lock().unwrap_or_else(|e| e.into_inner());
+    let request = asked.as_mut().and_then(|requests| requests.get_mut(&pid));
+    if let Some(request) = request.filter(|request| request.start == start) {
+        request.unset = Some(unset);
+        if !unset.manual && !unset.enhanced {
+            request.retry.finish();
         }
     }
 }
@@ -207,6 +368,21 @@ pub fn read_focused_field(
     most_chars: usize,
     may_read: &dyn Fn(&str, bool) -> bool,
 ) -> Option<FocusedField> {
+    let field = focused_field(most_chars, may_read)?;
+    tracing::debug!(
+        "typing: pid {} role {} caret step {:?} frame {}",
+        field.pid,
+        field.role,
+        field.caret_step,
+        field.frame.is_some()
+    );
+    Some(field)
+}
+
+fn focused_field(
+    most_chars: usize,
+    may_read: &dyn Fn(&str, bool) -> bool,
+) -> Option<FocusedField> {
     let system = ax::UiElement::sys_wide();
     let focused = system.attr_value(ax::attr::focused_ui_element()).ok()?;
     if focused.get_type_id() != ax::UiElement::type_id() {
@@ -244,6 +420,8 @@ pub fn read_focused_field(
         selected: String::new(),
         caret: None,
         caret_estimated: false,
+        caret_step: "",
+        selection_rect: None,
         frame: None,
     };
     if secure || !may_read(&field.app_id, field.private_window) {
@@ -252,6 +430,9 @@ pub fn read_focused_field(
     field.frame = frame_of(element);
     field.caret = field.frame.map(estimated_caret);
     field.caret_estimated = field.caret.is_some();
+    if field.caret_estimated {
+        field.caret_step = "estimate";
+    }
 
     let range = element
         .attr_value(ax::attr::selected_text_range())
@@ -262,6 +443,9 @@ pub fn read_focused_field(
         // Some apps give only the selection; actions on selected text still
         // work with that.
         field.selected = text_attr(element, ax::attr::selected_text()).unwrap_or_default();
+        if !field.selected.is_empty() {
+            field.selection_rect = selection_bounds_by_marker(element);
+        }
         return Some(field);
     };
     if range.loc < 0 || range.len < 0 || value.len() > MOST_UTF16_UNITS {
@@ -279,11 +463,20 @@ pub fn read_focused_field(
         selected.chars().last().or_else(|| before.chars().last()),
         after.chars().next(),
         location + length,
-        &mut |at, units| bounds_for_range(element, at as isize, units as isize),
+        &mut ElementLookups {
+            element,
+            end_marker: None,
+        },
     );
-    if let Some(caret) = exact {
+    if let Some((caret, step)) = exact {
         field.caret = Some(caret);
         field.caret_estimated = false;
+        field.caret_step = step;
+    }
+    if length > 0 {
+        field.selection_rect = bounds_for_range(element, location as isize, length as isize)
+            .filter(|rect| plausible_bounds(*rect, false))
+            .or_else(|| selection_bounds_by_marker(element));
     }
     Some(field)
 }
@@ -479,12 +672,23 @@ mod tests {
     #[test]
     fn a_process_is_asked_once_however_long_it_runs_and_a_reused_id_is_asked_again() {
         let mut asked = HashMap::new();
-        assert!(first_ask(&mut asked, 7, (100, 5)));
-        assert!(!first_ask(&mut asked, 7, (100, 5)));
-        assert!(!first_ask(&mut asked, 7, (100, 5)));
-        assert!(first_ask(&mut asked, 8, (100, 5)));
-        assert!(first_ask(&mut asked, 7, (900, 0)), "a later process with the same id");
-        assert!(!first_ask(&mut asked, 7, (900, 0)));
+        assert!(start_ask(&mut asked, 7, (100, 5), 0));
+        asked.get_mut(&7).unwrap().retry.finish();
+        assert!(!start_ask(&mut asked, 7, (100, 5), 1_000));
+        assert!(!start_ask(&mut asked, 7, (100, 5), 900_000));
+        assert!(start_ask(&mut asked, 8, (100, 5), 900_000));
+        assert!(start_ask(&mut asked, 7, (900, 0), 900_000), "a later process with the same id");
+        asked.get_mut(&7).unwrap().retry.finish();
+        assert!(!start_ask(&mut asked, 7, (900, 0), 901_000));
+    }
+
+    #[test]
+    fn a_process_that_did_not_answer_is_asked_again_after_a_wait() {
+        let mut asked = HashMap::new();
+        assert!(start_ask(&mut asked, 7, (100, 5), 0));
+        assert!(!start_ask(&mut asked, 7, (100, 5), 100));
+        assert!(start_ask(&mut asked, 7, (100, 5), 250));
+        assert!(start_ask(&mut asked, 7, (900, 0), 260), "a later process with the same id does not wait");
     }
 
     #[test]

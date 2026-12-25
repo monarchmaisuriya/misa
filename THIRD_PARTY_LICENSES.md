@@ -93,7 +93,7 @@ SOFTWARE.
 
 No code, text or asset from the two projects below is in Misa. Their feature lists were read, and Misa's writing help and text actions were written from scratch to offer similar behavior. They are named here as credit.
 
-- Ghostwriter, https://github.com/mshll/ghostwriter (GPL-3.0): suggestions drawn inline at the cursor and their look, the accept and dismiss keys, spelling fixes, emoji by name, snippet triggers, proofreading, rules per app.
+- Ghostwriter, https://github.com/mshll/ghostwriter (GPL-3.0): suggestions drawn inline at the cursor and their look, the accept and dismiss keys, spelling fixes, emoji by name, snippet triggers, proofreading, rules per app, the toolbar that opens on selected text with numbered actions, and the result card with replace, retry and copy.
 - OpenClip, https://github.com/ganeshmshetty/openclip (AGPL-3.0): the action bar on selected text, the action palette, add-on actions.
 
 ## Copied folders

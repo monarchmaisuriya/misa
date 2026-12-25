@@ -168,6 +168,8 @@ fn each_field_shows_the_saved_model() {
 #[test]
 fn a_typed_model_is_saved_with_the_chosen_runner_and_an_empty_one_goes_back_to_the_default() {
     let mut models = live();
+    // Leaving a field that still holds the saved model sends nothing.
+    assert_eq!(models.act(Act::Save("ask")), None);
     assert_eq!(models.act(Act::Type("ask", " gpt-5.1 ".into())), None);
     assert_eq!(sent(models.act(Act::Save("ask"))), ("models", json!({ "job": "ask", "runner": "codex", "model": "gpt-5.1" })));
     models.act(Act::Type("ask", "".into()));
@@ -191,9 +193,10 @@ fn a_model_typed_for_a_job_on_default_is_saved_with_the_runner_it_uses_now() {
     assert_eq!(models.act(Act::Save("chat")), None);
     models.act(Act::Type("chat", "sonnet".into()));
     assert_eq!(sent(models.act(Act::Save("chat"))), ("models", json!({ "job": "chat", "runner": "claude", "model": "sonnet" })));
-    // Every field and Save button can be used, and each empty field shows what is in use.
+    // Every field can be used with no button to press, and each empty field shows what is in use.
     let page = html(models);
-    for id in ["notes-model", "notes-model-save", "ask-model", "chat-model", "chat-model-save"] {
+    assert!(!page.contains("-model-save") && !page.contains(">Save<"), "a model saves when its field is left");
+    for id in ["notes-model", "ask-model", "chat-model"] {
         let tag = page.split(&format!(r#"id="{id}""#)).nth(1).unwrap().split('>').next().unwrap().to_string();
         let before = page.split(&format!(r#"id="{id}""#)).next().unwrap().rsplit('<').next().unwrap().to_string();
         assert!(!format!("{before}{tag}").contains(" disabled=true"), "{id}");

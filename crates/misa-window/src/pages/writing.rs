@@ -1,8 +1,9 @@
 //! The Writing page: every writing help setting, its state, and the things
 //! done at once (pause, add-ons, counts, what Misa learned).
 //!
-//! Settings are edited as one object and saved whole. Misa checks them and
-//! either saves all of them or refuses with the setting it does not take.
+//! Settings are edited as one object and saved whole, as soon as one changes.
+//! Misa checks them and either saves all of them or refuses with the setting
+//! it does not take.
 
 use dioxus::prelude::*;
 use icons::{Check, Plus, Trash2};
@@ -13,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::app::{Section, Shell, Start};
-use crate::parts::{IconType, now_ms, Confirm, Failed, Group, Page, Row, Says, TOGGLE};
+use crate::parts::{IconType, now_ms, Confirm, Failed, Group, Page, Row, SaveState, SaveStatus, Says, TOGGLE};
 use crate::recorder::{self, ExtensionList, Learned, WritingState, WritingStats, WritingStatus};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::Input;
@@ -330,8 +331,8 @@ pub enum Act {
     Ask(Ask),
     Cancel,
     Confirm,
-    Save,
-    Discard,
+    /// A text field was left, or Enter was pressed in it: what it holds is saved.
+    Commit,
 }
 
 /// Work for the running Misa.
@@ -415,6 +416,12 @@ pub struct Writing {
     pub drafts: BTreeMap<String, String>,
     /// Why the last save was refused, in Misa's words.
     pub refused: Option<String>,
+    /// The setting whose change was refused, where the refusal is shown.
+    pub refused_at: Option<String>,
+    /// The setting changed last.
+    touched: Option<String>,
+    /// The last save reached Misa.
+    kept: bool,
     /// What went wrong with something done at once, by its place on the page.
     pub said: BTreeMap<&'static str, String>,
     pub saving: bool,
@@ -498,8 +505,52 @@ impl Writing {
         }
     }
 
-    fn any_problem(&self) -> bool {
-        self.typed.keys().any(|path| self.problem(path).is_some())
+    /// What the page says beside its title about the last change.
+    pub fn save_state(&self) -> SaveState {
+        if self.saving {
+            SaveState::Saving
+        } else if self.kept && !self.unsaved() {
+            SaveState::Saved
+        } else if self.refused.is_some() {
+            SaveState::Refused
+        } else {
+            SaveState::Idle
+        }
+    }
+
+    /// Keeps a refusal with the setting changed last. The same words again
+    /// stay where they were: a later change to another setting did not cause them.
+    fn refuse(&mut self, words: String) {
+        if self.refused_at.is_none() || self.refused.as_ref() != Some(&words) {
+            self.refused_at = self.touched.clone();
+        }
+        self.refused = Some(words);
+        self.kept = false;
+    }
+
+    /// Sends the settings as edited when they differ from what Misa has. One
+    /// save is on its way at a time: its end sends whatever changed meanwhile.
+    fn save(&mut self) -> Vec<Do> {
+        if !self.unsaved() {
+            self.refused = None;
+            self.refused_at = None;
+            return Vec::new();
+        }
+        if self.saving {
+            return Vec::new();
+        }
+        if let Err(limit) = self.edited.validate() {
+            self.refuse(limit);
+            return Vec::new();
+        }
+        self.saving = true;
+        vec![Do::Save(self.edited.clone())]
+    }
+
+    /// A setting with a control of its own changed: it is saved at once.
+    fn changed(&mut self, path: impl Into<String>) -> Vec<Do> {
+        self.touched = Some(path.into());
+        self.save()
     }
 
     /// Takes what Misa has. Unsaved edits stay, except which add-ons are
@@ -524,7 +575,7 @@ impl Writing {
             Act::Flip(path) => {
                 if let Some(on) = self.values().pointer(&path).and_then(Value::as_bool) {
                     self.set(&path, Value::from(!on));
-                    self.refused = None;
+                    return self.changed(path);
                 }
             }
             Act::Type { path, text } => {
@@ -537,10 +588,18 @@ impl Writing {
                     self.set(&path, value);
                 }
                 self.typed.remove(&path);
+                self.touched = Some(path.clone());
                 if self.text(&path) != text {
                     self.typed.insert(path, text);
                 }
-                self.refused = None;
+            }
+            Act::Commit => {
+                // A field left with text Misa can use shows the setting's own spelling.
+                let fine: Vec<String> = self.typed.keys().filter(|path| self.problem(path).is_none()).cloned().collect();
+                for path in fine {
+                    self.typed.remove(&path);
+                }
+                return self.save();
             }
             Act::Pick { path, value } => {
                 // A choice among numbers is saved as a number of the same kind.
@@ -551,7 +610,7 @@ impl Writing {
                 };
                 let Some(value) = value else { return Vec::new() };
                 self.set(&path, value);
-                self.refused = None;
+                return self.changed(path);
             }
             Act::Draft { name, text } => {
                 self.drafts.insert(name, text);
@@ -562,7 +621,8 @@ impl Writing {
                     if !entry.is_empty() && !list.iter().any(|listed| listed == entry.as_str()) {
                         list.push(Value::from(entry));
                         self.set(&path, Value::Array(list));
-                        self.refused = None;
+                        self.drafts.remove(&path);
+                        return self.changed(path);
                     }
                 }
                 self.drafts.remove(&path);
@@ -572,7 +632,7 @@ impl Writing {
                     if index < list.len() {
                         list.remove(index);
                         self.set(&path, Value::Array(list));
-                        self.refused = None;
+                        return self.changed(path);
                     }
                 }
             }
@@ -582,7 +642,7 @@ impl Writing {
                     Some(at) => drop(off.remove(at)),
                     None => off.push(id),
                 }
-                self.refused = None;
+                return self.changed("/actions/disabled");
             }
             Act::PickBarAction(id) => {
                 let bar = &mut self.edited.action_bar.actions;
@@ -590,7 +650,7 @@ impl Writing {
                     Some(at) => drop(bar.remove(at)),
                     None => bar.push(id),
                 }
-                self.refused = None;
+                return self.changed("/action_bar/actions");
             }
             Act::AddAction => {
                 let title = self.draft("action_title").trim().to_string();
@@ -604,14 +664,14 @@ impl Writing {
                 self.drafts.remove("action_title");
                 self.drafts.remove("action_instruction");
                 self.said.remove("actions");
-                self.refused = None;
+                return self.changed("/actions/custom");
             }
             Act::RemoveAction(index) => {
                 if index < self.edited.actions.custom.len() {
                     self.edited.actions.custom.remove(index);
                     // Text typed into the rows below belongs to other actions now.
                     self.typed.retain(|path, _| !path.starts_with("/actions/custom/"));
-                    self.refused = None;
+                    return self.changed("/actions/custom");
                 }
             }
             Act::AddApp => {
@@ -623,11 +683,11 @@ impl Writing {
                 self.edited.apps.rules.entry(app).or_insert_with(AppRule::default);
                 self.drafts.remove("app");
                 self.said.remove("apps");
-                self.refused = None;
+                return self.changed("/apps/rules");
             }
             Act::RemoveApp(app) => {
                 self.edited.apps.rules.remove(&app);
-                self.refused = None;
+                return self.changed("/apps/rules");
             }
             Act::SwitchExtension { identifier, on } => {
                 self.said.remove("extensions");
@@ -660,23 +720,6 @@ impl Writing {
                 }
                 None => {}
             },
-            Act::Save => {
-                if self.saving || !self.unsaved() || self.any_problem() {
-                    return Vec::new();
-                }
-                if let Err(limit) = self.edited.validate() {
-                    self.refused = Some(limit);
-                    return Vec::new();
-                }
-                self.refused = None;
-                self.saving = true;
-                return vec![Do::Save(self.edited.clone())];
-            }
-            Act::Discard => {
-                self.edited = self.saved.clone();
-                self.typed.clear();
-                self.refused = None;
-            }
         }
         Vec::new()
     }
@@ -700,14 +743,22 @@ impl Writing {
                 self.saving = false;
                 match saved {
                     Ok(state) => {
-                        // Edits made while the save was on its way stay unsaved.
                         self.saved = sent;
-                        if !self.unsaved() {
-                            self.typed.clear();
-                        }
                         self.take(state);
+                        self.refused = None;
+                        self.refused_at = None;
+                        self.kept = true;
+                        // Edits made while the save was on its way go now.
+                        return self.save();
                     }
-                    Err(refusal) => self.refused = Some(refusal),
+                    Err(refusal) => {
+                        let changed_since = self.edited != sent;
+                        self.refuse(refusal);
+                        // What was refused is not sent again as it is; a later edit is.
+                        if changed_since {
+                            return self.save();
+                        }
+                    }
                 }
             }
             Done::Switched(Ok(list)) => {
@@ -785,7 +836,7 @@ pub struct Step {
 /// The steps that make writing help work, from what Misa has saved.
 pub fn checklist(saved: &WritingSettings, status: &WritingStatus) -> [Step; 4] {
     [
-        Step { label: "Turn on writing help", hint: "The switch below, then Save.", done: saved.enabled },
+        Step { label: "Turn on writing help", hint: "The switch below.", done: saved.enabled },
         Step {
             label: "Allow Input Monitoring",
             hint: "In System Settings, Privacy & Security, Input Monitoring, switch on Misa. Misa needs it to see the keys you type.",
@@ -796,7 +847,7 @@ pub fn checklist(saved: &WritingSettings, status: &WritingStatus) -> [Step; 4] {
             hint: "In System Settings, Privacy & Security, Accessibility, switch on Misa. Misa needs it to read the text field and to type for you.",
             done: status.accessibility,
         },
-        Step { label: "Choose a suggestion model", hint: "Under Suggestions below, then Save.", done: !saved.suggestions.model.trim().is_empty() },
+        Step { label: "Choose a suggestion model", hint: "Under Suggestions below.", done: !saved.suggestions.model.trim().is_empty() },
     ]
 }
 
@@ -865,6 +916,7 @@ fn Typed(path: String, text: String, class: String, placeholder: Option<String>,
             placeholder,
             value: text,
             oninput: move |event: FormEvent| on.call(Act::Type { path: typing.clone(), text: event.value() }),
+            oncommit: move |_| on.call(Act::Commit),
         }
     }
 }
@@ -913,14 +965,14 @@ fn Picks(path: String, label: String, picked: String, choices: Vec<(String, Stri
 
 /// One setting's row, by its kind.
 #[component]
-fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, draft: String, on: EventHandler<Act>) -> Element {
+fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, refused: Option<String>, draft: String, on: EventHandler<Act>) -> Element {
     let path = field.path.to_string();
     let label = field.label.to_string();
     let hint = (!field.hint.is_empty()).then(|| field.hint.to_string());
-    let wrong = problem.map(|problem| rsx! { Failed { "{problem}" } });
+    let wrong = problem.or(refused.map(|refused| format!("Not saved: {refused}"))).map(|problem| rsx! { Failed { "{problem}" } });
     match field.kind {
         Kind::Switch => rsx! {
-            Row { label: label.clone(), hint, icon: field.icon,
+            Row { label: label.clone(), hint, icon: field.icon, below: wrong,
                 Flag { path, label, checked: value.as_bool().unwrap_or(false), on }
             }
         },
@@ -931,7 +983,7 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, d
             }
         },
         Kind::Text => rsx! {
-            Row { label, hint, icon: field.icon,
+            Row { label, hint, icon: field.icon, below: wrong,
                 Typed { path, text, class: "h-8 w-64", on }
             }
         },
@@ -942,7 +994,10 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, d
                     label,
                     saved: text,
                     needs_modifier: false,
-                    on_key: move |text| on.call(Act::Type { path: path.clone(), text }),
+                    on_key: move |text| {
+                        on.call(Act::Type { path: path.clone(), text });
+                        on.call(Act::Commit);
+                    },
                 }
             }
         },
@@ -957,12 +1012,14 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, d
                         rows: 3,
                         value: text,
                         oninput: move |event: FormEvent| on.call(Act::Type { path: path.clone(), text: event.value() }),
+                        oncommit: move |_| on.call(Act::Commit),
                     }
+                    {wrong}
                 },
             }
         },
         Kind::Choice(choices) => rsx! {
-            Row { label: label.clone(), hint, icon: field.icon,
+            Row { label: label.clone(), hint, icon: field.icon, below: wrong,
                 Picks {
                     path,
                     label,
@@ -1008,6 +1065,7 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, d
                                     "Add"
                                 }
                             }
+                            {wrong}
                         }
                     },
                 }
@@ -1035,7 +1093,10 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                                     id: "model:{model}",
                                     pressed: model == chosen,
                                     label: model.clone(),
-                                    onclick: move |_| on.call(Act::Type { path: "/suggestions/model".into(), text: model.clone() }),
+                                    onclick: move |_| {
+                                        on.call(Act::Type { path: "/suggestions/model".into(), text: model.clone() });
+                                        on.call(Act::Commit);
+                                    },
                                 }
                             }
                         }
@@ -1080,7 +1141,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
             rsx! {
                 Row {
                     label: "Actions on the bar",
-                    hint: "Pick the actions the bar shows, in the order you pick them. With none picked, it shows every action.".to_string(),
+                    hint: "Pick the actions the bar shows, in the order you pick them. With none picked, it shows the usual ones.".to_string(),
                     below: rsx! {
                         div { id: "/action_bar/actions", role: "group", "aria-label": "Actions on the bar", class: "flex flex-wrap gap-2",
                             for (id, title) in offered {
@@ -1145,6 +1206,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                                         rows: 2,
                                         value: action.instruction.clone(),
                                         oninput: move |event: FormEvent| on.call(Act::Type { path: format!("/actions/custom/{index}/instruction"), text: event.value() }),
+                                        oncommit: move |_| on.call(Act::Commit),
                                     }
                                 }
                             }
@@ -1343,27 +1405,47 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
     let status = page.status.clone();
     let paused = status.as_ref().and_then(|status| status.paused_until_ms).is_some_and(|until| until > now);
     let steps = status.as_ref().map(|status| checklist(&page.saved, status).to_vec()).unwrap_or_default();
-    let wrong = page.typed.keys().any(|path| page.problem(path).is_some());
+    // A refusal is shown with the setting it is kept with: in that setting's
+    // row, else at the top of its group, else at the top of the page.
+    let refused = page.refused.clone().map(|words| (page.refused_at.clone().unwrap_or_default(), words));
+    let refused_at = |path: &str| refused.as_ref().filter(|(at, _)| at == path).map(|(_, words)| words.clone());
+    let refused_in = |part: &Part| {
+        let inside = |at: &str| at.split('/').nth(1) == Some(part.name) && !part.fields.iter().any(|field| field.path == at);
+        refused.as_ref().filter(|(at, _)| inside(at)).map(|(_, words)| words.clone())
+    };
+    let refused_elsewhere = refused.as_ref().filter(|(at, _)| at != "/enabled" && !PARTS.iter().any(|part| at.split('/').nth(1) == Some(part.name)));
     rsx! {
         if let Some(status) = &status {
             p { id: "writing-status", role: "status", class: "text-sm font-medium", {status_words(status, now)} }
         }
-        Group { title: "Set up", icon: IconType::ListChecks, about: "Writing help works once all four are done.".to_string(),
-            for step in steps {
-                Row { key: "{step.label}", label: step.label, hint: step.hint.to_string(),
-                    span { class: if step.done { "text-sm text-muted-foreground" } else { "text-sm font-medium" },
-                        if step.done { "Done" } else { "To do" }
+        if let Some((_, words)) = refused_elsewhere {
+            Failed { "Not saved: {words}" }
+        }
+        // The steps go once all are done, and come back when one is undone.
+        if steps.iter().any(|step| !step.done) {
+            Group { title: "Set up", icon: IconType::ListChecks, about: "Writing help works once all four are done.".to_string(),
+                for step in steps {
+                    Row { key: "{step.label}", label: step.label, hint: step.hint.to_string(),
+                        span { class: if step.done { "text-sm text-muted-foreground" } else { "text-sm font-medium" },
+                            if step.done { "Done" } else { "To do" }
+                        }
                     }
                 }
             }
         }
         Group { title: "Writing help", icon: IconType::PenLine,
-            Row { label: "Writing help", hint: "While off, Misa does not listen to the keyboard.".to_string(),
+            Row {
+                label: "Writing help",
+                hint: "While off, Misa does not listen to the keyboard.".to_string(),
+                below: refused_at("/enabled").map(|words| rsx! { Failed { "Not saved: {words}" } }),
                 Flag { path: "/enabled", label: "Writing help", checked: page.edited.enabled, on }
             }
         }
         for part in PARTS {
             Group { key: "{part.name}", title: part.title, icon: part.icon, about: (!part.about.is_empty()).then(|| part.about.to_string()),
+                if let Some(words) = refused_in(&part) {
+                    Failed { "Not saved: {words}" }
+                }
                 for field in part.fields.iter().copied() {
                     FieldRow {
                         key: "{field.path}",
@@ -1371,6 +1453,7 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                         value: values.pointer(field.path).cloned().unwrap_or_default(),
                         text: page.text(field.path),
                         problem: page.problem(field.path),
+                        refused: refused_at(field.path),
                         draft: page.draft(field.path),
                         on,
                     }
@@ -1421,41 +1504,16 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                 },
             }
         }
-        if page.unsaved() || page.refused.is_some() || wrong {
-            div { class: "sticky bottom-0 flex flex-col gap-2 rounded-lg border bg-background px-4 py-3 shadow-sm",
-                div { class: "flex flex-wrap items-center justify-between gap-2",
-                    Says {
-                        if wrong {
-                            "Fix the fields marked above, then save."
-                        } else if page.saving {
-                            "Saving..."
-                        } else {
-                            "You have unsaved changes."
-                        }
-                    }
-                    div { class: "flex items-center gap-2",
-                        Button { id: "discard", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: page.saving, onclick: move |_| on.call(Act::Discard),
-                            icons::Undo2 {}
-                            "Discard"
-                        }
-                        Button { id: "save", size: ButtonSize::Sm, disabled: page.saving || wrong || !page.unsaved(), onclick: move |_| on.call(Act::Save),
-                            icons::Save {}
-                            "Save"
-                        }
-                    }
-                }
-                if let Some(refused) = &page.refused {
-                    Failed { "Not saved: {refused}" }
-                }
-            }
-        }
     }
 }
 
 #[component]
 pub fn WritingView(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
     rsx! {
-        Page { title: "Writing", about: "Help with text in any app: suggestions, typo fixes, emoji, snippets and actions on selected text.".to_string(),
+        Page {
+            title: "Writing",
+            about: "Help with text in any app: suggestions, typo fixes, emoji, snippets and actions on selected text.".to_string(),
+            action: rsx! { SaveStatus { state: page.save_state() } },
             match &page.shown {
                 Shown::Reading => rsx! { Says { "Reading writing help" } },
                 Shown::NotRunning => rsx! { Says { "Misa isn't running. Open Misa to see and change writing help." } },

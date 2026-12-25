@@ -18,7 +18,7 @@ use arc_swap::ArcSwap;
 use misa_a11y::typing::{self, FocusedField, Held};
 use misa_jobs::runner::{ollama_complete, CompletionLimits};
 use misa_jobs::RunnerPrograms;
-use misa_writing::clean::{clean_for_insert, clean_suggestion};
+use misa_writing::clean::{clean_for_insert, clean_suggestion, spaced};
 use misa_writing::rules::{self, Allowed, FieldFacts, Pauses};
 use misa_writing::settings::{Insert, WritingSettings};
 use misa_writing::snippet::{self, Expanded, Fill};
@@ -45,6 +45,9 @@ const IDLE_TICK: Duration = Duration::from_millis(500);
 const FOCUS_CHECK_MS: u64 = 1_500;
 const NOTICE_MS: u64 = 1_800;
 const SPELLING_WAIT: Duration = Duration::from_millis(300);
+/// The suggestion model stays in memory this long after a suggestion, so
+/// the next one after a break does not wait for the model to load again.
+const KEEP_MODEL_LOADED: Duration = Duration::from_secs(30 * 60);
 const PROOFREAD_UNDO_MS: u64 = 30_000;
 const SETTINGS_CHECK: Duration = Duration::from_secs(2);
 const TAP_RETRY: Duration = Duration::from_secs(10);
@@ -59,12 +62,14 @@ const PLUGIN_OFF: &str = "Writing help is switched off on the Plugins page";
 
 enum Msg {
     Key(Signal),
+    /// The start of the answer to request `generation`, in whole words.
+    Partial { generation: u64, text: String },
     Reply { generation: u64, text: String },
     Failed { generation: u64 },
     /// A button on the action bar was pressed.
     Press(String),
-    /// An action on selected text finished in app `pid`.
-    ActionDone { pid: i32, old: String, proofread: bool, result: Result<Outcome, Fault> },
+    /// Run number `run` of an action on selected text finished in app `pid`.
+    ActionDone { run: u64, for_card: bool, pid: i32, old: String, proofread: bool, result: Result<Outcome, Fault> },
     /// A snippet whose model slots are filled, for app `pid`.
     Snippet { pid: i32, text: String, cursor_from_end: Option<usize> },
     TapEnded(Result<(), String>),
@@ -76,6 +81,51 @@ enum Card {
     Typo { word: String, fix: String, boundary: char },
     Emoji { delete_chars: usize, glyph: String },
 }
+
+/// What floats over the app besides a suggestion, a card or a notice.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Floating {
+    #[default]
+    None,
+    /// The toolbar for the selected `text`, with the ids of its actions in
+    /// the order their number keys pick them. An `active` toolbar was opened
+    /// by its shortcut and takes those keys.
+    Bar { text: String, ids: Vec<String>, active: bool },
+    Result(ResultCard),
+}
+
+/// An action's result, shown before it replaces the selected text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResultCard {
+    run: u64,
+    pid: i32,
+    id: String,
+    title: String,
+    source: String,
+    state: ResultState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResultState {
+    Working,
+    /// Text that can replace the selection.
+    Ready(String),
+    /// Text to read or copy; the selection stays.
+    Shown(String),
+    Failed(String),
+}
+
+/// The toolbar's actions when none are picked in the settings.
+const USUAL_BAR: [&str; 8] =
+    ["rephrase", "fix_grammar", "shorten", "tone_formal", "tone_friendly", "translate", "synonyms", "copy"];
+/// A selection must stay unchanged this long before the toolbar opens by
+/// itself, so it does not flash while text is still being selected.
+const BAR_WAIT_MS: u64 = 350;
+const BAR_MORE: &str = "bar:more";
+const BAR_CLOSE: &str = "bar:close";
+const RESULT_RETRY: &str = "result:retry";
+const RESULT_COPY: &str = "result:copy";
+const RESULT_REPLACE: &str = "result:replace";
 
 /// Starts the helper. It runs while `enabled` is on in the writing settings
 /// and stops within a few seconds of it being switched off. The cursor
@@ -134,6 +184,9 @@ struct Session {
     rx: Receiver<Msg>,
     presses: Sender<String>,
     suggester: Suggester,
+    /// The model request that is out. It is stopped as soon as its answer
+    /// is no longer wanted, so the next request does not wait behind it.
+    request: Option<tokio::task::AbortHandle>,
     pauses: Pauses,
     field: Option<FocusedField>,
     allowed: Allowed,
@@ -143,7 +196,15 @@ struct Session {
     /// The text of the window just left, and when it was left.
     previous: Option<(String, u64)>,
     notice_until: u64,
-    bar_text: Option<String>,
+    floating: Floating,
+    /// When the toolbar opens by itself, and the selection it waits on.
+    bar_due: Option<(u64, String)>,
+    /// The number of the newest action run. A result with an older number
+    /// was closed or replaced, and is dropped.
+    run: u64,
+    /// The selection whose toolbar the person closed. It stays closed until
+    /// the selection changes.
+    dismissed: Option<String>,
     /// The app and time of the last proofread, until a key is typed.
     proofread: Option<(i32, u64)>,
     last_read_ms: u64,
@@ -173,6 +234,7 @@ impl Session {
             rx,
             presses,
             suggester: Suggester::default(),
+            request: None,
             pauses: Pauses::default(),
             field: None,
             allowed: Allowed::default(),
@@ -180,7 +242,10 @@ impl Session {
             settled_words: HashSet::new(),
             previous: None,
             notice_until: 0,
-            bar_text: None,
+            floating: Floating::None,
+            bar_due: None,
+            run: 0,
+            dismissed: None,
             proofread: None,
             last_read_ms: 0,
             tap_ended: None,
@@ -221,7 +286,8 @@ impl Session {
             if !self.hub.wanted() {
                 break Ok(());
             }
-            let wait = if self.snapshot.load().watching || self.notice_until != 0 { WATCHING_TICK } else { IDLE_TICK };
+            let waiting = self.notice_until != 0 || self.bar_due.is_some();
+            let wait = if self.snapshot.load().watching || waiting { WATCHING_TICK } else { IDLE_TICK };
             match self.rx.recv_timeout(wait) {
                 Ok(Msg::TapEnded(ended)) => {
                     break Err(ended.err().unwrap_or_else(|| "the key reader stopped".into()));
@@ -269,11 +335,8 @@ impl Session {
     fn publish(&self) {
         let settings = self.hub.settings();
         let watching = self.allowed.watch && self.field.as_ref().is_some_and(|field| field.readable);
-        let panel = if watching && (self.card.is_some() || self.suggester.showing().is_some()) {
-            Panel::Showing
-        } else {
-            Panel::None
-        };
+        let showing = watching && (self.card.is_some() || self.suggester.showing().is_some());
+        let panel = panel_of(&self.floating, showing);
         self.snapshot.store(Arc::new(Snapshot {
             watching,
             actions: self.allowed.actions,
@@ -286,12 +349,30 @@ impl Session {
     fn notice(&mut self, text: &str) {
         self.show(View::Text { text: text.to_string() });
         self.notice_until = now_ms() + NOTICE_MS;
-        self.bar_text = None;
+        self.floating = Floating::None;
+        self.publish();
+    }
+
+    fn selected(&self) -> String {
+        self.field.as_ref().map(|f| f.selected.clone()).unwrap_or_default()
+    }
+
+    /// Takes the toolbar or the result card away. A result still being
+    /// worked on is dropped when it arrives.
+    fn close_floating(&mut self) {
+        if matches!(self.floating, Floating::Result(_)) {
+            self.run += 1;
+        }
+        self.floating = Floating::None;
+        self.bar_due = None;
+        overlay::hide();
+        self.publish();
+        self.draw();
     }
 
     /// Draws what the state says should be at the cursor.
     fn draw(&mut self) {
-        if self.notice_until != 0 || self.bar_text.is_some() {
+        if self.notice_until != 0 || self.floating != Floating::None {
             return;
         }
         let view = match (&self.card, self.suggester.showing()) {
@@ -384,7 +465,11 @@ impl Session {
                 self.card = None;
             }
         }
-        let effects = if self.allowed.suggestions && settings.suggestions.enabled && self.card.is_none() {
+        // Typing over selected text replaces it, so there is no line to
+        // continue while a selection stands.
+        let selecting = self.field.as_ref().is_some_and(|f| !f.selected.is_empty());
+        let wanted = self.allowed.suggestions && settings.suggestions.enabled;
+        let effects = if suggests(wanted, self.card.is_some(), selecting) {
             self.suggester.step(Input::Text { before: &before, after: &after, now_ms: now }, &self.tuning(&settings))
         } else {
             self.suggester.step(Input::FocusChanged, &self.tuning(&settings))
@@ -408,7 +493,10 @@ impl Session {
             }
         }
         self.card = None;
-        self.bar_text = None;
+        // A result still being worked on keeps its run number, so it lands
+        // on the clipboard when it arrives.
+        self.floating = Floating::None;
+        self.bar_due = None;
         self.proofread = None;
     }
 
@@ -419,6 +507,14 @@ impl Session {
             self.notice_until = 0;
             overlay::hide();
             self.draw();
+        }
+        if self.bar_due.as_ref().is_some_and(|(due, _)| now >= *due) {
+            let waited_on = self.bar_due.take().map(|(_, text)| text).unwrap_or_default();
+            self.refresh(false);
+            if self.floating == Floating::None && self.selected() == waited_on {
+                self.show_bar(&settings, false);
+            }
+            return;
         }
         if now.saturating_sub(self.last_read_ms) >= FOCUS_CHECK_MS {
             self.refresh(false);
@@ -446,6 +542,7 @@ impl Session {
                     }
                 }
                 self.refresh(true);
+                self.selection_changed(&settings);
                 for next in later {
                     self.handle(next);
                 }
@@ -453,7 +550,7 @@ impl Session {
             Msg::Key(Signal::Pointer) => {
                 thread::sleep(AFTER_POINTER);
                 self.refresh(false);
-                self.show_bar(&settings);
+                self.selection_changed(&settings);
             }
             Msg::Key(Signal::Dismiss) => {
                 if let Some(Card::Typo { word, .. }) = self.card.take() {
@@ -533,12 +630,29 @@ impl Session {
                 if !self.allowed.actions {
                     return;
                 }
+                if matches!(self.floating, Floating::Bar { active: true, .. }) {
+                    self.dismiss();
+                    return;
+                }
+                if self.show_bar(&settings, true) {
+                    return;
+                }
+                // The app does not say what is selected: the palette window
+                // takes the text from a copy instead.
                 match crate::clipboard::copy_selection() {
                     Ok(Some(text)) => crate::selection::hold(text),
                     Ok(None) => {}
                     Err(e) => tracing::warn!("writing: could not copy the selected text: {e}"),
                 }
                 crate::popups::open_popup(&self.hub.data_dir, "palette");
+            }
+            Msg::Partial { generation, text } => {
+                let effects = self
+                    .suggester
+                    .step(Input::Partial { generation, text: &text, now_ms: now }, &self.tuning(&settings));
+                self.apply(effects, &settings);
+                self.publish();
+                self.draw();
             }
             Msg::Reply { generation, text } => {
                 let effects =
@@ -553,12 +667,23 @@ impl Session {
                 self.publish();
                 self.draw();
             }
-            Msg::Press(id) => {
-                let (Some(text), Some(pid)) = (self.bar_text.take(), self.pid()) else { return };
-                overlay::hide();
-                self.run_action(pid, id, text, false);
+            Msg::Press(id) => self.pick(&id),
+            Msg::Key(Signal::BarPick(place)) => {
+                let id = match &self.floating {
+                    Floating::Bar { ids, .. } => ids.get(place).cloned(),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    self.pick(&id);
+                }
             }
-            Msg::ActionDone { pid, old, proofread, result } => self.action_done(pid, old, proofread, result, now),
+            Msg::Key(Signal::CloseCard) => self.dismiss(),
+            Msg::Key(Signal::ResultReplace) => self.pick(RESULT_REPLACE),
+            Msg::Key(Signal::ResultRetry) => self.pick(RESULT_RETRY),
+            Msg::Key(Signal::ResultCopy) => self.pick(RESULT_COPY),
+            Msg::ActionDone { run, for_card, pid, old, proofread, result } => {
+                self.action_done(run, for_card, pid, old, proofread, result, now)
+            }
             Msg::Snippet { pid, text, cursor_from_end } => {
                 self.refresh(false);
                 if self.pid() == Some(pid) && self.allowed.watch {
@@ -582,6 +707,11 @@ impl Session {
                     }
                 }
                 Effect::Count(event) => self.hub.count(event),
+            }
+        }
+        if !self.suggester.asking() {
+            if let Some(request) = self.request.take() {
+                request.abort();
             }
         }
     }
@@ -651,13 +781,46 @@ impl Session {
             max_tokens: max_tokens(max_words),
             stop: if long { Vec::new() } else { vec!["\n".to_string()] },
             timeout: Duration::from_millis(settings.suggestions.timeout_ms),
+            keep_loaded: Some(KEEP_MODEL_LOADED),
         };
         let port = self.tools.runners.ollama_port;
         let single_line = !(long && self.allowed.line_breaks);
         let tx = self.tx.clone();
-        self.runtime.spawn(async move {
-            let msg = match ollama_complete(port, &model, &prompt, &limits).await {
-                Ok(raw) => Msg::Reply { generation, text: clean_suggestion(&before, &raw, max_words, single_line) },
+        if let Some(older) = self.request.take() {
+            older.abort();
+        }
+        let task = self.runtime.spawn(async move {
+            // Whether a space goes before the suggestion is settled once,
+            // from its first whole word, and then holds for the request.
+            let mut space: Option<bool> = None;
+            let mut finish = |raw: &str| -> String {
+                let text = clean_suggestion(&before, raw, max_words, single_line);
+                if text.is_empty() {
+                    return text;
+                }
+                let add = *space.get_or_insert_with(|| {
+                    // A spelling answer that does not come adds no space.
+                    let is_word = |word: &str| overlay::spelled_right(word.to_string(), SPELLING_WAIT).unwrap_or(false);
+                    spaced(&before, &text, &is_word).len() > text.len()
+                });
+                if add {
+                    format!(" {text}")
+                } else {
+                    text
+                }
+            };
+            let early = tx.clone();
+            let mut sent = String::new();
+            let mut on_text = |so_far: &str| {
+                let text = whole_words(so_far).map(&mut finish).unwrap_or_default();
+                if !text.is_empty() && text != sent {
+                    sent.clone_from(&text);
+                    let _ = early.send(Msg::Partial { generation, text });
+                }
+            };
+            let answer = ollama_complete(port, &model, &prompt, &limits, &mut on_text).await;
+            let msg = match answer {
+                Ok(raw) => Msg::Reply { generation, text: finish(&raw) },
                 Err(fault) => {
                     tracing::debug!("writing: the suggestion model failed: {}", fault.message);
                     Msg::Failed { generation }
@@ -665,6 +828,7 @@ impl Session {
             };
             let _ = tx.send(msg);
         });
+        self.request = Some(task.abort_handle());
     }
 
     /// Expands the snippet whose trigger was just typed. True when one was.
@@ -767,37 +931,181 @@ impl Session {
         self.refresh(false);
     }
 
-    fn show_bar(&mut self, settings: &WritingSettings) {
-        let selected = self.field.as_ref().map(|f| f.selected.clone()).unwrap_or_default();
-        if !bar_wanted(settings, &self.allowed, &selected) {
-            if self.bar_text.take().is_some() {
-                overlay::hide();
-                self.draw();
-            }
-            return;
+    /// Opens, keeps or closes the toolbar after the selection may have
+    /// changed.
+    fn selection_changed(&mut self, settings: &WritingSettings) {
+        let selected = self.selected();
+        match &self.floating {
+            Floating::Result(card) if card.source == selected => return,
+            Floating::Bar { text, .. } if *text == selected => return,
+            // The person moved on: a card left open would take their next
+            // Return key and put its text where the selection no longer is.
+            Floating::Result(_) | Floating::Bar { .. } => self.close_floating(),
+            Floating::None => {}
         }
-        let known = actions::list(&self.hub);
-        let items: Vec<(String, String)> = settings
-            .action_bar
-            .actions
-            .iter()
-            .filter_map(|id| known.iter().find(|action| &action.id == id))
-            .map(|action| (action.id.clone(), action.title.clone()))
-            .collect();
-        if items.is_empty() {
-            return;
+        if self.dismissed.as_ref().is_some_and(|closed| *closed != selected) {
+            self.dismissed = None;
+        }
+        let opens = bar_opens_itself(settings, &self.allowed, &selected);
+        self.bar_due = bar_due(self.dismissed.as_deref(), opens, selected, now_ms());
+    }
+
+    /// Shows the toolbar for the selected text. An `active` one takes the
+    /// number keys. False when there is nothing to show it for.
+    fn show_bar(&mut self, settings: &WritingSettings, active: bool) -> bool {
+        let selected = self.selected();
+        if !bar_allowed(settings, &self.allowed, &selected) {
+            return false;
+        }
+        let known: Vec<(String, String)> =
+            actions::list(&self.hub).into_iter().map(|action| (action.id, action.title)).collect();
+        let picked = bar_actions(&settings.action_bar.actions, &known);
+        if picked.is_empty() {
+            return false;
         }
         self.notice_until = 0;
-        self.bar_text = Some(selected);
-        self.show(View::Bar { items });
+        self.bar_due = None;
+        self.dismissed = None;
+        let ids = picked.iter().map(|(id, _)| id.clone()).collect();
+        self.floating = Floating::Bar { text: selected, ids, active };
+        self.show(View::Bar { items: bar_items(&picked, active) });
+        self.publish();
+        true
+    }
+
+    /// Closes the toolbar or the result card because the person asked to.
+    fn dismiss(&mut self) {
+        if let Floating::Bar { text, .. } = &self.floating {
+            self.dismissed = Some(text.clone());
+        }
+        self.close_floating();
+    }
+
+    /// Acts on a pressed button of the toolbar or the result card.
+    fn pick(&mut self, id: &str) {
+        match id {
+            BAR_CLOSE => self.dismiss(),
+            RESULT_REPLACE => self.result_replace(),
+            RESULT_RETRY => self.result_retry(),
+            RESULT_COPY => self.result_copy(),
+            _ => self.pick_action(id),
+        }
+    }
+
+    fn pick_action(&mut self, id: &str) {
+        let Floating::Bar { text, .. } = &self.floating else { return };
+        let text = text.clone();
+        self.floating = Floating::None;
+        self.bar_due = None;
+        // The toolbar has done its work for this selection.
+        self.dismissed = Some(text.clone());
+        if id == BAR_MORE {
+            overlay::hide();
+            self.publish();
+            crate::selection::hold(text);
+            crate::popups::open_popup(&self.hub.data_dir, "palette");
+            return;
+        }
+        let Some(pid) = self.pid() else {
+            overlay::hide();
+            self.publish();
+            return;
+        };
+        match actions::list(&self.hub).into_iter().find(|action| action.id == id) {
+            // A model's answer is shown first: it replaces the selection
+            // only when the person takes it.
+            Some(action) if action.needs_model => {
+                self.run += 1;
+                self.floating = Floating::Result(ResultCard {
+                    run: self.run,
+                    pid,
+                    id: action.id.clone(),
+                    title: action.title,
+                    source: text.clone(),
+                    state: ResultState::Working,
+                });
+                self.spawn_action(self.run, true, pid, action.id, text, false);
+                self.show_result();
+            }
+            _ => {
+                overlay::hide();
+                self.run_action(pid, id.to_string(), text, false);
+            }
+        }
+    }
+
+    fn show_result(&mut self) {
+        if let Floating::Result(card) = &self.floating {
+            self.show(result_view(card));
+        }
+        self.publish();
+    }
+
+    /// Puts the result over the selection, or on the clipboard when the
+    /// selection it was made from no longer stands.
+    fn result_replace(&mut self) {
+        let Floating::Result(ResultCard { pid, source, state: ResultState::Ready(text), .. }) = &self.floating else {
+            return;
+        };
+        let (pid, source, text) = (*pid, source.clone(), text.clone());
+        self.floating = Floating::None;
+        overlay::hide();
+        self.refresh(false);
+        let same_app = self.pid() == Some(pid) && self.allowed.actions;
+        if replaces_selection(same_app, &self.selected(), &source) {
+            match self.paste_result(&text) {
+                Ok(()) => {
+                    thread::sleep(AFTER_INSERT);
+                    self.refresh(false);
+                }
+                Err(e) => self.notice(&e),
+            }
+        } else {
+            match crate::clipboard::put_text(&text) {
+                Ok(()) => self.notice("Copied the result"),
+                Err(e) => self.notice(&e.to_string()),
+            }
+        }
+    }
+
+    fn result_retry(&mut self) {
+        let Floating::Result(card) = &mut self.floating else { return };
+        if !may_retry(&card.state) {
+            return;
+        }
+        // Raised only now: a second press while working must not orphan
+        // the answer on its way.
+        self.run += 1;
+        let run = self.run;
+        card.run = run;
+        card.state = ResultState::Working;
+        let (pid, id, source) = (card.pid, card.id.clone(), card.source.clone());
+        self.spawn_action(run, true, pid, id, source, false);
+        self.show_result();
+    }
+
+    fn result_copy(&mut self) {
+        let Floating::Result(ResultCard { state: ResultState::Ready(text) | ResultState::Shown(text), .. }) = &self.floating
+        else {
+            return;
+        };
+        match crate::clipboard::put_text(text) {
+            Ok(()) => self.notice("Copied"),
+            Err(e) => self.notice(&e.to_string()),
+        }
     }
 
     fn run_action(&mut self, pid: i32, id: String, text: String, proofread: bool) {
-        let (hub, tools, tx) = (self.hub.clone(), self.tools.clone(), self.tx.clone());
         self.notice("Working\u{2026}");
+        self.run += 1;
+        self.spawn_action(self.run, false, pid, id, text, proofread);
+    }
+
+    fn spawn_action(&self, run: u64, for_card: bool, pid: i32, id: String, text: String, proofread: bool) {
+        let (hub, tools, tx) = (self.hub.clone(), self.tools.clone(), self.tx.clone());
         self.runtime.spawn(async move {
             let result = actions::run(&hub, &tools, &id, &text).await;
-            let _ = tx.send(Msg::ActionDone { pid, old: text, proofread, result });
+            let _ = tx.send(Msg::ActionDone { run, for_card, pid, old: text, proofread, result });
         });
     }
 
@@ -840,7 +1148,41 @@ impl Session {
         crate::clipboard::paste_into_front_app(&text).map_err(|e| e.to_string())
     }
 
-    fn action_done(&mut self, pid: i32, old: String, proofread: bool, result: Result<Outcome, Fault>, now: u64) {
+    fn action_done(
+        &mut self,
+        run: u64,
+        for_card: bool,
+        pid: i32,
+        old: String,
+        proofread: bool,
+        result: Result<Outcome, Fault>,
+        now: u64,
+    ) {
+        match landing(run, self.run, for_card, matches!(self.floating, Floating::Result(_))) {
+            Landing::Dropped => return,
+            Landing::Card => {
+                match result_state(result) {
+                    Some(state) => {
+                        if let Floating::Result(card) = &mut self.floating {
+                            card.state = state;
+                        }
+                        self.show_result();
+                    }
+                    None => self.close_floating(),
+                }
+                return;
+            }
+            Landing::Clipboard => {
+                if let Ok(Outcome::Replace(new)) = result {
+                    match crate::clipboard::put_text(&new) {
+                        Ok(()) => self.notice("Copied the result"),
+                        Err(e) => self.notice(&e.to_string()),
+                    }
+                }
+                return;
+            }
+            Landing::App => {}
+        }
         self.refresh(false);
         // The result goes into the app only where actions are still allowed:
         // not into a password field the person moved to meanwhile.
@@ -900,7 +1242,121 @@ async fn fill_model_slots(hub: &Hub, tools: &Tools, expanded: &Expanded) -> (Str
 }
 
 fn anchor_of(field: &FocusedField) -> Anchor {
-    Anchor { caret: field.caret, estimated: field.caret_estimated, frame: field.frame }
+    Anchor {
+        caret: field.caret,
+        estimated: field.caret_estimated,
+        frame: field.frame,
+        selection: field.selection_rect,
+        empty: field.before.is_empty() && field.after.is_empty(),
+    }
+}
+
+/// Which keys the key tap takes for what is on screen.
+fn panel_of(floating: &Floating, showing: bool) -> Panel {
+    match floating {
+        Floating::Bar { active: true, ids, .. } => Panel::Bar { count: ids.len() },
+        Floating::Result(card) => Panel::Result { ready: matches!(card.state, ResultState::Ready(_)) },
+        _ if showing => Panel::Showing,
+        _ => Panel::None,
+    }
+}
+
+/// The toolbar's actions as (id, title): the picked ones that exist, in
+/// the picked order, or the usual ones when none are picked.
+fn bar_actions(picked: &[String], known: &[(String, String)]) -> Vec<(String, String)> {
+    let usual: Vec<String>;
+    let ids = if picked.is_empty() {
+        usual = USUAL_BAR.iter().map(|id| id.to_string()).collect();
+        &usual[..]
+    } else {
+        picked
+    };
+    ids.iter().filter_map(|id| known.iter().find(|(known_id, _)| known_id == id)).cloned().collect()
+}
+
+/// The toolbar's buttons: the actions, then More and Close. An active
+/// toolbar shows the number key of each of its first nine actions.
+fn bar_items(actions: &[(String, String)], active: bool) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String)> = actions
+        .iter()
+        .enumerate()
+        .map(|(place, (id, title))| {
+            let title = if active && place < 9 { format!("{} {title}", place + 1) } else { title.clone() };
+            (id.clone(), title)
+        })
+        .collect();
+    items.push((BAR_MORE.to_string(), "More".to_string()));
+    items.push((BAR_CLOSE.to_string(), "Close".to_string()));
+    items
+}
+
+/// What a finished action leaves on its result card. None when there is
+/// nothing to show and the card closes.
+/// Where a finished action's answer goes.
+#[derive(Debug, PartialEq)]
+enum Landing {
+    /// The person closed the card or asked again.
+    Dropped,
+    Card,
+    /// Its card went away with the field it was opened in: the answer is
+    /// kept, but never typed into whatever has focus now.
+    Clipboard,
+    App,
+}
+
+fn landing(run: u64, current: u64, for_card: bool, card_open: bool) -> Landing {
+    if run != current {
+        Landing::Dropped
+    } else if card_open {
+        Landing::Card
+    } else if for_card {
+        Landing::Clipboard
+    } else {
+        Landing::App
+    }
+}
+
+/// A result replaces text only while the selection it was made from stands.
+fn replaces_selection(same_app: bool, selected: &str, source: &str) -> bool {
+    same_app && selected == source
+}
+
+fn may_retry(state: &ResultState) -> bool {
+    *state != ResultState::Working
+}
+
+/// No line is continued under a card or while text is selected.
+fn suggests(wanted: bool, card_open: bool, selecting: bool) -> bool {
+    wanted && !card_open && !selecting
+}
+
+/// When the toolbar opens by itself for a selection: after a short wait, and
+/// not for a selection it was already closed or used on.
+fn bar_due(dismissed: Option<&str>, opens: bool, selected: String, now_ms: u64) -> Option<(u64, String)> {
+    (opens && dismissed.is_none()).then(|| (now_ms + BAR_WAIT_MS, selected))
+}
+
+fn result_state(result: Result<Outcome, Fault>) -> Option<ResultState> {
+    match result {
+        Ok(Outcome::Replace(text)) => Some(ResultState::Ready(text)),
+        Ok(Outcome::Show(text)) => Some(ResultState::Shown(text)),
+        Ok(Outcome::Cut | Outcome::Done) => None,
+        Err(fault) => Some(ResultState::Failed(fault.message().to_string())),
+    }
+}
+
+fn result_view(card: &ResultCard) -> View {
+    let button = |id: &str, title: &str| (id.to_string(), title.to_string());
+    let retry = button(RESULT_RETRY, "Try Again \u{2318}R");
+    let copy = button(RESULT_COPY, "Copy \u{2318}C");
+    let (body, quiet, mut buttons) = match &card.state {
+        ResultState::Working => ("Working\u{2026}".to_string(), true, Vec::new()),
+        ResultState::Ready(text) => (text.clone(), false, vec![retry, copy, button(RESULT_REPLACE, "Replace \u{21A9}")]),
+        ResultState::Shown(text) => (text.clone(), false, vec![copy]),
+        ResultState::Failed(message) => (message.clone(), true, vec![retry]),
+    };
+    buttons.push(button(BAR_CLOSE, "Close"));
+    View::Result { title: card.title.clone(), body, quiet, buttons }
 }
 
 /// A suggestion as the panel draws it, with the accept key's name after it
@@ -938,6 +1394,17 @@ fn same_place(shown: Option<&FocusedField>, now: Option<&FocusedField>) -> bool 
 }
 
 /// The most tokens a suggestion of `max_words` words may take.
+/// The part of an answer still being generated that is safe to show: it
+/// ends at the last finished word, and an answer that opens with a quote
+/// waits for its end, because the quotes are removed as a pair.
+fn whole_words(so_far: &str) -> Option<&str> {
+    if so_far.trim_start().starts_with(['"', '\'', '\u{201C}', '\u{2018}']) {
+        return None;
+    }
+    let end = so_far.rfind(char::is_whitespace)?;
+    Some(&so_far[..end]).filter(|text| !text.trim().is_empty())
+}
+
 fn max_tokens(max_words: usize) -> u32 {
     (max_words.saturating_mul(3) as u32).clamp(8, 2_048)
 }
@@ -968,12 +1435,17 @@ fn card_still_fits(card: &Card, before: &str) -> bool {
     }
 }
 
-fn bar_wanted(settings: &WritingSettings, allowed: &Allowed, selected: &str) -> bool {
+/// Whether the toolbar may show for this selection at all.
+fn bar_allowed(settings: &WritingSettings, allowed: &Allowed, selected: &str) -> bool {
     settings.action_bar.enabled
-        && settings.action_bar.show_on_selection
         && allowed.actions
         && !selected.trim().is_empty()
         && selected.chars().count() >= settings.action_bar.min_chars
+}
+
+/// Whether selecting this text opens the toolbar without the shortcut.
+fn bar_opens_itself(settings: &WritingSettings, allowed: &Allowed, selected: &str) -> bool {
+    settings.action_bar.show_on_selection && bar_allowed(settings, allowed, selected)
 }
 
 /// A second proofread in the same app, soon after the first and with no key
@@ -998,6 +1470,16 @@ mod tests {
         let mut settings = WritingSettings::default();
         settings.enabled = true;
         settings
+    }
+
+    #[test]
+    fn an_answer_in_progress_shows_only_finished_words() {
+        assert_eq!(whole_words(" by adjust"), Some(" by"));
+        assert_eq!(whole_words("by adjusting the"), Some("by adjusting"));
+        assert_eq!(whole_words("adjust"), None, "the first word is not finished");
+        assert_eq!(whole_words(" adjust"), None);
+        assert_eq!(whole_words("\"by adjusting the"), None, "a quoted answer waits for its end");
+        assert_eq!(whole_words(""), None);
     }
 
     #[test]
@@ -1028,6 +1510,8 @@ mod tests {
             selected: String::new(),
             caret: None,
             caret_estimated: false,
+            caret_step: "",
+            selection_rect: None,
             frame: None,
         }
     }
@@ -1048,7 +1532,7 @@ mod tests {
         let frame = misa_a11y::typing::ScreenRect { x: 5.0, y: 90.0, width: 400.0, height: 30.0 };
         let caret = misa_a11y::typing::estimated_caret(frame);
         let guessed = FocusedField { caret: Some(caret), caret_estimated: true, frame: Some(frame), ..field(7, "Dear al") };
-        assert_eq!(anchor_of(&guessed), Anchor { caret: Some(caret), estimated: true, frame: Some(frame) });
+        assert_eq!(anchor_of(&guessed), Anchor { caret: Some(caret), estimated: true, frame: Some(frame), ..Default::default() });
         assert_eq!(overlay::beside(&anchor_of(&guessed)), Some(frame));
     }
 
@@ -1093,12 +1577,101 @@ mod tests {
         s.action_bar.show_on_selection = true;
         s.action_bar.min_chars = 3;
         let allowed = Allowed { actions: true, ..Default::default() };
-        assert!(bar_wanted(&s, &allowed, "hello"));
-        assert!(!bar_wanted(&s, &allowed, "hi"));
-        assert!(!bar_wanted(&s, &allowed, "    "));
-        assert!(!bar_wanted(&s, &Allowed::default(), "hello"), "actions are off in this app");
+        assert!(bar_opens_itself(&s, &allowed, "hello"));
+        assert!(!bar_opens_itself(&s, &allowed, "hi"));
+        assert!(!bar_opens_itself(&s, &allowed, "    "));
+        assert!(!bar_opens_itself(&s, &Allowed::default(), "hello"), "actions are off in this app");
         s.action_bar.show_on_selection = false;
-        assert!(!bar_wanted(&s, &allowed, "hello"));
+        assert!(!bar_opens_itself(&s, &allowed, "hello"));
+        assert!(bar_allowed(&s, &allowed, "hello"), "the shortcut still opens it");
+        s.action_bar.enabled = false;
+        assert!(!bar_allowed(&s, &allowed, "hello"));
+    }
+
+    #[test]
+    fn an_answer_goes_to_its_card_or_the_clipboard_and_a_stale_one_is_dropped() {
+        assert_eq!(landing(3, 4, true, true), Landing::Dropped);
+        assert_eq!(landing(4, 4, true, true), Landing::Card);
+        assert_eq!(landing(4, 4, true, false), Landing::Clipboard);
+        assert_eq!(landing(4, 4, false, false), Landing::App);
+    }
+
+    #[test]
+    fn a_result_replaces_only_the_selection_it_was_made_from() {
+        assert!(replaces_selection(true, "old words", "old words"));
+        assert!(!replaces_selection(true, "", "old words"));
+        assert!(!replaces_selection(true, "other", "old words"));
+        assert!(!replaces_selection(false, "old words", "old words"));
+    }
+
+    #[test]
+    fn a_result_being_worked_on_cannot_be_asked_for_again() {
+        assert!(!may_retry(&ResultState::Working));
+        assert!(may_retry(&ResultState::Ready("a".into())));
+        assert!(may_retry(&ResultState::Failed("a".into())));
+    }
+
+    #[test]
+    fn no_line_is_suggested_under_a_card_or_a_selection() {
+        assert!(suggests(true, false, false));
+        assert!(!suggests(true, false, true));
+        assert!(!suggests(true, true, false));
+        assert!(!suggests(false, false, false));
+    }
+
+    #[test]
+    fn the_toolbar_waits_and_stays_closed_for_a_selection_it_was_closed_on() {
+        assert_eq!(bar_due(None, true, "words".into(), 1000), Some((1000 + BAR_WAIT_MS, "words".to_string())));
+        assert_eq!(bar_due(Some("words"), true, "words".into(), 1000), None);
+        assert_eq!(bar_due(None, false, "words".into(), 1000), None);
+    }
+
+    #[test]
+    fn the_toolbar_shows_the_usual_actions_when_none_are_picked() {
+        let known: Vec<(String, String)> =
+            ["copy", "rephrase", "shorten", "sort_lines"].iter().map(|id| (id.to_string(), id.to_uppercase())).collect();
+        let usual: Vec<String> = bar_actions(&[], &known).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(usual, ["rephrase", "shorten", "copy"]);
+        let picked = ["sort_lines".to_string(), "gone".to_string(), "copy".to_string()];
+        let chosen: Vec<String> = bar_actions(&picked, &known).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(chosen, ["sort_lines", "copy"], "the picked order, without actions that no longer exist");
+    }
+
+    #[test]
+    fn an_active_toolbar_numbers_its_actions_and_always_ends_with_more_and_close() {
+        let actions = vec![("rephrase".to_string(), "Rephrase".to_string()), ("copy".to_string(), "Copy".to_string())];
+        let titles = |active| bar_items(&actions, active).into_iter().map(|(_, title)| title).collect::<Vec<_>>();
+        assert_eq!(titles(true), ["1 Rephrase", "2 Copy", "More", "Close"]);
+        assert_eq!(titles(false), ["Rephrase", "Copy", "More", "Close"]);
+    }
+
+    #[test]
+    fn the_key_tap_takes_keys_only_for_an_active_toolbar_or_a_result_card() {
+        let bar = |active| Floating::Bar { text: "hi".into(), ids: vec!["copy".into(), "cut".into()], active };
+        assert_eq!(panel_of(&bar(true), false), Panel::Bar { count: 2 });
+        assert_eq!(panel_of(&bar(false), false), Panel::None, "a toolbar that opened by itself leaves every key alone");
+        assert_eq!(panel_of(&Floating::None, true), Panel::Showing);
+        let card = |state| {
+            Floating::Result(ResultCard { run: 1, pid: 7, id: "shorten".into(), title: "Shorten".into(), source: "x".into(), state })
+        };
+        assert_eq!(panel_of(&card(ResultState::Working), true), Panel::Result { ready: false });
+        assert_eq!(panel_of(&card(ResultState::Ready("y".into())), false), Panel::Result { ready: true });
+    }
+
+    #[test]
+    fn a_result_card_offers_replace_only_for_text_that_can_replace() {
+        let ids = |result| {
+            let state = result_state(result).expect("a card state");
+            let card = ResultCard { run: 1, pid: 7, id: "shorten".into(), title: "Shorten".into(), source: "x".into(), state };
+            match result_view(&card) {
+                View::Result { buttons, .. } => buttons.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                other => panic!("not a result card: {other:?}"),
+            }
+        };
+        assert_eq!(ids(Ok(Outcome::Replace("short".into()))), [RESULT_RETRY, RESULT_COPY, RESULT_REPLACE, BAR_CLOSE]);
+        assert_eq!(ids(Ok(Outcome::Show("3 words".into()))), [RESULT_COPY, BAR_CLOSE]);
+        assert_eq!(ids(Err(Fault::Failed("no model".into()))), [RESULT_RETRY, BAR_CLOSE]);
+        assert_eq!(result_state(Ok(Outcome::Done)), None);
     }
 
     #[test]

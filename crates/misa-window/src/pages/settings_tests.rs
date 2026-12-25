@@ -360,6 +360,8 @@ fn an_app_added_to_the_rules_starts_with_everything_on_and_instructions_are_save
         json!({"kind": "app_rule", "value": {"app": "Zoom", "record": true, "pictures": true, "call_audio": true, "instructions": ""}})
     );
     assert!(html(SettingsPage::Recording, settings.clone()).contains("Work chat"));
+    // Leaving a field that still holds the saved instructions sends nothing.
+    assert_eq!(settings.act(Act::SaveInstructions("Slack".into())), None);
     settings.act(Act::Type(Field::Instructions("Slack".into()), "Coworkers only".into()));
     assert_eq!(
         setting(settings.act(Act::SaveInstructions("Slack".into()))),
@@ -499,7 +501,7 @@ fn each_change_goes_to_its_own_route() {
 }
 
 #[test]
-fn the_daily_note_s_switch_saves_at_once_and_its_fields_save_with_the_button() {
+fn the_daily_note_s_switch_saves_at_once_and_its_fields_save_when_one_is_left() {
     let mut settings = live();
     assert_eq!(settings.act(Act::SaveDailyNote), None, "nothing changed");
     settings.act(Act::Type(Field::DailyTime, "07:30".into()));
@@ -529,7 +531,10 @@ fn the_daily_note_is_drawn_with_its_switch_time_and_instructions() {
     let time = page.split(r#"id="daily-note-time""#).nth(1).unwrap().split('>').next().unwrap().to_string();
     assert!(time.contains(r#"type="time""#) && time.contains(r#"value="18:00""#), "{time}");
     assert!(page.contains("Write what I did today."));
-    assert!(page.contains("Save daily note"));
+    let recording = html(SettingsPage::Recording, live());
+    for button in ["Save daily note", "Save goals", "save-daily-note", "save-goals", "save-instructions:"] {
+        assert!(!page.contains(button) && !recording.contains(button), "{button}: fields save when they are left");
+    }
 
     // A refusal shows Misa's words under the row, and a broken job.md is said.
     let mut settings = live();

@@ -127,6 +127,98 @@ pub fn Failed(children: Element) -> Element {
     }
 }
 
+/// Whether the page's last change has reached Misa.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SaveState {
+    #[default]
+    Idle,
+    Saving,
+    Saved,
+    /// Misa refused the last change: what the page shows is not what Misa has.
+    Refused,
+}
+
+/// Changes on their way to Misa, one at a time and in the order they were
+/// made, so a later change never lands before an earlier one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sends<T> {
+    waiting: std::collections::VecDeque<T>,
+    sending: bool,
+    kept: bool,
+    refused: bool,
+}
+
+impl<T> Default for Sends<T> {
+    fn default() -> Self {
+        Self { waiting: Default::default(), sending: false, kept: false, refused: false }
+    }
+}
+
+impl<T> Sends<T> {
+    /// Takes a change. It comes back when it may go now; otherwise it waits
+    /// for the one on its way.
+    pub fn start(&mut self, change: T) -> Option<T> {
+        self.kept = false;
+        self.refused = false;
+        if self.sending {
+            self.waiting.push_back(change);
+            return None;
+        }
+        self.sending = true;
+        Some(change)
+    }
+
+    /// The change on its way ended, `kept` by Misa or refused. Gives the next
+    /// one to send.
+    pub fn ended(&mut self, kept: bool) -> Option<T> {
+        let next = self.waiting.pop_front();
+        self.sending = next.is_some();
+        self.kept = kept && next.is_none();
+        self.refused = !kept && next.is_none();
+        next
+    }
+
+    pub fn state(&self) -> SaveState {
+        match (self.sending, self.kept, self.refused) {
+            (true, ..) => SaveState::Saving,
+            (false, true, _) => SaveState::Saved,
+            (false, false, true) => SaveState::Refused,
+            (false, false, false) => SaveState::Idle,
+        }
+    }
+}
+
+/// Says beside a page's title that a change is being saved or was saved. It
+/// keeps its place while it has nothing to say, so nothing moves when it does.
+#[component]
+pub fn SaveStatus(state: SaveState) -> Element {
+    rsx! {
+        p { role: "status", class: "flex h-5 min-w-16 items-center justify-end gap-1.5 text-sm text-muted-foreground",
+            match state {
+                SaveState::Idle => rsx! {},
+                SaveState::Saving => rsx! {
+                    span { class: "flex animate-enter-fade items-center gap-1.5",
+                        crate::ui::spinner::Spinner { class: "size-3.5" }
+                        "Saving..."
+                    }
+                },
+                SaveState::Saved => rsx! {
+                    span { class: "flex animate-enter-fade items-center gap-1.5",
+                        Check { class: "size-3.5" }
+                        "Saved"
+                    }
+                },
+                SaveState::Refused => rsx! {
+                    span { class: "flex animate-enter-fade items-center gap-1.5 text-destructive",
+                        CircleAlert { class: "size-3.5" }
+                        "Not saved"
+                    }
+                },
+            }
+        }
+    }
+}
+
 /// A question asked in place, before something is sent or removed.
 #[component]
 pub fn Confirm(
@@ -252,6 +344,51 @@ mod tests {
         assert!(html.contains("Check all"));
         assert!(html.contains("Remove the Misa skill from Codex?") && html.contains("aria-label=\"Remove from Codex\""));
         assert!(html.contains("Cancel</button>"));
+    }
+
+    #[test]
+    fn changes_go_to_misa_one_at_a_time_in_the_order_they_were_made() {
+        let mut sends = Sends::default();
+        assert_eq!(sends.state(), SaveState::Idle);
+        assert_eq!(sends.start("first"), Some("first"));
+        assert_eq!(sends.start("second"), None, "one is on its way");
+        assert_eq!(sends.start("third"), None);
+        assert_eq!(sends.state(), SaveState::Saving);
+        assert_eq!(sends.ended(true), Some("second"));
+        assert_eq!(sends.state(), SaveState::Saving, "the page is not saved while a change waits");
+        // A refused change does not hold back the ones after it.
+        assert_eq!(sends.ended(false), Some("third"));
+        assert_eq!(sends.ended(true), None);
+        assert_eq!(sends.state(), SaveState::Saved);
+        assert_eq!(sends.start("fourth"), Some("fourth"));
+        assert_eq!(sends.ended(false), None);
+        assert_eq!(sends.state(), SaveState::Refused, "a refused change is not called saved");
+        assert_eq!(sends.start("fifth"), Some("fifth"));
+        assert_eq!(sends.state(), SaveState::Saving, "a new change clears the refusal");
+    }
+
+    #[test]
+    fn the_save_status_keeps_its_place_and_says_each_state_with_an_icon() {
+        #[component]
+        fn Shown(state: SaveState) -> Element {
+            rsx! { SaveStatus { state } }
+        }
+        let html = |state| {
+            let mut dom = VirtualDom::new_with_props(Shown, ShownProps { state });
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        };
+        let (idle, saving, saved) = (html(SaveState::Idle), html(SaveState::Saving), html(SaveState::Saved));
+        for drawn in [&idle, &saving, &saved] {
+            assert!(drawn.starts_with("<p role=\"status\" class=\"flex h-5 min-w-16 "), "{drawn}");
+        }
+        assert!(!idle.contains("Sav"), "{idle}");
+        assert!(saving.contains("Saving...") && saving.contains("animate-spin") && saving.contains("animate-enter-fade"), "{saving}");
+        assert!(saved.contains(">Saved<") || saved.contains("Saved</span>"), "{saved}");
+        assert!(saved.contains("<svg") && saved.contains("animate-enter-fade"), "{saved}");
+        let refused = html(SaveState::Refused);
+        assert!(refused.starts_with("<p role=\"status\" class=\"flex h-5 min-w-16 "), "{refused}");
+        assert!(refused.contains("Not saved") && refused.contains("<svg") && refused.contains("text-destructive"), "{refused}");
     }
 
     #[component]

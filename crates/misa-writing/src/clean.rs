@@ -48,6 +48,13 @@ fn without_repeat<'a>(before: &str, reply: &'a str) -> &'a str {
             return rest;
         }
     }
+    // A model often starts its reply with the whole word being typed.
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
+    if word.chars().count() >= 2 {
+        if let Some(rest) = reply.strip_prefix(word) {
+            return rest;
+        }
+    }
     reply
 }
 
@@ -120,9 +127,53 @@ pub fn first_word(suggestion: &str) -> (&str, &str) {
     suggestion.split_at(word_end)
 }
 
+/// Puts a space before a suggestion that starts a new word. A model asked
+/// for "the words that come next" often leaves the space out, and the text
+/// alone does not say whether "by" after "themes" ends that word or starts
+/// the next. So a space goes in after closing punctuation, and after a
+/// whole word that the suggestion's first word would turn into a non-word.
+/// `is_word` says whether a word is spelled right.
+pub fn spaced(before: &str, suggestion: &str, is_word: &dyn Fn(&str) -> bool) -> String {
+    let starts_word = suggestion.chars().next().is_some_and(char::is_alphanumeric);
+    let Some(last) = before.chars().next_back().filter(|_| starts_word) else {
+        return suggestion.to_string();
+    };
+    let new_word = if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')') {
+        true
+    } else if last.is_alphanumeric() {
+        let is_part = |c: char| c.is_alphanumeric() || c == '\'';
+        let typed = &before[before.rfind(|c| !is_part(c)).map_or(0, |at| at + 1)..];
+        let next = &suggestion[..suggestion.find(|c| !is_part(c)).unwrap_or(suggestion.len())];
+        is_word(typed) && !is_word(&format!("{typed}{next}"))
+    } else {
+        false
+    };
+    if new_word {
+        format!(" {suggestion}")
+    } else {
+        suggestion.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_suggestion_that_starts_a_new_word_gets_a_space() {
+        let is_word = |word: &str| ["themes", "the", "there", "island", "don't"].contains(&word);
+        assert_eq!(spaced("floating themes", "by adjusting", &is_word), " by adjusting");
+        // The rest of a word being typed joins it.
+        assert_eq!(spaced("floating isl", "and themes", &is_word), "and themes");
+        assert_eq!(spaced("over the", "re it is", &is_word), "re it is");
+        assert_eq!(spaced("I don", "'t know", &is_word), "'t know");
+        assert_eq!(spaced("Done.", "Next up", &is_word), " Next up");
+        assert_eq!(spaced("themes", ", and more", &is_word), ", and more");
+        assert_eq!(spaced("themes ", "by", &is_word), "by");
+        assert_eq!(spaced("themes", " by", &is_word), " by");
+        assert_eq!(spaced("", "Hello", &is_word), "Hello");
+        assert_eq!(spaced("themes", "", &is_word), "");
+    }
 
     #[test]
     fn insert_turns_tabs_and_line_breaks_into_spaces() {
@@ -165,6 +216,15 @@ mod tests {
     fn suggestion_drops_a_repeat_of_the_text_before_the_cursor() {
         assert_eq!(clean_suggestion("The quick brown", "The quick brown fox jumps", 10, true), " fox jumps");
         assert_eq!(clean_suggestion("Hel", "Hello there", 5, true), "lo there");
+    }
+
+    #[test]
+    fn suggestion_drops_a_repeat_of_the_word_being_typed() {
+        assert_eq!(clean_suggestion("use the mcp ri", "right, it works", 8, true), "ght, it works");
+        assert_eq!(clean_suggestion("go to the", "there is", 8, true), "re is");
+        // One letter is too little to call a repeat, and a finished word is not being typed.
+        assert_eq!(clean_suggestion("it is a", "apple pie", 8, true), "apple pie");
+        assert_eq!(clean_suggestion("go to the ", "the shop", 8, true), "the shop");
     }
 
     #[test]

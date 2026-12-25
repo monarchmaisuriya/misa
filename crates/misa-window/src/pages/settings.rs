@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::app::{Reading, Section, Shell, Start};
 use crate::key_recorder::KeyRecorder;
-use crate::parts::{capitalised, IconType, Failed, Group, Page, Row as PageRow, Says};
+use crate::parts::{capitalised, IconType, Failed, Group, Page, Row as PageRow, SaveStatus, Says, Sends};
 use crate::recorder::{self, AppRuleState, DailyNote, SettingsState, Snippet};
 use crate::ui::alert::{Alert, AlertDescription};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -127,7 +127,7 @@ pub enum Control {
     /// One global shortcut: its key, the switch a popup has, and what Misa
     /// says the key is doing. `kind` is `voice` or the key's name in `[shortcuts]`.
     Shortcut { kind: &'static str, key: String, switch: Option<Pick>, status: recorder::ShortcutStatusState },
-    /// The goals field and its Save button.
+    /// The goals field, saved when it is left.
     Goals,
     /// The daily note job's switch, time and instructions.
     DailyNote,
@@ -269,6 +269,8 @@ pub struct Settings {
     /// Misa's login item as macOS has it: "on", "off" or "needs_approval".
     pub login_item: Option<String>,
     pub typed: Typed,
+    /// The changes on their way to Misa, one at a time.
+    pub sends: Sends<Send>,
 }
 
 impl Settings {
@@ -474,8 +476,7 @@ impl Settings {
 
     /// The goals as typed, whole, when they differ from the saved ones.
     fn save_goals(&self) -> Option<Send> {
-        let saved = self.goals_saved.as_ref()?;
-        (&self.typed.goals != saved).then(|| Send::Goals(self.typed.goals.clone()))
+        self.goals_changed().then(|| Send::Goals(self.typed.goals.clone()))
     }
 
     /// Whether the daily note's time or instructions differ from the saved ones.
@@ -560,12 +561,15 @@ impl Settings {
         Some(Send::Snippets(list))
     }
 
-    /// `app`'s rule with the typed instructions and its switches as they are.
+    /// `app`'s rule with the typed instructions and its switches as they are,
+    /// when the instructions differ from the saved ones.
     fn save_instructions(&self, app: &str) -> Option<Send> {
         let mut rule = self.live()?.apps.get(app)?.clone();
-        if let Some(typed) = self.typed.instructions.get(app) {
-            rule.instructions = typed.trim().to_string();
+        let typed = self.typed.instructions.get(app)?.trim();
+        if typed == rule.instructions {
+            return None;
         }
+        rule.instructions = typed.to_string();
         Some(Send::Setting { kind: "app_rule", value: app_rule_value(app, &rule) })
     }
 
@@ -1218,27 +1222,12 @@ fn AppRules(rules: Vec<AppRuleRow>, settings: Settings, live: bool, on: EventHan
 fn Instructions(app: String, text: String, on: EventHandler<Act>) -> Element {
     let (typing, saving) = (app.clone(), app.clone());
     rsx! {
-        form {
-            class: "flex items-center gap-2",
-            onsubmit: move |event| {
-                event.prevent_default();
-                on.call(Act::SaveInstructions(saving.clone()));
-            },
-            Input {
-                class: "h-8 flex-1",
-                placeholder: "Instructions for this app's records",
-                value: text,
-                oninput: move |event: FormEvent| on.call(Act::Type(Field::Instructions(typing.clone()), event.value())),
-            }
-            Button {
-                id: "save-instructions:{app}",
-                variant: ButtonVariant::Outline,
-                size: ButtonSize::Sm,
-                button_type: "submit",
-                aria_label: "Save instructions for {app}",
-                icons::Save {}
-                "Save"
-            }
+        Input {
+            class: "h-8",
+            placeholder: "Instructions for this app's records",
+            value: text,
+            oninput: move |event: FormEvent| on.call(Act::Type(Field::Instructions(typing.clone()), event.value())),
+            oncommit: move |_| on.call(Act::SaveInstructions(saving.clone())),
         }
     }
 }
@@ -1248,6 +1237,7 @@ fn Snippets(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
     let Some(list) = settings.snippets.clone() else {
         return rsx! { Says { if live { "Reading snippets" } else { "Open Misa to see and change snippets." } } };
     };
+    let changing = list.iter().any(|snippet| snippet.name == settings.typed.snippet_name.trim());
     rsx! {
         div { class: "flex flex-col gap-3",
             if list.is_empty() {
@@ -1303,9 +1293,9 @@ fn Snippets(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
                     oninput: move |event: FormEvent| on.call(Act::Type(Field::SnippetText, event.value())),
                 }
                 div { class: "flex justify-end",
-                    Button { id: "save-snippet", variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit",
+                    Button { id: "add-snippet", variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit",
                         Plus { class: "size-4" }
-                        "Save snippet"
+                        if changing { "Change snippet" } else { "Add snippet" }
                     }
                 }
             }
@@ -1319,31 +1309,19 @@ fn Goals(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
         return rsx! { Says { if live { "Reading goals" } else { "Open Misa to see and change your goals." } } };
     }
     rsx! {
-        div { class: "flex flex-col gap-2",
-            Textarea {
-                placeholder: "What you are working toward",
-                aria_label: "Goals",
-                rows: 5,
-                value: settings.typed.goals.clone(),
-                oninput: move |event: FormEvent| on.call(Act::Type(Field::Goals, event.value())),
-            }
-            div { class: "flex justify-end",
-                Button {
-                    id: "save-goals",
-                    variant: ButtonVariant::Outline,
-                    size: ButtonSize::Sm,
-                    disabled: !settings.goals_changed(),
-                    onclick: move |_| on.call(Act::SaveGoals),
-                    icons::Save {}
-                    "Save goals"
-                }
-            }
+        Textarea {
+            placeholder: "What you are working toward",
+            aria_label: "Goals",
+            rows: 5,
+            value: settings.typed.goals.clone(),
+            oninput: move |event: FormEvent| on.call(Act::Type(Field::Goals, event.value())),
+            oncommit: move |_| on.call(Act::SaveGoals),
         }
     }
 }
 
 /// The daily note job: its switch saves at once; the time and instructions
-/// save together with the button.
+/// save together when either field is left.
 #[component]
 fn DailyNoteFields(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
     let Some(saved) = settings.daily_saved.clone() else {
@@ -1362,6 +1340,7 @@ fn DailyNoteFields(settings: Settings, live: bool, on: EventHandler<Act>) -> Ele
                     class: "h-8 rounded-md border border-input bg-transparent px-2 font-mono text-sm tabular-nums",
                     value: settings.typed.daily_time.clone(),
                     oninput: move |event: FormEvent| on.call(Act::Type(Field::DailyTime, event.value())),
+                    onblur: move |_| on.call(Act::SaveDailyNote),
                 }
             }
             Textarea {
@@ -1370,17 +1349,7 @@ fn DailyNoteFields(settings: Settings, live: bool, on: EventHandler<Act>) -> Ele
                 rows: 6,
                 value: settings.typed.daily_instructions.clone(),
                 oninput: move |event: FormEvent| on.call(Act::Type(Field::DailyInstructions, event.value())),
-            }
-            div { class: "flex justify-end",
-                Button {
-                    id: "save-daily-note",
-                    variant: ButtonVariant::Outline,
-                    size: ButtonSize::Sm,
-                    disabled: !settings.daily_note_changed(),
-                    onclick: move |_| on.call(Act::SaveDailyNote),
-                    icons::Save {}
-                    "Save daily note"
-                }
+                oncommit: move |_| on.call(Act::SaveDailyNote),
             }
         }
     }
@@ -1606,7 +1575,7 @@ pub fn SettingsView(page: SettingsPage, settings: Settings, appearance: Element,
         .flatten();
     let shown = page.groups().iter().filter_map(|title| groups.iter().find(|(group, _)| group == title).cloned());
     rsx! {
-        Page { title: page.title(),
+        Page { title: page.title(), action: rsx! { SaveStatus { state: settings.sends.state() } },
             if !live {
                 Alert {
                     AlertDescription { "Misa isn't running. These are the settings in config.toml; open Misa to change them." }
@@ -1661,12 +1630,19 @@ pub fn SettingsPages() -> Element {
         });
     };
     let change = move |change: Send| {
+        let mut settings = settings;
+        let Some(first) = settings.write().sends.start(change) else { return };
         spawn(async move {
             let dir = data_dir.peek().clone();
-            let kind = change.kind();
-            let sent = send(&dir, change).await;
-            if settings.write().sent(kind, sent) {
-                reload();
+            let mut next = Some(first);
+            while let Some(change) = next {
+                let kind = change.kind();
+                let sent = send(&dir, change).await;
+                let kept = settings.write().sent(kind, sent);
+                if kept {
+                    reload();
+                }
+                next = settings.write().sends.ended(kept);
             }
         });
     };

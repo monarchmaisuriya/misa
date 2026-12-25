@@ -1,6 +1,7 @@
 //! The Get started page: shown in place of the open page until setup is
 //! marked done. It offers the speech model suggested for this Mac and the
-//! way to the AI models page.
+//! way to the AI models page. Once neither is left to do, setup is marked
+//! done without the Done button.
 //!
 //! `Speech` holds what the page knows, `GetStartedView` draws it, and
 //! `GetStartedPage` reads Misa's models and writes the setup marker.
@@ -22,6 +23,12 @@ pub const MARKER: &str = "setup-done";
 /// Marks setup done, so the page does not open at the next start.
 pub fn mark_setup_done(data_dir: &Path) -> std::io::Result<()> {
     std::fs::write(data_dir.join(MARKER), b"")
+}
+
+/// Whether nothing the page lists is left to do: the suggested speech model
+/// is in use, and every job has a model to run with.
+pub fn nothing_left(models: &ModelsState) -> bool {
+    Speech::from(Ok(Some(models.clone()))).offer().is_none() && !models.jobs.iter().any(crate::pages::models::needs_model)
 }
 
 /// What is known about the speech model.
@@ -139,10 +146,23 @@ pub fn GetStartedPage() -> Element {
     let mut speech = use_signal(Speech::default);
     let mut failed = use_signal(|| None::<String>);
     let data_dir = use_signal(|| start.data_dir.clone());
+    // Whether every job had a model when the page read Misa's models.
+    let mut jobs_ready = use_signal(|| false);
+    // Setup with nothing left to do is marked done, and the page goes.
+    let mut leave_when_done = move |nothing_left: bool| {
+        if nothing_left && mark_setup_done(&data_dir.peek()).is_ok() {
+            shell.get_started.set(false);
+        }
+    };
 
     use_future(move || async move {
         let dir = data_dir.peek().clone();
-        speech.set(Speech::from(recorder::models(&dir).await));
+        let read = recorder::models(&dir).await;
+        if let Ok(Some(models)) = &read {
+            jobs_ready.set(!models.jobs.iter().any(crate::pages::models::needs_model));
+            leave_when_done(nothing_left(models));
+        }
+        speech.set(Speech::from(read));
     });
 
     rsx! {
@@ -153,6 +173,7 @@ pub fn GetStartedPage() -> Element {
                 spawn(async move {
                     let dir = data_dir.peek().clone();
                     let (error, read) = use_engine(&dir, &engine).await;
+                    leave_when_done(error.is_none() && matches!(read, Speech::Live { .. }) && read.offer().is_none() && jobs_ready());
                     failed.set(error);
                     speech.set(read);
                 });
@@ -216,6 +237,18 @@ mod tests {
             assert!(!html(speech, None).contains(">Use<"));
         }
         assert!(html(Speech::Reading, Some("no room".into())).contains("no room"));
+    }
+
+    #[test]
+    fn nothing_is_left_once_the_suggested_speech_model_is_in_use_and_every_job_has_a_model() {
+        let read = |engine: &str, job_model: serde_json::Value| -> ModelsState {
+            let mut models: serde_json::Value = serde_json::from_str(&models(engine, "whisper-large")).unwrap();
+            models["jobs"] = json!([{ "job": "notes", "runner": "ollama", "model": job_model, "chosen_runner": null, "chosen_model": null, "runner_from_job_file": false }]);
+            serde_json::from_value(models).unwrap()
+        };
+        assert!(nothing_left(&read("whisper-large", json!("gemma4:12b"))));
+        assert!(!nothing_left(&read("whisper-small", json!("gemma4:12b"))), "the suggested speech model is still offered");
+        assert!(!nothing_left(&read("whisper-large", json!(null))), "notes cannot run without a model");
     }
 
     #[test]

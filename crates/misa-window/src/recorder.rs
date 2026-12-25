@@ -446,7 +446,15 @@ pub async fn change(data_dir: &Path, route: &str, body: serde_json::Value) -> Re
 
 /// Sends `method` to `/control/<route>` and returns the reply's body. Misa's
 /// own words come back as the error when it refuses.
+///
+/// The request runs apart from its caller: a page that closes while its
+/// change is on the way does not cut the change off.
 async fn request(data_dir: &Path, method: reqwest::Method, route: &str, body: Option<serde_json::Value>) -> Result<String> {
+    tokio::spawn(send(data_dir.to_path_buf(), method, route.to_string(), body)).await?
+}
+
+async fn send(data_dir: std::path::PathBuf, method: reqwest::Method, route: String, body: Option<serde_json::Value>) -> Result<String> {
+    let data_dir = data_dir.as_path();
     let port = crate::local_api::port(data_dir)?;
     let Some(token) = crate::local_api::token(data_dir, "control-token")? else { anyhow::bail!(NOT_RUNNING) };
     let mut sending = crate::local_api::client(Duration::from_secs(30))?

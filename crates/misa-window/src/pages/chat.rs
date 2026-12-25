@@ -7,15 +7,20 @@
 use std::path::Path;
 
 use dioxus::prelude::*;
-use icons::{ArrowUp, Bot, Clock, Mic, MicOff, NotebookPen, RefreshCw, Search, Square, Wrench};
+use icons::{
+    ArrowUp, Bot, Check, ChevronDown, ChevronRight, Clock, Cloud, Cpu, Laptop, Mic, MicOff, NotebookPen, RefreshCw, Search,
+    Settings, SlidersHorizontal, Square, Volume2, Wrench,
+};
 
 use crate::app::{Reading, Section, Shell, Start};
 use crate::markdown::Markdown;
+use crate::pages::models::{Pick, job_of, picks};
 use crate::parts::{Confirm, Failed};
 use crate::speech::{MacVoice, Speaker};
-use crate::recorder::{self, AskState, Chat, ChatMessage, ChatPending, ToolUse};
+use crate::recorder::{self, AskState, Chat, ChatMessage, ChatPending, ModelsState, RecorderState, ToolUse, VoiceState};
 use crate::search::{cloud_service, runner_label};
 use crate::ui::badge::{Badge, BadgeVariant};
+use crate::ui::switch::Switch;
 use crate::ui::bubble::{Bubble, BubbleAlign, BubbleContent, BubbleVariant};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
@@ -28,6 +33,13 @@ const EXAMPLES: [&str; 3] =
 /// The composer's id, so the page can put the keyboard in it.
 const COMPOSER: &str = "chat-composer";
 const SCROLLER: &str = "chat-messages";
+/// The open menu and the buttons that open one, so the keyboard can go into
+/// the menu and back to its button.
+const MENU: &str = "chat-menu";
+const RUNNER_BUTTON: &str = "chat-runner-button";
+const OPTIONS_BUTTON: &str = "chat-options-button";
+const MENU_BUTTON: &str = "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground outline-none transition-colors hover:cursor-pointer hover:bg-accent hover:text-accent-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-expanded:bg-accent aria-expanded:text-accent-foreground";
+const MENU_ITEM: &str = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm outline-none transition-colors hover:cursor-pointer hover:bg-accent focus-visible:bg-accent";
 /// How often a chat that is being answered is read again.
 const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -45,6 +57,44 @@ pub enum Listening {
     Starting,
     On,
     Stopping,
+}
+
+/// A menu that opens from the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    Runner,
+    Options,
+}
+
+/// One runner in the runner menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub pick: Pick,
+    pub label: String,
+    /// Where Chat's text goes with this runner; empty when no runner answers.
+    pub goes: String,
+}
+
+/// The chat rows of the Models page's choices, so a press here sends what a
+/// press there sends. Chat with nothing chosen uses what Ask uses.
+fn chat_choices(live: &ModelsState) -> (Vec<Choice>, Vec<Pick>) {
+    let ask = job_of(live, "ask").map(|ask| ask.runner.clone()).filter(|runner| runner != "none");
+    let (mut runners, mut models) = (Vec::new(), Vec::new());
+    for pick in picks(live) {
+        if pick.id.starts_with("chat:ollama:") {
+            models.push(pick);
+            continue;
+        }
+        let Some(runner) = pick.id.strip_prefix("chat:runner:").map(str::to_string) else { continue };
+        let (label, uses) = match (runner.as_str(), &ask) {
+            ("default", Some(ask)) => (format!("Same as Ask ({})", runner_label(ask)), Some(ask.as_str())),
+            ("default", None) => ("Same as Ask".to_string(), None),
+            _ => (pick.label.clone(), Some(runner.as_str())),
+        };
+        let goes = uses.map(|runner| cloud_service(runner).unwrap_or("on this Mac").to_string()).unwrap_or_default();
+        runners.push(Choice { pick, label, goes });
+    }
+    (runners, models)
 }
 
 fn goes_to(runner: &str) -> String {
@@ -95,6 +145,14 @@ pub struct RetryDone {
     read: anyhow::Result<Option<Chat>>,
 }
 
+/// What Misa said to a change made in a composer menu, and what it holds
+/// after one that it took.
+pub struct Saved {
+    saved: anyhow::Result<()>,
+    models: Option<anyhow::Result<Option<ModelsState>>>,
+    state: Option<anyhow::Result<Option<RecorderState>>>,
+}
+
 /// What the page does after `Talk` took in news from Misa.
 #[derive(Debug, Default, PartialEq)]
 pub struct After {
@@ -128,9 +186,61 @@ pub struct Talk {
     /// What the last failed read said, so a read that works can take that
     /// line away and leave any other error showing.
     read_failed: Option<String>,
+    menu: Option<Menu>,
+    /// The choices the runner menu shows, as Misa last gave them.
+    models: Option<ModelsState>,
+    /// Why Misa refused the last change made in a menu.
+    menu_refused: Option<String>,
 }
 
 impl Talk {
+    /// Opens `menu`, or closes it when it is open. True when the runner
+    /// menu opened, so its choices are read.
+    pub fn press_menu(&mut self, menu: Menu) -> bool {
+        self.menu_refused = None;
+        self.menu = (self.menu != Some(menu)).then_some(menu);
+        self.menu == Some(Menu::Runner)
+    }
+
+    pub fn close_menu(&mut self) {
+        self.menu = None;
+        self.menu_refused = None;
+    }
+
+    pub fn got_models(&mut self, read: anyhow::Result<Option<ModelsState>>) {
+        match read {
+            Ok(Some(models)) => self.models = Some(models),
+            Ok(None) => self.menu_refused = Some(STOPPED.into()),
+            Err(error) => self.menu_refused = Some(error.to_string()),
+        }
+    }
+
+    /// Misa's state after a change it took, for the whole window to show. A
+    /// refused change leaves what was checked and says why in the menu.
+    pub fn finish_save(&mut self, saved: Saved) -> Option<RecorderState> {
+        if let Err(error) = saved.saved {
+            self.menu_refused = Some(error.to_string());
+            return None;
+        }
+        self.menu_refused = None;
+        if let Some(models) = saved.models {
+            self.got_models(models);
+        }
+        match saved.state? {
+            Ok(state) => {
+                let service = state.as_ref().and_then(|state| state.chat.as_ref()).and_then(|chat| cloud_service(&chat.runner));
+                if self.confirm.is_some_and(|(asked, _)| Some(asked) != service) {
+                    self.confirm = None;
+                }
+                state
+            }
+            Err(error) => {
+                self.menu_refused = Some(error.to_string());
+                None
+            }
+        }
+    }
+
     /// The runner to send with, or `None` after saying why nothing is sent.
     fn cleared_runner(&mut self, then: Then, ready: Option<&AskState>) -> Option<String> {
         self.confirm = None;
@@ -355,7 +465,12 @@ impl Talk {
             Some(AskState { blocked: Some(reason), .. }) => reason.clone(),
             Some(ready) => goes_to(&ready.runner),
         };
+        let (runners, models) = self.models.as_ref().map(chat_choices).unwrap_or_default();
         ChatLook {
+            menu: self.menu,
+            runners,
+            models,
+            menu_refused: self.menu_refused.clone(),
             messages: self.open.as_ref().map(|open| open.messages.clone()).unwrap_or_default(),
             pending: self.open.as_ref().and_then(|open| open.pending.clone()),
             can_retry: self.open.as_ref().is_some_and(can_retry),
@@ -396,9 +511,35 @@ pub async fn run_retry(data_dir: &Path, job: RetryJob) -> RetryDone {
     RetryDone { job, sent, read }
 }
 
+/// Saves a choice from the runner menu the way the Models page saves it,
+/// then reads what Misa uses now.
+pub async fn run_choice(data_dir: &Path, pick: &Pick) -> Saved {
+    let saved = recorder::change(data_dir, pick.route, pick.body.clone()).await;
+    if saved.is_err() {
+        return Saved { saved, models: None, state: None };
+    }
+    Saved { saved, models: Some(recorder::models(data_dir).await), state: Some(recorder::state(data_dir).await) }
+}
+
+/// Flips "Speak chat replies" in the voice setting Settings shows.
+pub async fn run_speak(data_dir: &Path, voice: &VoiceState) -> Saved {
+    let flipped = VoiceState { spoken_replies: !voice.spoken_replies, ..voice.clone() };
+    let value = serde_json::to_value(flipped).expect("voice settings serialize");
+    let saved = recorder::set_setting(data_dir, "voice", value).await;
+    if saved.is_err() {
+        return Saved { saved, models: None, state: None };
+    }
+    Saved { saved, models: None, state: Some(recorder::state(data_dir).await) }
+}
+
 /// What `ChatView` draws.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChatLook {
+    pub menu: Option<Menu>,
+    /// The runner menu's lines; empty until Misa has given the choices.
+    pub runners: Vec<Choice>,
+    pub models: Vec<Pick>,
+    pub menu_refused: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub pending: Option<ChatPending>,
     pub can_retry: bool,
@@ -462,6 +603,13 @@ fn FromMisa(children: Element) -> Element {
 pub fn ChatView(
     look: ChatLook,
     composer: Signal<String>,
+    /// Whether answers are read aloud; `None` while Misa's settings are not known.
+    speak: Option<bool>,
+    on_menu: EventHandler<Menu>,
+    on_close: EventHandler<()>,
+    on_choose: EventHandler<Pick>,
+    on_speak: EventHandler<()>,
+    on_settings: EventHandler<()>,
     on_send: EventHandler<()>,
     on_stop: EventHandler<()>,
     on_retry: EventHandler<()>,
@@ -543,7 +691,7 @@ pub fn ChatView(
                     }
                 }
             }
-            div { class: "mx-auto flex w-full max-w-3xl flex-col gap-2 px-4 pb-4",
+            div { class: "relative mx-auto flex w-full max-w-3xl flex-col gap-2 px-4 pb-4",
                 if let Some(service) = look.confirm {
                     Confirm {
                         question: confirm_text(service),
@@ -555,6 +703,92 @@ pub fn ChatView(
                 }
                 if let Some(refused) = &look.refused {
                     Failed { "{refused}" }
+                }
+                if let Some(menu) = look.menu {
+                    div { class: "fixed inset-0 z-10", onclick: move |_| on_close.call(()) }
+                    div {
+                        id: MENU,
+                        role: if menu == Menu::Runner { "menu" } else { "dialog" },
+                        "aria-label": if menu == Menu::Runner { "Who answers in Chat" } else { "Options for Chat" },
+                        class: "absolute bottom-full left-4 z-20 mb-2 flex w-72 animate-enter-rise flex-col gap-0.5 rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-md",
+                        onkeydown: move |event: KeyboardEvent| match event.key() {
+                            Key::Escape => on_close.call(()),
+                            Key::ArrowDown => {
+                                event.prevent_default();
+                                step_focus(1);
+                            }
+                            Key::ArrowUp => {
+                                event.prevent_default();
+                                step_focus(-1);
+                            }
+                            _ => {}
+                        },
+                        if let Some(refused) = &look.menu_refused {
+                            div { class: "px-2 py-1.5", Failed { "{refused}" } }
+                        }
+                        if menu == Menu::Runner {
+                            if look.runners.is_empty() && look.menu_refused.is_none() {
+                                p { role: "status", class: "flex items-center gap-2 px-2 py-1.5 text-sm text-muted-foreground",
+                                    Spinner {}
+                                    "Reading the choices"
+                                }
+                            }
+                            for choice in look.runners.clone() {
+                                button {
+                                    key: "{choice.pick.id}",
+                                    r#type: "button",
+                                    role: "menuitemradio",
+                                    "aria-checked": "{choice.pick.picked}",
+                                    class: MENU_ITEM,
+                                    onclick: move |_| on_choose.call(choice.pick.clone()),
+                                    if choice.goes == "on this Mac" {
+                                        Laptop { class: "size-4 shrink-0 text-muted-foreground" }
+                                    } else {
+                                        Cloud { class: "size-4 shrink-0 text-muted-foreground" }
+                                    }
+                                    span { class: "shrink-0", "{choice.label}" }
+                                    span { class: "min-w-0 flex-1 truncate text-xs text-muted-foreground", "{choice.goes}" }
+                                    if choice.pick.picked {
+                                        Check { class: "size-4 shrink-0" }
+                                    }
+                                }
+                            }
+                            if !look.models.is_empty() {
+                                p { class: "mt-1 border-t px-2 pt-2 pb-1 text-xs font-medium text-muted-foreground", "Model" }
+                            }
+                            for pick in look.models.clone() {
+                                button {
+                                    key: "{pick.id}",
+                                    r#type: "button",
+                                    role: "menuitemradio",
+                                    "aria-checked": "{pick.picked}",
+                                    class: MENU_ITEM,
+                                    onclick: move |_| on_choose.call(pick.clone()),
+                                    Cpu { class: "size-4 shrink-0 text-muted-foreground" }
+                                    span { class: "min-w-0 flex-1 truncate", "{pick.label}" }
+                                    if pick.picked {
+                                        Check { class: "size-4 shrink-0" }
+                                    }
+                                }
+                            }
+                        } else {
+                            div { class: "flex items-center gap-2 px-2 py-1.5 text-sm",
+                                Volume2 { class: "size-4 shrink-0 text-muted-foreground" }
+                                span { class: "min-w-0 flex-1", "Speak chat replies" }
+                                Switch {
+                                    checked: speak == Some(true),
+                                    disabled: speak.is_none(),
+                                    aria_label: "Speak chat replies",
+                                    onclick: move |_| on_speak.call(()),
+                                }
+                            }
+                            button { r#type: "button", class: MENU_ITEM, onclick: move |_| on_settings.call(()),
+                                Settings { class: "size-4 shrink-0 text-muted-foreground" }
+                                span { class: "min-w-0 flex-1", "More settings" }
+                                ChevronRight { class: "size-4 shrink-0 text-muted-foreground" }
+                            }
+                        }
+                    }
                 }
                 InputPrompt { class: "rounded-2xl bg-background shadow-xs",
                     InputPromptTextarea {
@@ -568,7 +802,30 @@ pub fn ChatView(
                     InputPromptFooter { class: "border-t-0 pt-0",
                         InputPromptTools {
                             if let Some(runner) = &look.runner {
-                                Badge { variant: BadgeVariant::Secondary, class: "font-normal", "{runner}" }
+                                button {
+                                    id: RUNNER_BUTTON,
+                                    r#type: "button",
+                                    class: MENU_BUTTON,
+                                    "aria-label": "Chat answers with {runner}. Change",
+                                    title: "Change who answers",
+                                    "aria-haspopup": "menu",
+                                    "aria-expanded": "{look.menu == Some(Menu::Runner)}",
+                                    onclick: move |_| on_menu.call(Menu::Runner),
+                                    Bot { class: "size-3.5" }
+                                    span { "{runner}" }
+                                    ChevronDown { class: "size-3" }
+                                }
+                            }
+                            button {
+                                id: OPTIONS_BUTTON,
+                                r#type: "button",
+                                class: "{MENU_BUTTON} w-7 justify-center px-0",
+                                "aria-label": "Chat options",
+                                title: "Chat options",
+                                "aria-haspopup": "dialog",
+                                "aria-expanded": "{look.menu == Some(Menu::Options)}",
+                                onclick: move |_| on_menu.call(Menu::Options),
+                                SlidersHorizontal { class: "size-3.5" }
                             }
                         }
                         InputPromptTools {
@@ -607,6 +864,29 @@ pub fn ChatView(
             }
         }
     }
+}
+
+fn focus(script: &str) {
+    document::eval(&format!("requestAnimationFrame(() => {{ {script} }});"));
+}
+
+/// Puts the keyboard on the open menu's checked line, or on its first.
+fn focus_menu() {
+    focus(&format!(
+        "(document.querySelector('#{MENU} [aria-checked=\"true\"]:not([disabled])') ?? document.querySelector('#{MENU} button:not([disabled])'))?.focus();"
+    ));
+}
+
+fn focus_opener(menu: Menu) {
+    let id = if menu == Menu::Runner { RUNNER_BUTTON } else { OPTIONS_BUTTON };
+    focus(&format!("document.getElementById('{id}')?.focus();"));
+}
+
+/// Moves the keyboard `by` lines through the open menu, round its ends.
+fn step_focus(by: i32) {
+    document::eval(&format!(
+        "const lines = [...document.querySelectorAll('#{MENU} button:not([disabled])')]; const at = Math.max(lines.indexOf(document.activeElement), 0); lines[(at + {by} + lines.length) % lines.length]?.focus();"
+    ));
 }
 
 /// The page's hold on its own state and on the running Misa.
@@ -697,6 +977,70 @@ impl Live {
                 self.read(id).await;
             }
         });
+    }
+
+    fn menu(mut self, menu: Menu) {
+        let read = self.talk.write().press_menu(menu);
+        if self.talk.peek().menu.is_none() {
+            return focus_opener(menu);
+        }
+        focus_menu();
+        if read {
+            spawn(async move {
+                let data_dir = self.data_dir.peek().clone();
+                let models = recorder::models(&data_dir).await;
+                self.talk.write().got_models(models);
+                if self.talk.peek().menu == Some(Menu::Runner) {
+                    focus_menu();
+                }
+            });
+        }
+    }
+
+    fn close_menu(mut self) {
+        let open = self.talk.peek().menu;
+        self.talk.write().close_menu();
+        if let Some(menu) = open {
+            focus_opener(menu);
+        }
+    }
+
+    /// The whole window shows what Misa holds after a change it took, so
+    /// the line under the composer and the other pages follow at once.
+    fn saved(mut self, saved: Saved) {
+        let state = self.talk.write().finish_save(saved);
+        if let Some(state) = state {
+            self.shell.reading.set(Reading::Running(state));
+        }
+    }
+
+    fn choose(self, pick: Pick) {
+        if pick.picked {
+            return;
+        }
+        spawn(async move {
+            let data_dir = self.data_dir.peek().clone();
+            let saved = run_choice(&data_dir, &pick).await;
+            self.saved(saved);
+        });
+    }
+
+    fn speak_replies(self) {
+        let voice = match &*self.shell.reading.peek() {
+            Reading::Running(state) => state.settings.as_ref().map(|settings| settings.voice.clone()),
+            _ => None,
+        };
+        let Some(voice) = voice else { return };
+        spawn(async move {
+            let data_dir = self.data_dir.peek().clone();
+            let saved = run_speak(&data_dir, &voice).await;
+            self.saved(saved);
+        });
+    }
+
+    fn settings(mut self) {
+        self.talk.write().close_menu();
+        self.shell.show_settings();
     }
 
     fn mic(mut self) {
@@ -805,10 +1149,20 @@ pub fn ChatPage() -> Element {
     });
 
     let look = talk.read().look(ready.read().as_ref(), &composer.read());
+    let speak = match &*shell.reading.read() {
+        Reading::Running(state) => state.settings.as_ref().map(|settings| settings.voice.spoken_replies),
+        _ => None,
+    };
     rsx! {
         ChatView {
             look,
             composer,
+            speak,
+            on_menu: move |menu| live.menu(menu),
+            on_close: move |_| live.close_menu(),
+            on_choose: move |pick| live.choose(pick),
+            on_speak: move |_| live.speak_replies(),
+            on_settings: move |_| live.settings(),
             on_send: move |_| live.send(),
             on_stop: move |_| live.stop(),
             on_retry: move |_| live.retry(),
@@ -1289,25 +1643,211 @@ mod tests {
         }
     }
 
+    fn models_state(chat_runner: &str, chosen: Option<&str>, model: Option<&str>) -> Value {
+        json!({
+            "jobs": [
+                { "job": "ask", "runner": "ollama", "model": "gemma4:12b", "chosen_runner": null, "chosen_model": null, "runner_from_job_file": false },
+                { "job": "chat", "runner": chat_runner, "model": model, "chosen_runner": chosen, "chosen_model": null, "runner_from_job_file": false },
+            ],
+            "runners": ["ollama", "claude", "codex"],
+            "speech_engine": "parakeet",
+            "speech_engines": ["parakeet"],
+            "meaning_model": "granite-embedding",
+            "ollama_models": ["gemma4:12b", "llama3.3"],
+        })
+    }
+
+    fn recorder_state(chat_runner: &str) -> Value {
+        json!({
+            "paused": false, "status": null, "login_item": null, "last_note_failure": null, "settings": null, "ask": null,
+            "chat": { "runner": chat_runner, "blocked": null },
+        })
+    }
+
+    /// A Misa that answers a saved choice with `saving` and then shows `models` and `state`.
+    fn choosing(models: Value, state: Value, saving: (u16, &'static str)) -> FakeMisa {
+        FakeMisa::running(Arc::new(move |method, route, _| match (method, route) {
+            ("post", _) => (saving.0, saving.1.to_string()),
+            ("get", "/control/models") => (200, models.to_string()),
+            _ => (200, state.to_string()),
+        }))
+    }
+
+    fn with_runner_menu(models: Value) -> Talk {
+        let mut talk = Talk::default();
+        assert!(talk.press_menu(Menu::Runner), "the choices are read when the menu opens");
+        talk.got_models(Ok(Some(serde_json::from_value(models).unwrap())));
+        talk
+    }
+
+    fn line(choice: &Choice) -> (&str, &str, bool) {
+        (choice.label.as_str(), choice.goes.as_str(), choice.pick.picked)
+    }
+
+    #[test]
+    fn the_runner_menu_lists_every_runner_with_where_text_goes_and_the_models_of_the_one_in_use() {
+        let talk = with_runner_menu(models_state("ollama", Some("ollama"), Some("llama3.3")));
+        let look = talk.look(Some(&ready("ollama")), "");
+
+        assert_eq!(look.menu, Some(Menu::Runner));
+        assert_eq!(
+            look.runners.iter().map(line).collect::<Vec<_>>(),
+            [
+                ("Same as Ask (Ollama)", "on this Mac", false),
+                ("Ollama", "on this Mac", true),
+                ("Claude", "Anthropic", false),
+                ("Codex", "OpenAI", false),
+            ]
+        );
+        let models: Vec<_> = look.models.iter().map(|pick| (pick.label.as_str(), pick.picked)).collect();
+        assert_eq!(models, [("gemma4:12b", false), ("llama3.3", true)]);
+
+        let claude = with_runner_menu(models_state("claude", Some("claude"), None)).look(Some(&ready("claude")), "");
+        assert!(claude.models.is_empty(), "an agent CLI uses its own model");
+        assert_eq!(claude.runners.iter().filter(|choice| choice.pick.picked).map(line).collect::<Vec<_>>(), [("Claude", "Anthropic", true)]);
+    }
+
+    #[test]
+    fn a_menu_closes_on_a_second_press_and_only_one_is_open() {
+        let mut talk = Talk::default();
+        assert!(!talk.press_menu(Menu::Options), "the options need nothing read");
+        assert_eq!(talk.look(None, "").menu, Some(Menu::Options));
+        assert!(talk.press_menu(Menu::Runner));
+        assert_eq!(talk.look(None, "").menu, Some(Menu::Runner));
+        assert!(!talk.press_menu(Menu::Runner));
+        assert_eq!(talk.look(None, "").menu, None);
+
+        talk.press_menu(Menu::Runner);
+        talk.got_models(Err(anyhow::anyhow!("Misa did not answer.")));
+        assert_eq!(talk.look(None, "").menu_refused.as_deref(), Some("Misa did not answer."));
+        talk.close_menu();
+        let look = talk.look(None, "");
+        assert_eq!((look.menu, look.menu_refused), (None, None));
+    }
+
+    #[tokio::test]
+    async fn picking_a_runner_saves_the_chat_choice_and_the_page_follows_it_at_once() {
+        let misa = choosing(models_state("claude", Some("claude"), None), recorder_state("claude"), OK);
+        let mut talk = with_runner_menu(models_state("ollama", None, Some("gemma4:12b")));
+        let claude = talk.look(Some(&ready("ollama")), "").runners.into_iter().find(|choice| choice.label == "Claude").unwrap();
+
+        let saved = run_choice(&misa.data_dir(), &claude.pick).await;
+
+        let sent = misa.all_sent();
+        assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("post", "/control/models"));
+        assert_eq!(sent[0].2, json!({ "job": "chat", "runner": "claude", "model": null }));
+        let read: Vec<_> = sent[1..].iter().map(|(method, route, _)| (method.as_str(), route.as_str())).collect();
+        assert_eq!(read, [("get", "/control/models"), ("get", "/control/state")]);
+
+        let state = talk.finish_save(saved).expect("Misa's new state is handed to the window");
+        let ready = state.chat.unwrap();
+        let look = talk.look(Some(&ready), "");
+        assert_eq!(look.runner.as_deref(), Some("Claude"));
+        assert_eq!(look.runners.iter().filter(|choice| choice.pick.picked).map(line).collect::<Vec<_>>(), [("Claude", "Anthropic", true)]);
+        assert!(look.under.unwrap().contains("Anthropic"), "the line under the composer follows");
+        assert_eq!(look.menu_refused, None);
+        assert_eq!(talk.begin_send("hi", None, Some(&ready)), None);
+        assert_eq!(talk.look(Some(&ready), "hi").confirm, Some("Anthropic"), "the new service is asked about");
+    }
+
+    #[tokio::test]
+    async fn picking_a_model_saves_it_with_its_runner() {
+        let misa = choosing(models_state("ollama", Some("ollama"), Some("llama3.3")), recorder_state("ollama"), OK);
+        let mut talk = with_runner_menu(models_state("ollama", None, Some("gemma4:12b")));
+        let pick = talk.look(Some(&ready("ollama")), "").models.into_iter().find(|pick| pick.label == "llama3.3").unwrap();
+
+        let saved = run_choice(&misa.data_dir(), &pick).await;
+        assert_eq!(misa.all_sent()[0].2, json!({ "job": "chat", "runner": "ollama", "model": "llama3.3" }));
+        talk.finish_save(saved);
+        let models = talk.look(Some(&ready("ollama")), "").models;
+        assert_eq!(models.iter().filter(|pick| pick.picked).map(|pick| pick.label.as_str()).collect::<Vec<_>>(), ["llama3.3"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_choice_says_why_in_the_menu_and_the_old_one_stays_checked() {
+        let misa = choosing(Value::Null, Value::Null, (400, r#"{"error":"Codex is not installed."}"#));
+        let mut talk = with_runner_menu(models_state("ollama", Some("ollama"), None));
+        let codex = talk.look(Some(&ready("ollama")), "").runners.into_iter().find(|choice| choice.label == "Codex").unwrap();
+
+        let saved = run_choice(&misa.data_dir(), &codex.pick).await;
+        assert_eq!(routes(&misa), [pair("post", "/control/models")], "nothing changed, so nothing is read again");
+        assert_eq!(talk.finish_save(saved), None);
+
+        let look = talk.look(Some(&ready("ollama")), "");
+        assert_eq!(look.menu, Some(Menu::Runner), "the menu stays open on the reason");
+        assert_eq!(look.menu_refused.as_deref(), Some("Codex is not installed."));
+        assert_eq!(look.runners.iter().filter(|choice| choice.pick.picked).map(line).collect::<Vec<_>>(), [("Ollama", "on this Mac", true)]);
+        assert_eq!(look.refused, None, "the reason is not also shown above the composer");
+    }
+
+    #[test]
+    fn a_new_runner_takes_away_the_question_about_the_old_service() {
+        let mut talk = Talk::default();
+        talk.begin_send("hi", None, Some(&ready("claude")));
+        assert_eq!(talk.look(Some(&ready("claude")), "hi").confirm, Some("Anthropic"));
+
+        let state: RecorderState = serde_json::from_value(recorder_state("ollama")).unwrap();
+        talk.finish_save(Saved { saved: Ok(()), models: None, state: Some(Ok(Some(state))) });
+
+        let look = talk.look(Some(&ready("ollama")), "hi");
+        assert_eq!(look.confirm, None);
+        assert_eq!(look.under.as_deref(), Some("Chat sends text to Ollama on this Mac."));
+    }
+
+    #[tokio::test]
+    async fn speaking_replies_is_saved_as_the_voice_setting_settings_shows() {
+        let misa = choosing(Value::Null, recorder_state("ollama"), OK);
+        let voice = recorder::VoiceState { shortcut: "right_option".into(), spoken_replies: false };
+
+        let saved = run_speak(&misa.data_dir(), &voice).await;
+
+        let sent = misa.all_sent();
+        assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("post", "/control/settings"));
+        assert_eq!(sent[0].2, json!({ "kind": "voice", "value": { "shortcut": "right_option", "spoken_replies": true } }));
+        assert_eq!((sent[1].0.as_str(), sent[1].1.as_str(), sent.len()), ("get", "/control/state", 2));
+        assert!(Talk::default().finish_save(saved).is_some(), "Misa's new state is handed to the window");
+    }
+
+    #[tokio::test]
+    async fn a_refused_option_says_why_in_the_menu() {
+        let misa = choosing(Value::Null, Value::Null, (400, r#"{"error":"Misa could not save its settings."}"#));
+        let voice = recorder::VoiceState { shortcut: "right_option".into(), spoken_replies: false };
+        let mut talk = Talk::default();
+        talk.press_menu(Menu::Options);
+
+        assert_eq!(talk.finish_save(run_speak(&misa.data_dir(), &voice).await), None);
+        assert_eq!(talk.look(None, "").menu_refused.as_deref(), Some("Misa could not save its settings."));
+    }
+
     #[component]
-    fn Shown(look: ChatLook, typed: String) -> Element {
+    fn Shown(look: ChatLook, typed: String, speak: Option<bool>) -> Element {
         let composer = use_signal(|| typed.clone());
         rsx! {
             ChatView {
                 look,
                 composer,
+                speak,
                 on_send: |_| {},
                 on_stop: |_| {},
                 on_retry: |_| {},
                 on_mic: |_| {},
                 on_agree: |_| {},
                 on_cancel: |_| {},
+                on_menu: |_| {},
+                on_close: |_| {},
+                on_choose: |_| {},
+                on_speak: |_| {},
+                on_settings: |_| {},
             }
         }
     }
 
     fn html(look: ChatLook) -> String {
-        let mut dom = VirtualDom::new_with_props(Shown, ShownProps { look, typed: String::new() });
+        html_speaking(look, Some(false))
+    }
+
+    fn html_speaking(look: ChatLook, speak: Option<bool>) -> String {
+        let mut dom = VirtualDom::new_with_props(Shown, ShownProps { look, typed: String::new(), speak });
         dom.rebuild_in_place();
         crate::page::keep_sample(dioxus_ssr::render(&dom))
     }
@@ -1428,5 +1968,50 @@ mod tests {
         talk.begin_mic();
         let stopping = html(talk.look(None, ""));
         assert!(button(&stopping, "Stop listening").contains(" disabled="));
+    }
+
+    #[test]
+    fn the_runner_is_a_button_that_opens_a_menu_of_runners_and_models() {
+        let mut talk = Talk::default();
+        let closed = html(talk.look(Some(&ready("ollama")), ""));
+        let opener = button(&closed, "Chat answers with Ollama. Change");
+        assert!(opener.contains("aria-haspopup=\"menu\"") && opener.contains("aria-expanded=\"false\""), "{opener}");
+        assert!(!closed.contains("role=\"menu\""));
+
+        talk = with_runner_menu(models_state("ollama", Some("ollama"), Some("llama3.3")));
+        let open = html(talk.look(Some(&ready("ollama")), ""));
+        assert!(button(&open, "Chat answers with Ollama. Change").contains("aria-expanded=\"true\""));
+        assert!(open.contains("role=\"menu\"") && open.contains("aria-label=\"Who answers in Chat\""), "{open}");
+        assert_eq!(open.matches("role=\"menuitemradio\"").count(), 6, "four runners and two models: {open}");
+        assert_eq!(open.matches("aria-checked=\"true\"").count(), 2, "one runner and one model are checked");
+        assert!(open.contains("Anthropic") && open.contains("on this Mac") && open.contains("llama3.3"));
+    }
+
+    #[test]
+    fn a_refusal_shows_inside_the_runner_menu() {
+        let mut talk = with_runner_menu(models_state("ollama", Some("ollama"), None));
+        talk.finish_save(Saved { saved: Err(anyhow::anyhow!("Codex is not installed.")), models: None, state: None });
+        let html = html(talk.look(Some(&ready("ollama")), ""));
+        let menu = &html[html.find("role=\"menu\"").unwrap()..];
+        assert!(menu.contains("role=\"alert\"") && menu.contains("Codex is not installed."), "{menu}");
+    }
+
+    #[test]
+    fn the_options_button_opens_the_chat_options_and_a_way_to_all_settings() {
+        let mut talk = Talk::default();
+        let closed = html(talk.look(Some(&ready("ollama")), ""));
+        let opener = button(&closed, "Chat options");
+        assert!(opener.contains("title=\"Chat options\"") && opener.contains("aria-expanded=\"false\""), "{opener}");
+        assert!(!closed.contains("Speak chat replies"));
+
+        talk.press_menu(Menu::Options);
+        let open = html_speaking(talk.look(Some(&ready("ollama")), ""), Some(true));
+        assert!(button(&open, "Chat options").contains("aria-expanded=\"true\""));
+        let switch = button(&open, "Speak chat replies");
+        assert!(switch.contains("role=\"switch\"") && switch.contains("aria-checked=\"true\""), "{switch}");
+        assert!(open.contains("More settings"), "{open}");
+
+        let stopped = html_speaking(talk.look(None, ""), None);
+        assert!(button(&stopped, "Speak chat replies").contains(" disabled="), "nothing to switch without Misa");
     }
 }

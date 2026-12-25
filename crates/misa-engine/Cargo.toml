@@ -170,7 +170,7 @@ cidre = { git = "https://github.com/yury/cidre.git", rev = "8481f3f0dc7dd39bb5be
 tracing-oslog = { workspace = true }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSTimer", "NSURL", "NSData", "NSDate", "NSGeometry", "NSObject", "NSError", "NSBundle", "NSDictionary", "NSUserDefaults", "NSValue"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "libc", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSMenuItemBadge", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSControl", "NSView", "NSWindow", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSPasteboard", "NSTextField", "NSColor", "NSFont", "NSScreen", "NSSpellChecker", "NSGraphics", "NSText", "NSPasteboardItem", "NSBox", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "libc", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSMenuItemBadge", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSButtonCell", "NSControl", "NSView", "NSWindow", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSPasteboard", "NSTextField", "NSColor", "NSFont", "NSScreen", "NSSpellChecker", "NSGraphics", "NSText", "NSPasteboardItem", "NSBox", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility"] }
 # Hold-to-talk dictation: the shortcut (Carbon hot keys, no permission needed) and the microphone.
 global-hotkey = "0.11"
 cpal = { path = "../../vendor/cpal" }

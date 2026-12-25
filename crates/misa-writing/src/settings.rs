@@ -212,13 +212,13 @@ pub struct ActionBar {
     pub show_on_selection: bool,
     /// Fewest selected characters before the bar opens on its own.
     pub min_chars: usize,
-    /// Action ids shown, in this order. Empty shows every action.
+    /// Action ids shown, in this order. Empty shows the usual ones.
     pub actions: Vec<String>,
 }
 
 impl Default for ActionBar {
     fn default() -> Self {
-        Self { enabled: true, show_on_selection: false, min_chars: 2, actions: Vec::new() }
+        Self { enabled: true, show_on_selection: true, min_chars: 2, actions: Vec::new() }
     }
 }
 
@@ -617,6 +617,11 @@ mod tests {
         let mut settings = WritingSettings::default();
         change(&mut settings);
         settings.validate()
+    }
+
+    #[test]
+    fn the_toolbar_opens_on_selected_text_unless_switched_off() {
+        assert!(ActionBar::default().show_on_selection);
     }
 
     #[test]

@@ -154,7 +154,7 @@ fn every_setting_has_a_control_on_the_page() {
 }
 
 #[test]
-fn a_change_to_every_field_is_saved_as_one_whole_settings_object() {
+fn a_change_to_every_field_is_saved_at_once_as_one_whole_settings_object() {
     let misa = misa();
     let mut page = opened(&misa);
     let before = defaults();
@@ -185,15 +185,31 @@ fn a_change_to_every_field_is_saved_as_one_whole_settings_object() {
                 (typed(field.path, &text), json!(text))
             }
         };
+        let text_field = matches!(act, Act::Type { .. });
+        misa.all_sent();
         press(&mut page, act, &misa);
         *expected.pointer_mut(field.path).unwrap() = value;
+        if text_field {
+            // Typing sends nothing; leaving the field or pressing Enter does.
+            assert_eq!(misa.all_sent(), Vec::new(), "{} was sent while it was typed", field.path);
+            assert_eq!(page.save_state(), SaveState::Idle);
+            press(&mut page, Act::Commit, &misa);
+        }
+        assert_eq!(saved_body(&misa), json!({ "settings": expected }), "{}", field.path);
+        assert!(!page.unsaved(), "{} was not saved by its change", field.path);
+        assert_eq!(page.save_state(), SaveState::Saved);
     }
     press(&mut page, Act::Flip("/enabled".into()), &misa);
     expected["enabled"] = json!(true);
-    assert!(page.unsaved());
 
-    press(&mut page, Act::Save, &misa);
     assert_eq!(saved_body(&misa), json!({ "settings": expected }));
+    // Leaving a field with nothing changed sends nothing.
+    misa.all_sent();
+    press(&mut page, Act::Commit, &misa);
+    assert_eq!(misa.all_sent(), Vec::new());
+    let shown = html(page.clone());
+    assert!(!shown.contains("id=\"save\"") && !shown.contains("id=\"discard\"") && !shown.contains("unsaved"), "the page has no save bar");
+    assert!(shown.contains("Saved</span>"), "the page says the change was saved");
     assert!(!page.unsaved(), "what Misa answered is now the saved state");
     assert_eq!(serde_json::to_value(&page.saved).unwrap(), expected);
     assert_eq!(page.refused, None);
@@ -205,9 +221,12 @@ fn a_refused_save_shows_misa_s_words_and_keeps_the_edits() {
     let mut page = opened(&misa);
     press(&mut page, typed("/suggestions/model", "missing"), &misa);
     press(&mut page, typed("/personal/instructions", "British spelling."), &misa);
-    press(&mut page, Act::Save, &misa);
+    press(&mut page, typed("/suggestions/model", "missing"), &misa);
+    press(&mut page, Act::Commit, &misa);
 
     assert_eq!(page.refused.as_deref(), Some("The model \"missing\" is not pulled in Ollama."));
+    assert_eq!(page.refused_at.as_deref(), Some("/suggestions/model"));
+    assert_eq!(page.save_state(), SaveState::Refused, "a refused change is not called saved");
     assert_eq!(page.edited.suggestions.model, "missing");
     assert_eq!(page.edited.personal.instructions, "British spelling.");
     assert_eq!(page.saved, WritingSettings::default());
@@ -216,12 +235,72 @@ fn a_refused_save_shows_misa_s_words_and_keeps_the_edits() {
     assert!(shown.contains("role=\"alert\""));
     assert!(shown.contains("is not pulled in Ollama."));
     assert!(shown.contains("British spelling."));
+    // The refusal sits in the row of the setting that caused it.
+    let row = shown.split("id=\"/suggestions/model\"").nth(1).unwrap().split("id=\"/suggestions/").next().unwrap();
+    assert!(row.contains("Not saved: The model") && shown.matches("Not saved:").count() == 1, "{row}");
 
-    // The next edit takes the refusal away; Discard goes back to what Misa has.
+    // A change to another setting is refused for the same reason, which stays where it was.
+    misa.all_sent();
+    press(&mut page, Act::Flip("/enabled".into()), &misa);
+    assert_eq!(saved_body(&misa)["settings"]["suggestions"]["model"], "missing");
+    assert_eq!(page.refused_at.as_deref(), Some("/suggestions/model"));
+    assert!(page.edited.enabled && page.edited.suggestions.model == "missing", "nothing typed goes back by itself");
+
+    // A model Misa takes saves everything kept so far and takes the refusal away.
     press(&mut page, typed("/suggestions/model", "small"), &misa);
-    assert_eq!(page.refused, None);
-    press(&mut page, Act::Discard, &misa);
-    assert_eq!(page.edited, page.saved);
+    press(&mut page, Act::Commit, &misa);
+    assert_eq!((page.refused.clone(), page.refused_at.clone()), (None, None));
+    assert!(!page.unsaved() && page.saved.enabled && page.saved.personal.instructions == "British spelling.");
+    assert!(!html(page).contains("Not saved:"));
+}
+
+#[test]
+fn a_refusal_of_a_setting_without_a_row_of_its_own_shows_at_the_top_of_its_group() {
+    let mut page = opened(&misa());
+    page.done(Done::Saved(page.edited.clone(), Err("Two rules name one app.".into())));
+    let shown = html(page.clone());
+    assert!(shown.split("aria-label=\"Set up\"").next().unwrap().contains("Not saved: Two rules name one app."), "with no setting to blame it is at the top of the page");
+
+    page.act(draft("app", "com.apple.mail"));
+    page.act(Act::AddApp);
+    page.done(Done::Saved(page.edited.clone(), Err("That app cannot be listed.".into())));
+    let shown = html(page);
+    let group = shown.split("aria-label=\"Apps\"").nth(1).unwrap_or_else(|| panic!("{shown}"));
+    let before_rows = group.split("Rules per app").next().unwrap();
+    assert!(before_rows.contains("Not saved: That app cannot be listed.") && shown.matches("Not saved:").count() == 1, "{before_rows}");
+}
+
+#[test]
+fn a_change_made_while_a_save_is_on_its_way_is_sent_when_that_save_ends() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    let first = page.act(Act::Flip("/enabled".into()));
+    assert_eq!(first.len(), 1);
+    assert_eq!(page.save_state(), SaveState::Saving);
+    // Two more changes while the first is on its way: neither is sent yet.
+    assert_eq!(page.act(Act::Flip("/typos/enabled".into())), Vec::new());
+    assert_eq!(page.act(typed("/personal/instructions", "Short sentences.")), Vec::new());
+    assert_eq!(page.act(Act::Commit), Vec::new());
+
+    let done = run(perform(first.into_iter().next().unwrap(), &misa.data_dir()));
+    let next = page.done(done);
+    assert_eq!(page.save_state(), SaveState::Saving, "the later changes are still to be saved");
+    assert_eq!(next, vec![Do::Save(page.edited.clone())], "one save carries everything changed meanwhile");
+    assert!(page.saved.enabled && page.unsaved());
+    carry_out(&mut page, next, &misa);
+    assert!(!page.unsaved() && !page.saving);
+    assert_eq!(page.save_state(), SaveState::Saved);
+    let saved = saved_body(&misa);
+    assert_eq!(saved["settings"]["personal"]["instructions"], "Short sentences.");
+    assert_eq!(saved["settings"]["typos"]["enabled"], json!(!WritingSettings::default().typos.enabled));
+
+    // A refused save is not sent again unchanged, but a change made meanwhile is.
+    let refused = page.act(Act::Pick { path: "/apps/mode".into(), value: "only_listed".into() });
+    page.act(Act::Flip("/enabled".into()));
+    let again = page.done(Done::Saved(page.saved.clone(), Err("No.".into())));
+    assert_eq!((refused.len(), again), (1, vec![Do::Save(page.edited.clone())]));
+    assert_eq!(page.done(Done::Saved(page.edited.clone(), Err("No.".into()))), Vec::new());
+    assert!(page.unsaved() && !page.saving && page.refused.as_deref() == Some("No."));
 }
 
 #[test]
@@ -230,10 +309,13 @@ fn a_limit_the_page_can_check_itself_is_not_sent() {
     let mut page = opened(&misa);
     press(&mut page, typed("/actions/translate_to", " "), &misa);
     misa.all_sent();
-    press(&mut page, Act::Save, &misa);
+    press(&mut page, Act::Commit, &misa);
     assert_eq!(misa.all_sent(), Vec::new());
     assert_eq!(page.refused.as_deref(), Some("actions.translate_to is empty; name a language"));
     assert_eq!(page.edited.actions.translate_to, " ");
+    let shown = html(page);
+    let row = shown.split("id=\"/actions/translate_to\"").nth(1).unwrap().split("id=\"/actions/").next().unwrap();
+    assert!(row.contains("Not saved: actions.translate_to is empty; name a language"), "{row}");
 }
 
 #[test]
@@ -245,11 +327,16 @@ fn a_key_is_checked_as_it_is_typed_and_saved_in_its_one_spelling() {
     assert_eq!(page.edited.keys, page.saved.keys, "a key that cannot be read changes nothing");
     assert_eq!(page.text("/keys/accept_all"), "Option+Hyper", "what was typed stays in the field");
     assert!(html(page.clone()).contains("role=\"alert\""));
-    assert_eq!(page.act(Act::Save), Vec::new(), "nothing is saved while a field is wrong");
+    assert_eq!(page.act(Act::Commit), Vec::new(), "a key that cannot be read is not sent");
+    // Another setting saves by itself, and the key's text and its message stay.
+    press(&mut page, Act::Flip("/typos/enabled".into()), &misa);
+    assert!(!page.unsaved());
+    assert_eq!(page.text("/keys/accept_all"), "Option+Hyper");
+    assert!(page.problem("/keys/accept_all").is_some());
 
     press(&mut page, typed("/keys/accept_all", "cmd+k"), &misa);
     assert_eq!(page.problem("/keys/accept_all"), None);
-    press(&mut page, Act::Save, &misa);
+    press(&mut page, Act::Commit, &misa);
     assert_eq!(saved_body(&misa)["settings"]["keys"]["accept_all"], "Command+K");
     assert_eq!(page.text("/keys/accept_all"), "Command+K");
 }
@@ -277,7 +364,8 @@ fn a_number_outside_its_range_is_named_and_not_saved() {
         press(&mut page, typed("/suggestions/max_words", wrong), &misa);
         assert_eq!(page.problem("/suggestions/max_words").as_deref(), Some("Write a number from 1 to 40."), "{wrong:?}");
         assert_eq!(page.edited.suggestions.max_words, 12);
-        assert_eq!(page.act(Act::Save), Vec::new());
+        assert_eq!(page.act(Act::Commit), Vec::new());
+        assert_eq!(page.text("/suggestions/max_words"), wrong, "what was typed stays in the field");
     }
     press(&mut page, typed("/suggestions/max_words", "40"), &misa);
     assert_eq!(page.problem("/suggestions/max_words"), None);
@@ -317,7 +405,6 @@ fn own_actions_are_added_edited_switched_and_removed() {
     press(&mut page, typed("/actions/custom/0/title", "Shout"), &misa);
     press(&mut page, Act::Flip("/actions/custom/0/enabled".into()), &misa);
     press(&mut page, Act::RemoveAction(1), &misa);
-    press(&mut page, Act::Save, &misa);
     assert_eq!(
         saved_body(&misa)["settings"]["actions"]["custom"],
         json!([{ "id": "make_it_shout", "title": "Shout", "instruction": "Rewrite the text in capital letters.", "enabled": false }])
@@ -360,7 +447,6 @@ fn an_app_rule_is_added_changed_and_removed_and_the_mode_is_picked() {
     press(&mut page, Act::Pick { path: "/apps/mode".into(), value: "only_listed".into() }, &misa);
     assert!(html(page.clone()).contains("id=\"/apps/rules/com.apple.mail/instructions\""));
 
-    press(&mut page, Act::Save, &misa);
     assert_eq!(
         saved_body(&misa)["settings"]["apps"],
         json!({ "mode": "only_listed", "rules": { "com.apple.mail": { "suggestions": false, "insert": "paste", "compatibility": true, "instructions": "Formal." } } })
@@ -447,7 +533,7 @@ fn the_page_says_why_writing_help_is_not_running_and_what_is_left_to_set_up() {
     for words in ["12 phrases and 3 names", "Turn on writing help", "Allow Input Monitoring", "Allow Accessibility", "Choose a suggestion model", "id=\"practice\"", "40 suggestions shown"] {
         assert!(shown.contains(words), "{words}");
     }
-    assert!(!shown.contains("unsaved"), "with nothing changed there is nothing to save");
+    assert!(!shown.contains("Saved") && !shown.contains("Saving"), "with nothing changed nothing is said about saving");
 
     let mut running: recorder::WritingStatus = serde_json::from_value(status()).unwrap();
     running.running = true;
@@ -461,6 +547,29 @@ fn the_page_says_why_writing_help_is_not_running_and_what_is_left_to_set_up() {
 }
 
 #[test]
+fn the_set_up_steps_are_shown_only_while_one_is_left_to_do() {
+    let mut settings = defaults();
+    settings["enabled"] = json!(true);
+    settings["suggestions"]["model"] = json!("gemma4:12b");
+    let read = |accessibility: bool| {
+        let mut status = status();
+        status["accessibility"] = json!(accessibility);
+        let state = serde_json::from_value(json!({ "settings": settings, "status": status, "key_names": [] })).unwrap();
+        Done::Read(Ok(Some(Box::new(Read { state, extensions: serde_json::from_str(&add_ons("on")).unwrap(), stats: serde_json::from_str(&stats(1)).unwrap(), models: Vec::new() }))))
+    };
+    let mut page = Writing::default();
+    page.done(read(true));
+    assert!(checklist(&page.saved, page.status.as_ref().unwrap()).iter().all(|step| step.done));
+    let shown = html(page.clone());
+    assert!(!shown.contains("aria-label=\"Set up\"") && !shown.contains("Allow Accessibility"), "the steps show with nothing left to do");
+
+    // A grant taken away later brings the steps back.
+    page.done(read(false));
+    let shown = html(page);
+    assert!(shown.contains("aria-label=\"Set up\"") && shown.contains("Allow Accessibility"));
+}
+
+#[test]
 fn a_stopped_misa_and_a_failed_read_are_said_in_plain_words() {
     let stopped = FakeMisa::stopped();
     let mut page = Writing::default();
@@ -470,7 +579,7 @@ fn a_stopped_misa_and_a_failed_read_are_said_in_plain_words() {
     assert_eq!(page.shown, Shown::NotRunning);
     assert!(html(page.clone()).contains("Misa isn&#39;t running. Open Misa to see and change writing help."));
     assert_eq!(page.act(Act::Flip("/enabled".into())), Vec::new());
-    assert_eq!(page.act(Act::Save), Vec::new());
+    assert_eq!(page.act(Act::Commit), Vec::new());
 
     let old = FakeMisa::running(Arc::new(|_, _, _| (404, json!({ "error": "No such route." }).to_string())));
     let mut page = Writing::default();
