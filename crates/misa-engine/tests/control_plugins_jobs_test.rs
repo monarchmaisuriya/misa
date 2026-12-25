@@ -16,7 +16,7 @@ use misa_engine::SCServer;
 use misa_jobs::queue::{NewJob, Queue};
 use misa_jobs::RunnerPrograms;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -31,9 +31,6 @@ impl RecorderControls for NoControls {
     fn apply_config(&self, _config: UserConfig) {}
     fn open_timeline(&self, _data_dir: &Path, _section: Option<&str>, _replacing: Option<i32>) -> Result<(), String> {
         Ok(())
-    }
-    fn pick_image(&self) -> Option<PathBuf> {
-        None
     }
     fn quit(&self) {}
     fn set_start_at_login(&self, _data_dir: &Path, _on: bool) -> Result<(), String> {

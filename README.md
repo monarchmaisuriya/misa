@@ -14,7 +14,7 @@ Nothing is sent anywhere unless you turn on a cloud notes runner (see [Notes job
 - **Secrets are redacted.** Before text is saved, Misa replaces passwords, API keys, tokens and similar secrets with a placeholder. When it finds a secret in a screen's text, it does not save that screenshot at all; it keeps only the redacted text.
 - **Some windows are skipped.** Password managers (1Password, Bitwarden, Keychain Access, Passwords, Dashlane, LastPass, KeePassXC) are skipped, and so are private browser windows, including one that is only visible beside the window you are using. Misa recognises a private window by the marker the browser puts in its accessibility title. If a browser does not answer, or Misa lacks the Accessibility permission, all of that browser's windows are left out of the screenshot. While a private window is in front, Misa also ignores typing, clicks and copied text, and stores only the browser's name. This was tried with Chrome and Safari on an English Mac; other browsers and languages are matched from a list of known markers. macOS may ask once whether Misa may control your browser; Misa uses that only as a second check for private windows. You can add more apps (see [Configuration](#configuration)).
 - **Search by meaning runs on your Mac.** A small model (Granite Embedding 97M Multilingual) turns recorded text into numbers, so that "the chat about pricing" finds a call that said "how much should we charge", in English, in Hindi and across the two. Misa downloads the model once (415 MB) from Hugging Face; the request carries no recorded data. The model runs in a helper process, so Activity Monitor shows a second `misa` while it works. Set `search_by_meaning = false` to turn this off and download nothing (see [Configuration](#configuration)).
-- **Speech is transcribed on your Mac** with the Whisper speech model. Misa downloads the model (about 874 MB) from Hugging Face the first time it needs it. Calls are written in English by default, whatever language is spoken. **The model was not made to translate:** other languages come out as rough English that can lose or change the meaning. To get the words as they were said, choose "Write calls in" > "The language spoken" in the menu. If you mix languages in a call, also name them with `spoken_languages` (see [Configuration](#configuration)): Misa then picks one of them for every 3 to 6 seconds of speech.
+- **Speech is transcribed on your Mac** with the Whisper speech model. Misa downloads the model (about 874 MB) from Hugging Face the first time it needs it. Calls are written in English by default, whatever language is spoken. **The model was not made to translate:** other languages come out as rough English that can lose or change the meaning. To get the words as they were said, choose "The language spoken" for "Write calls in" in Settings > Calls and voice. If you mix languages in a call, also name them with `spoken_languages` (see [Configuration](#configuration)): Misa then picks one of them for every 3 to 6 seconds of speech.
 
 ## Requirements
 
@@ -95,7 +95,7 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 ## The window
 
-"Open Timeline" in the menu opens Misa's window on the Timeline page; the app in the Dock is named Misa. Opened any other way, the window starts on Chat.
+The menu bar menu shows what Misa is doing, then Stop or Start, then "Open Chat", "Open Timeline", "Open Notes" and "Settings...", then "Quit Misa". Each of the four opens Misa's window on that page; the app in the Dock is named Misa. Opened any other way, the window starts on Chat. Every setting is changed in the window, under Settings.
 
 The sidebar lists the four pages you use every day, then Settings, then your saved chats. Cmd+1 to Cmd+4 open the pages, and Cmd+\\ collapses the sidebar to icons:
 
@@ -175,7 +175,7 @@ Press Ctrl Option V to pick a saved snippet: type to filter, use the arrow keys 
 - The selection stays only in Misa's memory, for at most 60 seconds, and is handed to the popup once.
 - Copying the selection and pasting both need Accessibility.
 - The popup reads and writes only through Misa's local API with the control token: `GET /control/selection`, `GET` and `PUT /control/snippets`, `POST /control/snippets/paste`.
-- Known limit: while the popup is open, the menu's "Open Misa" may bring the popup forward instead of the main window. Close the popup first.
+- Known limit: while the popup is open, the menu's "Open" items may bring the popup forward instead of the main window. Close the popup first.
 
 ## Writing help
 
@@ -309,10 +309,10 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `continuous_interval_s` | `2` | 1 to 60 seconds, used in `continuous` mode |
 | `api_port` | `3131` | 1 to 65535 |
 | `excluded_apps` | the password managers listed above | A list of app names. They are added to the defaults; a default cannot be removed. |
-| `transcript_language` | `"english"` | The language calls are written in: a language name or code, or `"spoken"` for the language each speaker uses. A choice in the menu applies from the next recording that is transcribed; after an edit of this file, restart Misa. Stored transcripts stay as they are. |
+| `transcript_language` | `"english"` | The language calls are written in: a language name or code, or `"spoken"` for the language each speaker uses. A choice in Settings applies from the next recording that is transcribed; after an edit of this file, restart Misa. Stored transcripts stay as they are. |
 | `spoken_languages` | `[]` | Used when `transcript_language` is `"spoken"`: a list of the languages spoken in your calls, for example `["english", "hindi"]`. Speech is then written only in these languages, and a switch between them inside a call is followed. A switch inside one sentence can still come out in one language. Empty: one language is detected for each recording. Restart Misa after a change. |
 | `search_by_meaning` | `true` | `true` or `false`. Finds moments by meaning as well as by words. `false` also stops the model download. Restart Misa after a change. |
-| `start_at_login` | `true` | `true` or `false`. macOS opens Misa when you log in. Misa applies a change to this value at its next start. If you remove or turn off Misa in System Settings > General > Login Items, Misa leaves it that way, and the menu item shows what macOS has. |
+| `start_at_login` | `true` | `true` or `false`. macOS opens Misa when you log in. Misa applies a change to this value at its next start. If you remove or turn off Misa in System Settings > General > Login Items, Misa leaves it that way, Settings shows what macOS has, and the menu says when macOS needs you to allow the login item. |
 | `menu_bar_icon_active` | `"misa"` | `"misa"`, `"misa-dimmed"`, `"eye"`, `"eye-closed"`, `"circle-filled"`, `"circle-empty"`, or the full path of an image file |
 | `menu_bar_icon_inactive` | `"misa-dimmed"` | The same as `menu_bar_icon_active` |
 | `[notes] runner` | `"none"` | `"none"`, `"ollama"`, `"claude"`, `"codex"`, `"opencode"` |
@@ -326,7 +326,7 @@ Misa reads `~/.misa/config.toml`. If the file is missing, the defaults apply. If
 | `[shortcuts] snippet_picker` | `true` | `true` or `false`. Ctrl Option V opens the snippet picker. |
 | `[apps."Name"]` | none | A rule for one app: `record`, `pictures` and `call_audio` (`true` or `false`, each `true` when left out), and `instructions` (text, at most 500 characters). |
 
-`0` days is refused. The menu bar's "Capture mode", "Keep media for", "Keep text for", "Write calls in" and "Menu bar icon" menus, and the "Start at login" item, write to this file.
+`0` days is refused. The window's Settings pages write to this file.
 
 The active icon shows while Misa records. The inactive icon shows while it starts, is stopped, or waits for a permission. "Choose image..." copies your picture (PNG, PDF, SVG, ICNS, TIFF or JPEG) into `~/.misa/icons`. A picture keeps its own colours; if its file name ends in `Template` (`awayTemplate.png`), macOS uses only its shape and matches the menu bar colour. If a picture cannot be read, the menu names it and the Misa icon shows instead.
 

@@ -8,8 +8,8 @@
 
 use crate::permission_watch::PermissionState;
 use crate::recorder_permissions::Permission;
-use misa_config::{save_config_change, CaptureMode, ConfigChange, KeepDays, MenuBarIcon, TranscriptLanguage, UserConfig};
-use misa_core::{Language, WINDOW_HELPER_APP};
+use misa_config::{save_config_change, ConfigChange, MenuBarIcon, UserConfig};
+use misa_core::WINDOW_HELPER_APP;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -65,16 +65,6 @@ impl TrayStatus {
     }
 }
 
-/// The "Keep data for" choices, shortest first.
-pub const KEEP_CHOICES: [KeepDays; 6] = [
-    KeepDays::Days(7),
-    KeepDays::Days(14),
-    KeepDays::Days(30),
-    KeepDays::Days(90),
-    KeepDays::Days(365),
-    KeepDays::Forever,
-];
-
 /// Which of the two menu bar icons a choice changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconState {
@@ -96,10 +86,8 @@ pub enum MenuChoice {
     Pause,
     Resume,
     Change(ConfigChange),
-    /// Asks the user for an image file.
-    PickIconImage(IconState),
-    OpenTimeline,
-    OpenNotes,
+    /// Opens the window on the page with this `--section` name.
+    Open(&'static str),
     Quit,
 }
 
@@ -123,16 +111,14 @@ pub enum MenuEntry {
     Separator,
 }
 
-/// The whole menu. The settings submenus appear once the recorder has
-/// published its config. `last_note_failure` names the note job whose last
-/// run failed (see `live_settings::last_note_failure`). `unreadable_icon` is
-/// the chosen image file when it could not be shown. `login_item` is what
-/// macOS has for Misa's login item, which the user can also change in System
-/// Settings.
+/// The whole menu: what Misa is doing, one switch, the window's pages, and
+/// Quit. Settings are changed in the window. `last_note_failure` names the
+/// note job whose last run failed (see `live_settings::last_note_failure`).
+/// `unreadable_icon` is the chosen image file when it could not be shown.
+/// `login_item` is what macOS has for Misa's login item.
 pub fn menu_entries(
     status: &TrayStatus,
     paused: bool,
-    config: Option<&UserConfig>,
     last_note_failure: Option<&str>,
     unreadable_icon: Option<&Path>,
     login_item: LoginItemState,
@@ -144,88 +130,28 @@ pub fn menu_entries(
     if let Some(path) = unreadable_icon {
         entries.push(MenuEntry::Label(format!("Cannot show the icon image: {}", path.display())));
     }
+    if login_item == LoginItemState::NeedsApproval {
+        entries.push(MenuEntry::Label(LOGIN_ITEM_NEEDS_APPROVAL.to_string()));
+    }
     entries.extend([
         MenuEntry::Separator,
         if paused {
-            item_with_symbol("Start", "play.fill", MenuChoice::Resume)
+            item("Start", "play.fill", MenuChoice::Resume)
         } else {
-            item_with_symbol("Stop", "stop.fill", MenuChoice::Pause)
+            item("Stop", "stop.fill", MenuChoice::Pause)
         },
+        MenuEntry::Separator,
+        item("Open Chat", "bubble.left", MenuChoice::Open("chat")),
+        item("Open Timeline", "clock.arrow.circlepath", MenuChoice::Open("timeline")),
+        item("Open Notes", "note.text", MenuChoice::Open("notes")),
+        item("Settings...", "gearshape", MenuChoice::Open("recording")),
+        MenuEntry::Separator,
+        item("Quit Misa", "power", MenuChoice::Quit),
     ]);
-    if let Some(config) = config {
-        entries.push(MenuEntry::Separator);
-        entries.push(MenuEntry::Submenu {
-            title: "Capture mode".to_string(),
-            symbol: Some("camera"),
-            entries: vec![
-                capture_mode_item("Changes", CaptureMode::Changes, config),
-                capture_mode_item("Continuous", CaptureMode::Continuous, config),
-            ],
-        });
-        entries.push(MenuEntry::Submenu {
-            title: "Keep media for".to_string(),
-            symbol: Some("photo"),
-            entries: KEEP_CHOICES
-                .iter()
-                .map(|days| {
-                    let allowed = misa_config::text_covers_media(*days, config.keep_text_days);
-                    item(
-                        &keep_label(*days),
-                        MenuChoice::Change(ConfigChange::KeepMediaDays(*days)),
-                        config.keep_media_days == *days,
-                        allowed,
-                    )
-                })
-                .collect(),
-        });
-        entries.push(MenuEntry::Submenu {
-            title: "Keep text for".to_string(),
-            symbol: Some("doc.text"),
-            entries: KEEP_CHOICES
-                .iter()
-                .map(|days| {
-                    let allowed = misa_config::text_covers_media(config.keep_media_days, *days);
-                    item(
-                        &keep_label(*days),
-                        MenuChoice::Change(ConfigChange::KeepTextDays(*days)),
-                        config.keep_text_days == *days,
-                        allowed,
-                    )
-                })
-                .collect(),
-        });
-        entries.push(MenuEntry::Submenu {
-            title: "Write calls in".to_string(),
-            symbol: Some("captions.bubble"),
-            entries: transcript_language_items(&config.transcript_language),
-        });
-        entries.push(MenuEntry::Submenu {
-            title: "Menu bar icon".to_string(),
-            symbol: Some("menubar.rectangle"),
-            entries: vec![
-                icon_submenu("When recording", IconState::Active, &config.menu_bar_icon_active),
-                icon_submenu("When not recording", IconState::Inactive, &config.menu_bar_icon_inactive),
-            ],
-        });
-        entries.push(MenuEntry::Item {
-            title: "Start at login".to_string(),
-            symbol: Some("sunrise"),
-            choice: MenuChoice::Change(ConfigChange::StartAtLogin(login_item == LoginItemState::Off)),
-            checked: login_item != LoginItemState::Off,
-            enabled: true,
-        });
-        if login_item == LoginItemState::NeedsApproval {
-            entries.push(MenuEntry::Label(LOGIN_ITEM_NEEDS_APPROVAL.to_string()));
-        }
-    }
-    entries.push(MenuEntry::Separator);
-    entries.push(item_with_symbol("Open Timeline", "clock.arrow.circlepath", MenuChoice::OpenTimeline));
-    entries.push(item_with_symbol("Open notes", "note.text", MenuChoice::OpenNotes));
-    entries.push(item_with_symbol("Quit Misa", "power", MenuChoice::Quit));
     entries
 }
 
-/// Misa's login item as macOS has it. The menu shows this, not the setting,
+/// Misa's login item as macOS has it. Settings shows this, not the setting,
 /// because the user can remove the item in System Settings and a
 /// registration can fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,94 +166,13 @@ pub enum LoginItemState {
 /// off in System Settings; only the user can turn it back on there.
 pub const LOGIN_ITEM_NEEDS_APPROVAL: &str = "Allow Misa in System Settings > General > Login Items";
 
-fn item(title: &str, choice: MenuChoice, checked: bool, enabled: bool) -> MenuEntry {
-    MenuEntry::Item {
-        title: title.to_string(),
-        symbol: None,
-        choice,
-        checked,
-        enabled,
-    }
-}
-
-fn item_with_symbol(title: &str, symbol: &'static str, choice: MenuChoice) -> MenuEntry {
+fn item(title: &str, symbol: &'static str, choice: MenuChoice) -> MenuEntry {
     MenuEntry::Item {
         title: title.to_string(),
         symbol: Some(symbol),
         choice,
         checked: false,
         enabled: true,
-    }
-}
-
-fn capture_mode_item(title: &str, mode: CaptureMode, config: &UserConfig) -> MenuEntry {
-    item(
-        title,
-        MenuChoice::Change(ConfigChange::CaptureMode(mode)),
-        config.capture_mode == mode,
-        true,
-    )
-}
-
-/// English, the language spoken, and a language set in config.toml if it is
-/// another one.
-fn transcript_language_items(current: &TranscriptLanguage) -> Vec<MenuEntry> {
-    let mut choices = vec![TranscriptLanguage::Always(Language::English), TranscriptLanguage::Spoken];
-    if !choices.contains(current) {
-        choices.insert(1, current.clone());
-    }
-    choices
-        .into_iter()
-        .map(|choice| {
-            let title = match &choice {
-                TranscriptLanguage::Spoken => "The language spoken".to_string(),
-                TranscriptLanguage::Always(language) => capitalized(&language.to_string()),
-            };
-            let checked = choice == *current;
-            item(&title, MenuChoice::Change(ConfigChange::TranscriptLanguage(choice)), checked, true)
-        })
-        .collect()
-}
-
-fn capitalized(word: &str) -> String {
-    let mut letters = word.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-}
-
-fn icon_submenu(title: &str, state: IconState, current: &MenuBarIcon) -> MenuEntry {
-    let mut entries: Vec<MenuEntry> = MenuBarIcon::BUILT_IN
-        .into_iter()
-        .map(|icon| {
-            let checked = *current == icon;
-            item(icon_label(&icon), MenuChoice::Change(state.change(icon)), checked, true)
-        })
-        .collect();
-    let own_image = matches!(current, MenuBarIcon::Image(_));
-    entries.push(MenuEntry::Separator);
-    entries.push(item("Choose image...", MenuChoice::PickIconImage(state), own_image, true));
-    MenuEntry::Submenu {
-        title: title.to_string(),
-        symbol: None,
-        entries,
-    }
-}
-
-fn icon_label(icon: &MenuBarIcon) -> &'static str {
-    match icon {
-        MenuBarIcon::Misa => "Misa",
-        MenuBarIcon::MisaDimmed => "Misa, dimmed",
-        MenuBarIcon::Eye => "Eye",
-        MenuBarIcon::EyeClosed => "Crossed-out eye",
-        MenuBarIcon::CircleFilled => "Filled circle",
-        MenuBarIcon::CircleEmpty => "Empty circle",
-        MenuBarIcon::Image(_) => "Own image",
-    }
-}
-
-fn keep_label(days: KeepDays) -> String {
-    match days {
-        KeepDays::Days(d) => format!("{} days", d),
-        KeepDays::Forever => "Forever".to_string(),
     }
 }
 
@@ -341,8 +186,6 @@ pub trait RecorderControls {
     /// `replacing` is the process id of a window that asked to be started
     /// again with the data key, and quits once it has asked.
     fn open_timeline(&self, data_dir: &Path, section: Option<&str>, replacing: Option<i32>) -> Result<(), String>;
-    /// Lets the user pick an image file; None when they cancel.
-    fn pick_image(&self) -> Option<PathBuf>;
     fn quit(&self);
     /// Registers or removes Misa's login item to match the setting.
     fn set_start_at_login(&self, data_dir: &Path, on: bool) -> Result<(), String>;
@@ -370,18 +213,11 @@ pub fn apply_menu_choice(
                 controls.set_start_at_login(data_dir, on)?;
             }
         }
-        MenuChoice::PickIconImage(state) => {
-            if let Some(source) = controls.pick_image() {
-                use_icon_image(data_dir, state, &source, controls)?;
-            }
-        }
         // Notes are sealed on disk, so they are read in the window, not in Finder.
-        MenuChoice::OpenTimeline | MenuChoice::OpenNotes => {
+        MenuChoice::Open(page) => {
             let data_dir = std::path::absolute(data_dir)
                 .map_err(|e| format!("no full path for {}: {}", data_dir.display(), e))?;
-            // The window opens on Chat unless told otherwise, so each item names its page.
-            let section = if choice == MenuChoice::OpenNotes { "notes" } else { "timeline" };
-            controls.open_timeline(&data_dir, Some(section), None)?;
+            controls.open_timeline(&data_dir, Some(page), None)?;
         }
         MenuChoice::Quit => controls.quit(),
     }
@@ -490,13 +326,6 @@ impl RecorderControls for LiveRecorder {
         crate::window_launch::open(&timeline_app(&program)?, data_dir, section, replacing)
     }
 
-    fn pick_image(&self) -> Option<PathBuf> {
-        #[cfg(target_os = "macos")]
-        return crate::menu_bar::pick_image();
-        #[cfg(not(target_os = "macos"))]
-        None
-    }
-
     fn set_start_at_login(&self, data_dir: &Path, on: bool) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         return crate::login_item::match_setting(data_dir, on);
@@ -519,6 +348,7 @@ impl RecorderControls for LiveRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use misa_config::{CaptureMode, KeepDays};
     use std::cell::RefCell;
 
     #[derive(Default)]
@@ -526,7 +356,6 @@ mod tests {
         paused: RefCell<Option<bool>>,
         applied: RefCell<Vec<UserConfig>>,
         timelines: RefCell<Vec<(PathBuf, Option<String>)>>,
-        picked: Option<PathBuf>,
         quit: RefCell<bool>,
         start_at_login: RefCell<Vec<bool>>,
     }
@@ -541,9 +370,6 @@ mod tests {
         fn open_timeline(&self, data_dir: &Path, section: Option<&str>, _replacing: Option<i32>) -> Result<(), String> {
             self.timelines.borrow_mut().push((data_dir.to_path_buf(), section.map(str::to_string)));
             Ok(())
-        }
-        fn pick_image(&self) -> Option<PathBuf> {
-            self.picked.clone()
         }
         fn quit(&self) {
             *self.quit.borrow_mut() = true;
@@ -565,23 +391,10 @@ mod tests {
         entries.iter().any(|e| matches!(e, MenuEntry::Item { title, .. } if title == wanted))
     }
 
-    fn submenu<'a>(entries: &'a [MenuEntry], wanted: &str) -> &'a [MenuEntry] {
-        entries
-            .iter()
-            .find_map(|e| match e {
-                MenuEntry::Submenu { title, entries, .. } if title == wanted => Some(entries.as_slice()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("no submenu {wanted}"))
-    }
-
     fn is_enabled(entry: &MenuEntry) -> bool {
         matches!(entry, MenuEntry::Item { enabled: true, .. })
     }
 
-    fn is_checked(entry: &MenuEntry) -> bool {
-        matches!(entry, MenuEntry::Item { checked: true, .. })
-    }
 
     #[test]
     fn a_missing_permission_wins_over_pause_in_the_status_line() {
@@ -636,46 +449,21 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_menus_check_the_current_choice_of_each_state() {
-        let config = UserConfig {
-            menu_bar_icon_inactive: MenuBarIcon::Image("/pictures/away.png".into()),
-            ..UserConfig::default()
-        };
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, LoginItemState::Off);
-        let icons = submenu(&entries, "Menu bar icon");
-        let recording = submenu(icons, "When recording");
-        assert!(is_checked(find_item(recording, "Misa")));
-        assert!(!is_checked(find_item(recording, "Eye")));
-        assert!(!is_checked(find_item(recording, "Choose image...")));
-        let idle = submenu(icons, "When not recording");
-        assert!(!is_checked(find_item(idle, "Misa, dimmed")));
-        assert!(is_checked(find_item(idle, "Choose image...")));
-        let MenuEntry::Item { choice, .. } = find_item(idle, "Eye") else { panic!() };
-        assert_eq!(*choice, MenuChoice::Change(ConfigChange::MenuBarIconInactive(MenuBarIcon::Eye)));
-    }
-
-    #[test]
     fn an_icon_image_that_cannot_be_shown_is_named_in_the_menu() {
         let path = Path::new("/pictures/away.png");
-        let entries = menu_entries(&TrayStatus::Paused, true, None, None, Some(path), LoginItemState::Off);
+        let entries = menu_entries(&TrayStatus::Paused, true, None, Some(path), LoginItemState::Off);
         assert_eq!(entries[1], MenuEntry::Label("Cannot show the icon image: /pictures/away.png".to_string()));
     }
 
     #[test]
-    fn a_picked_image_is_copied_and_used_and_cancel_changes_nothing() {
+    fn a_chosen_image_is_copied_and_used() {
         let dir = tempfile::tempdir().unwrap();
         let pictures = tempfile::tempdir().unwrap();
         let source = pictures.path().join("awayTemplate.png");
         std::fs::write(&source, "image bytes").unwrap();
 
-        let mut controls = FakeControls::default();
-        let choice = MenuChoice::PickIconImage(IconState::Inactive);
-        apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
-        assert!(controls.applied.borrow().is_empty());
-        assert!(!dir.path().join("icons").exists());
-
-        controls.picked = Some(source.clone());
-        apply_menu_choice(dir.path(), choice, &controls).unwrap();
+        let controls = FakeControls::default();
+        use_icon_image(dir.path(), IconState::Inactive, &source, &controls).unwrap();
         std::fs::remove_file(&source).unwrap();
         let copy = dir.path().join("icons/inactive-awayTemplate.png");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "image bytes");
@@ -685,126 +473,53 @@ mod tests {
         assert_eq!(*controls.applied.borrow(), vec![saved]);
     }
 
-    #[test]
-    fn menu_has_every_item_with_the_current_choices_checked() {
-        let config = UserConfig::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, LoginItemState::Off);
-        assert_eq!(entries[0], MenuEntry::Label("Recording".to_string()));
-        assert!(is_enabled(find_item(&entries, "Stop")));
-        assert!(!has_item(&entries, "Start"));
-        assert!(is_enabled(find_item(&entries, "Open Timeline")));
-        assert!(is_enabled(find_item(&entries, "Open notes")));
-        assert!(is_enabled(find_item(&entries, "Quit Misa")));
-
-        let modes = submenu(&entries, "Capture mode");
-        assert!(is_checked(find_item(modes, "Changes")));
-        assert!(!is_checked(find_item(modes, "Continuous")));
-
-        for name in ["Keep media for", "Keep text for"] {
-            let titles: Vec<_> = submenu(&entries, name)
-                .iter()
-                .map(|e| match e {
-                    MenuEntry::Item { title, .. } => title.as_str(),
-                    _ => "",
-                })
-                .collect();
-            assert_eq!(titles, ["7 days", "14 days", "30 days", "90 days", "365 days", "Forever"]);
-        }
-        assert!(is_checked(find_item(submenu(&entries, "Keep media for"), "14 days")));
-        assert!(is_checked(find_item(submenu(&entries, "Keep text for"), "90 days")));
+    fn titles(entries: &[MenuEntry]) -> Vec<&str> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Label(text) => text.as_str(),
+                MenuEntry::Item { title, .. } | MenuEntry::Submenu { title, .. } => title.as_str(),
+                MenuEntry::Separator => "-",
+            })
+            .collect()
     }
 
     #[test]
-    fn the_transcript_language_menu_saves_the_choice_and_shows_a_configured_language() {
-        let titles_and_checks = |config: &UserConfig| -> Vec<(String, bool)> {
-            let entries = menu_entries(&TrayStatus::Recording, false, Some(config), None, None, LoginItemState::Off);
-            submenu(&entries, "Write calls in")
-                .iter()
-                .map(|e| match e {
-                    MenuEntry::Item { title, checked, .. } => (title.clone(), *checked),
-                    other => panic!("{other:?}"),
-                })
-                .collect()
-        };
-        let row = |title: &str, checked| (title.to_string(), checked);
-        let mut config = UserConfig::default();
-        assert_eq!(titles_and_checks(&config), [row("English", true), row("The language spoken", false)]);
-        config.transcript_language = TranscriptLanguage::Always(Language::Hindi);
+    fn the_menu_is_the_status_one_switch_four_pages_and_quit() {
+        let entries = menu_entries(&TrayStatus::Recording, false, None, None, LoginItemState::On);
         assert_eq!(
-            titles_and_checks(&config),
-            [row("English", false), row("Hindi", true), row("The language spoken", false)]
+            titles(&entries),
+            ["Recording", "-", "Stop", "-", "Open Chat", "Open Timeline", "Open Notes", "Settings...", "-", "Quit Misa"]
         );
+        assert!(entries.iter().all(|e| !matches!(e, MenuEntry::Item { enabled: false, .. } | MenuEntry::Submenu { .. })));
 
-        let dir = tempfile::tempdir().unwrap();
-        let controls = FakeControls::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, LoginItemState::Off);
-        let spoken = find_item(submenu(&entries, "Write calls in"), "The language spoken");
-        let MenuEntry::Item { choice, .. } = spoken else { panic!() };
-        apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
-        let saved = misa_config::load_user_config(dir.path()).unwrap();
-        assert_eq!(saved.transcript_language, TranscriptLanguage::Spoken);
-        assert_eq!(*controls.applied.borrow(), vec![saved]);
+        let stopped = menu_entries(&TrayStatus::Paused, true, None, None, LoginItemState::On);
+        assert_eq!(titles(&stopped)[..3], ["Stopped", "-", "Start"]);
+        assert!(is_enabled(find_item(&stopped, "Start")));
+        assert!(!has_item(&stopped, "Stop"));
     }
 
     #[test]
-    fn start_at_login_shows_what_macos_has_and_a_click_saves_and_applies_the_opposite() {
+    fn start_at_login_is_saved_applied_and_matched_in_macos() {
         let dir = tempfile::tempdir().unwrap();
         let controls = FakeControls::default();
-        let config = UserConfig::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, LoginItemState::On);
-        let item = find_item(&entries, "Start at login");
-        assert!(is_checked(item) && is_enabled(item));
-        let MenuEntry::Item { choice, .. } = item else { panic!() };
-        apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
-        let saved = misa_config::load_user_config(dir.path()).unwrap();
-        assert!(!saved.start_at_login);
-        assert_eq!(*controls.applied.borrow(), vec![saved.clone()]);
-        assert_eq!(*controls.start_at_login.borrow(), vec![false]);
-
-        // The setting is on but the user removed Misa in System Settings:
-        // the item is unchecked, and a click adds it again.
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, LoginItemState::Off);
-        let item = find_item(&entries, "Start at login");
-        assert!(!is_checked(item));
-        let MenuEntry::Item { choice, .. } = item else { panic!() };
-        apply_menu_choice(dir.path(), choice.clone(), &controls).unwrap();
-        assert!(misa_config::load_user_config(dir.path()).unwrap().start_at_login);
+        for on in [false, true] {
+            apply_menu_choice(dir.path(), MenuChoice::Change(ConfigChange::StartAtLogin(on)), &controls).unwrap();
+            let saved = misa_config::load_user_config(dir.path()).unwrap();
+            assert_eq!(saved.start_at_login, on);
+            assert_eq!(controls.applied.borrow().last(), Some(&saved));
+        }
         assert_eq!(*controls.start_at_login.borrow(), vec![false, true]);
     }
 
     #[test]
     fn a_login_item_turned_off_in_system_settings_is_named_in_the_menu() {
         let note = MenuEntry::Label(LOGIN_ITEM_NEEDS_APPROVAL.to_string());
-        let config = UserConfig::default();
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, LoginItemState::NeedsApproval);
-        assert!(is_checked(find_item(&entries, "Start at login")));
-        assert!(entries.contains(&note));
+        let entries = menu_entries(&TrayStatus::Recording, false, None, None, LoginItemState::NeedsApproval);
+        assert_eq!(entries[1], note);
         for state in [LoginItemState::On, LoginItemState::Off] {
-            let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, state);
-            assert!(!entries.contains(&note));
+            assert!(!menu_entries(&TrayStatus::Recording, false, None, None, state).contains(&note));
         }
-    }
-
-    #[test]
-    fn keep_choices_that_would_keep_text_shorter_than_media_are_disabled() {
-        let config = UserConfig::default(); // media 14, text 90
-        let entries = menu_entries(&TrayStatus::Recording, false, Some(&config), None, None, LoginItemState::Off);
-        let media = submenu(&entries, "Keep media for");
-        assert!(is_enabled(find_item(media, "90 days")));
-        assert!(!is_enabled(find_item(media, "365 days")));
-        assert!(!is_enabled(find_item(media, "Forever")));
-        let text = submenu(&entries, "Keep text for");
-        assert!(!is_enabled(find_item(text, "7 days")));
-        assert!(is_enabled(find_item(text, "14 days")));
-        assert!(is_enabled(find_item(text, "Forever")));
-    }
-
-    #[test]
-    fn a_stopped_menu_offers_only_start_and_settings_wait_for_the_recorder() {
-        let entries = menu_entries(&TrayStatus::Paused, true, None, None, None, LoginItemState::Off);
-        assert!(is_enabled(find_item(&entries, "Start")));
-        assert!(!has_item(&entries, "Stop"));
-        assert!(!entries.iter().any(|e| matches!(e, MenuEntry::Submenu { .. })));
     }
 
     #[test]
@@ -829,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_resume_open_and_quit_reach_the_recorder() {
+    fn stop_start_each_page_and_quit_reach_the_recorder() {
         let dir = tempfile::tempdir().unwrap();
         let controls = FakeControls::default();
         apply_menu_choice(dir.path(), MenuChoice::Pause, &controls).unwrap();
@@ -837,19 +552,25 @@ mod tests {
         apply_menu_choice(dir.path(), MenuChoice::Resume, &controls).unwrap();
         assert_eq!(*controls.paused.borrow(), Some(false));
 
-        apply_menu_choice(dir.path(), MenuChoice::OpenTimeline, &controls).unwrap();
-        apply_menu_choice(dir.path(), MenuChoice::OpenNotes, &controls).unwrap();
-        assert_eq!(
-            *controls.timelines.borrow(),
-            vec![
-                (dir.path().to_path_buf(), Some("timeline".to_string())),
-                (dir.path().to_path_buf(), Some("notes".to_string()))
-            ]
-        );
+        for page in ["chat", "timeline", "notes", "recording"] {
+            apply_menu_choice(dir.path(), MenuChoice::Open(page), &controls).unwrap();
+        }
+        let opened: Vec<_> = controls.timelines.borrow().iter().map(|(dir, page)| (dir.clone(), page.clone().unwrap())).collect();
+        let wanted: Vec<_> = ["chat", "timeline", "notes", "recording"].map(|page| (dir.path().to_path_buf(), page.to_string())).into();
+        assert_eq!(opened, wanted);
         assert!(!dir.path().join("notes").exists(), "opening notes must not create a plain folder");
 
         apply_menu_choice(dir.path(), MenuChoice::Quit, &controls).unwrap();
         assert!(*controls.quit.borrow());
+    }
+
+    #[test]
+    fn each_page_item_opens_its_page() {
+        let entries = menu_entries(&TrayStatus::Recording, false, None, None, LoginItemState::On);
+        for (title, page) in [("Open Chat", "chat"), ("Open Timeline", "timeline"), ("Open Notes", "notes"), ("Settings...", "recording")] {
+            let MenuEntry::Item { choice, .. } = find_item(&entries, title) else { panic!() };
+            assert_eq!(*choice, MenuChoice::Open(page));
+        }
     }
 
     #[test]
@@ -925,7 +646,7 @@ mod tests {
         };
         let menu = || {
             let failure = crate::live_settings::last_note_failure();
-            menu_entries(&TrayStatus::Recording, false, None, failure.as_deref(), None, LoginItemState::Off)
+            menu_entries(&TrayStatus::Recording, false, failure.as_deref(), None, LoginItemState::Off)
         };
 
         *clock.0.lock().unwrap() = at(21, 18, 0);

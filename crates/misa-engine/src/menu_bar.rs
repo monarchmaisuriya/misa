@@ -5,17 +5,17 @@
 
 use crate::permission_watch::{self, PermissionWatch};
 use crate::recorder_permissions::{missing_permissions, SystemPermissions};
-use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, IMAGE_EXTENSIONS, LoginItemState, MenuChoice, MenuEntry, RecorderControls, TrayStatus};
+use crate::tray_menu::{apply_menu_choice, menu_entries, LiveRecorder, LoginItemState, MenuChoice, MenuEntry, RecorderControls, TrayStatus};
 use misa_config::MenuBarIcon;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSImage, NSMenu, NSMenuItem, NSMenuItemBadge, NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem,
+    NSImage, NSMenu, NSMenuItem, NSMenuItemBadge, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength,
 };
-use objc2_foundation::{MainThreadMarker, NSArray, NSData, NSObject, NSObjectProtocol, NSSize, NSString, NSTimer};
+use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, NSString, NSTimer};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
@@ -125,7 +125,6 @@ impl MenuTarget {
         let entries = menu_entries(
             &status,
             crate::live_settings::user_paused(),
-            config.as_ref(),
             last_note_failure.as_deref(),
             self.ivars().unreadable_icon.borrow().as_deref(),
             login_item,
@@ -298,24 +297,6 @@ fn load_icon(icon: &MenuBarIcon) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-/// Shows the system's open panel for one image file.
-pub fn pick_image() -> Option<PathBuf> {
-    let mtm = MainThreadMarker::new()?;
-    // Without this the panel opens behind the window in use, because Misa is
-    // not a normal foreground app.
-    NSApplication::sharedApplication(mtm).activate();
-    let panel = NSOpenPanel::openPanel(mtm);
-    panel.setMessage(Some(&NSString::from_str("Choose a menu bar icon for Misa")));
-    let extensions = IMAGE_EXTENSIONS.map(NSString::from_str);
-    // The replacement needs one more framework binding for the same filter.
-    #[allow(deprecated)]
-    panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&extensions)));
-    if panel.runModal() != NSModalResponseOK {
-        return None;
-    }
-    panel.URL()?.path().map(|path| PathBuf::from(path.to_string()))
-}
-
 /// Shows the icon and runs the AppKit event loop on the main thread. Returns
 /// only if AppKit stops; Quit ends the process from the recorder side.
 pub fn run(data_dir: PathBuf) {
@@ -370,9 +351,8 @@ mod tests {
 
     #[test]
     fn every_main_menu_item_has_a_symbol_that_macos_can_draw() {
-        let config = misa_config::UserConfig::default();
         for paused in [false, true] {
-            for entry in menu_entries(&TrayStatus::Recording, paused, Some(&config), None, None, LoginItemState::Off) {
+            for entry in menu_entries(&TrayStatus::Recording, paused, None, None, LoginItemState::Off) {
                 if let MenuEntry::Item { title, symbol, .. } | MenuEntry::Submenu { title, symbol, .. } = entry {
                     assert!(symbol.and_then(load_symbol).is_some(), "{title}: {symbol:?}");
                 }

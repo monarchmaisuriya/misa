@@ -32,9 +32,6 @@ impl RecorderControls for NoControls {
     fn open_timeline(&self, _data_dir: &Path, _section: Option<&str>, _replacing: Option<i32>) -> Result<(), String> {
         Ok(())
     }
-    fn pick_image(&self) -> Option<PathBuf> {
-        None
-    }
     fn quit(&self) {}
     fn set_start_at_login(&self, _data_dir: &Path, _on: bool) -> Result<(), String> {
         Ok(())

@@ -131,9 +131,6 @@ impl RecorderControls for FakeControls {
         self.windows.lock().unwrap().push((data_dir.to_path_buf(), section.map(str::to_string), replacing));
         Ok(())
     }
-    fn pick_image(&self) -> Option<PathBuf> {
-        None
-    }
     fn quit(&self) {
         *self.quit.lock().unwrap() = true;
     }

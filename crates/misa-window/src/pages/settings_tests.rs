@@ -595,3 +595,20 @@ fn the_four_pages_show_every_group_exactly_once() {
     }
     assert_eq!(SettingsPage::of(Section::Chat), None);
 }
+
+#[test]
+fn the_app_page_says_when_macos_has_the_login_item_off() {
+    let shown = |login_item: Option<&str>| {
+        let mut settings = live();
+        settings.login_item = login_item.map(str::to_string);
+        html(SettingsPage::App, settings)
+    };
+    assert!(shown(Some("needs_approval")).contains("Allow Misa in System Settings"));
+    assert!(shown(Some("off")).contains("login item off. Switch Start at login off and on"));
+    for quiet in [Some("on"), None] {
+        let page = shown(quiet);
+        assert!(!page.contains("Login Items"), "{quiet:?}");
+    }
+    // The setting is off, so macOS having no login item is what was asked for.
+    assert_eq!(login_item_note(false, Some("off")), None);
+}

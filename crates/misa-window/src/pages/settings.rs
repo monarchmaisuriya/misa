@@ -19,7 +19,7 @@ use crate::ui::input::Input;
 use crate::ui::switch::Switch;
 use crate::ui::textarea::Textarea;
 
-/// The menu's keep choices (misa-engine tray_menu.rs `KEEP_CHOICES`).
+/// The keep choices, shortest first.
 const KEEP_CHOICES: [KeepDays; 6] =
     [KeepDays::Days(7), KeepDays::Days(14), KeepDays::Days(30), KeepDays::Days(90), KeepDays::Days(365), KeepDays::Forever];
 
@@ -247,6 +247,8 @@ pub struct Settings {
     pub goals_saved: Option<String>,
     /// The daily note job as Misa last gave it.
     pub daily_saved: Option<DailyNote>,
+    /// Misa's login item as macOS has it: "on", "off" or "needs_approval".
+    pub login_item: Option<String>,
     pub typed: Typed,
 }
 
@@ -1510,6 +1512,18 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
     }
 }
 
+/// What to say when macOS does not have the login item the setting asks for.
+/// The user can remove it in System Settings, and Misa leaves it that way.
+pub fn login_item_note(start_at_login: bool, login_item: Option<&str>) -> Option<&'static str> {
+    match login_item {
+        Some("needs_approval") => Some("Allow Misa in System Settings > General > Login Items."),
+        Some("off") if start_at_login => {
+            Some("macOS has Misa's login item off. Switch Start at login off and on to add it back to Login Items.")
+        }
+        _ => None,
+    }
+}
+
 /// One of the four pages, drawn from `settings`.
 #[component]
 pub fn SettingsView(page: SettingsPage, settings: Settings, on: EventHandler<Act>) -> Element {
@@ -1520,12 +1534,20 @@ pub fn SettingsView(page: SettingsPage, settings: Settings, on: EventHandler<Act
         Shown::FromFile(values) => (values, false),
     };
     let groups = layout(values);
+    let login_note = (page == SettingsPage::App)
+        .then(|| login_item_note(values.start_at_login, settings.login_item.as_deref()))
+        .flatten();
     let shown = page.groups().iter().filter_map(|title| groups.iter().find(|(group, _)| group == title).cloned());
     rsx! {
         Page { title: page.title(),
             if !live {
                 Alert {
                     AlertDescription { "Misa isn't running. These are the settings in config.toml; open Misa to change them." }
+                }
+            }
+            if let Some(note) = login_note {
+                Alert {
+                    AlertDescription { "{note}" }
                 }
             }
             for (title , rows) in shown {
@@ -1587,9 +1609,12 @@ pub fn SettingsPages() -> Element {
             reload();
         }
     });
-    // A change made in the menu shows here at the window's next state check.
+    // A change made outside this page shows here at the window's next state check.
     use_effect(move || {
         let Reading::Running(state) = shell.reading.read().clone() else { return };
+        if settings.peek().login_item != state.login_item {
+            settings.write().login_item = state.login_item.clone();
+        }
         let Some(live) = state.settings else { return };
         if matches!(settings.peek().shown, Shown::Reading) || settings.peek().live() == Some(&live) {
             return;
