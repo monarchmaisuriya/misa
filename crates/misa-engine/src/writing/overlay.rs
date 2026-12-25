@@ -93,7 +93,38 @@ pub fn place_label(beside: Option<Rect>, size: (f64, f64), screen: Rect) -> (f64
     under(beside, size, screen, LABEL_GAP)
 }
 
-/// Where the toolbar or a result card goes: under the selected text, above
+// Prefer the selection's start. If it is offscreen, use the largest visible part.
+fn bar_display(at: Rect, screens: impl Iterator<Item = Rect>) -> Option<usize> {
+    let mut best = None;
+    let mut area = 0.0;
+    for (index, screen) in screens.enumerate() {
+        if holds(&screen, &at) {
+            return Some(index);
+        }
+        let width = (screen.x + screen.width).min(at.x + at.width) - screen.x.max(at.x);
+        let height = (screen.y + screen.height).min(at.y + at.height) - screen.y.max(at.y);
+        if width > 0.0 && height > 0.0 && width * height > area {
+            area = width * height;
+            best = Some(index);
+        }
+    }
+    best
+}
+
+fn holds(screen: &Rect, at: &Rect) -> bool {
+    at.x >= screen.x && at.x < screen.x + screen.width && at.y >= screen.y && at.y < screen.y + screen.height
+}
+
+fn place_bar(at: Option<Rect>, size: (f64, f64), screen: Rect) -> (f64, f64) {
+    let Some(at) = at else { return place_card(None, size, screen) };
+    let above = at.y + at.height + CARD_GAP;
+    let top = (screen.y + screen.height - size.1).max(screen.y);
+    let y = if above <= top { above } else { at.y - size.1 - CARD_GAP };
+    let right = (screen.x + screen.width - size.0).max(screen.x);
+    (at.x.clamp(screen.x, right), y.clamp(screen.y, top))
+}
+
+/// Where a result card goes: under the selected text, above
 /// when there is no room below.
 pub fn place_card(beside: Option<Rect>, size: (f64, f64), screen: Rect) -> (f64, f64) {
     under(beside, size, screen, CARD_GAP)
@@ -572,13 +603,15 @@ mod macos {
         let caret = anchor.caret.map(|rect| to_appkit(rect, display_height));
         let beside = beside(&anchor).map(|rect| to_appkit(rect, display_height));
         let card_at = card_anchor(&anchor).map(|rect| to_appkit(rect, display_height));
-        let holds = |screen: &Rect, at: &Rect| {
-            at.x >= screen.x && at.x < screen.x + screen.width && at.y >= screen.y && at.y < screen.y + screen.height
+        let screen = if matches!(view, View::Bar { .. }) {
+            let index = card_at.and_then(|at| bar_display(at, screens.iter().map(|s| rect_of(s.frame()))));
+            rect_of(screens.objectAtIndex(index.unwrap_or(0)).visibleFrame())
+        } else {
+            caret
+                .or(beside)
+                .and_then(|at| screens.iter().map(|screen| rect_of(screen.frame())).find(|screen| holds(screen, &at)))
+                .unwrap_or_else(|| rect_of(main_display.frame()))
         };
-        let screen = caret
-            .or(beside)
-            .and_then(|at| screens.iter().map(|screen| rect_of(screen.frame())).find(|screen| holds(screen, &at)))
-            .unwrap_or_else(|| rect_of(main_display.frame()));
 
         PARTS.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -689,7 +722,7 @@ mod macos {
                     let size = padded(parts, Backdrop::Panel(BAR_RADIUS), (PAD_X, PAD_Y), &mut |parts| {
                         add_bar(parts, &content, items, look.bar_icons, look.bar_labels, true, presses.clone(), (PAD_X, PAD_Y), mtm)
                     });
-                    let (x, y) = place_card(card_at, size, screen);
+                    let (x, y) = place_bar(card_at, size, screen);
                     (Backdrop::Panel(BAR_RADIUS), Some(Rect { x, y, width: size.0, height: size.1 }))
                 }
                 View::Result { title, body, quiet, buttons } => {
@@ -945,14 +978,37 @@ mod tests {
     }
 
     #[test]
-    fn the_toolbar_goes_under_the_selected_text_when_the_app_says_where_it_is() {
-        let selection = ScreenRect { x: 40.0, y: 120.0, width: 90.0, height: 18.0 };
+    fn the_toolbar_goes_above_the_selection_and_the_result_stays_below() {
+        let selection = ScreenRect { x: -700.0, y: 120.0, width: 90.0, height: 18.0 };
         let selected = Anchor { selection: Some(selection), ..anchor(true, false, true) };
         assert_eq!(card_anchor(&selected), Some(selection));
         let exact = anchor(true, false, true);
         assert_eq!(card_anchor(&exact), exact.caret);
         let at = Rect { x: 300.0, y: 500.0, width: 90.0, height: 18.0 };
+        assert_eq!(place_bar(Some(at), (200.0, 24.0), SCREEN), (300.0, 526.0));
         assert_eq!(place_card(Some(at), (200.0, 24.0), SCREEN), (300.0, 500.0 - 24.0 - 8.0));
+    }
+
+    #[test]
+    fn the_toolbar_uses_the_display_with_visible_selected_text() {
+        let left = Rect { x: -1440.0, width: 1440.0, ..SCREEN };
+        let at = Rect { x: -1450.0, y: 250.0, width: 100.0, height: 20.0 };
+        assert_eq!(bar_display(at, [SCREEN, left].into_iter()), Some(1));
+        assert_eq!(bar_display(Rect { x: -50.0, width: 0.0, ..at }, [SCREEN, left].into_iter()), Some(1));
+        assert_eq!(bar_display(at, [SCREEN].into_iter()), None);
+        let wide = Rect { x: -80.0, y: -2.0, width: 200.0, height: 20.0 };
+        assert_eq!(bar_display(wide, [left, SCREEN].into_iter()), Some(1));
+    }
+
+    #[test]
+    fn the_toolbar_fits_the_visible_display_at_the_top_and_right_edges() {
+        let screen = Rect { x: -1000.0, y: -100.0, width: 1000.0, height: 800.0 };
+        let at = Rect { x: -70.0, y: 640.0, width: 50.0, height: 28.0 };
+        assert_eq!(place_bar(Some(at), (200.0, 24.0), screen), (-200.0, 676.0));
+        let higher = Rect { y: 641.0, ..at };
+        assert_eq!(place_bar(Some(higher), (200.0, 24.0), screen), (-200.0, 609.0));
+        let tall = Rect { y: -95.0, height: 790.0, ..at };
+        assert_eq!(place_bar(Some(tall), (200.0, 24.0), screen), (-200.0, -100.0));
     }
 
     #[test]

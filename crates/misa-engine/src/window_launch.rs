@@ -43,11 +43,27 @@ pub fn start(app: &Path, data_dir: &Path, section: Option<&str>) -> Result<(), S
     }
 }
 
-/// Starts a small popup window (`selection` or `snippets`) beside any open
-/// main window. A popup reads and writes only through the running Misa's
-/// local API, so it is never handed the data key.
+/// A raw child process can leave the popup behind the editor. Launch Services
+/// activates it, and -n keeps an open main window from taking the request.
+/// Popups use the recorder API and never receive a data key.
 pub fn start_popup(app: &Path, data_dir: &Path, mode: &str) -> Result<(), String> {
-    spawn(app, data_dir, &["--popup", mode], false)
+    let status = popup_command(app, data_dir, mode)
+        .status()
+        .map_err(|e| format!("failed to run open: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("open {} failed: {status}", app.display())) }
+}
+
+fn popup_command(app: &Path, data_dir: &Path, mode: &str) -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    command.arg("-n").arg(app).args(["--args", "--data-dir"]).arg(data_dir).args(["--popup", mode]);
+    command
+}
+
+#[test]
+fn a_popup_opens_its_own_active_app_without_the_main_windows_key() {
+    let command = popup_command(Path::new("/Test App.app"), Path::new("/Test Data"), "palette");
+    assert_eq!(command.get_program(), "/usr/bin/open");
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["-n", "/Test App.app", "--args", "--data-dir", "/Test Data", "--popup", "palette"]);
 }
 
 fn spawn(app: &Path, data_dir: &Path, arguments: &[&str], hand_key: bool) -> Result<(), String> {
