@@ -188,7 +188,7 @@ Writing help is off until you switch it on in the window, under Writing. Every o
 
 | What | How it works | Default keys |
 | --- | --- | --- |
-| Suggestions | After a short pause (350 ms), a local Ollama model proposes the next words (at most 12) in a small panel at the cursor. Typing clears stale suggestions. When words follow the cursor, the suggestion needs room outside the field. | Tab takes one word, the key above Tab takes all, Option+Tab types a real Tab, Escape hides it |
+| Suggestions | After a short pause (350 ms), a local Ollama model proposes the next words (at most 12) in a small panel at the cursor. Typing clears stale suggestions. Misa checks for repeats against the following text before offering a suggestion. Before later paragraphs, automatic inline text stays on the current row or stays hidden. | Tab takes one word, the key above Tab takes all, Option+Tab types a real Tab, Escape hides it |
 | Suggest now, longer draft | Ask at once, or ask for a draft of up to 80 words. | Control+`, Option+` |
 | Spelling fixes | When you finish a word that macOS marks as misspelt, a card shows the fix. Names Misa has learned and words on your ignore list are left alone. "Fix without asking" applies fixes at once. | Tab applies, Escape keeps your word |
 | Emoji | Type `:` and a name, for example `:smile`. The best match shows at the cursor; ones you used recently come first. | Tab inserts |

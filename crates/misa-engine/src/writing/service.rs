@@ -20,7 +20,7 @@ use misa_jobs::runner::{ollama_complete, CompletionLimits};
 use misa_jobs::RunnerPrograms;
 use misa_writing::clean::{clean_for_insert, clean_suggestion, spaced};
 use misa_writing::rules::{self, Allowed, FieldFacts, Pauses};
-use misa_writing::settings::{Insert, WritingSettings};
+use misa_writing::settings::{Appearance, Insert, WritingSettings};
 use misa_writing::snippet::{self, Expanded, Fill};
 use misa_writing::stats::Event;
 use misa_writing::suggest::{self, Effect, Input, PromptContext, Suggester, Tuning};
@@ -62,6 +62,7 @@ const PLUGIN_OFF: &str = "Writing help is switched off on the Plugins page";
 
 enum Msg {
     Key(Signal),
+    Shown(u64),
     /// The start of the answer to request `generation`, in whole words.
     Partial { generation: u64, text: String },
     Reply { generation: u64, text: String },
@@ -174,6 +175,21 @@ pub fn start(data_dir: PathBuf, runners: RunnerPrograms) {
     }
 }
 
+#[derive(Default)]
+struct Preview {
+    revision: u64,
+    contents: Option<(u64, View, Anchor, Appearance)>,
+}
+
+impl Preview {
+    fn update(&mut self, contents: Option<(u64, View, Anchor, Appearance)>) {
+        if self.contents != contents {
+            self.revision += 1;
+            self.contents = contents;
+        }
+    }
+}
+
 struct Session {
     hub: Arc<Hub>,
     tools: Arc<Tools>,
@@ -183,6 +199,8 @@ struct Session {
     edits: Arc<AtomicU64>,
     displayed: Arc<AtomicU64>,
     read_edit: u64,
+    preview: Preview,
+    pending_shown: Option<(u64, Arc<AtomicBool>)>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     presses: Sender<String>,
@@ -235,6 +253,8 @@ impl Session {
             edits: Arc::default(),
             displayed: Arc::new(AtomicU64::new(u64::MAX)),
             read_edit: 0,
+            preview: Preview::default(),
+            pending_shown: None,
             snapshot: Arc::new(ArcSwap::from_pointee(Snapshot::closed(keys))),
             tx,
             rx,
@@ -334,7 +354,7 @@ impl Session {
     }
 
     fn anchor(&self) -> Anchor {
-        self.field.as_ref().map(anchor_of).unwrap_or_default()
+        Anchor { explicit: self.suggester.explicit(), ..self.field.as_ref().map(anchor_of).unwrap_or_default() }
     }
 
     fn show(&self, view: View) {
@@ -345,14 +365,26 @@ impl Session {
         self.field.as_ref().map(|field| field.pid)
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
         let settings = self.hub.settings();
         let watching = self.allowed.watch && self.field.as_ref().is_some_and(|field| field.readable);
-        let showing = watching && (self.card.is_some() || self.suggester.showing().is_some());
+        let view = match (&self.card, self.suggester.showing()) {
+            (Some(Card::Typo { word, fix, .. }), _) => Some(View::Text { text: format!("{word} \u{2192} {fix}") }),
+            (Some(Card::Emoji { glyph, .. }), _) => Some(View::Text { text: glyph.clone() }),
+            (None, Some(rest)) => Some(suggestion_view(rest, &settings)),
+            (None, None) => None,
+        };
+        let showing = watching && view.is_some() && self.notice_until == 0 && self.floating == Floating::None;
+        let contents = view.filter(|_| showing).map(|view| (self.read_edit, view, self.anchor(), settings.appearance.clone()));
+        if self.suggester.showing().is_none() || self.card.is_some() {
+            self.pending_shown = None;
+        }
+        self.preview.update(contents);
         let panel = panel_of(&self.floating, showing);
         self.snapshot.store(Arc::new(Snapshot {
             watching,
             edit: self.read_edit,
+            preview: self.preview.revision,
             actions: self.allowed.actions,
             secure: self.field.as_ref().is_some_and(|f| f.secure),
             panel,
@@ -389,20 +421,24 @@ impl Session {
         if self.notice_until != 0 || self.floating != Floating::None {
             return;
         }
-        let view = match (&self.card, self.suggester.showing()) {
-            (Some(Card::Typo { word, fix, .. }), _) => Some(View::Text { text: format!("{word} \u{2192} {fix}") }),
-            (Some(Card::Emoji { glyph, .. }), _) => Some(View::Text { text: glyph.clone() }),
-            (None, Some(rest)) => Some(suggestion_view(rest, &self.hub.settings())),
-            (None, None) => None,
-        };
-        match view {
-            Some(view) => {
+        match self.preview.contents.clone() {
+            Some((edit, view, anchor, look)) => {
                 // A keystroke can arrive between this draw and AppKit running it.
-                let edit = self.read_edit;
-                let current = current_draw(self.edits.clone(), edit);
+                let preview = self.preview.revision;
+                let snapshot = self.snapshot.clone();
+                let fresh = current_draw(self.edits.clone(), edit);
+                let current = move || fresh() && snapshot.load().preview == preview;
                 let displayed = self.displayed.clone();
-                overlay::show_if(view, self.anchor(), self.hub.settings().appearance.clone(), self.presses.clone(), current, move |visible| {
-                    displayed.store(if visible { edit } else { u64::MAX }, Ordering::Relaxed);
+                let pending = self.pending_shown.clone();
+                let tx = self.tx.clone();
+                overlay::show_if(view, anchor, look, self.presses.clone(), current, move |visible| {
+                    displayed.store(if visible { preview } else { u64::MAX }, Ordering::Relaxed);
+                    // A stream may draw several times. Only count the first visible preview.
+                    if let Some((wait, counted)) = pending {
+                        if visible && !counted.swap(true, Ordering::Relaxed) {
+                            let _ = tx.send(Msg::Shown(wait));
+                        }
+                    }
                 });
             }
             None => overlay::hide(),
@@ -529,6 +565,7 @@ impl Session {
         if self.notice_until != 0 && now >= self.notice_until {
             self.notice_until = 0;
             overlay::hide();
+            self.publish();
             self.draw();
         }
         if self.bar_due.as_ref().is_some_and(|(due, _)| now >= *due) {
@@ -590,15 +627,16 @@ impl Session {
                 self.publish();
                 self.draw();
             }
-            Msg::Key(signal @ (Signal::AcceptWord | Signal::AcceptAll)) => {
-                if !self.still_in_place() {
+            Msg::Key(signal @ (Signal::AcceptWord(preview) | Signal::AcceptAll(preview))) => {
+                // A final reply can replace a partial without another keystroke.
+                if preview != self.preview.revision || !self.still_in_place() {
                     return;
                 }
                 if self.card.is_some() {
                     self.accept_card();
                     return;
                 }
-                let input = if signal == Signal::AcceptWord {
+                let input = if matches!(signal, Signal::AcceptWord(_)) {
                     Input::AcceptWord { now_ms: now }
                 } else {
                     Input::AcceptAll { now_ms: now }
@@ -718,6 +756,7 @@ impl Session {
                     self.insert_snippet(&text, cursor_from_end);
                 }
             }
+            Msg::Shown(wait_ms) => self.hub.count(Event::Shown { wait_ms }),
             Msg::TapEnded(ended) => self.tap_ended = Some(ended),
         }
     }
@@ -736,6 +775,7 @@ impl Session {
                         tracing::warn!("writing: {e}");
                     }
                 }
+                Effect::Count(Event::Shown { wait_ms }) => self.pending_shown = Some((wait_ms, Arc::default())),
                 Effect::Count(event) => self.hub.count(event),
             }
         }
@@ -1288,6 +1328,8 @@ fn anchor_of(field: &FocusedField) -> Anchor {
         frame: field.frame,
         selection: field.selection_rect,
         occupied: !field.after.trim().is_empty(),
+        same_line: !suggest::current_line(&field.after).trim().is_empty(),
+        explicit: false,
         empty: field.before.is_empty() && field.after.is_empty(),
     }
 }
@@ -1590,6 +1632,28 @@ mod tests {
         assert!(!queued());
         assert!(!current_draw(edits.clone(), 1)(), "late response for the old field");
         assert!(current_draw(edits, 2)());
+    }
+
+    #[test]
+    fn an_unchanged_refresh_preserves_a_queued_accept_but_a_new_reply_revokes_it() {
+        let mut preview = Preview::default();
+        let first = (1, suggestion_view(" and", &settings()), Anchor::default(), Appearance::default());
+        preview.update(Some(first.clone()));
+        let queued = preview.revision;
+        preview.update(Some(first));
+        assert_eq!(preview.revision, queued);
+        preview.update(Some((1, suggestion_view(" and why", &settings()), Anchor::default(), Appearance::default())));
+        assert_ne!(preview.revision, queued);
+    }
+
+    #[test]
+    fn later_paragraphs_leave_the_current_row_available() {
+        let mut f = field(1, "today");
+        f.caret = Some(typing::ScreenRect { x: 80.0, y: 50.0, width: 0.0, height: 20.0 });
+        f.frame = Some(typing::ScreenRect { x: 10.0, y: 10.0, width: 600.0, height: 400.0 });
+        f.after = "\r\n\r\n## What I worked on".into();
+        let style = misa_writing::settings::SuggestionStyle::Inline;
+        assert_eq!(overlay::ghost_mode(style, " and why", &anchor_of(&f)), overlay::GhostMode::Inline);
     }
 
     #[test]

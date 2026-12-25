@@ -48,8 +48,10 @@ pub struct Anchor {
     pub selection: Option<ScreenRect>,
     /// The field holds no text.
     pub empty: bool,
-    /// Typed text follows the insertion point.
+    /// Nonblank text remains somewhere in the field.
     pub occupied: bool,
+    pub same_line: bool,
+    pub explicit: bool,
 }
 
 /// How a suggestion is drawn.
@@ -164,11 +166,28 @@ pub fn beside(anchor: &Anchor) -> Option<ScreenRect> {
 /// field the guess is the field's start, where the first word goes.
 pub fn ghost_mode(style: SuggestionStyle, text: &str, anchor: &Anchor) -> GhostMode {
     let placed = caret_is_exact(anchor) || (anchor.caret.is_some() && anchor.empty);
-    if style == SuggestionStyle::Inline && !anchor.occupied && placed && !text.contains(['\n', '\r']) {
+    if style == SuggestionStyle::Inline && !anchor.same_line && placed && !text.contains(['\n', '\r']) {
         GhostMode::Inline
     } else {
         GhostMode::Label
     }
+}
+
+// With later paragraphs, wrapping would cover the next row. Only use
+// a measured row in the visible part of the field.
+fn available_row(caret: Rect, field: Option<Rect>, screen: Rect, height: f64) -> bool {
+    let inside = |r: Rect| holds(&r, &caret) && caret.y + caret.height <= r.y + r.height;
+    height <= caret.height && inside(screen) && field.is_some_and(inside)
+}
+
+fn allow_label(style: SuggestionStyle, anchor: &Anchor) -> bool {
+    if style == SuggestionStyle::Label || anchor.explicit || !anchor.occupied {
+        return true;
+    }
+    // A short field can show a label close to the cursor without covering
+    // same-line text. Don't detach an automatic preview below a document.
+    anchor.same_line && caret_is_exact(anchor)
+        && anchor.frame.zip(anchor.caret).is_some_and(|(field, caret)| field.height <= caret.height * 2.0)
 }
 
 /// The suggestion's text size in points: `fixed` when it is set, and else
@@ -660,10 +679,14 @@ mod macos {
                     // accept keys type all of it, seen or not.
                     let inline = match (ghost_mode(look.style, text, &anchor), caret) {
                         (GhostMode::Inline, Some(caret)) => {
-                            let room = ghost_room(caret, field, screen);
+                            let mut room = ghost_room(caret, field, screen);
+                            if anchor.occupied {
+                                room.max_lines = 1;
+                            }
                             let first = (room.right - caret.x).max(0.0);
                             let lines = ghost_lines(text, first, room.right - room.left, room.max_lines, &width_of);
-                            ghost_holds_all(text, &lines).then_some((caret, room, first, lines))
+                            let visible = !anchor.occupied || available_row(caret, field, screen, measure(text).height);
+                            (visible && ghost_holds_all(text, &lines)).then_some((caret, room, first, lines))
                         }
                         _ => None,
                     };
@@ -706,6 +729,7 @@ mod macos {
                             (Backdrop::Clear, Some(frame))
                         }
                     }
+                    None if !allow_label(look.style, &anchor) => (Backdrop::Clear, None),
                     None => {
                         // Under a guessed cursor the label is a plain box
                         // with no key drawn: it is not at the text.
@@ -1007,6 +1031,27 @@ mod tests {
         let at = Rect { x: 300.0, y: 500.0, width: 90.0, height: 18.0 };
         assert_eq!(place_bar(Some(at), (200.0, 24.0), SCREEN), (300.0, 526.0));
         assert_eq!(place_card(Some(at), (200.0, 24.0), SCREEN), (300.0, 500.0 - 24.0 - 8.0));
+    }
+
+    #[test]
+    fn an_automatic_continuation_never_moves_below_a_later_paragraph() {
+        use SuggestionStyle::{Inline, Label};
+        let a = Anchor { occupied: true, ..anchor(true, false, true) };
+        assert!(!allow_label(Inline, &a));
+        assert!(!allow_label(Inline, &Anchor { estimated: true, ..a }));
+        assert!(!allow_label(Inline, &Anchor { same_line: true, ..a }));
+        assert!(allow_label(Label, &a));
+        assert!(allow_label(Inline, &Anchor { explicit: true, ..a }));
+    }
+
+    #[test]
+    fn a_row_must_be_visible_and_tall_enough_before_other_text() {
+        let field = Rect { x: 50.0, y: 100.0, width: 200.0, height: 200.0 };
+        let caret = Rect { x: 90.0, y: 150.0, width: 1.0, height: 20.0 };
+        assert!(available_row(caret, Some(field), SCREEN, 16.0));
+        assert!(!available_row(caret, Some(field), SCREEN, 25.0));
+        assert!(!available_row(caret, None, SCREEN, 16.0));
+        assert!(!available_row(Rect { y: 290.0, ..caret }, Some(field), SCREEN, 16.0));
     }
 
     #[test]

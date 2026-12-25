@@ -66,11 +66,12 @@ pub struct Suggester {
     generation: u64,
     before: String,
     after: String,
+    explicit: bool,
 }
 
 impl Default for Suggester {
     fn default() -> Self {
-        Self { phase: Phase::Idle, generation: 0, before: String::new(), after: String::new() }
+        Self { phase: Phase::Idle, generation: 0, explicit: false, before: String::new(), after: String::new() }
     }
 }
 
@@ -78,7 +79,51 @@ fn word_count(text: &str) -> u64 {
     text.split_whitespace().count() as u64
 }
 
+/// Text on later lines is context for detecting repeats, not occupied space on this line.
+pub fn current_line(after: &str) -> &str {
+    after.split(['\r', '\n', '\u{2028}', '\u{2029}']).next().unwrap_or("")
+}
+
+fn repeats_following(text: &str, after: &str) -> bool {
+    let next = current_line(after.trim_start());
+    if next.is_empty() {
+        return false;
+    }
+    // Compare words without changing the text that would be inserted.
+    let words = |line: &str| {
+        let line = line.trim_start();
+        let title = line.trim_start_matches('#');
+        let line = if title.starts_with(char::is_whitespace) { title } else { line };
+        let line = if next.starts_with('#') { line.trim_end_matches([':', '.', '：', '。']) } else { line };
+        line.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>()
+    };
+    let following = words(next);
+    let minimum = if current_line(after).trim().is_empty() { 2 } else { 1 };
+    text.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() {
+            return false;
+        }
+        if next.starts_with('#') && line.chars().all(|c| c == '#') {
+            return true;
+        }
+        let proposed = words(line);
+        if proposed.is_empty() || following.is_empty() {
+            return line == next;
+        }
+        if proposed.starts_with(&following) || following.starts_with(&proposed) {
+            return true;
+        }
+        // A continuation may end by copying the beginning of the following text.
+        (minimum..=proposed.len().min(following.len())).any(|n| proposed.ends_with(&following[..n]))
+    })
+}
+
 impl Suggester {
+    pub fn explicit(&self) -> bool {
+        self.explicit
+    }
+
     /// The suggestion on screen, if any.
     pub fn showing(&self) -> Option<&str> {
         match &self.phase {
@@ -99,10 +144,14 @@ impl Suggester {
             Input::Text { before, after, now_ms } => self.text(before, after, now_ms, tuning, &mut effects),
             Input::Tick { now_ms } => {
                 if matches!(self.phase, Phase::Waiting { due_ms } if now_ms >= due_ms) {
-                    self.ask(false, now_ms, &mut effects);
+                    self.ask(false, false, now_ms, &mut effects);
                 }
             }
             Input::Partial { generation, text, now_ms } => {
+                // A partial can be accepted immediately. Wait until we can check the whole join.
+                if !self.after.trim().is_empty() {
+                    return effects;
+                }
                 let Phase::Asked { long, asked_ms, partial } = &mut self.phase else { return effects };
                 if generation != self.generation {
                     return effects;
@@ -126,7 +175,7 @@ impl Suggester {
                 let (long, asked_ms, was_showing) = (*long, *asked_ms, !partial.is_empty());
                 let most = if long { tuning.draft_max_words } else { tuning.max_words };
                 let rest = clean_suggestion(&self.before, text, most, !long);
-                if rest.trim().is_empty() {
+                if rest.trim().is_empty() || repeats_following(&rest, &self.after) {
                     if was_showing {
                         effects.push(Effect::Hide);
                     }
@@ -169,11 +218,11 @@ impl Suggester {
             }
             Input::SuggestNow { now_ms } => {
                 self.drop_pending(&mut effects);
-                self.ask(false, now_ms, &mut effects);
+                self.ask(false, true, now_ms, &mut effects);
             }
             Input::LongerDraft { now_ms } => {
                 self.drop_pending(&mut effects);
-                self.ask(true, now_ms, &mut effects);
+                self.ask(true, true, now_ms, &mut effects);
             }
         }
         effects
@@ -199,7 +248,8 @@ impl Suggester {
         self.phase = Phase::Idle;
     }
 
-    fn ask(&mut self, long: bool, now_ms: u64, effects: &mut Vec<Effect>) {
+    fn ask(&mut self, long: bool, explicit: bool, now_ms: u64, effects: &mut Vec<Effect>) {
+        self.explicit = explicit;
         self.generation += 1;
         self.phase = Phase::Asked { long, asked_ms: now_ms, partial: String::new() };
         effects.push(Effect::Ask {
@@ -212,7 +262,7 @@ impl Suggester {
 
     fn wait(&mut self, now_ms: u64, tuning: &Tuning) {
         let enough = self.before.trim().chars().count() >= tuning.min_chars;
-        let line_end = self.after.lines().next().is_none_or(|line| line.trim().is_empty());
+        let line_end = current_line(&self.after).trim().is_empty();
         self.phase = if enough && (line_end || tuning.in_middle_of_line) {
             Phase::Waiting { due_ms: now_ms.saturating_add(tuning.delay_ms) }
         } else {
@@ -229,7 +279,8 @@ impl Suggester {
         // on screen, with no new model request.
         if let Phase::Showing { rest, long } = &self.phase {
             let typed = before.strip_prefix(self.before.as_str()).unwrap_or("");
-            if !typed.is_empty() && after == self.after && rest.starts_with(typed) && rest.len() > typed.len() {
+            if !typed.is_empty() && after == self.after && rest.starts_with(typed) && rest.len() > typed.len()
+                && !repeats_following(&rest[typed.len()..], after) {
                 let rest = rest[typed.len()..].to_string();
                 effects.push(Effect::Show { text: rest.clone() });
                 self.phase = Phase::Showing { rest, long: *long };
@@ -257,7 +308,7 @@ impl Suggester {
         // record it now: that read must not look like new typing.
         self.before.push_str(&taken);
         effects.push(Effect::Insert { text: taken });
-        if left.trim().is_empty() {
+        if left.trim().is_empty() || repeats_following(&left, &self.after) {
             effects.push(Effect::Hide);
             self.generation += 1;
             self.wait(now_ms, tuning);
@@ -331,7 +382,7 @@ pub fn prompt(context: &PromptContext<'_>) -> String {
             out.push_str(&format!("{label}:\n<<<\n{}\n>>>\n", first_chars(text, EXTRA_CHARS)));
         }
     }
-    let after = first_chars(context.after, AFTER_CHARS);
+    let after = first_chars(if context.long { context.after } else { current_line(context.after) }, AFTER_CHARS);
     if !after.trim().is_empty() {
         out.push_str(&format!("Text after the cursor (do not repeat it):\n<<<\n{after}\n>>>\n"));
     }
@@ -372,6 +423,82 @@ mod tests {
         let asked = s.step(Input::Tick { now_ms: 300 }, &TUNING);
         let [Effect::Ask { generation, .. }] = asked.as_slice() else { panic!("{asked:?}") };
         *generation
+    }
+
+    fn before_section() -> (Suggester, u64) {
+        let mut s = Suggester::default();
+        s.step(Input::Text { before: "today", after: "\r\n\r\n## What I worked on\n- Tasks", now_ms: 0 }, &TUNING);
+        let effects = s.step(Input::Tick { now_ms: 300 }, &TUNING);
+        let [Effect::Ask { generation, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        (s, *generation)
+    }
+
+    #[test]
+    fn a_following_heading_never_becomes_an_acceptable_partial() {
+        let (mut s, generation) = before_section();
+        assert_eq!(s.step(Input::Partial { generation, text: "##", now_ms: 310 }, &TUNING), []);
+        assert_eq!(s.step(Input::AcceptWord { now_ms: 315 }, &TUNING), []);
+        assert_eq!(s.step(Input::Reply { generation, text: "## What I worked on", now_ms: 320 }, &TUNING), []);
+        assert_eq!(s.showing(), None);
+        assert_eq!(s.step(Input::AcceptAll { now_ms: 330 }, &TUNING), []);
+    }
+
+    #[test]
+    fn a_following_heading_still_matches_with_different_markup() {
+        let (mut s, generation) = before_section();
+        s.step(Input::Reply { generation, text: "### WHAT I worked on", now_ms: 320 }, &TUNING);
+        assert_eq!(s.showing(), None);
+    }
+
+    #[test]
+    fn a_bare_heading_marker_cannot_be_taken_as_a_final_word() {
+        let (mut s, generation) = before_section();
+        s.step(Input::Reply { generation, text: "##", now_ms: 320 }, &TUNING);
+        assert_eq!(s.step(Input::AcceptWord { now_ms: 330 }, &TUNING), []);
+    }
+
+    #[test]
+    fn a_draft_must_not_repeat_the_next_heading_in_its_middle() {
+        let (mut s, _) = before_section();
+        let asked = s.step(Input::LongerDraft { now_ms: 400 }, &TUNING);
+        let [Effect::Ask { generation, .. }] = asked.as_slice() else { panic!("{asked:?}") };
+        s.step(Input::Reply { generation: *generation, text: "Done\n### What I worked on\n- Tasks", now_ms: 420 }, &TUNING);
+        assert_eq!(s.step(Input::AcceptAll { now_ms: 430 }, &TUNING), []);
+    }
+
+    #[test]
+    fn a_repeated_title_is_still_a_repeat_with_a_trailing_colon() {
+        let (mut s, generation) = before_section();
+        s.step(Input::Reply { generation, text: "What I worked on:", now_ms: 320 }, &TUNING);
+        assert_eq!(s.showing(), None);
+    }
+
+    #[test]
+    fn a_same_line_join_cannot_repeat_the_first_following_word() {
+        let mut s = Suggester::default();
+        let tuning = Tuning { in_middle_of_line: true, ..TUNING };
+        s.step(Input::Text { before: "We meet", after: " tomorrow morning", now_ms: 0 }, &tuning);
+        let asked = s.step(Input::Tick { now_ms: 300 }, &tuning);
+        let [Effect::Ask { generation, .. }] = asked.as_slice() else { panic!("{asked:?}") };
+        s.step(Input::Reply { generation: *generation, text: " again tomorrow", now_ms: 320 }, &tuning);
+        assert_eq!(s.showing(), None);
+    }
+
+    #[test]
+    fn a_continuation_before_a_heading_can_share_a_word() {
+        let (mut s, generation) = before_section();
+        s.step(Input::Reply { generation, text: " and what comes next", now_ms: 320 }, &TUNING);
+        assert_eq!(s.showing(), Some(" and what comes next"));
+    }
+
+    #[test]
+    fn the_inline_prompt_keeps_only_the_current_line_after_the_cursor() {
+        let got = prompt(&PromptContext { after: " later\r\n## Tasks", ..context("today") });
+        assert!(got.contains(" later") && !got.contains("Tasks"), "{got}");
+        let got = prompt(&PromptContext { after: "\n\n## Tasks", ..context("today") });
+        assert!(!got.contains("Text after the cursor"), "{got}");
+        let draft = prompt(&PromptContext { after: "\n\n## Tasks", long: true, ..context("today") });
+        assert!(draft.contains("## Tasks"));
     }
 
     #[test]
@@ -698,6 +825,25 @@ mod tests {
         assert_eq!(got[1], Effect::Count(Event::Shown { wait_ms: 900 }));
         s.step(Input::AcceptWord { now_ms: 2_000 }, &TUNING);
         assert_eq!(s.showing(), Some(" two three four five six seven\neight"));
+    }
+
+    #[test]
+    fn a_failed_stream_before_a_heading_leaves_no_words_to_take() {
+        let (mut s, generation) = before_section();
+        s.step(Input::Partial { generation, text: "## What", now_ms: 310 }, &TUNING);
+        s.step(Input::Failed { generation }, &TUNING);
+        assert_eq!(s.step(Input::AcceptAll { now_ms: 330 }, &TUNING), []);
+    }
+
+    #[test]
+    fn only_requested_previews_are_explicit() {
+        let (mut s, _) = before_section();
+        assert!(!s.explicit());
+        s.step(Input::SuggestNow { now_ms: 400 }, &TUNING);
+        assert!(s.explicit());
+        s.step(text("new field", 500), &TUNING);
+        s.step(Input::Tick { now_ms: 900 }, &TUNING);
+        assert!(!s.explicit());
     }
 
     fn context<'a>(before: &'a str) -> PromptContext<'a> {

@@ -29,6 +29,7 @@ pub struct Snapshot {
     /// focus may have moved, until the new field is read.
     pub watching: bool,
     pub edit: u64,
+    pub preview: u64,
     /// Actions on selected text are allowed in this app.
     pub actions: bool,
     /// The focused field is a password field: every key passes untouched.
@@ -39,7 +40,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn closed(keys: Keys) -> Self {
-        Self { edit: 0, watching: false, actions: false, secure: false, panel: Panel::None, keys }
+        Self { edit: 0, preview: 0, watching: false, actions: false, secure: false, panel: Panel::None, keys }
     }
 }
 
@@ -50,8 +51,8 @@ pub enum Signal {
     Typed(u64),
     /// The pointer was released: the selection or the focus may have changed.
     Pointer,
-    AcceptWord,
-    AcceptAll,
+    AcceptWord(u64),
+    AcceptAll(u64),
     Dismiss,
     SuggestNow,
     LongerDraft,
@@ -182,17 +183,17 @@ impl Tap {
         }
         if snapshot.watching && snapshot.panel == Panel::Showing
             && snapshot.edit == self.edits.load(Ordering::Relaxed)
-            && snapshot.edit == self.displayed.load(Ordering::Relaxed)
+            && snapshot.preview == self.displayed.load(Ordering::Relaxed)
         {
             let keys = &snapshot.keys;
             if matches(keys.real_tab) {
                 return Decision { verdict: Verdict::PassWithoutModifiers, signal: Some(self.typed()), unsettle: false };
             }
             if matches(keys.accept_word) {
-                return Decision::take(Signal::AcceptWord);
+                return Decision::take(Signal::AcceptWord(snapshot.preview));
             }
             if matches(keys.accept_all) {
-                return Decision::take(Signal::AcceptAll);
+                return Decision::take(Signal::AcceptAll(snapshot.preview));
             }
             if matches(keys.dismiss) {
                 return Decision::take(Signal::Dismiss);
@@ -213,7 +214,7 @@ mod tests {
     const KEY_A: u16 = 0x00;
 
     fn snapshot(panel: Panel) -> Snapshot {
-        Snapshot { edit: 0, watching: true, actions: true, secure: false, panel, keys: Keys::default() }
+        Snapshot { edit: 0, preview: 0, watching: true, actions: true, secure: false, panel, keys: Keys::default() }
     }
 
     fn key(code: u16, held: Held) -> TapEvent {
@@ -235,8 +236,8 @@ mod tests {
     fn panel_keys_are_taken_only_while_a_panel_shows() {
         let showing = snapshot(Panel::Showing);
         let mut tap = Tap::default();
-        assert_eq!(tap.decide(&showing, key(TAB, none())), Decision::take(Signal::AcceptWord));
-        assert_eq!(tap.decide(&showing, key(GRAVE, none())), Decision::take(Signal::AcceptAll));
+        assert_eq!(tap.decide(&showing, key(TAB, none())), Decision::take(Signal::AcceptWord(0)));
+        assert_eq!(tap.decide(&showing, key(GRAVE, none())), Decision::take(Signal::AcceptAll(0)));
         assert_eq!(tap.decide(&showing, key(ESCAPE, none())), Decision::take(Signal::Dismiss));
         assert_eq!(tap.decide(&snapshot(Panel::None), key(ESCAPE, none())).verdict, Verdict::Pass);
     }
@@ -247,9 +248,20 @@ mod tests {
         let old = snapshot(Panel::Showing);
         assert_eq!(tap.decide(&old, key(KEY_A, none())).verdict, Verdict::Pass);
         assert_eq!(tap.decide(&old, key(TAB, none())).verdict, Verdict::Pass);
-        let fresh = Snapshot { edit: 2, ..old };
-        tap.displayed.store(2, Ordering::Relaxed);
-        assert_eq!(tap.decide(&fresh, key(TAB, none())).signal, Some(Signal::AcceptWord));
+        let fresh = Snapshot { edit: 2, preview: 3, ..old };
+        tap.displayed.store(3, Ordering::Relaxed);
+        assert_eq!(tap.decide(&fresh, key(TAB, none())).signal, Some(Signal::AcceptWord(3)));
+    }
+
+    #[test]
+    fn a_late_partial_cannot_arm_the_next_reply_on_the_same_edit() {
+        let mut tap = Tap::default();
+        let partial = snapshot(Panel::Showing);
+        let queued = tap.decide(&partial, key(TAB, none()));
+        assert_eq!(queued.signal, Some(Signal::AcceptWord(0)));
+        let final_reply = Snapshot { preview: 1, ..partial };
+        tap.displayed.store(0, Ordering::Relaxed);
+        assert_eq!(tap.decide(&final_reply, key(GRAVE, none())).verdict, Verdict::Pass);
     }
 
     #[test]
