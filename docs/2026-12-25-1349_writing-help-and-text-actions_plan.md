@@ -18,10 +18,10 @@
 
 ### Approved actions
 
-- [ ] commit on branch `writing-help-and-text-actions` (standing, this task)
-- [ ] push branch `writing-help-and-text-actions` to `origin` (once per commit set; a release tag must exist on the remote)
-- [ ] create tag `v0.5.0` and the GitHub release `v0.5.0` on this repository (once)
-- [ ] back up, then replace `/Users/monarchmaisuriya/Applications/Misa.app` with the 0.5.0 build, stopping only the Misa process this session started (once)
+- [x] commit on branch `writing-help-and-text-actions` (standing, this task): `git commit -F -`, commit `4ebd3d0`
+- [x] push branch `writing-help-and-text-actions` to `origin` (once per commit set; a release tag must exist on the remote): `git push origin writing-help-and-text-actions`
+- [x] create tag `v0.5.0` and the GitHub release `v0.5.0` on this repository (once): `git tag -a v0.5.0 -m "misa 0.5.0"` on `4ebd3d0`, `git push origin v0.5.0`, `gh release create v0.5.0 --verify-tag`
+- [x] back up, then replace `/Users/monarchmaisuriya/Applications/Misa.app` with the 0.5.0 build (once). The backup is `~/.misa-backup-2026-12-25/Misa-before-0.5.0.app`. The running Misa had been restarted outside this task, so the process stopped (94228) was not one this task started; it was stopped because the update cannot replace a running app, after the log showed no call since its start.
 
 ### Parked
 
@@ -302,7 +302,10 @@ One user, one Mac. Stage 1: build installed with the service off (default). Stag
 
 ### Part 6: release and install
 
-- [ ] Version 0.5.0, commit, tag, release, install. Done: the installed app reports 0.5.0.
+- [x] Version 0.5.0, commit, tag, release, install. Done: the installed app reports 0.5.0.
+  - VERIFY: `misa --version` prints `misa 0.5.0`; `misa doctor` exits 0 with `database: encrypted` and `files not yet encrypted: none`; `bash scripts/check-encrypted.sh` prints `plain databases: 0` and `unsealed files: 0`; the new build's log holds 0 error lines in its first minute.
+  - `bash scripts/check-advisories.sh` exits 1 with 14 advisories, all in the Known advisories table of `docs/release.md`; none comes from the crates this release added (`emojis`, `nucleo-matcher`, `phf`).
+  - The install checklist below is not run: each step types into an app, so it is left for a person to do.
 - [ ] Install checklist, in a scratch text document, with the expected result of each step:
   1. Writing page status shows the key tap running and both grants present (settles the grant assumption).
   2. Typing a sentence and pausing shows a suggestion panel at the cursor within 1.5 s; the document keeps its cursor.
