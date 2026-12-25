@@ -381,6 +381,8 @@ mod macos {
         panel.setFloatingPanel(true);
         panel.setBecomesKeyOnlyIfNeeded(true);
         panel.setHidesOnDeactivate(false);
+        // The editor keeps focus while the pointer is over the action bar.
+        panel.setAllowsToolTipsWhenApplicationIsInactive(true);
         panel.setLevel(NSPopUpMenuWindowLevel);
         // The window itself draws nothing: inline text has the app showing
         // through, and every other look draws its own rounded backdrop.

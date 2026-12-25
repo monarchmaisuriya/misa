@@ -579,7 +579,8 @@ pub fn SidenavMenuAction(
             "data-sidenav": "menu-action",
             "data-name": "SidenavMenuAction",
             class: "{merged_class}",
-            "aria-label": aria_label,
+            "aria-label": aria_label.as_deref(),
+            title: aria_label.as_deref(),
             onclick: move |event| {
                 if let Some(handler) = onclick {
                     handler.call(event);

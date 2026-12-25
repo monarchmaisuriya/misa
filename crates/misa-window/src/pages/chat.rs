@@ -591,7 +591,7 @@ fn Tools(tools: Vec<ToolUse>) -> Element {
 fn FromMisa(children: Element) -> Element {
     rsx! {
         div { class: "flex gap-3",
-            div { class: "flex size-7 shrink-0 items-center justify-center rounded-full border bg-background text-muted-foreground",
+            div { title: "Misa", class: "flex size-7 shrink-0 items-center justify-center rounded-full border bg-background text-muted-foreground",
                 Bot { class: "size-4" }
             }
             div { class: "flex min-w-0 flex-1 flex-col gap-2 pt-0.5", {children} }
@@ -1908,6 +1908,12 @@ mod tests {
         }
         assert!(!html.contains("Ask Misa about your day"));
         assert!(!html.contains("Ask again") && !html.contains("is answering"));
+    }
+
+    #[test]
+    fn the_reply_icon_tooltip_identifies_misa() {
+        let html = html(look_of(answered_json("c1", "Hello"), &ready("ollama")));
+        assert!(html.contains("title=\"Misa\""));
     }
 
     #[test]

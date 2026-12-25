@@ -232,6 +232,11 @@ mod tests {
     }
 
     #[test]
+    fn the_control_gets_the_hover_instead_of_the_svg_with_its_own_title() {
+        assert!(CSS.contains("[title]>svg{pointer-events:none}"));
+    }
+
+    #[test]
     fn text_size_density_and_motion_each_have_their_rule() {
         for rule in [
             ":root[data-text-size=small]{font-size:",

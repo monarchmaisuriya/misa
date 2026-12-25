@@ -274,6 +274,8 @@
   /* The page is an app window: it never scrolls or bounces as a whole. */
   html, body, #main { height: 100%; overflow: hidden; overscroll-behavior: none; }
   body { cursor: default; }
+  /* The control names the action. Its SVG title only names the drawing. */
+  [title] > svg { pointer-events: none; }
 }
 /* Motion off, or the Mac's Reduce motion unless motion is switched on: nothing
    moves except a spinner, which shows that work goes on. Unlayered, so it wins

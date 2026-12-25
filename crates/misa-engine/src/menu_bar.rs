@@ -165,6 +165,7 @@ impl MenuTarget {
             _ => None,
         };
         if let Some(button) = state.status_item.button(mtm) {
+            button.setToolTip(Some(&NSString::from_str("Open Misa menu")));
             button.setImage(image.or_else(|| load_icon(&MenuBarIcon::Misa)).as_deref());
         }
         *state.shown_icon.borrow_mut() = Some(wanted.clone());

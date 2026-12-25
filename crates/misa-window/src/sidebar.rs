@@ -215,7 +215,11 @@ pub fn Sidebar(
                 div {
                     class: "flex items-center gap-2 px-2 group-data-[collapsible=Icon]:flex-col group-data-[collapsible=Icon]:px-0",
                     "data-recording": "{state.recording}",
-                    span { class: "size-2 shrink-0 rounded-full {dot}", "aria-hidden": "true" }
+                    span {
+                        class: "size-2 shrink-0 rounded-full {dot}",
+                        "aria-hidden": "true",
+                        title: (!open).then_some(state.footer_text.as_str()),
+                    }
                     span {
                         class: "min-w-0 flex-1 truncate text-xs text-muted-foreground group-data-[collapsible=Icon]:hidden",
                         role: "status",
@@ -334,6 +338,15 @@ mod tests {
             assert!(html.contains(&format!("title=\"{name}  ⌘{key}\"")), "{name}");
         }
         assert_eq!(current(&html), ["Chat", "Plan the week"]);
+    }
+
+    #[test]
+    fn sidebar_tooltips_name_the_chat_and_the_collapsed_recording_dot() {
+        let expanded = html(state(), true);
+        assert!(expanded.contains("title=\"Delete chat Budget\""));
+        let dot = |html: String| html.split("data-recording=").nth(1).unwrap().split("</span>").next().unwrap().to_string();
+        assert!(!dot(expanded).contains("title="));
+        assert!(dot(html(state(), false)).contains("title=\"Recording\""));
     }
 
     #[test]

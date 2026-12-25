@@ -73,6 +73,19 @@ fn html(page: SettingsPage, settings: Settings) -> String {
 }
 
 #[test]
+fn beat_icons_keep_their_tooltips_at_the_lower_limit() {
+    let mut config = settings_json(3131);
+    config["continuous_interval_seconds"] = json!(1);
+    let settings = Settings { shown: Shown::Live(serde_json::from_value(config).unwrap()), ..Settings::default() };
+    let page = html(SettingsPage::Recording, settings);
+    for (id, hint, off) in [("less", "One second less", true), ("more", "One second more", false)] {
+        let button = page.split_once(&format!("id=\"continuous_interval_seconds:{id}\"")).unwrap().1.split('>').next().unwrap();
+        assert!(button.contains(&format!("title=\"{hint}\"")));
+        assert_eq!(disabled(button), off);
+    }
+}
+
+#[test]
 fn the_app_page_alone_shows_the_windows_appearance_whatever_misa_says() {
     let states = [Shown::Reading, Shown::Failed("no answer".into()), Shown::Live(values()), Shown::FromFile(values())];
     for shown in states {

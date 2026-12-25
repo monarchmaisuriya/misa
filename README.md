@@ -120,6 +120,8 @@ Everything else is under **Settings** in the sidebar (Cmd+,), which lists the se
 | Maintenance | Status, timings, doctor, database check, backup, unlock, cleanup and repair |
 | About | What Misa does, the installed version, the author and the source code link |
 
+Hover over an icon without a visible label to see its name. The writing toolbar shows these hints while your editor keeps focus.
+
 The sidebar footer shows whether Misa is recording, with a Start or Stop button, or Open Misa when Misa is not running. The window follows the Mac's light or dark appearance.
 
 The first time the window opens it shows **Get started**: the suggested speech model with a Use button, a link to AI models, and a Done button. It comes back at each launch until Done is pressed, which writes `~/.misa/setup-done`. It changes nothing about recording.
