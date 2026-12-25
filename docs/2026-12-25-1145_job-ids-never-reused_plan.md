@@ -1,7 +1,7 @@
 # Job ids are never reused
 
 - Date: 2026-12-25 11:45
-- Status: built and tested, not installed (the after-install check is open); full, because the recommended option rebuilds a table that holds stored data
+- Status: done; full, because the recommended option rebuilds a table that holds stored data
 - Repos: misa   Folders: `crates/misa-db`, `crates/misa-jobs`, `docs`   Files: see the file table under Parts
 - Subagents: none
 
@@ -206,7 +206,7 @@ One user, one machine, no flag and no stages.
 - [x] In the RCA file, replace the "Limit" bullet with one line saying the schema now rules out id reuse, and reword the "Replacing a job does not reuse its id" bullet the same way. Done when the file no longer says reuse is possible or describes highest id plus one as current.
 - [x] Run `cargo test --locked --workspace --no-fail-fast`. Done when 0 tests fail.
 - [x] Build the release bundle and run `scripts/check-bundle.sh` on it. Done when both exit 0.
-- [ ] After install (needs approval): read the job list from the control route `GET /control/jobs?limit=500` before stopping the old build and after the first start of the new one, and compare ids, kinds and states only. Done when every id that was queued, running, or succeeded before is listed after with the same kind.
+- [x] After install (needs approval): read the job list from the control route `GET /control/jobs?limit=500` before stopping the old build and after the first start of the new one, and compare ids, kinds and states only. Done when every id that was queued, running, or succeeded before is listed after with the same kind.
 
 ## Independent check
 
@@ -234,6 +234,7 @@ Not checked by the reader or the author: that every Misa program exits when `Dat
 - `crates/misa-jobs/src/queue.rs`: test `a_new_job_never_gets_the_id_of_a_cleaned_up_newest_job` (seen failing with "new job 1 must not reuse the id of cleaned-up job 1"); the `enqueue` comment no longer describes id reuse.
 - `docs/2026-12-25-0924_jobs-without-a-model_rca.md`: the two bullets on id reuse now describe the schema rule and the recovery limit.
 - `docs/adr/0001-job-ids-are-never-reused.md`: status accepted.
+- After-install check: of 104 job rows before, 18 are unchanged in id, kind and state; 86 failed rows that a newer job had replaced were removed by the worker's start-up sweep; no row changed and none was added.
 
 ## Open questions
 
