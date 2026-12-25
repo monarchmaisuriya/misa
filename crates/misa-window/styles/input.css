@@ -276,6 +276,7 @@
   body { cursor: default; }
   /* The control names the action. Its SVG title only names the drawing. */
   [title] > svg { pointer-events: none; }
+  .action-palette [role="option"] svg { width: 15px; height: 15px; pointer-events: none; }
 }
 /* Motion off, or the Mac's Reduce motion unless motion is switched on: nothing
    moves except a spinner, which shows that work goes on. Unlayered, so it wins

@@ -95,7 +95,7 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 ## The window
 
-The menu bar menu shows what Misa is doing, then Stop or Start, then "Open Chat", "Open Timeline", "Open Notes" and "Settings...", then "Quit Misa". Each of the four opens Misa's window on that page; the app in the Dock is named Misa. Opened any other way, the window starts on Chat. Every setting is changed in the window, under Settings.
+The menu bar menu shows what Misa is doing, then Stop or Start, then "Open Chat", "Open Timeline", "Open Notes" and "Settings...", then "Quit Misa". "Quit Misa" also asks the Dock window and popups from this installation to close. Closing a window by itself leaves the recorder running. Each of the four opens Misa's window on that page; the app in the Dock is named Misa. Opened any other way, the window starts on Chat. Every setting is changed in the window, under Settings.
 
 The sidebar lists the four pages you use every day, then Settings, then your saved chats. Cmd+1 to Cmd+4 open the pages, and Cmd+\\ collapses the sidebar to icons:
 
@@ -188,7 +188,7 @@ Writing help is off until you switch it on in the window, under Writing. Every o
 
 | What | How it works | Default keys |
 | --- | --- | --- |
-| Suggestions | After a short pause (350 ms), a local Ollama model proposes the next words (at most 12) in a small panel at the cursor. | Tab takes one word, the key above Tab takes all, Option+Tab types a real Tab, Escape hides it |
+| Suggestions | After a short pause (350 ms), a local Ollama model proposes the next words (at most 12) in a small panel at the cursor. Typing clears stale suggestions. When words follow the cursor, the suggestion needs room outside the field. | Tab takes one word, the key above Tab takes all, Option+Tab types a real Tab, Escape hides it |
 | Suggest now, longer draft | Ask at once, or ask for a draft of up to 80 words. | Control+`, Option+` |
 | Spelling fixes | When you finish a word that macOS marks as misspelt, a card shows the fix. Names Misa has learned and words on your ignore list are left alone. "Fix without asking" applies fixes at once. | Tab applies, Escape keeps your word |
 | Emoji | Type `:` and a name, for example `:smile`. The best match shows at the cursor; ones you used recently come first. | Tab inserts |
@@ -200,7 +200,7 @@ Writing help is off until you switch it on in the window, under Writing. Every o
 **On selected text**
 
 - **Action bar.** When "show on selection" is on, the action bar appears above selected text, or below if there is no room above. Choose More to open the full action list in front of your editor. Each button is an icon with its name as a tooltip; "Names in the action bar" writes the names beside the icons.
-- **Action palette.** Option+Command+C opens a search box over every action; Option+Shift+` does the same from the keyboard while writing help runs.
+- **Action palette.** Option+Command+C opens a compact search menu with a one-line preview of the selection. Use the arrow keys and Enter to choose, or Escape to close. Option+Shift+` does the same from the keyboard while writing help runs.
 - **Built-in actions:** rephrase, fix grammar, shorten, make formal, make friendly, translate, synonyms, seven case changes, trim spaces, sort lines, count words, calculate, search the web, copy and cut. Switch any of them off, set the translation language and the search address, and add your own actions as a title and an instruction.
 - **Add-ons.** A folder under `~/.misa/extensions/<name>/` with an `extension.json` file adds actions that open a URL, run a shell, AppleScript or JavaScript file, or run an Apple Shortcut. Add-ons are off as a whole until you switch them on, and each one is off until you switch it on. Misa records a digest of `extension.json` and of each script file it names; if one of them changes, the add-on is switched off until you allow it again. A script runs in an empty working folder of its own, not in the add-on's folder, so it cannot use other files there by a short name. It gets the text on standard input and in the file named by `MISA_TEXT_FILE`, never as an argument, and runs with a time limit (10 seconds unless changed). A URL action is different: the text becomes part of the address that opens, so the site you chose receives it.
 

@@ -636,76 +636,126 @@ fn SnippetsView(popup: Snippets, on: EventHandler<Act>) -> Element {
     }
 }
 
+fn action_icon(id: &str) -> Element {
+    match id {
+        "rephrase" => rsx! { icons::RefreshCw {} },
+        "fix_grammar" => rsx! { icons::SpellCheck {} },
+        "shorten" => rsx! { icons::ChevronsDownUp {} },
+        "tone_formal" => rsx! { icons::Briefcase {} },
+        "tone_friendly" => rsx! { icons::Smile {} },
+        "translate" => rsx! { icons::Languages {} },
+        "synonyms" => rsx! { icons::WholeWord {} },
+        "trim_lines" => rsx! { icons::AlignLeft {} },
+        "sort_lines" => rsx! { icons::ArrowDownAZ {} },
+        "count" => rsx! { icons::Hash {} },
+        "calculate" => rsx! { icons::Calculator {} },
+        "search_web" => rsx! { icons::Search {} },
+        "copy" => rsx! { icons::Copy {} },
+        "cut" => rsx! { icons::Scissors {} },
+        "case_upper" => rsx! { icons::CaseUpper {} },
+        "case_lower" => rsx! { icons::CaseLower {} },
+        id if id.starts_with("case_") => rsx! { icons::CaseSensitive {} },
+        _ => rsx! { icons::WandSparkles {} },
+    }
+}
+
 #[component]
 fn PaletteView(popup: Palette, on: EventHandler<Act>) -> Element {
-    let list = match &popup.listed {
-        Actions::Reading => return rsx! { Says { "Reading the actions" } },
-        Actions::NotRunning => return rsx! { Failed { {STOPPED} } },
-        Actions::Failed(error) => return rsx! { Failed { "Could not read the actions: {error}" } },
-        Actions::List(list) => list,
-    };
-    if list.is_empty() {
-        return rsx! { Says { "Every action is switched off. Switch some on in Misa's Settings, under Writing." } };
-    }
     let rows = popup.rows();
     let has_text = matches!(popup.held, Held::Text(_));
+    let searchable = matches!(&popup.listed, Actions::List(list) if !list.is_empty());
     rsx! {
-        match &popup.held {
-            Held::Text(text) => rsx! {
-                p { id: "selected-text", class: "rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground", {preview(text, SNIPPET_PREVIEW)} }
-            },
-            Held::Failed(error) => rsx! { Failed { "Could not read the selected text: {error}" } },
-            _ => rsx! { Says { "These actions need selected text. Select text in any app, then press the shortcut again." } },
-        }
-        Input {
-            id: "filter",
-            placeholder: "Find an action",
-            value: popup.filter.clone(),
-            oninput: move |event: FormEvent| on.call(Act::Typed(event.value())),
-            onmounted: focus,
-        }
-        if let Some(failed) = &popup.failed {
-            Failed { "{failed}" }
-        }
-        if popup.running {
-            Says { "Running the action..." }
-        }
-        if let Some(result) = &popup.result {
-            div { id: "result", class: "flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto",
-                p { class: "text-sm whitespace-pre-wrap", "{result}" }
-                p { class: "text-sm text-muted-foreground", "Type to pick another action, or press Escape to close." }
+        div { class: "flex h-11 shrink-0 items-center gap-2 border-b px-3 text-muted-foreground",
+            icons::Search { class: "size-4 shrink-0" }
+            if searchable {
+                input {
+                    id: "filter",
+                    class: "min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground",
+                    "aria-label": "Find an action",
+                    placeholder: "Find an action",
+                    value: popup.filter.clone(),
+                    oninput: move |event: FormEvent| on.call(Act::Typed(event.value())),
+                    onmounted: focus,
+                }
+            } else {
+                span { class: "flex-1 text-sm", "Actions" }
             }
-        } else {
-            if rows.is_empty() {
-                Says { "No action matches." }
-            }
-            div { role: "listbox", "aria-label": "Actions", class: "flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto",
+            button {
+                class: "flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                title: "Close (Esc)",
+                "aria-label": "Close",
                 onkeydown: leave_enter_to_the_button,
-                for (at, action) in rows.into_iter().enumerate() {
-                    button {
-                        key: "{action.id}",
-                        r#type: "button",
-                        role: "option",
-                        "aria-selected": at == popup.picked,
-                        disabled: popup.running || !has_text,
-                        class: if at == popup.picked { "flex w-full shrink-0 items-baseline justify-between gap-2 rounded-md bg-accent px-2 py-1.5 text-left text-sm text-accent-foreground" } else { "flex w-full shrink-0 items-baseline justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/50" },
-                        onclick: move |_| on.call(Act::Run(at)),
-                        span { class: "truncate font-medium", "{action.title}" }
-                        span { class: "shrink-0 text-muted-foreground", "{action.group}" }
-                        // Mounted again each time the pick moves, which keeps the picked row in view.
-                        if at == popup.picked {
+                onclick: move |_| on.call(Act::Key(Pressed::Escape)),
+                icons::X { class: "size-4" }
+            }
+        }
+        div { class: "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-1.5",
+            match &popup.listed {
+                Actions::Reading => rsx! { Says { "Reading the actions" } },
+                Actions::NotRunning => rsx! { Failed { {STOPPED} } },
+                Actions::Failed(error) => rsx! { Failed { "Could not read the actions: {error}" } },
+                Actions::List(list) if list.is_empty() => rsx! { Says { "Every action is switched off. Switch some on in Misa's Settings, under Writing." } },
+                Actions::List(_) => match &popup.held {
+                    Held::Text(_) => rsx! {},
+                    Held::Failed(error) => rsx! { Failed { "Could not read the selected text: {error}" } },
+                    _ => rsx! { Says { "These actions need selected text. Select text in any app, then press the shortcut again." } },
+                },
+            }
+            if let Some(failed) = &popup.failed {
+                Failed { "{failed}" }
+            }
+            if popup.running {
+                Says { "Running the action..." }
+            }
+            if let Some(result) = &popup.result {
+                div { id: "result", class: "flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto wrap-anywhere",
+                    p { class: "text-sm whitespace-pre-wrap", "{result}" }
+                    p { class: "text-sm text-muted-foreground", "Type to pick another action, or press Escape to close." }
+                }
+            } else if searchable {
+                if rows.is_empty() {
+                    Says { "No action matches." }
+                }
+                div { role: "listbox", "aria-label": "Actions", class: "min-h-0 flex-1 overflow-y-auto",
+                    onkeydown: leave_enter_to_the_button,
+                    for (at, action) in rows.into_iter().enumerate() {
+                        button {
+                            key: "{action.id}",
+                            r#type: "button",
+                            role: "option",
+                            "aria-selected": at == popup.picked,
+                            "aria-label": "{action.title}, {action.group}",
+                            title: "{action.title} · {action.group}",
+                            disabled: popup.running || !has_text,
+                            class: "flex h-[29px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] hover:bg-accent aria-selected:bg-sky-500/12 disabled:opacity-50 focus-visible:outline-2 focus-visible:-outline-offset-2",
+                            onclick: move |_| on.call(Act::Run(at)),
                             span {
-                                class: "hidden",
-                                onmounted: move |event: MountedEvent| {
-                                    spawn(async move {
-                                        let options = ScrollToOptions { behavior: ScrollBehavior::Instant, vertical: ScrollLogicalPosition::Nearest, horizontal: ScrollLogicalPosition::Nearest };
-                                        let _ = event.scroll_to_with_options(options).await;
-                                    });
-                                },
+                                "aria-hidden": "true",
+                                class: if at == popup.picked { "text-sky-700 dark:text-sky-300" } else { "text-muted-foreground" },
+                                {action_icon(&action.id)}
+                            }
+                            span { class: "min-w-0 flex-1 truncate font-medium", "{action.title}" }
+                            if at == popup.picked {
+                                span {
+                                    "aria-hidden": "true",
+                                    class: "text-sky-700 dark:text-sky-300",
+                                    onmounted: move |event: MountedEvent| {
+                                        spawn(async move {
+                                            let options = ScrollToOptions { behavior: ScrollBehavior::Instant, vertical: ScrollLogicalPosition::Nearest, horizontal: ScrollLogicalPosition::Nearest };
+                                            let _ = event.scroll_to_with_options(options).await;
+                                        });
+                                    },
+                                    icons::CornerDownLeft {}
+                                }
                             }
                         }
                     }
                 }
+            }
+        }
+        if let Held::Text(text) = &popup.held {
+            p { id: "selected-text", class: "shrink-0 truncate border-t px-3 py-1.5 text-xs text-muted-foreground",
+                {preview(text, SNIPPET_PREVIEW)}
             }
         }
     }
@@ -716,11 +766,13 @@ fn PaletteView(popup: Palette, on: EventHandler<Act>) -> Element {
 #[component]
 pub fn PopupView(popup: Popup, on: EventHandler<Act>) -> Element {
     let has_field = popup.has_field();
+    let palette = matches!(popup, Popup::Palette(_));
     rsx! {
         div {
             id: "popup",
             tabindex: "-1",
-            class: "flex h-full w-full flex-col gap-3 bg-popover p-3 text-sm text-popover-foreground outline-none",
+            class: "flex h-full w-full flex-col bg-popover text-sm text-popover-foreground outline-none",
+            class: if palette { "action-palette" } else { "gap-3 p-3" },
             onmounted: move |event| {
                 if !has_field {
                     focus(event);

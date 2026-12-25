@@ -5,6 +5,8 @@
 use misa_a11y::typing::{Held, TapEvent, Verdict};
 use misa_writing::keys::{KeyCombo, Mods, RIGHT_COMMAND};
 use misa_writing::settings::Keys;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// What the service has put at the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,6 +28,7 @@ pub struct Snapshot {
     /// The focused field was read and may be watched. False right after the
     /// focus may have moved, until the new field is read.
     pub watching: bool,
+    pub edit: u64,
     /// Actions on selected text are allowed in this app.
     pub actions: bool,
     /// The focused field is a password field: every key passes untouched.
@@ -36,7 +39,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn closed(keys: Keys) -> Self {
-        Self { watching: false, actions: false, secure: false, panel: Panel::None, keys }
+        Self { edit: 0, watching: false, actions: false, secure: false, panel: Panel::None, keys }
     }
 }
 
@@ -44,7 +47,7 @@ impl Snapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     /// A key went to the app, so the field's text may have changed.
-    Typed,
+    Typed(u64),
     /// The pointer was released: the selection or the focus may have changed.
     Pointer,
     AcceptWord,
@@ -109,6 +112,8 @@ fn command_signal(name: &str) -> Signal {
 /// that its release can count as a tap.
 #[derive(Debug, Default)]
 pub struct Tap {
+    pub edits: Arc<AtomicU64>,
+    pub displayed: Arc<AtomicU64>,
     right_command_alone: bool,
 }
 
@@ -138,6 +143,10 @@ impl Tap {
                 self.key_down(snapshot, code, mods(held))
             }
         }
+    }
+
+    fn typed(&self) -> Signal {
+        Signal::Typed(self.edits.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
     fn key_down(&self, snapshot: &Snapshot, code: u16, held: Mods) -> Decision {
@@ -171,10 +180,13 @@ impl Tap {
             Panel::Result { copy: true, .. } if only_command && code == KEY_C => return Decision::take(Signal::ResultCopy),
             _ => {}
         }
-        if snapshot.watching && snapshot.panel == Panel::Showing {
+        if snapshot.watching && snapshot.panel == Panel::Showing
+            && snapshot.edit == self.edits.load(Ordering::Relaxed)
+            && snapshot.edit == self.displayed.load(Ordering::Relaxed)
+        {
             let keys = &snapshot.keys;
             if matches(keys.real_tab) {
-                return Decision { verdict: Verdict::PassWithoutModifiers, signal: Some(Signal::Typed), unsettle: false };
+                return Decision { verdict: Verdict::PassWithoutModifiers, signal: Some(self.typed()), unsettle: false };
             }
             if matches(keys.accept_word) {
                 return Decision::take(Signal::AcceptWord);
@@ -188,7 +200,7 @@ impl Tap {
         }
         // A key held with Command is a shortcut of the front app, and many
         // of those move the focus (switching apps, tabs or windows).
-        Decision { verdict: Verdict::Pass, signal: Some(Signal::Typed), unsettle: held.command }
+        Decision { verdict: Verdict::Pass, signal: Some(self.typed()), unsettle: held.command }
     }
 }
 
@@ -201,7 +213,7 @@ mod tests {
     const KEY_A: u16 = 0x00;
 
     fn snapshot(panel: Panel) -> Snapshot {
-        Snapshot { watching: true, actions: true, secure: false, panel, keys: Keys::default() }
+        Snapshot { edit: 0, watching: true, actions: true, secure: false, panel, keys: Keys::default() }
     }
 
     fn key(code: u16, held: Held) -> TapEvent {
@@ -216,7 +228,7 @@ mod tests {
     fn tab_goes_to_the_app_when_nothing_is_showing() {
         let decision = Tap::default().decide(&snapshot(Panel::None), key(TAB, none()));
         assert_eq!(decision.verdict, Verdict::Pass);
-        assert_eq!(decision.signal, Some(Signal::Typed));
+        assert_eq!(decision.signal, Some(Signal::Typed(1)));
     }
 
     #[test]
@@ -227,6 +239,24 @@ mod tests {
         assert_eq!(tap.decide(&showing, key(GRAVE, none())), Decision::take(Signal::AcceptAll));
         assert_eq!(tap.decide(&showing, key(ESCAPE, none())), Decision::take(Signal::Dismiss));
         assert_eq!(tap.decide(&snapshot(Panel::None), key(ESCAPE, none())).verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn typing_disarms_a_suggestion_even_if_a_late_reply_republishes_it() {
+        let mut tap = Tap::default();
+        let old = snapshot(Panel::Showing);
+        assert_eq!(tap.decide(&old, key(KEY_A, none())).verdict, Verdict::Pass);
+        assert_eq!(tap.decide(&old, key(TAB, none())).verdict, Verdict::Pass);
+        let fresh = Snapshot { edit: 2, ..old };
+        tap.displayed.store(2, Ordering::Relaxed);
+        assert_eq!(tap.decide(&fresh, key(TAB, none())).signal, Some(Signal::AcceptWord));
+    }
+
+    #[test]
+    fn the_editor_keeps_tab_until_the_current_suggestion_is_visible() {
+        let mut tap = Tap::default();
+        tap.displayed.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(tap.decide(&snapshot(Panel::Showing), key(TAB, none())).verdict, Verdict::Pass);
     }
 
     #[test]

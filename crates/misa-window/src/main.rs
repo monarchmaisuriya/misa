@@ -100,11 +100,24 @@ fn window_config(window: WindowBuilder, data_dir: &std::path::Path) -> Config {
         .with_window(window.with_title(WINDOW_APP_NAME))
 }
 
+fn popup_window_builder(mode: Mode) -> WindowBuilder {
+    let window = WindowBuilder::new().with_resizable(false);
+    if mode == Mode::Palette {
+        window.with_inner_size(LogicalSize::new(336.0, 288.0))
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true)
+            .with_titlebar_buttons_hidden(true)
+    } else {
+        window.with_inner_size(LogicalSize::new(560.0, 420.0))
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let arguments = arguments()?;
     if let Some(mode) = arguments.popup {
         // A popup is small, in front of the app the reader is in, and needs no data key.
-        let window = WindowBuilder::new().with_inner_size(LogicalSize::new(560.0, 420.0)).with_resizable(false);
+        let window = popup_window_builder(mode);
         dioxus::LaunchBuilder::desktop()
             .with_cfg(window_config(window, &arguments.data_dir))
             .with_context(mode)
@@ -155,6 +168,14 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn only_the_action_palette_uses_a_compact_window() {
+        let size = |mode| popup_window_builder(mode).window.inner_size;
+        assert_eq!(size(Mode::Palette), Some(LogicalSize::new(336.0, 288.0).into()));
+        assert_eq!(size(Mode::Selection), Some(LogicalSize::new(560.0, 420.0).into()));
+        assert_eq!(size(Mode::Snippets), size(Mode::Selection));
+    }
 
     fn arguments(key_from_input: bool) -> Arguments {
         Arguments { data_dir: PathBuf::from("/data"), section: Some(Section::Notes), popup: None, key_from_input }

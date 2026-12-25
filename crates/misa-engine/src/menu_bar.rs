@@ -56,6 +56,14 @@ define_class!(
         fn choose(&self, sender: &NSMenuItem) {
             let choice = self.ivars().choices.borrow().get(sender.tag() as usize).cloned();
             if let Some(choice) = choice {
+                // An explicit Quit closes the Dock app too. A permission restart
+                // or a recorder-only restart must leave open windows alone.
+                if choice == MenuChoice::Quit {
+                    match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::tray_menu::timeline_app(&exe)) {
+                        Ok(app) => crate::window_launch::quit_windows(&app),
+                        Err(e) => tracing::warn!("menu bar: could not locate Misa windows: {e}"),
+                    }
+                }
                 if let Err(e) = apply_menu_choice(&self.ivars().data_dir, choice, &LiveRecorder) {
                     tracing::warn!("menu bar: {}", e);
                 }

@@ -48,6 +48,8 @@ pub struct Anchor {
     pub selection: Option<ScreenRect>,
     /// The field holds no text.
     pub empty: bool,
+    /// Typed text follows the insertion point.
+    pub occupied: bool,
 }
 
 /// How a suggestion is drawn.
@@ -115,6 +117,12 @@ fn holds(screen: &Rect, at: &Rect) -> bool {
     at.x >= screen.x && at.x < screen.x + screen.width && at.y >= screen.y && at.y < screen.y + screen.height
 }
 
+fn suggestion_label(at: Option<Rect>, size: (f64, f64), screen: Rect) -> Option<Rect> {
+    let (x, y) = place_label(at, size, screen);
+    (y >= screen.y && y + size.1 <= screen.y + screen.height && size.0 <= screen.width)
+        .then_some(Rect { x, y, width: size.0, height: size.1 })
+}
+
 fn place_bar(at: Option<Rect>, size: (f64, f64), screen: Rect) -> (f64, f64) {
     let Some(at) = at else { return place_card(None, size, screen) };
     let above = at.y + at.height + CARD_GAP;
@@ -156,7 +164,7 @@ pub fn beside(anchor: &Anchor) -> Option<ScreenRect> {
 /// field the guess is the field's start, where the first word goes.
 pub fn ghost_mode(style: SuggestionStyle, text: &str, anchor: &Anchor) -> GhostMode {
     let placed = caret_is_exact(anchor) || (anchor.caret.is_some() && anchor.empty);
-    if style == SuggestionStyle::Inline && placed && !text.contains(['\n', '\r']) {
+    if style == SuggestionStyle::Inline && !anchor.occupied && placed && !text.contains(['\n', '\r']) {
         GhostMode::Inline
     } else {
         GhostMode::Label
@@ -292,12 +300,14 @@ pub fn bar_symbol(action_id: &str) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{correction, hide, show, spelled_right};
+pub use macos::{correction, hide, show, show_if, spelled_right};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
     use super::*;
     pub fn show(_view: View, _anchor: Anchor, _look: Appearance, _presses: std::sync::mpsc::Sender<String>) {}
+    pub fn show_if(_view: View, _anchor: Anchor, _look: Appearance, _presses: std::sync::mpsc::Sender<String>,
+        _current: impl FnOnce() -> bool + Send + 'static, _shown: impl FnOnce(bool) + Send + 'static) {}
     pub fn hide() {}
     pub fn correction(_word: String, _wait: std::time::Duration) -> Option<String> {
         None
@@ -307,7 +317,7 @@ mod other {
     }
 }
 #[cfg(not(target_os = "macos"))]
-pub use other::{correction, hide, show, spelled_right};
+pub use other::{correction, hide, show, show_if, spelled_right};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -589,21 +599,21 @@ mod macos {
         Rect { x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height }
     }
 
-    fn show_on_main(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>) {
+    fn show_on_main(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>) -> bool {
         let Some(mtm) = MainThreadMarker::new() else {
-            return;
+            return false;
         };
         let screens = NSScreen::screens(mtm);
         // The first screen is the main display, whose height turns top-left
         // coordinates into AppKit's.
         let Some(main_display) = screens.firstObject() else {
-            return;
+            return false;
         };
         let display_height = main_display.frame().size.height;
         let caret = anchor.caret.map(|rect| to_appkit(rect, display_height));
         let beside = beside(&anchor).map(|rect| to_appkit(rect, display_height));
         let card_at = card_anchor(&anchor).map(|rect| to_appkit(rect, display_height));
-        let screen = if matches!(view, View::Bar { .. }) {
+        let screen = if matches!(view, View::Bar { .. }) || (anchor.occupied && matches!(view, View::Suggestion { .. })) {
             let index = card_at.and_then(|at| bar_display(at, screens.iter().map(|s| rect_of(s.frame()))));
             rect_of(screens.objectAtIndex(index.unwrap_or(0)).visibleFrame())
         } else {
@@ -620,7 +630,7 @@ mod macos {
                 old.removeFromSuperview();
             }
             let Some(content) = parts.panel.contentView() else {
-                return;
+                return false;
             };
             let ghost_colour = NSColor::labelColor().colorWithAlphaComponent(look.opacity);
             let ghost_size = ghost_font_size(caret.map_or(FONT_SIZE / 0.78, |caret| caret.height), look.text_size);
@@ -663,7 +673,7 @@ mod macos {
                         if lines.len() <= 1 {
                             let Some(line) = lines.first() else {
                                 parts.panel.orderOut(None);
-                                return;
+                                return false;
                             };
                             // The key follows text that leaves room for it.
                             let key_width = accept_key.as_deref().map_or(0.0, |key| width_of(key) + KEY_GAP + KEY_PAD_X * 2.0);
@@ -706,8 +716,8 @@ mod macos {
                         let size = padded(parts, backdrop, pad, &mut |parts| {
                             add_text(parts, &content, text, key, ghost_size, &ghost_colour, pad, false, mtm)
                         });
-                        let (x, y) = place_label(beside, size, screen);
-                        (backdrop, Some(Rect { x, y, width: size.0, height: size.1 }))
+                        let at = if anchor.occupied { field.or(beside) } else { beside };
+                        (backdrop, suggestion_label(at, size, screen))
                     }
                     }
                 }
@@ -756,7 +766,7 @@ mod macos {
             };
             let Some(frame) = frame.filter(|frame| frame.width > 0.0 && frame.height > 0.0) else {
                 parts.panel.orderOut(None);
-                return;
+                return false;
             };
             parts.panel.setIgnoresMouseEvents(!matches!(view, View::Bar { .. } | View::Result { .. }));
             parts.panel.setHasShadow(matches!(backdrop, Backdrop::Panel(_)));
@@ -771,7 +781,7 @@ mod macos {
             // on every key must not make it blink.
             let fade = fade_seconds(look.fade_ms, NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion());
             if parts.panel.isVisible() {
-                return;
+                return true;
             }
             if fade > 0.0 {
                 parts.panel.setAlphaValue(0.0);
@@ -784,13 +794,23 @@ mod macos {
                 parts.panel.setAlphaValue(1.0);
                 parts.panel.orderFrontRegardless();
             }
-        });
+            parts.panel.isVisible()
+        })
     }
 
     /// Shows `view` at the cursor or beside the field. A button press sends
     /// its action id on `presses`.
     pub fn show(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>) {
-        DispatchQueue::main().exec_async(move || show_on_main(view, anchor, look, presses));
+        show_if(view, anchor, look, presses, || true, |_| {});
+    }
+
+    pub fn show_if(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>,
+        current: impl FnOnce() -> bool + Send + 'static, shown: impl FnOnce(bool) + Send + 'static) {
+        DispatchQueue::main().exec_async(move || {
+            if current() {
+                shown(show_on_main(view, anchor, look, presses));
+            }
+        });
     }
 
     pub fn hide() {
@@ -987,6 +1007,13 @@ mod tests {
         let at = Rect { x: 300.0, y: 500.0, width: 90.0, height: 18.0 };
         assert_eq!(place_bar(Some(at), (200.0, 24.0), SCREEN), (300.0, 526.0));
         assert_eq!(place_card(Some(at), (200.0, 24.0), SCREEN), (300.0, 500.0 - 24.0 - 8.0));
+    }
+
+    #[test]
+    fn a_label_needs_room_outside_the_occupied_field() {
+        assert_eq!(suggestion_label(Some(SCREEN), (100.0, 22.0), SCREEN), None);
+        let field = Rect { y: 100.0, height: 700.0, ..SCREEN };
+        assert_eq!(suggestion_label(Some(field), (100.0, 22.0), SCREEN).unwrap().y, 74.0);
     }
 
     #[test]

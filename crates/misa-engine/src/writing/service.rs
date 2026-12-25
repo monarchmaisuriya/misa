@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -180,6 +180,9 @@ struct Session {
     runtime: tokio::runtime::Handle,
     on_battery: Arc<AtomicBool>,
     snapshot: Arc<ArcSwap<Snapshot>>,
+    edits: Arc<AtomicU64>,
+    displayed: Arc<AtomicU64>,
+    read_edit: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     presses: Sender<String>,
@@ -229,6 +232,9 @@ impl Session {
             tools,
             runtime,
             on_battery,
+            edits: Arc::default(),
+            displayed: Arc::new(AtomicU64::new(u64::MAX)),
+            read_edit: 0,
             snapshot: Arc::new(ArcSwap::from_pointee(Snapshot::closed(keys))),
             tx,
             rx,
@@ -258,14 +264,21 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let tap_thread = {
             let (stop, snapshot, tx) = (stop.clone(), self.snapshot.clone(), self.tx.clone());
+            let displayed = self.displayed.clone();
+            let edits = self.edits.clone();
             thread::Builder::new()
                 .name("misa-writing-keys".into())
                 .spawn(move || {
                     let mut tap = Tap::default();
+                    tap.edits = edits;
+                    tap.displayed = displayed;
                     let sender = tx.clone();
                     let ended = typing::run_key_tap(stop, move |event| {
                         let current = snapshot.load();
                         let decision = tap.decide(&current, event);
+                        if current.panel == Panel::Showing && matches!(decision.signal, Some(Signal::Typed(_))) {
+                            overlay::hide();
+                        }
                         if decision.unsettle {
                             snapshot.store(Arc::new(Snapshot::closed(current.keys.clone())));
                         }
@@ -339,6 +352,7 @@ impl Session {
         let panel = panel_of(&self.floating, showing);
         self.snapshot.store(Arc::new(Snapshot {
             watching,
+            edit: self.read_edit,
             actions: self.allowed.actions,
             secure: self.field.as_ref().is_some_and(|f| f.secure),
             panel,
@@ -382,7 +396,15 @@ impl Session {
             (None, None) => None,
         };
         match view {
-            Some(view) => self.show(view),
+            Some(view) => {
+                // A keystroke can arrive between this draw and AppKit running it.
+                let edit = self.read_edit;
+                let current = current_draw(self.edits.clone(), edit);
+                let displayed = self.displayed.clone();
+                overlay::show_if(view, self.anchor(), self.hub.settings().appearance.clone(), self.presses.clone(), current, move |visible| {
+                    displayed.store(if visible { edit } else { u64::MAX }, Ordering::Relaxed);
+                });
+            }
             None => overlay::hide(),
         }
     }
@@ -398,6 +420,7 @@ impl Session {
         let field = typing::read_focused_field(READ_CHARS, &|app_id, private_window| {
             rules::may_read(&settings, app_id, private_window)
         });
+        let caught_up = field_caught_up(typed, self.field.as_ref(), field.as_ref());
         let moved = match (&self.field, &field) {
             (Some(old), Some(new)) => old.pid != new.pid || old.app_id != new.app_id || old.role != new.role,
             (None, None) => false,
@@ -430,7 +453,7 @@ impl Session {
         }
         self.field = field;
         let watching = self.allowed.watch && self.field.as_ref().is_some_and(|f| f.readable);
-        if !watching {
+        if !watching || !caught_up {
             self.card = None;
             let effects = self.suggester.step(Input::FocusChanged, &self.tuning(&settings));
             self.apply(effects, &settings);
@@ -532,15 +555,20 @@ impl Session {
         let settings = self.hub.settings();
         let now = now_ms();
         match msg {
-            Msg::Key(Signal::Typed) => {
+            Msg::Key(Signal::Typed(mut edit)) => {
                 self.proofread = None;
-                thread::sleep(SETTLE);
                 let mut later = Vec::new();
-                while let Ok(next) = self.rx.try_recv() {
-                    if !matches!(next, Msg::Key(Signal::Typed)) {
+                // Give the last key in a burst the same settling time as the first.
+                let mut until = std::time::Instant::now() + SETTLE;
+                while let Ok(next) = self.rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+                    if let Msg::Key(Signal::Typed(newer)) = next {
+                        edit = newer;
+                        until = std::time::Instant::now() + SETTLE;
+                    } else {
                         later.push(next);
                     }
                 }
+                self.read_edit = edit;
                 self.refresh(true);
                 self.selection_changed(&settings);
                 for next in later {
@@ -701,6 +729,8 @@ impl Session {
                 // The panel is drawn from the state by `draw`.
                 Effect::Show { .. } | Effect::Hide => {}
                 Effect::Insert { text } => {
+                    self.displayed.store(u64::MAX, Ordering::Relaxed);
+                    overlay::hide();
                     let text = clean_for_insert(&text, self.allowed.line_breaks);
                     if let Err(e) = self.insert(&text) {
                         tracing::warn!("writing: {e}");
@@ -1241,12 +1271,23 @@ async fn fill_model_slots(hub: &Hub, tools: &Tools, expanded: &Expanded) -> (Str
     snippet::insert_ai_answers(expanded, &answers)
 }
 
+// An editor may still report its pre-key text. Drop the old answer until
+// a subsequent field read rather than attaching it to the new edit.
+fn field_caught_up(typed: bool, old: Option<&FocusedField>, now: Option<&FocusedField>) -> bool {
+    !typed || !same_place(old, now)
+}
+
+fn current_draw(edits: Arc<AtomicU64>, read: u64) -> impl FnOnce() -> bool + Send + 'static {
+    move || edits.load(Ordering::Relaxed) == read
+}
+
 fn anchor_of(field: &FocusedField) -> Anchor {
     Anchor {
         caret: field.caret,
         estimated: field.caret_estimated,
         frame: field.frame,
         selection: field.selection_rect,
+        occupied: !field.after.trim().is_empty(),
         empty: field.before.is_empty() && field.after.is_empty(),
     }
 }
@@ -1530,6 +1571,36 @@ mod tests {
             selection_rect: None,
             frame: None,
         }
+    }
+
+    #[test]
+    fn an_unchanged_read_after_typing_does_not_rearm_the_previous_answer() {
+        let old = field(1, "minimal");
+        let new = field(1, "minimal design");
+        assert!(!field_caught_up(true, Some(&old), Some(&old)));
+        assert!(field_caught_up(true, Some(&old), Some(&new)));
+        assert!(field_caught_up(false, Some(&new), Some(&new)));
+    }
+
+    #[test]
+    fn a_draw_queued_before_the_next_key_is_obsolete_on_the_main_thread() {
+        let edits = Arc::new(AtomicU64::new(1));
+        let queued = current_draw(edits.clone(), 1);
+        edits.store(2, Ordering::Relaxed);
+        assert!(!queued());
+        assert!(!current_draw(edits.clone(), 1)(), "late response for the old field");
+        assert!(current_draw(edits, 2)());
+    }
+
+    #[test]
+    fn inline_text_never_covers_words_after_the_cursor() {
+        let mut f = field(1, "hello");
+        f.caret = Some(typing::ScreenRect { x: 80.0, y: 50.0, width: 0.0, height: 20.0 });
+        f.after = " world".into();
+        let style = misa_writing::settings::SuggestionStyle::Inline;
+        assert_eq!(overlay::ghost_mode(style, " there", &anchor_of(&f)), overlay::GhostMode::Label);
+        f.after.clear();
+        assert_eq!(overlay::ghost_mode(style, " there", &anchor_of(&f)), overlay::GhostMode::Inline);
     }
 
     #[test]

@@ -344,6 +344,17 @@ fn escape_ends_either_popup() {
 }
 
 #[test]
+fn the_action_palette_has_one_search_header_and_a_short_selection_preview() {
+    let misa = misa(Some("milk, eggs"), "ollama", None);
+    let shown = html(opened(Mode::Palette, &misa));
+    assert!(shown.contains(r#"aria-label="Find an action""#));
+    assert!(shown.contains(r#"title="Close (Esc)""#));
+    assert!(shown.find("id=\"filter\"").unwrap() < shown.find("milk, eggs").unwrap());
+    assert!(!shown.contains(">Rewrite<"));
+    assert!(shown.contains("Uppercase") || shown.contains("UPPERCASE"));
+}
+
+#[test]
 fn the_action_list_filters_by_loose_match_and_moves_with_the_arrow_keys() {
     let misa = misa(Some("milk, eggs"), "ollama", None);
     let mut popup = opened(Mode::Palette, &misa);

@@ -104,3 +104,30 @@ fn another_window_is_open(replacing: Option<i32>) -> bool {
 fn another_window_is_open(_replacing: Option<i32>) -> bool {
     false
 }
+
+#[cfg(target_os = "macos")]
+fn owned_window(expected: &Path, actual: Option<&Path>) -> bool {
+    actual == Some(expected)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn quit_windows(app: &Path) {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+    let id = NSString::from_str(misa_core::TIMELINE_BUNDLE_ID);
+    for window in NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).iter() {
+        let path = window.bundleURL().and_then(|url| url.path()).map(|s| std::path::PathBuf::from(s.to_string()));
+        if owned_window(app, path.as_deref()) && !window.isTerminated() && !window.terminate() {
+            tracing::warn!("menu bar: could not request normal exit for Misa window {}", window.processIdentifier());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn menu_quit_targets_only_the_bundled_window_app() {
+    let expected = Path::new("/Applications/Misa.app/Contents/Helpers/Misa.app");
+    assert!(owned_window(expected, Some(expected)));
+    assert!(!owned_window(expected, Some(Path::new("/Other/Misa.app/Contents/Helpers/Misa.app"))));
+    assert!(!owned_window(expected, None));
+}
