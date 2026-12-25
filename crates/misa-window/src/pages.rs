@@ -12,3 +12,4 @@ pub mod settings;
 pub mod get_started;
 pub mod timeline;
 pub mod timeline_view;
+pub mod writing;

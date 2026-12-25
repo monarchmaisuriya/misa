@@ -15,7 +15,7 @@ use crate::ui::button::{Button, ButtonSize};
 use crate::ui::input::Input;
 
 /// The agent jobs, in the order the page lists them.
-pub const JOBS: [&str; 3] = ["notes", "ask", "chat"];
+pub const JOBS: [&str; 4] = ["notes", "ask", "chat", "writing"];
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Shown {
@@ -61,10 +61,10 @@ pub struct Models {
     /// next successful read.
     pub refused: BTreeMap<&'static str, String>,
     /// The model typed for each job in `JOBS`.
-    pub typed: [String; 3],
+    pub typed: [String; 4],
     /// What each field last showed from Misa. A read fills a field only while
     /// its text still matches, so it never wipes a model being typed.
-    filled: [String; 3],
+    filled: [String; 4],
 }
 
 impl Models {
@@ -154,6 +154,7 @@ fn job_label(job: &str) -> &'static str {
     match job {
         "notes" => "Notes, call summaries and memory",
         "ask" => "Ask",
+        "writing" => "Actions on selected text",
         _ => "Chat",
     }
 }
@@ -179,7 +180,7 @@ pub fn uses(job: &JobModels) -> String {
 }
 
 /// Every choice the page offers. The notes row sets the same notes runner as
-/// Settings, so the two pages cannot disagree; Ask and Chat keep their own
+/// Settings, so the two pages cannot disagree; the other jobs keep their own
 /// choice, and "Default" follows the notes runner. A model is offered for the
 /// runner the job uses now.
 pub fn picks(live: &ModelsState) -> Vec<Pick> {

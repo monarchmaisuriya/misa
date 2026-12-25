@@ -1,0 +1,17 @@
+[package]
+name = "misa-writing"
+version.workspace = true
+authors.workspace = true
+description = "Rules for Misa's writing help: settings, keys, suggestions, snippets, emoji, typo fixes and text actions. No macOS calls."
+repository.workspace = true
+license-file.workspace = true
+publish = false
+edition.workspace = true
+
+[dependencies]
+emojis = "0.9.1"
+nucleo-matcher = "0.3.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"

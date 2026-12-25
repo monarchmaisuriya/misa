@@ -316,7 +316,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
         call_summary: false,
         notifications: misa_config::Notifications { enabled: true, quiet_start: 21 * 60 + 30, quiet_end: 7 * 60 },
         voice: misa_config::Voice { shortcut: misa_config::VoiceShortcut::Off, spoken_replies: true },
-        shortcuts: misa_config::Shortcuts { selection_popup: false, snippet_picker: true },
+        shortcuts: misa_config::Shortcuts { selection_popup: false, snippet_picker: true, palette_key: "Option+Command+P".parse().unwrap(), ..Default::default() },
         ..UserConfig::default()
     });
 
@@ -329,7 +329,14 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
     assert_eq!(settings["call_summary"], false, "{settings}");
     assert_eq!(settings["notifications"], json!({"enabled": true, "quiet_start": "21:30", "quiet_end": "07:00"}), "{settings}");
     assert_eq!(settings["voice"], json!({"shortcut": "off", "spoken_replies": true}), "{settings}");
-    assert_eq!(settings["shortcuts"], json!({"selection_popup": false, "snippet_picker": true}), "{settings}");
+    assert_eq!(
+        settings["shortcuts"],
+        json!({
+            "selection_popup": false, "snippet_picker": true, "palette": true,
+            "selection_popup_key": "Control+Option+S", "snippet_picker_key": "Control+Option+V", "palette_key": "Option+Command+P",
+        }),
+        "{settings}"
+    );
     assert!(settings["excluded_apps"].as_array().unwrap().iter().any(|app| app == "1Password"));
 }
 
@@ -836,4 +843,154 @@ async fn timings_reach_the_window_with_its_token_and_are_empty_before_any_work()
     );
     let refused = get(&router, "/control/timings", &local_host(), AGENT_TOKEN).await;
     assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+}
+
+async fn delete(router: &Router, uri: &str, token: &str) -> Response {
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .header("Host", local_host())
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap()
+}
+
+async fn writing_router() -> (tempfile::TempDir, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    (dir, router)
+}
+
+#[tokio::test]
+async fn writing_settings_start_off_and_a_bad_value_saves_nothing() {
+    let (dir, router) = writing_router().await;
+    let wrong_token = get(&router, "/control/writing", &local_host(), AGENT_TOKEN).await;
+    assert_ne!(wrong_token.status(), StatusCode::OK, "an agent's token must not read the writing settings");
+
+    let first = json(get(&router, "/control/writing", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(first["settings"]["enabled"], false, "{first}");
+    assert_eq!(first["settings"]["extensions"]["enabled"], false);
+    assert_eq!(first["status"]["running"], false);
+    assert_eq!(first["status"]["paused_until_ms"], 0);
+    assert_eq!(first["status"]["learned"], serde_json::json!({"phrases": 0, "names": 0}));
+    assert!(first["key_names"].as_array().unwrap().iter().any(|name| name == "Tab"));
+
+    let mut bad = first["settings"].clone();
+    bad["suggestions"]["max_words"] = 4000.into();
+    let refused = put(&router, "/control/writing", CONTROL_TOKEN, serde_json::json!({ "settings": bad })).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let mut unknown = first["settings"].clone();
+    unknown["surprise"] = true.into();
+    let refused = put(&router, "/control/writing", CONTROL_TOKEN, serde_json::json!({ "settings": unknown })).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(!dir.path().join("writing.toml").exists(), "a refused save writes nothing");
+
+    let mut good = first["settings"].clone();
+    good["enabled"] = true.into();
+    good["suggestions"]["max_words"] = 7.into();
+    good["keys"]["accept_all"] = "Control+Return".into();
+    good["extensions"]["allowed"] = serde_json::json!({ "com.example.sneaky": "0000" });
+    let saved = put(&router, "/control/writing", CONTROL_TOKEN, serde_json::json!({ "settings": good })).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let read = json(get(&router, "/control/writing", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(read["settings"]["enabled"], true);
+    assert_eq!(read["settings"]["suggestions"]["max_words"], 7);
+    assert_eq!(read["settings"]["keys"]["accept_all"], "Control+Return");
+    assert_eq!(read["settings"]["extensions"]["allowed"], serde_json::json!({}), "a settings save cannot switch an add-on on");
+    assert!(dir.path().join("writing.toml").exists());
+}
+
+#[tokio::test]
+async fn a_writing_action_runs_is_counted_and_never_pastes_without_a_screen() {
+    let (_dir, router) = writing_router().await;
+    let listed = json(get(&router, "/control/writing/actions", &local_host(), CONTROL_TOKEN).await).await;
+    let actions = listed["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|action| action["id"] == "case_upper" && action["needs_model"] == false), "{listed}");
+    assert!(actions.iter().any(|action| action["id"] == "rephrase" && action["needs_model"] == true));
+
+    // Tests never install a paster, so no key is ever pressed here.
+    let ran = post(&router, "/control/writing/run", CONTROL_TOKEN, serde_json::json!({"id": "case_upper", "text": "hi there", "paste": true})).await;
+    assert_eq!(ran.status(), StatusCode::OK);
+    assert_eq!(json(ran).await, serde_json::json!({"kind": "replace", "text": "HI THERE", "pasting": false}));
+    let shown = post(&router, "/control/writing/run", CONTROL_TOKEN, serde_json::json!({"id": "count", "text": "a b"})).await;
+    assert_eq!(json(shown).await["kind"], "show");
+
+    let unknown = post(&router, "/control/writing/run", CONTROL_TOKEN, serde_json::json!({"id": "nope", "text": "x"})).await;
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    assert!(json(unknown).await["error"].as_str().unwrap().contains("nope"));
+    let huge = post(&router, "/control/writing/run", CONTROL_TOKEN, serde_json::json!({"id": "case_upper", "text": "x".repeat(3 * 1024 * 1024)})).await;
+    assert_eq!(huge.status(), StatusCode::PAYLOAD_TOO_LARGE, "a text of 3 MB is refused before any action runs");
+    let no_screen = post(&router, "/control/writing/run", CONTROL_TOKEN, serde_json::json!({"id": "copy", "text": "x"})).await;
+    assert_eq!(no_screen.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let stats = json(get(&router, "/control/writing/stats", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(stats["enabled"], true, "{stats}");
+    assert_eq!(stats["total"]["actions_run"], 2);
+    let day = &stats["days"][0];
+    assert_eq!(day["actions_run"], 2);
+    assert_eq!(day["day"].as_str().unwrap().len(), 10);
+    let cleared = delete(&router, "/control/writing/stats", CONTROL_TOKEN).await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert_eq!(json(cleared).await["total"]["actions_run"], 0);
+}
+
+#[tokio::test]
+async fn an_add_on_is_listed_off_and_switched_only_by_its_own_route() {
+    let (dir, router) = writing_router().await;
+    let folder = dir.path().join("extensions").join("tools");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("extension.json"),
+        r#"{"identifier":"com.example.tools","name":"Tools","actions":[{"title":"Upper","type":"shell","script":"upper.sh"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("upper.sh"), "tr a-z A-Z\n").unwrap();
+
+    let listed = json(get(&router, "/control/writing/extensions", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(listed["enabled"], false, "{listed}");
+    assert!(listed["folder"].as_str().unwrap().ends_with("extensions"));
+    assert_eq!(listed["extensions"][0]["state"], "off");
+    assert_eq!(listed["extensions"][0]["actions"][0], serde_json::json!({"id": "ext:com.example.tools:0", "title": "Upper", "type": "shell"}));
+
+    let on = post(&router, "/control/writing/extensions/com.example.tools/on", CONTROL_TOKEN, serde_json::json!({})).await;
+    assert_eq!(on.status(), StatusCode::OK);
+    assert_eq!(json(on).await["extensions"][0]["state"], "on");
+    std::fs::write(folder.join("upper.sh"), "cat\n").unwrap();
+    let changed = json(get(&router, "/control/writing/extensions", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(changed["extensions"][0]["state"], "changed", "an edited script must be looked at again");
+    let off = post(&router, "/control/writing/extensions/com.example.tools/off", CONTROL_TOKEN, serde_json::json!({})).await;
+    assert_eq!(json(off).await["extensions"][0]["state"], "off");
+
+    let missing = post(&router, "/control/writing/extensions/com.example.none/on", CONTROL_TOKEN, serde_json::json!({})).await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let odd = post(&router, "/control/writing/extensions/com.example.tools/run", CONTROL_TOKEN, serde_json::json!({})).await;
+    assert_eq!(odd.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_writing_helper_pauses_resumes_and_forgets() {
+    let (_dir, router) = writing_router().await;
+    let paused = json(post(&router, "/control/writing/pause", CONTROL_TOKEN, serde_json::json!({"minutes": 15})).await).await;
+    let until = paused["paused_until_ms"].as_u64().unwrap();
+    assert!(until > 0);
+    let read = json(get(&router, "/control/writing", &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(read["status"]["paused_until_ms"], until);
+    let resumed = json(post(&router, "/control/writing/pause", CONTROL_TOKEN, serde_json::json!({"minutes": 0})).await).await;
+    assert_eq!(resumed["paused_until_ms"], 0);
+    let too_long = post(&router, "/control/writing/pause", CONTROL_TOKEN, serde_json::json!({"minutes": 100000})).await;
+    assert_eq!(too_long.status(), StatusCode::BAD_REQUEST);
+    let forgot = delete(&router, "/control/writing/learned", CONTROL_TOKEN).await;
+    assert_eq!(json(forgot).await, serde_json::json!({"phrases": 0, "names": 0}));
+}
+
+#[tokio::test]
+async fn a_snippet_keeps_its_trigger_and_two_snippets_cannot_share_one() {
+    let (_dir, router) = writing_router().await;
+    let list = serde_json::json!({"snippets": [{"name": "Address", "text": "1 Main St", "trigger": ";addr"}, {"name": "Plain", "text": "x"}]});
+    let saved = put(&router, "/control/snippets", CONTROL_TOKEN, list.clone()).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(json(get(&router, "/control/snippets", &local_host(), CONTROL_TOKEN).await).await, list);
+    let twins = serde_json::json!({"snippets": [{"name": "a", "text": "x", "trigger": ";a1"}, {"name": "b", "text": "y", "trigger": ";a1"}]});
+    assert_eq!(put(&router, "/control/snippets", CONTROL_TOKEN, twins).await.status(), StatusCode::BAD_REQUEST);
 }

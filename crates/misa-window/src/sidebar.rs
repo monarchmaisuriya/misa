@@ -43,6 +43,7 @@ fn SectionIcon(section: Section) -> Element {
         Section::App => rsx! { icons::Settings { class } },
         Section::Models => rsx! { icons::Cpu { class } },
         Section::Agents => rsx! { icons::Bot { class } },
+        Section::Writing => rsx! { icons::PenLine { class } },
         Section::Plugins => rsx! { icons::Puzzle { class } },
         Section::Health => rsx! { icons::Wrench { class } },
     }

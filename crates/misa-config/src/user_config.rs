@@ -4,6 +4,7 @@
 //! typo never silently keeps data longer or shorter than the user asked.
 
 use misa_core::Language;
+use misa_writing::keys::KeyCombo;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -234,17 +235,66 @@ pub struct Voice {
     pub spoken_replies: bool,
 }
 
-/// `[shortcuts]`: whether Ctrl+Option+S opens the selected-text popup and
-/// Ctrl+Option+V opens the snippet picker. Both are on by default.
+/// `[shortcuts]`: the three system-wide shortcuts that open a popup (the
+/// selected-text popup, the snippet picker and the action palette), each
+/// with a switch and its key. All three are on by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shortcuts {
     pub selection_popup: bool,
     pub snippet_picker: bool,
+    pub palette: bool,
+    pub selection_popup_key: KeyCombo,
+    pub snippet_picker_key: KeyCombo,
+    pub palette_key: KeyCombo,
+}
+
+const SELECTION_POPUP_KEY: &str = "Control+Option+S";
+const SNIPPET_PICKER_KEY: &str = "Control+Option+V";
+const PALETTE_KEY: &str = "Option+Command+C";
+
+fn default_key(text: &str) -> KeyCombo {
+    KeyCombo::parse(text).expect("a default shortcut key is a valid key")
 }
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        Shortcuts { selection_popup: true, snippet_picker: true }
+        Shortcuts {
+            selection_popup: true,
+            snippet_picker: true,
+            palette: true,
+            selection_popup_key: default_key(SELECTION_POPUP_KEY),
+            snippet_picker_key: default_key(SNIPPET_PICKER_KEY),
+            palette_key: default_key(PALETTE_KEY),
+        }
+    }
+}
+
+impl Shortcuts {
+    fn keys(&self) -> [(&'static str, KeyCombo); 3] {
+        [
+            ("selection_popup_key", self.selection_popup_key),
+            ("snippet_picker_key", self.snippet_picker_key),
+            ("palette_key", self.palette_key),
+        ]
+    }
+
+    /// A system-wide shortcut takes its key from every app, so each needs
+    /// Control, Option or Command, and no two may share a key.
+    pub fn check(&self) -> Result<(), String> {
+        let keys = self.keys();
+        for (name, key) in keys {
+            if !key.mods.any_command_modifier() {
+                return Err(format!(
+                    "shortcuts.{name}: \"{key}\" needs Control, Option or Command, or it would take the key from every app"
+                ));
+            }
+        }
+        for (i, (first, key)) in keys.iter().enumerate() {
+            if let Some((second, _)) = keys[i + 1..].iter().find(|(_, other)| other == key) {
+                return Err(format!("shortcuts: {first} and {second} are both {key}; each shortcut needs its own key"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -252,13 +302,30 @@ fn parse_shortcuts(value: &toml::Value) -> Result<Shortcuts, String> {
     let table = value.as_table().ok_or("shortcuts must be a table")?;
     let mut s = Shortcuts::default();
     for (key, value) in table {
-        let flag = match key.as_str() {
-            "selection_popup" => &mut s.selection_popup,
-            "snippet_picker" => &mut s.snippet_picker,
-            other => return Err(format!("shortcuts: unknown key `{other}`; allowed: selection_popup, snippet_picker")),
+        let switch = match key.as_str() {
+            "selection_popup" => Ok(&mut s.selection_popup),
+            "snippet_picker" => Ok(&mut s.snippet_picker),
+            "palette" => Ok(&mut s.palette),
+            "selection_popup_key" => Err(&mut s.selection_popup_key),
+            "snippet_picker_key" => Err(&mut s.snippet_picker_key),
+            "palette_key" => Err(&mut s.palette_key),
+            other => {
+                return Err(format!(
+                    "shortcuts: unknown key `{other}`; allowed: selection_popup, snippet_picker, palette, selection_popup_key, snippet_picker_key, palette_key"
+                ))
+            }
         };
-        *flag = value.as_bool().ok_or_else(|| format!("shortcuts.{key} must be true or false"))?;
+        match switch {
+            Ok(flag) => *flag = value.as_bool().ok_or_else(|| format!("shortcuts.{key} must be true or false"))?,
+            Err(combo) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("shortcuts.{key} must be text such as \"{SELECTION_POPUP_KEY}\""))?;
+                *combo = KeyCombo::parse(text).map_err(|e| format!("shortcuts.{key}: {e}"))?;
+            }
+        }
     }
+    s.check()?;
     Ok(s)
 }
 
@@ -878,8 +945,20 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
         }
         ConfigChange::Shortcuts(v) => {
             let mut table = toml_edit::Table::new();
+            v.check()?;
             table["selection_popup"] = toml_edit::value(v.selection_popup);
             table["snippet_picker"] = toml_edit::value(v.snippet_picker);
+            // Written only when changed: a Misa older than these keys
+            // refuses a `[shortcuts]` key it does not know.
+            let usual = Shortcuts::default();
+            if v.palette != usual.palette {
+                table["palette"] = toml_edit::value(v.palette);
+            }
+            for ((name, key), (_, usual_key)) in v.keys().into_iter().zip(usual.keys()) {
+                if key != usual_key {
+                    table[name] = toml_edit::value(key.to_string());
+                }
+            }
             ("shortcuts", toml_edit::Item::Table(table))
         }
         ConfigChange::SpokenLanguages(languages) => {
@@ -1344,14 +1423,31 @@ mod tests {
     #[test]
     fn shortcuts_default_on_and_are_checked() {
         let s = parse_user_config("").unwrap().shortcuts;
-        assert_eq!(s, Shortcuts { selection_popup: true, snippet_picker: true });
+        assert_eq!(s, Shortcuts::default());
+        assert!(s.selection_popup && s.snippet_picker && s.palette);
+        assert_eq!(s.selection_popup_key.to_string(), "Control+Option+S");
+        assert_eq!(s.snippet_picker_key.to_string(), "Control+Option+V");
+        assert_eq!(s.palette_key.to_string(), "Option+Command+C");
         let s = parse_user_config("[shortcuts]\nselection_popup = false\nsnippet_picker = false").unwrap().shortcuts;
-        assert_eq!(s, Shortcuts { selection_popup: false, snippet_picker: false });
+        assert_eq!(s, Shortcuts { selection_popup: false, snippet_picker: false, ..Shortcuts::default() });
+        let s = parse_user_config("[shortcuts]\npalette = false\npalette_key = \"ctrl+shift+P\"").unwrap().shortcuts;
+        assert!(!s.palette);
+        assert_eq!(s.palette_key.to_string(), "Control+Shift+P");
+        assert_eq!(error_for("[shortcuts]\npalette_key = 1"), "shortcuts.palette_key must be text such as \"Control+Option+S\"");
+        assert_eq!(
+            error_for("[shortcuts]\npalette_key = \"P\""),
+            "shortcuts.palette_key: \"P\" needs Control, Option or Command, or it would take the key from every app"
+        );
+        assert!(error_for("[shortcuts]\nsnippet_picker_key = \"Control+Nope\"").starts_with("shortcuts.snippet_picker_key: key \"Control+Nope\""));
+        assert_eq!(
+            error_for("[shortcuts]\npalette_key = \"Control+Option+S\""),
+            "shortcuts: selection_popup_key and palette_key are both Control+Option+S; each shortcut needs its own key"
+        );
         assert_eq!(error_for("[shortcuts]\nselection_popup = \"on\""), "shortcuts.selection_popup must be true or false");
         assert_eq!(error_for("[shortcuts]\nsnippet_picker = 1"), "shortcuts.snippet_picker must be true or false");
         assert_eq!(
             error_for("[shortcuts]\nsearch = true"),
-            "shortcuts: unknown key `search`; allowed: selection_popup, snippet_picker"
+            "shortcuts: unknown key `search`; allowed: selection_popup, snippet_picker, palette, selection_popup_key, snippet_picker_key, palette_key"
         );
         assert_eq!(error_for("shortcuts = 1"), "shortcuts must be a table");
     }
@@ -1360,12 +1456,22 @@ mod tests {
     fn saving_shortcuts_replaces_its_table_and_keeps_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE_NAME), "capture_mode = \"continuous\"\n").unwrap();
-        let want = Shortcuts { selection_popup: false, snippet_picker: true };
+        let want = Shortcuts { selection_popup: false, ..Shortcuts::default() };
         let saved = save_config_change(dir.path(), ConfigChange::Shortcuts(want)).unwrap();
         assert_eq!(saved.shortcuts, want);
         assert_eq!(load_user_config(dir.path()).unwrap().shortcuts, want);
         let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
         assert!(text.contains("capture_mode = \"continuous\""), "{text}");
+        // An older Misa refuses keys it does not know, so a key or switch
+        // still at its default is not written.
+        assert!(!text.contains("palette") && !text.contains("_key"), "{text}");
+
+        let want = Shortcuts { palette: false, palette_key: "Control+Shift+P".parse().unwrap(), ..Shortcuts::default() };
+        save_config_change(dir.path(), ConfigChange::Shortcuts(want)).unwrap();
+        assert_eq!(load_user_config(dir.path()).unwrap().shortcuts, want);
+        let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(text.contains("palette = false") && text.contains("palette_key = \"Control+Shift+P\""), "{text}");
+        assert!(!text.contains("selection_popup_key"), "{text}");
     }
 
     #[test]

@@ -177,7 +177,7 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
         let data_dir = &control.data_dir;
         let models = misa_config::load_models_config(data_dir)?;
         let daily_note = daily_note_job(data_dir);
-        let jobs = [ModelJob::Notes, ModelJob::Ask, ModelJob::Chat]
+        let jobs = ModelJob::ALL
             .into_iter()
             .map(|job| {
                 let (runner, model) = job_runner_and_model(job, &models, daily_note.as_ref());
@@ -407,9 +407,9 @@ pub async fn choose_model(
     let Some(control) = state.recorder_control.clone() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
     };
-    let jobs = [ModelJob::Notes, ModelJob::Ask, ModelJob::Chat];
+    let jobs = ModelJob::ALL;
     let Some(job) = jobs.into_iter().find(|job| job.name() == request.job) else {
-        return json_error(StatusCode::BAD_REQUEST, "unknown job; known jobs: notes, ask, chat");
+        return json_error(StatusCode::BAD_REQUEST, "unknown job; known jobs: notes, ask, chat, writing");
     };
     let runner = match request.runner.as_deref() {
         None => None,
@@ -513,6 +513,10 @@ pub struct NotificationsSetting {
 pub struct ShortcutsSetting {
     pub selection_popup: bool,
     pub snippet_picker: bool,
+    pub palette: bool,
+    pub selection_popup_key: String,
+    pub snippet_picker_key: String,
+    pub palette_key: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -575,6 +579,10 @@ impl Settings {
             shortcuts: ShortcutsSetting {
                 selection_popup: config.shortcuts.selection_popup,
                 snippet_picker: config.shortcuts.snippet_picker,
+                palette: config.shortcuts.palette,
+                selection_popup_key: config.shortcuts.selection_popup_key.to_string(),
+                snippet_picker_key: config.shortcuts.snippet_picker_key.to_string(),
+                palette_key: config.shortcuts.palette_key.to_string(),
             },
             api_port,
         }
@@ -964,11 +972,29 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
             })
         }
         "shortcuts" => {
-            let message = || format!("{kind} must be {{\"selection_popup\": true or false, \"snippet_picker\": true or false}}");
-            ConfigChange::Shortcuts(misa_config::Shortcuts {
+            let message = || format!("{kind} must be {{\"selection_popup\": true or false, \"snippet_picker\": true or false}}, plus \"palette\" and the three keys (such as \"palette_key\": \"Option+Command+C\") when they change");
+            // A name the request leaves out keeps the value in use.
+            let current = crate::live_settings::current_config().map(|config| config.shortcuts).unwrap_or_default();
+            let key = |name: &str, current: misa_writing::keys::KeyCombo| match value.get(name) {
+                None => Ok(current),
+                Some(text) => text
+                    .as_str()
+                    .ok_or_else(message)
+                    .and_then(|text| text.parse().map_err(|e| format!("{kind}.{name}: {e}"))),
+            };
+            let shortcuts = misa_config::Shortcuts {
                 selection_popup: value.get("selection_popup").and_then(Value::as_bool).ok_or_else(message)?,
                 snippet_picker: value.get("snippet_picker").and_then(Value::as_bool).ok_or_else(message)?,
-            })
+                palette: match value.get("palette") {
+                    None => current.palette,
+                    Some(on) => on.as_bool().ok_or_else(message)?,
+                },
+                selection_popup_key: key("selection_popup_key", current.selection_popup_key)?,
+                snippet_picker_key: key("snippet_picker_key", current.snippet_picker_key)?,
+                palette_key: key("palette_key", current.palette_key)?,
+            };
+            shortcuts.check().map_err(|e| e.to_string())?;
+            ConfigChange::Shortcuts(shortcuts)
         }
         _ => return Err(format!("unknown setting kind {kind}")),
     })
@@ -1048,7 +1074,7 @@ mod tests {
             (
                 "shortcuts",
                 json!({"selection_popup": false, "snippet_picker": true}),
-                ConfigChange::Shortcuts(misa_config::Shortcuts { selection_popup: false, snippet_picker: true }),
+                ConfigChange::Shortcuts(misa_config::Shortcuts { selection_popup: false, snippet_picker: true, ..Default::default() }),
             ),
         ];
         let kinds: Vec<&str> = cases.iter().map(|(kind, _, _)| *kind).collect();

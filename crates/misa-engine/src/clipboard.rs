@@ -4,7 +4,7 @@
 //! else wrote to it meanwhile.
 
 #[cfg(target_os = "macos")]
-pub use macos::{copy_selection, paste_into_front_app};
+pub use macos::{copy_selection, delete_selection, paste_into_front_app, put_text, read_text};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -24,6 +24,7 @@ mod macos {
     /// The macOS key codes for V (Cmd-V pastes) and C (Cmd-C copies).
     const KEY_V: cg::KeyCode = 9;
     const KEY_C: cg::KeyCode = 8;
+    const KEY_DELETE: u16 = 0x33;
     /// How long the pasted text stays on the clipboard before the old items return.
     const RESTORE_AFTER: Duration = Duration::from_millis(500);
     /// How long the app in front gets to answer Cmd-C.
@@ -79,6 +80,37 @@ mod macos {
         Ok(())
     }
 
+    /// Leaves the text on the clipboard (the Copy and Cut actions).
+    pub fn put_text(text: &str) -> Result<()> {
+        let board = NSPasteboard::generalPasteboard();
+        board.clearContents();
+        let string_type = unsafe { NSPasteboardTypeString };
+        if !board.setString_forType(&NSString::from_str(text), string_type) {
+            bail!("could not put the text on the clipboard");
+        }
+        Ok(())
+    }
+
+    /// The text on the clipboard now, if it holds text. Nothing when the app
+    /// that copied it marked it as a secret or as short-lived, the way
+    /// password managers do.
+    pub fn read_text() -> Option<String> {
+        let board = NSPasteboard::generalPasteboard();
+        if board.types().is_some_and(|kinds| kinds.iter().any(|kind| super::is_private_kind(&kind.to_string()))) {
+            return None;
+        }
+        let string_type = unsafe { NSPasteboardTypeString };
+        board.stringForType(string_type).map(|text| text.to_string())
+    }
+
+    /// Presses Delete in the app in front, which removes its selected text.
+    pub fn delete_selection() -> Result<()> {
+        if !cg::event::access::post_preflight() {
+            bail!("Misa may not press keys (Accessibility is off)");
+        }
+        misa_a11y::typing::press_key(KEY_DELETE, misa_a11y::typing::Held::default()).map_err(|e| anyhow!(e))
+    }
+
     type SavedItem = Vec<(Retained<NSString>, Retained<NSData>)>;
 
     fn saved_items(board: &NSPasteboard) -> Vec<SavedItem> {
@@ -115,13 +147,28 @@ mod macos {
         press_with_cmd(KEY_V)
     }
 
-    fn press_with_cmd(key: cg::KeyCode) -> Result<()> {
-        for key_down in [true, false] {
-            let mut event = cg::Event::keyboard(None, key, key_down)
-                .ok_or_else(|| anyhow!("could not make the key event"))?;
-            event.set_flags(cg::EventFlags::CMD);
-            event.post(cg::EventTapLocation::Hid);
+    /// Misa's own keys go out through the one place that marks them, so the
+    /// recorder and the writing helper do not read them as the person's.
+    fn press_with_cmd(key: u16) -> Result<()> {
+        let held = misa_a11y::typing::Held { command: true, ..Default::default() };
+        misa_a11y::typing::press_key(key, held).map_err(|e| anyhow!(e))
+    }
+}
+
+/// True for a pasteboard type that marks what was copied as a secret or as
+/// short-lived, by the shared convention at nspasteboard.org, or as copied
+/// from a password manager that uses its own marker.
+fn is_private_kind(kind: &str) -> bool {
+    matches!(kind, "org.nspasteboard.ConcealedType" | "org.nspasteboard.TransientType" | "com.agilebits.onepassword")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_copy_marked_secret_or_short_lived_is_never_read() {
+        for kind in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.agilebits.onepassword"] {
+            assert!(super::is_private_kind(kind), "{kind}");
         }
-        Ok(())
+        assert!(!super::is_private_kind("public.utf8-plain-text"));
     }
 }

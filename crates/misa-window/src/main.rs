@@ -21,7 +21,7 @@ struct Arguments {
 /// `misa-timeline [--data-dir <folder>] [--section <name> | --popup <mode>] [--key-from-input]`, in any order.
 fn arguments() -> anyhow::Result<Arguments> {
     const USAGE: &str =
-        "usage: misa-timeline [--data-dir <folder>] [--section <name> | --popup <selection|snippets>] [--key-from-input]";
+        "usage: misa-timeline [--data-dir <folder>] [--section <name> | --popup <selection|snippets|palette>] [--key-from-input]";
     let (mut data_dir, mut section, mut popup, mut key_from_input) = (None, None, None, false);
     let mut arguments = std::env::args_os().skip(1);
     while let Some(name) = arguments.next() {

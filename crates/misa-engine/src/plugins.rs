@@ -6,7 +6,7 @@
 
 use crate::local_api_client::LocalApiClient;
 use crate::mcp_server::{builtin_tool_specs, run_builtin_tool};
-use crate::server::{control_api, models_api, search_api, AppState};
+use crate::server::{control_api, models_api, search_api, writing_api, AppState};
 use anyhow::{anyhow, Context, Result};
 use axum::Router;
 use misa_db::DatabaseManager;
@@ -102,6 +102,33 @@ impl Plugin<EngineShared> for ControlPlugin {
     }
 }
 
+/// Writing help in any app and the actions on selected text.
+struct WritingPlugin {
+    state: Arc<AppState>,
+}
+
+impl Plugin<EngineShared> for WritingPlugin {
+    fn manifest(&self) -> Manifest {
+        Manifest::built_in("writing", "Writing help")
+    }
+
+    fn register(&self, cx: &mut PluginContext) -> Result<()> {
+        cx.route(writing_api().with_state(self.state.clone()));
+        Ok(())
+    }
+
+    /// Keys are read only while this runs: switching the plugin off stops
+    /// it, and the typing service then closes its key reader.
+    fn service(&self, mut cx: RunContext<EngineShared>) -> Option<BoxFuture<Result<()>>> {
+        let hub = crate::writing::hub(&self.state.recorder_control.as_ref()?.data_dir);
+        Some(Box::pin(async move {
+            let _on = hub.plugin_on();
+            cx.stopped().await;
+            Ok(())
+        }))
+    }
+}
+
 /// The Models page: which runner and model each job uses.
 struct ModelsPlugin {
     state: Arc<AppState>,
@@ -189,7 +216,7 @@ pub fn add_api_plugins(
     note_jobs: Option<NotesJobs>,
 ) {
     let port = state.api_port;
-    let plugins: [Arc<dyn Plugin<EngineShared>>; 9] = [
+    let plugins: [Arc<dyn Plugin<EngineShared>>; 10] = [
         Arc::new(SearchPlugin { state: state.clone(), data_dir: data_dir.clone() }),
         Arc::new(crate::call_summary::CallSummaryPlugin { state: state.clone(), data_dir: data_dir.clone() }),
         Arc::new(crate::notifications::NotificationsPlugin { state: state.clone(), data_dir: data_dir.clone() }),
@@ -201,6 +228,7 @@ pub fn add_api_plugins(
         Arc::new(NotesPlugin { data_dir, port, jobs: note_jobs }),
         Arc::new(ControlPlugin { state: state.clone() }),
         Arc::new(ModelsPlugin { state: state.clone() }),
+        Arc::new(WritingPlugin { state: state.clone() }),
         Arc::new(crate::skill_draft::SkillDraftPlugin { state: state.clone() }),
         Arc::new(crate::chat::ChatPlugin { state }),
     ];

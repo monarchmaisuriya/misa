@@ -4,7 +4,7 @@
 - Status: presented
 - Mode: find out
 - Repos: misa   Folders: README.md, crates/misa-config, crates/misa-engine, crates/misa-a11y
-- Question / problem: Which features from Open Skydive, OpenBot, OpenClip, Freefall, Ghostwriter, hi harness and Handy could Misa add, and which fit it?
+- Question / problem: Which features from Open Skydive, OpenBot, OpenClip, the voice-agent project, Ghostwriter, hi harness and Handy could Misa add, and which fit it?
 - Constraints: macOS on Apple silicon only; recorded data stays on the Mac and encrypted; the local API is text only and listens on 127.0.0.1; no existing feature or ability may change.
 - Answered when: every feature these tools advertise is listed once, marked new, partly in Misa, or already in Misa, with a rough size and the Misa parts it would touch.
 - Decision it feeds: which features to plan next.   For: Misa's owner.   Out of scope: running or testing any of the seven tools; their pricing and business plans.
@@ -22,19 +22,19 @@
 - Open Skydive is a planned macOS agent you guide by voice or text. It has no app yet: "There's no desktop app to install yet" [verified: [opendive.ai](https://opendive.ai), primary, project site].
 - OpenBot is a team AI workspace. You bring your own models and agents, and it adds tool permissions, approvals and an audit trail [verified: [open.bot](https://open.bot/), primary, vendor site].
 - OpenClip is a macOS popup that offers actions on selected text: transforms, scripts, AI, and a search palette (⌥⌘C). Users add extensions as folders [verified: [openclip README](https://github.com/ganeshmshetty/openclip), primary].
-- Freefall is a voice and screen agent. It has push-to-talk, four modes (Dry-run, Background, Drive, Guide), per-app notes, an MCP server, local Whisper and spoken replies [verified: [freefall README](https://github.com/walidboulanouar/freefall/), primary, v0.3.0 of 17 Dec 2026].
+- The voice-agent project is a voice and screen agent. It has push-to-talk, four modes (Dry-run, Background, Drive, Guide), per-app notes, an MCP server, local Whisper and spoken replies [verified: its README (link in THIRD_PARTY_LICENSES.md), primary, v0.3.0 of 17 Dec 2026].
 - Ghostwriter is autocomplete that works in every app, run by a local model. It adds snippets, proofreading, rules per app, and a database encrypted with SQLCipher [verified: [ghostwriter README](https://github.com/mshll/ghostwriter), primary].
 - hi harness wraps an agent CLI with long-running goals, memory kept between chats, event triggers, and gated notifications [verified: [hi-harness README](https://github.com/hi-harness/hi-harness), primary, v1.2.0].
 - Handy is push-to-talk speech-to-text into any text box, run on the Mac [verified: [handy.computer](https://handy.computer/), primary, v0.10.3].
 
 **What Misa already does that these tools sell**
 
-- **MCP server for agents:** `misa mcp` serves search, timeline and get_note. Freefall and OpenBot lead with the same thing [verified: README.md, Commands table].
-- **Local speech-to-text:** Misa runs Whisper large-v3-turbo on the Mac. Handy and Freefall (`--stt whisper-local`) sell the same [verified: crates/misa-config/src/recording.rs:51; README.md, "Speech is transcribed on your Mac"].
+- **MCP server for agents:** `misa mcp` serves search, timeline and get_note. The voice-agent project and OpenBot lead with the same thing [verified: README.md, Commands table].
+- **Local speech-to-text:** Misa runs Whisper large-v3-turbo on the Mac. Handy and the voice-agent project (`--stt whisper-local`) sell the same [verified: crates/misa-config/src/recording.rs:51; README.md, "Speech is transcribed on your Mac"].
 - **Encryption with the key in the keychain:** Misa encrypts the database with a keychain key. Ghostwriter does the same with SQLCipher [verified: README.md, Privacy and v1 limits].
 - **Skipping apps and private windows:** `excluded_apps` exists [verified: crates/misa-config/src/user_config.rs:159]. Misa also skips private browser windows; Ghostwriter skips the same kinds of windows [verified: README.md, "Some windows are skipped"].
 - **Choice of runner and model:** Claude, Codex, OpenCode and Ollama, set on the Models page [verified: README.md, Timeline window table].
-- **A doctor command:** like `freefall doctor` [verified: README.md, Commands table].
+- **A doctor command:** like that project's `doctor` command [verified: README.md, Commands table].
 
 **What Misa does not have (checked in code)**
 
@@ -46,26 +46,26 @@
 
 | # | Feature | Seen in | In Misa? | Size | Misa parts it touches |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Push-to-talk dictation into any text field, using the local Whisper model | Handy, Freefall | new | medium | misa-audio Whisper, new global hotkey, paste through accessibility |
-| 2 | Talk to Misa's Chat by voice | Freefall, Open Skydive | new | small after 1 | misa-window Chat page, misa-audio |
-| 3 | Spoken replies, off by default, voice made on the Mac | Freefall | new | small | Chat page |
+| 1 | Push-to-talk dictation into any text field, using the local Whisper model | Handy, the voice-agent project | new | medium | misa-audio Whisper, new global hotkey, paste through accessibility |
+| 2 | Talk to Misa's Chat by voice | the voice-agent project, Open Skydive | new | small after 1 | misa-window Chat page, misa-audio |
+| 3 | Spoken replies, off by default, voice made on the Mac | the voice-agent project | new | small | Chat page |
 | 4 | Popup on selected text: "search Misa for this", "ask Misa", summarize | OpenClip, Ghostwriter | new | medium | misa-a11y, new popup window, local API |
 | 5 | Run a job when a call ends (call summary, action items) | hi harness (edits to linked documents can trigger a follow-up; a narrower trigger) | partly: jobs run on a schedule only | medium | misa-jobs, call detection in misa-engine |
 | 6 | macOS notifications for follow-ups, held during calls and quiet hours, never repeated | hi harness | new | medium | new notifier, call state from misa-engine |
 | 7 | Goals that last across chats, with their own tasks and progress | hi harness | new | large | misa-engine chat, misa-jobs |
 | 8 | Memory notes built from recordings (people, projects, decisions), each quote checked against its source, editable | hi harness | new | large | misa-jobs, notes, search |
-| 9 | Log of every agent read: tool, time, query, which program | OpenBot, Freefall | partly: Chat saves its own tool calls | small | local API handlers (the one path `misa mcp`, `misa search` and Chat all use) |
+| 9 | Log of every agent read: tool, time, query, which program | OpenBot, the voice-agent project | partly: Chat saves its own tool calls | small | local API handlers (the one path `misa mcp`, `misa search` and Chat all use) |
 | 10 | Choose which tools each agent or chat may use | OpenBot | partly: plugins turn on and off for everyone | small | plugin host, mcp_server.rs |
-| 11 | Ask before data goes to a cloud model | OpenBot, Freefall | partly: Chat asks before a cloud runner | small | runners in misa-jobs |
-| 12 | Rules per app: record or not, capture mode, audio | Ghostwriter, Freefall | partly: `excluded_apps` only | small | misa-config, capture loop |
-| 13 | Instructions per app for notes and chat | Freefall, Ghostwriter | new | small | misa-config, note and chat prompts |
-| 14 | Use a model already downloaded elsewhere (Hugging Face cache, Ollama) instead of downloading again | Ghostwriter, Freefall | new | small | model download in misa-audio and search |
+| 11 | Ask before data goes to a cloud model | OpenBot, the voice-agent project | partly: Chat asks before a cloud runner | small | runners in misa-jobs |
+| 12 | Rules per app: record or not, capture mode, audio | Ghostwriter, the voice-agent project | partly: `excluded_apps` only | small | misa-config, capture loop |
+| 13 | Instructions per app for notes and chat | the voice-agent project, Ghostwriter | new | small | misa-config, note and chat prompts |
+| 14 | Use a model already downloaded elsewhere (Hugging Face cache, Ollama) instead of downloading again | Ghostwriter, the voice-agent project | new | small | model download in misa-audio and search |
 | 15 | Suggest a model to fit the Mac's memory | Ghostwriter | partly: Models page shows choices | small | Models page |
-| 16 | A faster speech model to choose (Parakeet) | Freefall | new | medium | misa-audio |
+| 16 | A faster speech model to choose (Parakeet) | the voice-agent project | new | medium | misa-audio |
 | 17 | Snippets with placeholders | Ghostwriter | new | medium | needs 1 or 4 first |
-| 18 | Guide mode: points at the screen to answer "how do I", never clicks | Freefall | new | large | new overlay window |
-| 19 | Setup walk-through with permissions and a dry run | Freefall, Ghostwriter | unverified | small | window |
-| 20 | Timing log per action, with a replay table | Freefall | new | small | logs |
+| 18 | Guide mode: points at the screen to answer "how do I", never clicks | the voice-agent project | new | large | new overlay window |
+| 19 | Setup walk-through with permissions and a dry run | the voice-agent project, Ghostwriter | unverified | small | window |
+| 20 | Timing log per action, with a replay table | the voice-agent project | new | small | logs |
 | 21 | Turn a recorded task into a reusable skill | OpenBot | new | large | skills, recordings |
 
 ### What this means for our code
@@ -85,22 +85,22 @@
 | Misa has a setup walk-through (item 19) | unverified | n/a | n/a | open the window on a fresh `~/.misa` |
 
 - Open Skydive has no app, so its features are ideas, not shipped work [verified: opendive.ai FAQ].
-- The Freefall, Ghostwriter and hi harness READMEs were long, and only their first 30,000, 7,500 and 6,000 characters were read. Features listed after those points are not covered.
+- The the voice-agent project, Ghostwriter and hi harness READMEs were long, and only their first 30,000, 7,500 and 6,000 characters were read. Features listed after those points are not covered.
 
 ### Answers ruled out
 
-- **An agent that clicks and types for you (Freefall Drive and Background modes, Open Skydive):** this turns Misa from a recorder into a program that acts, which changes what Misa may do. It needs its own decision first.
+- **An agent that clicks and types for you (the voice-agent project Drive and Background modes, Open Skydive):** this turns Misa from a recorder into a program that acts, which changes what Misa may do. It needs its own decision first.
 - **Phone and web access (OpenBot, hi harness):** it conflicts with the local API listening on 127.0.0.1 only [verified: README.md, Privacy and v1 limits].
 - **Team governance: SSO, SCIM, spending limits (OpenBot):** Misa has one user.
 - **Autocomplete everywhere and proofreading (Ghostwriter):** each needs its own 1 to 6 GB model and runs on every keystroke. It is a separate product, unrelated to recording.
-- **Windows and Linux builds (Freefall, hi harness):** the target is macOS only.
+- **Windows and Linux builds (the voice-agent project, hi harness):** the target is macOS only.
 
 ### Sources
 
 - Open Skydive, https://opendive.ai, fetched 2026-12-24. "There's no desktop app to install yet."
 - OpenBot, https://open.bot/, fetched 2026-12-24. "Decide what your team's AI coworkers can do on their own, what needs approval."
 - OpenClip README, https://github.com/ganeshmshetty/openclip, fetched 2026-12-24. "Select text in any app, and OpenClip pops up with contextual actions."
-- Freefall README v0.3.0, https://github.com/walidboulanouar/freefall/, 17 Dec 2026. "Per-app notes are instructions the model follows in one app only."
+- The voice-agent project README v0.3.0, link in THIRD_PARTY_LICENSES.md, 17 Dec 2026. "Per-app notes are instructions the model follows in one app only."
 - Ghostwriter README, https://github.com/mshll/ghostwriter, fetched 2026-12-24. "encrypted with AES-256 (SQLCipher). The key is a random one in your login keychain."
 - hi harness README v1.2.0, https://github.com/hi-harness/hi-harness, fetched 2026-12-24. "It can notify you now, defer the reminder, keep the update in the app, or suppress it."
 - Handy v0.10.3, https://handy.computer/, fetched 2026-12-24. "Transcribe what you say and put it into a text box."

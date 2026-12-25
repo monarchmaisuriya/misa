@@ -30,6 +30,7 @@ pub enum Section {
     CallsVoice,
     NotesMemory,
     App,
+    Writing,
     Models,
     Agents,
     Plugins,
@@ -40,11 +41,12 @@ impl Section {
     /// The pages used every day, in sidebar order, which is also Cmd+1 to Cmd+4.
     pub const DAILY: [Section; 4] = [Section::Chat, Section::Timeline, Section::Calls, Section::Notes];
     /// The pages under Settings, in the order its menu lists them.
-    pub const SETTINGS: [Section; 8] = [
+    pub const SETTINGS: [Section; 9] = [
         Section::Recording,
         Section::CallsVoice,
         Section::NotesMemory,
         Section::App,
+        Section::Writing,
         Section::Models,
         Section::Agents,
         Section::Plugins,
@@ -68,6 +70,7 @@ impl Section {
             Section::App => "App",
             Section::Models => "AI models",
             Section::Agents => "Agents",
+            Section::Writing => "Writing",
             Section::Plugins => "Plugins and jobs",
             Section::Health => "Maintenance",
         }
@@ -87,6 +90,7 @@ impl Section {
             Section::App => "app",
             Section::Models => "models",
             Section::Agents => "agents",
+            Section::Writing => "writing",
             Section::Plugins => "plugins",
             Section::Health => "maintenance",
         }
@@ -125,6 +129,8 @@ impl Section {
 pub enum Mode {
     Selection,
     Snippets,
+    /// The list of actions to run on the selected text.
+    Palette,
 }
 
 impl Mode {
@@ -132,6 +138,7 @@ impl Mode {
         match value {
             "selection" => Some(Self::Selection),
             "snippets" => Some(Self::Snippets),
+            "palette" => Some(Self::Palette),
             _ => None,
         }
     }
@@ -608,6 +615,7 @@ fn Frame() -> Element {
                 div { class: if open == Section::Models && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::models::ModelsPage {} }
                 div { class: if open == Section::Agents && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::agents::AgentsPage {} }
                 div { class: if open == Section::Plugins && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::plugins::PluginsPage {} }
+                div { class: if open == Section::Writing && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::writing::WritingPage {} }
                 div { class: if open == Section::Health && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::health::HealthPage {} }
                 if setup {
                     div { class: "flex min-h-0 flex-1 flex-col", crate::pages::get_started::GetStartedPage {} }
@@ -645,7 +653,7 @@ mod tests {
 
     #[test]
     fn every_section_is_named_by_its_own_argument() {
-        assert_eq!(Section::all().count(), 12);
+        assert_eq!(Section::all().count(), 13);
         for section in Section::all() {
             assert_eq!(Section::from_argument(section.argument()), Some(section));
             assert_eq!(Section::from_argument(&section.argument().to_uppercase()), Some(section));

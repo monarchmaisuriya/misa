@@ -170,6 +170,20 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
         .route("/control/timings", get(control::timings))
 }
 
+/// The writing helper's routes, added by the writing plugin.
+pub(crate) fn writing_api() -> Router<Arc<AppState>> {
+    use crate::routes::writing;
+    Router::new()
+        .route("/control/writing", get(writing::read).put(writing::replace))
+        .route("/control/writing/actions", get(writing::list_actions))
+        .route("/control/writing/run", post(writing::run))
+        .route("/control/writing/extensions", get(writing::list_extensions))
+        .route("/control/writing/extensions/:identifier/:action", post(writing::switch_extension))
+        .route("/control/writing/stats", get(writing::read_stats).delete(writing::clear_stats))
+        .route("/control/writing/pause", post(writing::pause))
+        .route("/control/writing/learned", axum::routing::delete(writing::clear_learned))
+}
+
 /// The Models page's routes, added by the models plugin.
 pub(crate) fn models_api() -> Router<Arc<AppState>> {
     use crate::routes::control;

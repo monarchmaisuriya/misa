@@ -28,6 +28,8 @@ image = { workspace = true }
 misa-config = { path = "../misa-config" }
 misa-core = { path = "../misa-core" }
 misa-db = { path = "../misa-db" }
+# The writing help settings and their checks, the same ones Misa applies.
+misa-writing = { path = "../misa-writing" }
 misa-secrets = { path = "../misa-secrets" }
 misa-mic = { path = "../misa-mic" }
 objc2 = "0.6"

@@ -14,7 +14,7 @@ mod linux_lines;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-mod macos_lines;
+pub(crate) mod macos_lines;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

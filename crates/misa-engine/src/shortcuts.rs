@@ -10,23 +10,25 @@ pub enum Slot {
     Dictation,
     Selection,
     Snippets,
+    Palette,
 }
 
 impl Slot {
-    pub const ALL: [Slot; 3] = [Slot::Dictation, Slot::Selection, Slot::Snippets];
+    pub const ALL: [Slot; 4] = [Slot::Dictation, Slot::Selection, Slot::Snippets, Slot::Palette];
 
     fn index(self) -> usize {
         match self {
             Slot::Dictation => 0,
             Slot::Selection => 1,
             Slot::Snippets => 2,
+            Slot::Palette => 3,
         }
     }
 }
 
 /// The slot a pressed shortcut's id belongs to. `ids` holds each slot's
 /// registered id, 0 for none, so 0 never matches.
-pub fn slot_for(id: u32, ids: [u32; 3]) -> Option<Slot> {
+pub fn slot_for(id: u32, ids: [u32; 4]) -> Option<Slot> {
     if id == 0 {
         return None;
     }
@@ -64,8 +66,8 @@ mod macos {
     use super::{slot_for, Slot, Synced};
 
     /// Each slot's registered shortcut id; 0 when none is registered.
-    static IDS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-    static WORKERS: Mutex<[Option<mpsc::Sender<HotKeyState>>; 3]> = Mutex::new([None, None, None]);
+    static IDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+    static WORKERS: Mutex<[Option<mpsc::Sender<HotKeyState>>; 4]> = Mutex::new([None, None, None, None]);
     static DISPATCH: Once = Once::new();
 
     /// Runs `handler` on its own thread, named `thread_name`, for every press
@@ -92,7 +94,7 @@ mod macos {
     fn dispatch() {
         let events = GlobalHotKeyEvent::receiver();
         while let Ok(event) = events.recv() {
-            let ids = [0, 1, 2].map(|i| IDS[i].load(Ordering::SeqCst));
+            let ids = [0, 1, 2, 3].map(|i| IDS[i].load(Ordering::SeqCst));
             let Some(slot) = slot_for(event.id(), ids) else { continue };
             let workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(worker) = &workers[slot.index()] {
@@ -104,13 +106,13 @@ mod macos {
     struct Registered {
         manager: Option<GlobalHotKeyManager>,
         /// The id each slot was last synced to (`Some(None)` for off).
-        synced: [Option<Option<u32>>; 3],
-        hotkeys: [Option<HotKey>; 3],
+        synced: [Option<Option<u32>>; 4],
+        hotkeys: [Option<HotKey>; 4],
     }
 
     thread_local! {
         static REGISTERED: RefCell<Registered> = const {
-            RefCell::new(Registered { manager: None, synced: [None, None, None], hotkeys: [None, None, None] })
+            RefCell::new(Registered { manager: None, synced: [None, None, None, None], hotkeys: [None, None, None, None] })
         };
     }
 
@@ -159,16 +161,17 @@ mod tests {
 
     #[test]
     fn a_press_goes_to_the_slot_whose_id_it_carries() {
-        let ids = [11, 22, 33];
+        let ids = [11, 22, 33, 44];
         assert_eq!(slot_for(11, ids), Some(Slot::Dictation));
         assert_eq!(slot_for(22, ids), Some(Slot::Selection));
         assert_eq!(slot_for(33, ids), Some(Slot::Snippets));
-        assert_eq!(slot_for(44, ids), None);
+        assert_eq!(slot_for(44, ids), Some(Slot::Palette));
+        assert_eq!(slot_for(55, ids), None);
     }
 
     #[test]
     fn an_unregistered_slot_never_takes_a_press() {
-        assert_eq!(slot_for(0, [0, 22, 0]), None);
-        assert_eq!(slot_for(5, [0, 0, 0]), None);
+        assert_eq!(slot_for(0, [0, 22, 0, 0]), None);
+        assert_eq!(slot_for(5, [0, 0, 0, 0]), None);
     }
 }

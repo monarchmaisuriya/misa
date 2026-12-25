@@ -84,8 +84,8 @@ macOS asks for these the first time Misa needs them. You can also grant them in 
 | --- | --- |
 | Screen Recording | To take screenshots, and to capture the sound your Mac plays during a call. |
 | Microphone | To record your side of a call. |
-| Accessibility (named "Device Control and Data Access" on macOS 27.2) | To read screen text directly from apps (faster and more exact than reading pixels), to notice that you are active, and to press Cmd-V for dictation. |
-| Input Monitoring | To notice keyboard and mouse use. Without it, Misa thinks you are away and stops capturing the screen 60 seconds after it starts. Allowing Accessibility can be enough: Misa may then work without appearing in the Input Monitoring list. |
+| Accessibility (named "Device Control and Data Access" on macOS 27.2) | To read screen text directly from apps (faster and more exact than reading pixels), to notice that you are active, to press Cmd-V for dictation, and for writing help: to read the text field you type in and to type into it. |
+| Input Monitoring | To notice keyboard and mouse use, and for writing help's keys. Without it, Misa thinks you are away and stops capturing the screen 60 seconds after it starts. Allowing Accessibility can be enough: Misa may then work without appearing in the Input Monitoring list. |
 
 Stop in the menu stops everything Misa records: screenshots, call audio, clicks, window changes and new calls. The same item then reads Start. Stopping during a call ends that call; if it is still going when you choose Start, Misa detects it again.
 
@@ -176,6 +176,54 @@ Press Ctrl Option V to pick a saved snippet: type to filter, use the arrow keys 
 - Copying the selection and pasting both need Accessibility.
 - The popup reads and writes only through Misa's local API with the control token: `GET /control/selection`, `GET` and `PUT /control/snippets`, `POST /control/snippets/paste`.
 - Known limit: while the popup is open, the menu's "Open Misa" may bring the popup forward instead of the main window. Close the popup first.
+
+## Writing help
+
+Writing help is off until you switch it on in the window, under Writing. Every option below has a control on that page, and every key can be changed there.
+
+**While you type, in any app**
+
+| What | How it works | Default keys |
+| --- | --- | --- |
+| Suggestions | After a short pause (350 ms), a local Ollama model proposes the next words (at most 12) in a small panel at the cursor. | Tab takes one word, the key above Tab takes all, Option+Tab types a real Tab, Escape hides it |
+| Suggest now, longer draft | Ask at once, or ask for a draft of up to 80 words. | Control+`, Option+` |
+| Spelling fixes | When you finish a word that macOS marks as misspelt, a card shows the fix. Names Misa has learned and words on your ignore list are left alone. "Fix without asking" applies fixes at once. | Tab applies, Escape keeps your word |
+| Emoji | Type `:` and a name, for example `:smile`. The best match shows at the cursor; ones you used recently come first. | Tab inserts |
+| Snippet triggers | Give a snippet a trigger such as `;addr`. Typing it replaces it with the snippet. `{date}`, `{time}`, `{clipboard}`, `{cursor}` and `{ai: instruction}` are filled in. | none |
+| Proofread | Fixes the grammar of the selected text, or of the whole field when nothing is selected, and shows what changed. Press again within 30 seconds to undo. | Option+Command+`, or the right Command key tapped alone when that option is on |
+| Switch suggestions on or off | For all apps. | Control+Option+` |
+| Pause in this app | For 15 minutes. | Control+Option+Command+` |
+
+**On selected text**
+
+- **Action bar.** When "show on selection" is on, a bar with your chosen actions appears at the selection.
+- **Action palette.** Option+Command+C opens a search box over every action; Option+Shift+` does the same from the keyboard while writing help runs.
+- **Built-in actions:** rephrase, fix grammar, shorten, make formal, make friendly, translate, synonyms, seven case changes, trim spaces, sort lines, count words, calculate, search the web, copy and cut. Switch any of them off, set the translation language and the search address, and add your own actions as a title and an instruction.
+- **Add-ons.** A folder under `~/.misa/extensions/<name>/` with an `extension.json` file adds actions that open a URL, run a shell, AppleScript or JavaScript file, or run an Apple Shortcut. Add-ons are off as a whole until you switch them on, and each one is off until you switch it on. Misa records a digest of `extension.json` and of each script file it names; if one of them changes, the add-on is switched off until you allow it again. A script runs in an empty working folder of its own, not in the add-on's folder, so it cannot use other files there by a short name. It gets the text on standard input and in the file named by `MISA_TEXT_FILE`, never as an argument, and runs with a time limit (10 seconds unless changed). A URL action is different: the text becomes part of the address that opens, so the site you chose receives it.
+
+**Rules and privacy**
+
+- Run in all apps or only chosen apps. Per app: suggestions on or off, insert by typing or by pasting, a compatibility mode, and your own instructions.
+- Misa never reads the text of a password field, of an app on the Writing page's excluded list (password managers are on it from the start), or of a private browser window. A private window gets no help at all unless you switch that rule off. Terminals get no suggestions unless you allow them, nothing typed there is learned, and anything Misa inserts or pastes there is put on one line.
+- In a password field every key goes to the app untouched, the writing help keys included.
+- Switching the Writing help plugin off on the Plugins page stops Misa reading keys, the same as the switch on the Writing page.
+- A copy that its app marked as a secret or as short-lived (password managers do this) is never used as context or in `{clipboard}`.
+- Before Misa inserts a suggestion or a fix, it reads the field again. If the text or the cursor moved meanwhile, nothing is inserted.
+- A settings, counts or learned file that Misa could not read at start is never written over. The Writing page shows which file, and saving works again once the file is fixed or removed.
+- "Learn from my writing" keeps phrases and name spellings you use often in `~/.misa/writing-learned.json`, encrypted. Clear them on the Writing page.
+- Suggestions use Ollama only, with the model you choose on the Writing page. The AI actions use the model chosen for Writing in Settings, AI models. If that is a cloud model, the page says so, because the selected text is then sent to it.
+- Optional context for suggestions: the text you last copied, and the text of the window you just left (kept in memory for 10 minutes).
+- On battery, suggestions can run as usual, slower, or not at all.
+- Counts of suggestions shown and taken, fixes, snippets and actions are kept per day in `~/.misa/writing-stats.json`, encrypted, and shown on the Writing page. Switch them off or clear them there.
+- Settings live in `~/.misa/writing.toml`. The popup keys live under `[shortcuts]` in `config.toml`.
+- Writing help needs Accessibility and Input Monitoring. Until macOS allows them, the page shows which one is missing and Misa tries again every 10 seconds.
+
+**Limits**
+
+- The panel sits under the cursor in its own small window. Misa does not draw inside another app's text.
+- It runs only while the menu bar app runs, not under `misa record` alone.
+- An app that does not report its text to macOS (some games and custom editors) gets no suggestions; the actions on selected text still work there.
+- A snippet pasted from the snippet picker is pasted as stored: placeholders are filled only when you type its trigger.
 
 ## Commands
 
@@ -328,6 +376,9 @@ The database, screenshots, audio, notes and saved chats are encrypted with a key
 | `notes/daily/` | Written daily notes. Encrypted; the window shows them. |
 | `notes/calls/` | Call summaries, one per call, named by the call's start time. Encrypted; the window shows them. |
 | `chats/` | Saved chats from the window. Encrypted. |
+| `writing.toml` | Writing help settings. |
+| `writing-learned.json`, `writing-stats.json`, `writing-emoji.json` | Learned phrases and names, daily counts, and recently used emoji. Encrypted. |
+| `extensions/<name>/` | Add-ons for actions on selected text. |
 | `skill-drafts/<name>/SKILL.md` | Skill drafts written from a stretch of recording. Encrypted. |
 | `setup-done` | Written when Get started's Done is pressed; the window then opens on its first page. |
 | `agent-reads/` | One file per day of agent reads: time, agent, tool, refused or not, and the first 200 characters of the query. Encrypted. Kept 30 days. |

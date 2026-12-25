@@ -1,0 +1,1415 @@
+//! The Writing page: every writing help setting, its state, and the things
+//! done at once (pause, add-ons, counts, what Misa learned).
+//!
+//! Settings are edited as one object and saved whole. Misa checks them and
+//! either saves all of them or refuses with the setting it does not take.
+
+use dioxus::prelude::*;
+use icons::{Check, Plus, Trash2};
+use misa_writing::keys::KeyCombo;
+use misa_writing::settings::{AppRule, CustomAction, WritingSettings};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::app::{Section, Shell, Start};
+use crate::parts::{now_ms, Confirm, Failed, Group, Page, Row, Says, TOGGLE};
+use crate::recorder::{self, ExtensionList, Learned, WritingState, WritingStats, WritingStatus};
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+use crate::ui::input::Input;
+use crate::ui::switch::Switch;
+use crate::ui::textarea::Textarea;
+
+/// How one setting is shown and changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Switch,
+    Number { min: u64, max: u64, unit: &'static str },
+    Text,
+    LongText,
+    /// A key, written as its parts joined with `+`.
+    Key,
+    /// A list of texts; `add` is the hint in the field that adds one.
+    Words { add: &'static str },
+    /// One of these values, each with the words people see.
+    Choice(&'static [(&'static str, &'static str)]),
+}
+
+/// One setting: where it sits in the settings object, and its words.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Field {
+    /// The setting's place, as a JSON pointer into the settings.
+    pub path: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub kind: Kind,
+}
+
+/// One section of the settings, in page order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    /// The section's name in the settings object.
+    pub name: &'static str,
+    pub title: &'static str,
+    pub about: &'static str,
+    pub fields: &'static [Field],
+}
+
+const fn field(path: &'static str, label: &'static str, hint: &'static str, kind: Kind) -> Field {
+    Field { path, label, hint, kind }
+}
+
+const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
+    Kind::Number { min, max, unit }
+}
+
+pub const PARTS: [Part; 14] = [
+    Part {
+        name: "suggestions",
+        title: "Suggestions",
+        about: "Misa suggests the next words as you type, in any app.",
+        fields: &[
+            field("/suggestions/enabled", "Suggest as I type", "Shows the next words in grey at the cursor.", Kind::Switch),
+            field("/suggestions/model", "Suggestion model", "The Ollama model that writes suggestions. Without one, no suggestions appear.", Kind::Text),
+            field("/suggestions/max_words", "Suggestion length", "The most words in one suggestion.", number(1, 40, "words")),
+            field("/suggestions/draft_max_words", "Longer draft length", "The most words when you ask for a longer draft.", number(20, 300, "words")),
+            field("/suggestions/delay_ms", "Wait before suggesting", "How long you stop typing before Misa suggests.", number(100, 2_000, "ms")),
+            field("/suggestions/min_chars", "Characters before suggesting", "How much text must be before the cursor.", number(1, 50, "characters")),
+            field("/suggestions/in_middle_of_line", "Suggest in the middle of a line", "Also suggests when text follows the cursor on the same line.", Kind::Switch),
+            field("/suggestions/in_terminals", "Suggest in terminals", "Also suggests in the apps listed as terminals under Privacy.", Kind::Switch),
+            field("/suggestions/pause_minutes", "Pause in one app for", "How long the pause key stops suggestions in the app you are in.", number(1, 240, "minutes")),
+            field("/suggestions/timeout_ms", "Give up after", "How long Misa waits for the model before it drops a suggestion.", number(1_000, 30_000, "ms")),
+        ],
+    },
+    Part {
+        name: "typos",
+        title: "Typos",
+        about: "",
+        fields: &[
+            field("/typos/enabled", "Offer typo fixes", "Shows a fix for a misspelled word.", Kind::Switch),
+            field("/typos/auto_fix", "Fix without asking", "Applies the fix at once, without showing it first.", Kind::Switch),
+            field("/typos/ignore_words", "Words to leave alone", "Misa never offers a fix for these.", Kind::Words { add: "A word" }),
+        ],
+    },
+    Part {
+        name: "emoji",
+        title: "Emoji",
+        about: "",
+        fields: &[
+            field("/emoji/enabled", "Emoji by name", "Type a colon and a name, for example :smile, to pick an emoji.", Kind::Switch),
+            field("/emoji/max_results", "Emoji offered", "How many matching emoji are shown.", number(3, 12, "emoji")),
+        ],
+    },
+    Part {
+        name: "snippets",
+        title: "Snippets",
+        about: "",
+        fields: &[field("/snippets/triggers", "Expand snippet triggers", "Typing a snippet's trigger, for example ;addr, puts in its text. Triggers are set with the snippets, in Settings.", Kind::Switch)],
+    },
+    Part {
+        name: "context",
+        title: "Context",
+        about: "What the model is given besides the text you are typing.",
+        fields: &[
+            field("/context/use_clipboard", "Use what I copied", "Gives the model the text you copied last.", Kind::Switch),
+            field("/context/use_previous_window", "Use the window I came from", "Gives the model text from the window you just left.", Kind::Switch),
+            field("/context/previous_window_minutes", "Use that window for", "How long after you leave a window its text is still used.", number(1, 60, "minutes")),
+        ],
+    },
+    Part {
+        name: "personal",
+        title: "Personal",
+        about: "",
+        fields: &[
+            field("/personal/learn", "Learn how I write", "Saves phrases you type often and how you spell names, on this Mac only.", Kind::Switch),
+            field("/personal/instructions", "Instructions", "Tell the model how you write, for every app. For example: British spelling, short sentences.", Kind::LongText),
+        ],
+    },
+    Part {
+        name: "keys",
+        title: "Keys",
+        about: "Write a key as its parts joined with +, for example Option+Tab. The first four work only while a suggestion or a fix is showing; the others work whenever writing help is on.",
+        fields: &[
+            field("/keys/accept_word", "Accept the next word", "", Kind::Key),
+            field("/keys/accept_all", "Accept the whole suggestion", "", Kind::Key),
+            field("/keys/real_tab", "Send the accept key to the app", "For when you want the key itself while a suggestion shows.", Kind::Key),
+            field("/keys/dismiss", "Dismiss", "", Kind::Key),
+            field("/keys/suggest_now", "Suggest now", "", Kind::Key),
+            field("/keys/longer_draft", "Write a longer draft", "", Kind::Key),
+            field("/keys/selection_actions", "Open the action bar", "Shows the actions for the selected text.", Kind::Key),
+            field("/keys/proofread", "Proofread", "", Kind::Key),
+            field("/keys/toggle", "Turn writing help on or off", "", Kind::Key),
+            field("/keys/pause_app", "Pause in this app", "", Kind::Key),
+            field("/keys/proofread_on_right_command", "Proofread with the right Command key", "Tapping the right Command key alone proofreads.", Kind::Switch),
+        ],
+    },
+    Part {
+        name: "action_bar",
+        title: "Action bar",
+        about: "A small bar of actions next to the text you select.",
+        fields: &[
+            field("/action_bar/enabled", "Use the action bar", "", Kind::Switch),
+            field("/action_bar/show_on_selection", "Show when I select text", "Opens the bar as soon as text is selected, without a key.", Kind::Switch),
+            field("/action_bar/min_chars", "Characters selected before it shows", "", number(1, 100, "characters")),
+        ],
+    },
+    Part {
+        name: "actions",
+        title: "Actions",
+        about: "What can be done with selected text.",
+        fields: &[
+            field("/actions/translate_to", "Translate to", "The language the translate action writes in.", Kind::Text),
+            field("/actions/search_url", "Search address", "Starts with https:// and contains {query}, which becomes the selected text.", Kind::Text),
+        ],
+    },
+    Part {
+        name: "extensions",
+        title: "Add-ons",
+        about: "Extra actions from files on this Mac. An add-on runs only after you switch it on.",
+        fields: &[
+            field("/extensions/enabled", "Use add-ons", "", Kind::Switch),
+            field("/extensions/timeout_seconds", "Stop an add-on after", "An add-on that takes longer is stopped.", number(1, 60, "seconds")),
+        ],
+    },
+    Part {
+        name: "apps",
+        title: "Apps",
+        about: "",
+        fields: &[field(
+            "/apps/mode",
+            "Where writing help works",
+            "In every app except the ones under Privacy, or only in the apps that have a rule below.",
+            Kind::Choice(&[("all", "All apps"), ("only_listed", "Only listed apps")]),
+        )],
+    },
+    Part {
+        name: "privacy",
+        title: "Privacy",
+        about: "",
+        fields: &[
+            field("/privacy/excluded_apps", "Apps where writing help stays off", "Misa never reads or types in these. Write an app's identifier.", Kind::Words { add: "com.example.app" }),
+            field("/privacy/terminal_apps", "Apps treated as terminals", "Write an app's identifier.", Kind::Words { add: "com.example.terminal" }),
+            field("/privacy/skip_private_windows", "Stay out of private windows", "Keeps nothing typed in a private browser window.", Kind::Switch),
+        ],
+    },
+    Part {
+        name: "stats",
+        title: "Statistics",
+        about: "",
+        fields: &[field("/stats/enabled", "Count what writing help does", "Counts only, never text. They stay on this Mac.", Kind::Switch)],
+    },
+    Part {
+        name: "battery",
+        title: "Battery",
+        about: "",
+        fields: &[field(
+            "/battery/on_battery",
+            "On battery",
+            "Slower waits twice as long before asking the model. Off gives no suggestions on battery.",
+            Kind::Choice(&[("normal", "Normal"), ("slower", "Slower"), ("off", "Off")]),
+        )],
+    },
+];
+
+fn spec(path: &str) -> Option<Field> {
+    PARTS.iter().flat_map(|part| part.fields).find(|field| field.path == path).copied()
+}
+
+/// What the page shows in place of the settings.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Shown {
+    #[default]
+    Reading,
+    NotRunning,
+    Failed(String),
+    Live,
+}
+
+/// Something asked about before it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    ClearStats,
+    Forget,
+}
+
+/// What a press or a typed letter asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Act {
+    /// Turns the switch at this path over.
+    Flip(String),
+    /// Text typed into the field at this path.
+    Type { path: String, text: String },
+    /// One of a setting's choices was pressed.
+    Pick { path: String, value: String },
+    /// Text typed into a field that is not a setting yet: a list's new entry
+    /// (named by the list's path), a new action, a new app, the pause length,
+    /// the practice text.
+    Draft { name: String, text: String },
+    /// Adds the drafted entry to the list at this path.
+    Add(String),
+    Remove { path: String, index: usize },
+    /// Turns a built-in action off or back on.
+    SwitchAction(String),
+    /// Puts an action on the action bar, or takes it off.
+    PickBarAction(String),
+    AddAction,
+    RemoveAction(usize),
+    AddApp,
+    RemoveApp(String),
+    SwitchExtension { identifier: String, on: bool },
+    Pause,
+    Resume,
+    Ask(Ask),
+    Cancel,
+    Confirm,
+    Save,
+    Discard,
+}
+
+/// Work for the running Misa.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Do {
+    Read,
+    /// Reads the settings and status only.
+    ReadSettings,
+    Save(WritingSettings),
+    SwitchExtension { identifier: String, on: bool },
+    /// Pauses for this many minutes; 0 resumes.
+    Pause(u32),
+    ClearStats,
+    Forget,
+}
+
+/// Everything the page reads when it opens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Read {
+    pub state: WritingState,
+    pub extensions: ExtensionList,
+    pub stats: WritingStats,
+    /// The models Ollama has on this Mac; empty when they cannot be read.
+    pub models: Vec<String>,
+}
+
+/// How a piece of work ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Done {
+    /// `Ok(None)` when Misa is not running.
+    Read(Result<Option<Box<Read>>, String>),
+    Settings(Result<Option<WritingState>, String>),
+    /// The settings that were sent, and Misa's answer.
+    Saved(WritingSettings, Result<WritingState, String>),
+    Switched(Result<ExtensionList, String>),
+    Paused(Result<Option<i64>, String>),
+    Cleared(Result<WritingStats, String>),
+    Forgot(Result<Learned, String>),
+}
+
+pub async fn perform(todo: Do, data_dir: &Path) -> Done {
+    let words = |error: anyhow::Error| error.to_string();
+    match todo {
+        Do::Read => {
+            let read = async {
+                let Some(state) = recorder::writing(data_dir).await? else { return Ok(None) };
+                let Some(extensions) = recorder::writing_extensions(data_dir).await? else { return Ok(None) };
+                let Some(stats) = recorder::writing_stats(data_dir).await? else { return Ok(None) };
+                let models = recorder::models(data_dir).await.ok().flatten().map(|models| models.ollama_models).unwrap_or_default();
+                anyhow::Ok(Some(Box::new(Read { state, extensions, stats, models })))
+            };
+            Done::Read(read.await.map_err(words))
+        }
+        Do::ReadSettings => Done::Settings(recorder::writing(data_dir).await.map_err(words)),
+        Do::Save(settings) => {
+            let saved = recorder::set_writing(data_dir, &settings).await.map_err(words);
+            Done::Saved(settings, saved)
+        }
+        Do::SwitchExtension { identifier, on } => Done::Switched(recorder::switch_writing_extension(data_dir, &identifier, on).await.map_err(words)),
+        Do::Pause(minutes) => Done::Paused(recorder::pause_writing(data_dir, minutes).await.map_err(words)),
+        Do::ClearStats => Done::Cleared(recorder::clear_writing_stats(data_dir).await.map_err(words)),
+        Do::Forget => Done::Forgot(recorder::forget_learned(data_dir).await.map_err(words)),
+    }
+}
+
+/// The page's state. `act` and `done` change it and say what work follows.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Writing {
+    pub shown: Shown,
+    /// The settings Misa has.
+    pub saved: WritingSettings,
+    /// The settings as edited on the page.
+    pub edited: WritingSettings,
+    pub status: Option<WritingStatus>,
+    /// The key names a key text may use.
+    pub key_names: Vec<String>,
+    /// Text in a number or key field that is not the setting's own spelling,
+    /// by path. It stays in the field while it cannot be read.
+    pub typed: BTreeMap<String, String>,
+    /// Text typed into fields that are not settings yet, by name.
+    pub drafts: BTreeMap<String, String>,
+    /// Why the last save was refused, in Misa's words.
+    pub refused: Option<String>,
+    /// What went wrong with something done at once, by its place on the page.
+    pub said: BTreeMap<&'static str, String>,
+    pub saving: bool,
+    pub asking: Option<Ask>,
+    pub extensions: Option<ExtensionList>,
+    pub stats: Option<WritingStats>,
+    pub models: Vec<String>,
+}
+
+/// A path part, so an app's identifier can sit inside a JSON pointer.
+fn escaped(part: &str) -> String {
+    part.replace('~', "~0").replace('/', "~1")
+}
+
+/// An id for a new action, made from its name and not used by another.
+fn action_id(title: &str, taken: &[CustomAction]) -> String {
+    let mut base = String::new();
+    for letter in title.trim().to_lowercase().chars() {
+        if letter.is_ascii_alphanumeric() {
+            base.push(letter);
+        } else if !base.is_empty() && !base.ends_with('_') {
+            base.push('_');
+        }
+    }
+    let base: String = base.trim_end_matches('_').chars().take(32).collect();
+    let base = if base.is_empty() { "action".to_string() } else { base };
+    let used = |id: &str| taken.iter().any(|action| action.id == id);
+    if !used(&base) {
+        return base;
+    }
+    (2..).map(|count| format!("{base}_{count}")).find(|id| !used(id)).unwrap_or(base)
+}
+
+impl Writing {
+    /// Called each time the page opens.
+    pub fn opened(&mut self) -> Vec<Do> {
+        vec![Do::Read]
+    }
+
+    pub fn unsaved(&self) -> bool {
+        self.edited != self.saved
+    }
+
+    fn values(&self) -> Value {
+        serde_json::to_value(&self.edited).unwrap_or_default()
+    }
+
+    /// Puts `value` at `path`. A value the settings cannot hold changes nothing.
+    fn set(&mut self, path: &str, value: Value) -> bool {
+        let mut all = self.values();
+        let Some(place) = all.pointer_mut(path) else { return false };
+        *place = value;
+        match serde_json::from_value(all) {
+            Ok(settings) => {
+                self.edited = settings;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The text in the field at `path`: what was typed, or the setting.
+    pub fn text(&self, path: &str) -> String {
+        self.typed.get(path).cloned().unwrap_or_else(|| text_of(self.values().pointer(path)))
+    }
+
+    pub fn draft(&self, name: &str) -> String {
+        self.drafts.get(name).cloned().unwrap_or_default()
+    }
+
+    /// What is wrong with the text typed at `path`, when it cannot be used.
+    pub fn problem(&self, path: &str) -> Option<String> {
+        let typed = self.typed.get(path)?;
+        match spec(path)?.kind {
+            Kind::Number { min, max, .. } => {
+                let fits = typed.trim().parse::<u64>().is_ok_and(|number| (min..=max).contains(&number));
+                (!fits).then(|| format!("Write a number from {min} to {max}."))
+            }
+            Kind::Key => KeyCombo::parse(typed).err(),
+            _ => None,
+        }
+    }
+
+    fn any_problem(&self) -> bool {
+        self.typed.keys().any(|path| self.problem(path).is_some())
+    }
+
+    /// Takes what Misa has. Unsaved edits stay, except which add-ons are
+    /// allowed: only Misa changes that, through the add-on switches.
+    fn take(&mut self, state: WritingState) {
+        let unsaved = self.unsaved();
+        self.saved = state.settings;
+        if unsaved {
+            self.edited.extensions.allowed = self.saved.extensions.allowed.clone();
+        } else {
+            self.edited = self.saved.clone();
+        }
+        self.status = Some(state.status);
+        self.key_names = state.key_names;
+    }
+
+    pub fn act(&mut self, act: Act) -> Vec<Do> {
+        if self.shown != Shown::Live {
+            return Vec::new();
+        }
+        match act {
+            Act::Flip(path) => {
+                if let Some(on) = self.values().pointer(&path).and_then(Value::as_bool) {
+                    self.set(&path, Value::from(!on));
+                    self.refused = None;
+                }
+            }
+            Act::Type { path, text } => {
+                let value = match spec(&path).map(|field| field.kind) {
+                    Some(Kind::Number { min, max, .. }) => text.trim().parse::<u64>().ok().filter(|number| (min..=max).contains(number)).map(Value::from),
+                    Some(Kind::Key) => KeyCombo::parse(&text).ok().map(|key| Value::from(key.to_string())),
+                    _ => self.values().pointer(&path).is_some_and(Value::is_string).then(|| Value::from(text.clone())),
+                };
+                if let Some(value) = value {
+                    self.set(&path, value);
+                }
+                self.typed.remove(&path);
+                if self.text(&path) != text {
+                    self.typed.insert(path, text);
+                }
+                self.refused = None;
+            }
+            Act::Pick { path, value } => {
+                self.set(&path, Value::from(value));
+                self.refused = None;
+            }
+            Act::Draft { name, text } => {
+                self.drafts.insert(name, text);
+            }
+            Act::Add(path) => {
+                let entry = self.draft(&path).trim().to_string();
+                if let Some(Value::Array(mut list)) = self.values().pointer(&path).cloned() {
+                    if !entry.is_empty() && !list.iter().any(|listed| listed == entry.as_str()) {
+                        list.push(Value::from(entry));
+                        self.set(&path, Value::Array(list));
+                        self.refused = None;
+                    }
+                }
+                self.drafts.remove(&path);
+            }
+            Act::Remove { path, index } => {
+                if let Some(Value::Array(mut list)) = self.values().pointer(&path).cloned() {
+                    if index < list.len() {
+                        list.remove(index);
+                        self.set(&path, Value::Array(list));
+                        self.refused = None;
+                    }
+                }
+            }
+            Act::SwitchAction(id) => {
+                let off = &mut self.edited.actions.disabled;
+                match off.iter().position(|listed| *listed == id) {
+                    Some(at) => drop(off.remove(at)),
+                    None => off.push(id),
+                }
+                self.refused = None;
+            }
+            Act::PickBarAction(id) => {
+                let bar = &mut self.edited.action_bar.actions;
+                match bar.iter().position(|listed| *listed == id) {
+                    Some(at) => drop(bar.remove(at)),
+                    None => bar.push(id),
+                }
+                self.refused = None;
+            }
+            Act::AddAction => {
+                let title = self.draft("action_title").trim().to_string();
+                let instruction = self.draft("action_instruction").trim().to_string();
+                if title.is_empty() || instruction.is_empty() {
+                    self.said.insert("actions", "An action needs a name and an instruction.".into());
+                    return Vec::new();
+                }
+                let id = action_id(&title, &self.edited.actions.custom);
+                self.edited.actions.custom.push(CustomAction { id, title, instruction, enabled: true });
+                self.drafts.remove("action_title");
+                self.drafts.remove("action_instruction");
+                self.said.remove("actions");
+                self.refused = None;
+            }
+            Act::RemoveAction(index) => {
+                if index < self.edited.actions.custom.len() {
+                    self.edited.actions.custom.remove(index);
+                    // Text typed into the rows below belongs to other actions now.
+                    self.typed.retain(|path, _| !path.starts_with("/actions/custom/"));
+                    self.refused = None;
+                }
+            }
+            Act::AddApp => {
+                let app = self.draft("app").trim().to_string();
+                if app.is_empty() || app.chars().any(char::is_whitespace) {
+                    self.said.insert("apps", "Write the app's identifier, for example com.apple.mail.".into());
+                    return Vec::new();
+                }
+                self.edited.apps.rules.entry(app).or_insert_with(AppRule::default);
+                self.drafts.remove("app");
+                self.said.remove("apps");
+                self.refused = None;
+            }
+            Act::RemoveApp(app) => {
+                self.edited.apps.rules.remove(&app);
+                self.refused = None;
+            }
+            Act::SwitchExtension { identifier, on } => {
+                self.said.remove("extensions");
+                return vec![Do::SwitchExtension { identifier, on }];
+            }
+            Act::Pause => {
+                let typed = self.drafts.get("pause_minutes").map(|text| text.trim().parse::<u32>().ok());
+                let minutes = typed.unwrap_or(Some(PAUSE_MINUTES));
+                let Some(minutes) = minutes.filter(|minutes| (1..=240).contains(minutes)) else {
+                    self.said.insert("pause", "Write a number of minutes from 1 to 240.".into());
+                    return Vec::new();
+                };
+                self.said.remove("pause");
+                return vec![Do::Pause(minutes)];
+            }
+            Act::Resume => {
+                self.said.remove("pause");
+                return vec![Do::Pause(0)];
+            }
+            Act::Ask(ask) => self.asking = Some(ask),
+            Act::Cancel => self.asking = None,
+            Act::Confirm => match self.asking.take() {
+                Some(Ask::ClearStats) => {
+                    self.said.remove("stats");
+                    return vec![Do::ClearStats];
+                }
+                Some(Ask::Forget) => {
+                    self.said.remove("learned");
+                    return vec![Do::Forget];
+                }
+                None => {}
+            },
+            Act::Save => {
+                if self.saving || !self.unsaved() || self.any_problem() {
+                    return Vec::new();
+                }
+                if let Err(limit) = self.edited.validate() {
+                    self.refused = Some(limit);
+                    return Vec::new();
+                }
+                self.refused = None;
+                self.saving = true;
+                return vec![Do::Save(self.edited.clone())];
+            }
+            Act::Discard => {
+                self.edited = self.saved.clone();
+                self.typed.clear();
+                self.refused = None;
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn done(&mut self, done: Done) -> Vec<Do> {
+        match done {
+            Done::Read(Ok(Some(read))) => {
+                let Read { state, extensions, stats, models } = *read;
+                self.take(state);
+                self.extensions = Some(extensions);
+                self.stats = Some(stats);
+                self.models = models;
+                self.shown = Shown::Live;
+            }
+            Done::Read(Ok(None)) | Done::Settings(Ok(None)) => self.shown = Shown::NotRunning,
+            Done::Read(Err(error)) => self.shown = Shown::Failed(error),
+            Done::Settings(Ok(Some(state))) => self.take(state),
+            // The page keeps what it has; the next opening reads again.
+            Done::Settings(Err(_)) => {}
+            Done::Saved(sent, saved) => {
+                self.saving = false;
+                match saved {
+                    Ok(state) => {
+                        // Edits made while the save was on its way stay unsaved.
+                        self.saved = sent;
+                        if !self.unsaved() {
+                            self.typed.clear();
+                        }
+                        self.take(state);
+                    }
+                    Err(refusal) => self.refused = Some(refusal),
+                }
+            }
+            Done::Switched(Ok(list)) => {
+                self.extensions = Some(list);
+                // Misa changed which add-ons are allowed, which is a setting.
+                return vec![Do::ReadSettings];
+            }
+            Done::Switched(Err(error)) => drop(self.said.insert("extensions", error)),
+            Done::Paused(Ok(until)) => {
+                if let Some(status) = &mut self.status {
+                    status.paused_until_ms = until;
+                }
+                self.drafts.remove("pause_minutes");
+            }
+            Done::Paused(Err(error)) => drop(self.said.insert("pause", error)),
+            Done::Cleared(Ok(stats)) => self.stats = Some(stats),
+            Done::Cleared(Err(error)) => drop(self.said.insert("stats", error)),
+            Done::Forgot(Ok(learned)) => {
+                if let Some(status) = &mut self.status {
+                    status.learned = learned;
+                }
+            }
+            Done::Forgot(Err(error)) => drop(self.said.insert("learned", error)),
+        }
+        Vec::new()
+    }
+}
+
+/// How long the pause button stops suggestions when no length is typed.
+const PAUSE_MINUTES: u32 = 15;
+
+fn text_of(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn count(number: u64, one: &str, many: &str) -> String {
+    format!("{number} {}", if number == 1 { one } else { many })
+}
+
+/// Whether writing help runs, or why not, and which macOS grant is missing.
+pub fn status_words(status: &WritingStatus, now: i64) -> String {
+    let reason = status.reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty());
+    let mut words = match (status.paused_until_ms.filter(|until| *until > now), status.running, reason) {
+        (Some(until), _, _) => format!("Writing help is paused for {}.", count(((until - now + 59_999) / 60_000) as u64, "more minute", "more minutes")),
+        (None, true, Some(reason)) => format!("Writing help is running. {}.", reason.trim_end_matches('.')),
+        (None, true, None) => "Writing help is running.".to_string(),
+        (None, false, Some(reason)) => format!("Writing help is not running: {reason}"),
+        (None, false, None) => "Writing help is not running.".to_string(),
+    };
+    if let Some(notice) = status.cloud_notice.as_deref().filter(|notice| !notice.is_empty()) {
+        words.push(' ');
+        words.push_str(notice);
+    }
+    if !status.input_monitoring {
+        words.push_str(" Input Monitoring is not allowed for Misa.");
+    }
+    if !status.accessibility {
+        words.push_str(" Accessibility is not allowed for Misa.");
+    }
+    words
+}
+
+/// One thing to do before writing help works.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub done: bool,
+}
+
+/// The steps that make writing help work, from what Misa has saved.
+pub fn checklist(saved: &WritingSettings, status: &WritingStatus) -> [Step; 4] {
+    [
+        Step { label: "Turn on writing help", hint: "The switch below, then Save.", done: saved.enabled },
+        Step {
+            label: "Allow Input Monitoring",
+            hint: "In System Settings, Privacy & Security, Input Monitoring, switch on Misa. Misa needs it to see the keys you type.",
+            done: status.input_monitoring,
+        },
+        Step {
+            label: "Allow Accessibility",
+            hint: "In System Settings, Privacy & Security, Accessibility, switch on Misa. Misa needs it to read the text field and to type for you.",
+            done: status.accessibility,
+        },
+        Step { label: "Choose a suggestion model", hint: "Under Suggestions below, then Save.", done: !saved.suggestions.model.trim().is_empty() },
+    ]
+}
+
+/// The built-in actions and the person's own, as (action id, name).
+fn known_actions(settings: &WritingSettings) -> Vec<(String, String)> {
+    misa_writing::actions::built_in()
+        .into_iter()
+        .map(|action| (action.id, action.title))
+        .chain(settings.actions.custom.iter().map(|action| (format!("custom:{}", action.id), action.title.clone())))
+        .collect()
+}
+
+fn extension_state(state: &str) -> &'static str {
+    match state {
+        "on" => "On",
+        "off" => "Off",
+        "changed" => "Its files changed since you switched it on. Switch it on again to allow them.",
+        _ => "Cannot be used",
+    }
+}
+
+fn counts_lines(stats: &WritingStats) -> Vec<String> {
+    let total = &stats.total;
+    let mut lines = vec![
+        count(total.shown, "suggestion shown", "suggestions shown"),
+        count(total.accepted, "suggestion accepted", "suggestions accepted"),
+        count(total.words_accepted, "word accepted", "words accepted"),
+        count(total.typos_fixed, "typo fixed", "typos fixed"),
+        count(total.snippets_expanded, "snippet expanded", "snippets expanded"),
+        format!("{} emoji inserted", total.emoji_inserted),
+        count(total.actions_run, "action run", "actions run"),
+    ];
+    if let Some(wait) = stats.average_wait_ms {
+        lines.push(format!("{wait} ms average wait for a suggestion"));
+    }
+    lines
+}
+
+/// A choice or an on/off pick, drawn as a pressed or unpressed button.
+#[component]
+fn Toggle(id: String, pressed: bool, label: String, onclick: EventHandler<()>) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            id: "{id}",
+            class: TOGGLE,
+            "data-state": if pressed { "on" } else { "off" },
+            "aria-pressed": "{pressed}",
+            onclick: move |_| onclick.call(()),
+            if pressed {
+                Check { class: "size-3.5" }
+            }
+            "{label}"
+        }
+    }
+}
+
+/// A field for the setting at `path`.
+#[component]
+fn Typed(path: String, text: String, class: String, placeholder: Option<String>, on: EventHandler<Act>) -> Element {
+    let typing = path.clone();
+    rsx! {
+        Input {
+            id: path,
+            class,
+            placeholder,
+            value: text,
+            oninput: move |event: FormEvent| on.call(Act::Type { path: typing.clone(), text: event.value() }),
+        }
+    }
+}
+
+/// A field for text that is not a setting yet.
+#[component]
+fn Drafted(name: String, id: String, text: String, class: String, placeholder: String, on: EventHandler<Act>) -> Element {
+    rsx! {
+        Input {
+            id,
+            class,
+            placeholder,
+            value: text,
+            oninput: move |event: FormEvent| on.call(Act::Draft { name: name.clone(), text: event.value() }),
+        }
+    }
+}
+
+#[component]
+fn Flag(path: String, label: String, checked: bool, on: EventHandler<Act>) -> Element {
+    let flipped = path.clone();
+    rsx! {
+        Switch { id: path, checked, aria_label: label, onclick: move |_| on.call(Act::Flip(flipped.clone())) }
+    }
+}
+
+#[component]
+fn Picks(path: String, label: String, picked: String, choices: Vec<(String, String)>, on: EventHandler<Act>) -> Element {
+    rsx! {
+        div { id: "{path}", role: "group", "aria-label": "{label}", class: "flex flex-wrap gap-2",
+            for (value, name) in choices {
+                Toggle {
+                    key: "{value}",
+                    id: "{path}:{value}",
+                    pressed: value == picked,
+                    label: name,
+                    onclick: {
+                        let path = path.clone();
+                        move |_| on.call(Act::Pick { path: path.clone(), value: value.clone() })
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// One setting's row, by its kind.
+#[component]
+fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, draft: String, on: EventHandler<Act>) -> Element {
+    let path = field.path.to_string();
+    let label = field.label.to_string();
+    let hint = (!field.hint.is_empty()).then(|| field.hint.to_string());
+    let wrong = problem.map(|problem| rsx! { Failed { "{problem}" } });
+    match field.kind {
+        Kind::Switch => rsx! {
+            Row { label: label.clone(), hint,
+                Flag { path, label, checked: value.as_bool().unwrap_or(false), on }
+            }
+        },
+        Kind::Number { unit, .. } => rsx! {
+            Row { label, hint, below: wrong,
+                Typed { path, text, class: "h-8 w-24", on }
+                span { class: "text-sm text-muted-foreground", "{unit}" }
+            }
+        },
+        Kind::Text => rsx! {
+            Row { label, hint,
+                Typed { path, text, class: "h-8 w-64", on }
+            }
+        },
+        Kind::Key => rsx! {
+            Row { label, hint, below: wrong,
+                Typed { path, text, class: "h-8 w-64 font-mono", placeholder: "Option+Tab".to_string(), on }
+            }
+        },
+        Kind::LongText => rsx! {
+            Row {
+                label: label.clone(),
+                hint,
+                below: rsx! {
+                    Textarea {
+                        id: path.clone(),
+                        aria_label: label,
+                        rows: 3,
+                        value: text,
+                        oninput: move |event: FormEvent| on.call(Act::Type { path: path.clone(), text: event.value() }),
+                    }
+                },
+            }
+        },
+        Kind::Choice(choices) => rsx! {
+            Row { label: label.clone(), hint,
+                Picks {
+                    path,
+                    label,
+                    picked: text,
+                    choices: choices.iter().map(|(value, name)| (value.to_string(), name.to_string())).collect::<Vec<_>>(),
+                    on,
+                }
+            }
+        },
+        Kind::Words { add } => {
+            let entries: Vec<String> = value.as_array().map(|list| list.iter().map(|entry| text_of(Some(entry))).collect()).unwrap_or_default();
+            let adding = path.clone();
+            rsx! {
+                Row {
+                    label: label.clone(),
+                    hint,
+                    below: rsx! {
+                        div { id: "{path}", class: "flex flex-col gap-2",
+                            for (index, entry) in entries.into_iter().enumerate() {
+                                div { key: "{entry}", class: "flex items-center justify-between gap-2 text-sm",
+                                    span { class: "min-w-0 wrap-break-word", "{entry}" }
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        size: ButtonSize::IconSm,
+                                        aria_label: "Remove {entry}",
+                                        onclick: {
+                                            let path = path.clone();
+                                            move |_| on.call(Act::Remove { path: path.clone(), index })
+                                        },
+                                        Trash2 { class: "size-4" }
+                                    }
+                                }
+                            }
+                            form {
+                                class: "flex items-center gap-2",
+                                onsubmit: move |event: FormEvent| {
+                                    event.prevent_default();
+                                    on.call(Act::Add(adding.clone()));
+                                },
+                                Drafted { name: path.clone(), id: "{path}:add", text: draft, class: "h-8 flex-1", placeholder: add, on }
+                                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit", aria_label: "Add to {label}",
+                                    Plus { class: "size-4" }
+                                    "Add"
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// The rows a section has besides its plain fields.
+#[component]
+fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
+    let said = |place: &str| page.said.get(place).cloned().map(|words| rsx! { Failed { "{words}" } });
+    match name.as_str() {
+        "suggestions" if !page.models.is_empty() => {
+            let chosen = page.edited.suggestions.model.clone();
+            rsx! {
+                Row {
+                    label: "Models on this Mac",
+                    hint: "Press one to use it for suggestions.".to_string(),
+                    below: rsx! {
+                        div { role: "group", "aria-label": "Models on this Mac", class: "flex flex-wrap gap-2",
+                            for model in page.models.clone() {
+                                Toggle {
+                                    key: "{model}",
+                                    id: "model:{model}",
+                                    pressed: model == chosen,
+                                    label: model.clone(),
+                                    onclick: move |_| on.call(Act::Type { path: "/suggestions/model".into(), text: model.clone() }),
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        "personal" => {
+            let learned = page.status.as_ref().map(|status| status.learned).unwrap_or(Learned { phrases: 0, names: 0 });
+            let nothing = learned.phrases == 0 && learned.names == 0;
+            rsx! {
+                Row {
+                    label: "What Misa learned",
+                    hint: format!("{} and {}, kept on this Mac.", count(learned.phrases, "phrase", "phrases"), count(learned.names, "name", "names")),
+                    below: rsx! {
+                        if page.asking == Some(Ask::Forget) {
+                            Confirm {
+                                question: "Forget the phrases and names Misa learned? This cannot be undone.",
+                                yes: "Forget",
+                                destructive: true,
+                                on_yes: move |_| on.call(Act::Confirm),
+                                on_cancel: move |_| on.call(Act::Cancel),
+                            }
+                        }
+                        {said("learned")}
+                    },
+                    Button { id: "forget-learned", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: nothing, onclick: move |_| on.call(Act::Ask(Ask::Forget)),
+                        "Forget what Misa learned"
+                    }
+                }
+            }
+        }
+        "action_bar" => {
+            let bar = page.edited.action_bar.actions.clone();
+            let mut offered = known_actions(&page.edited);
+            for id in &bar {
+                if !offered.iter().any(|(known, _)| known == id) {
+                    offered.push((id.clone(), id.clone()));
+                }
+            }
+            rsx! {
+                Row {
+                    label: "Actions on the bar",
+                    hint: "Pick the actions the bar shows, in the order you pick them. With none picked, it shows every action.".to_string(),
+                    below: rsx! {
+                        div { id: "/action_bar/actions", role: "group", "aria-label": "Actions on the bar", class: "flex flex-wrap gap-2",
+                            for (id, title) in offered {
+                                Toggle {
+                                    key: "{id}",
+                                    id: "/action_bar/actions:{id}",
+                                    pressed: bar.contains(&id),
+                                    label: match bar.iter().position(|listed| *listed == id) {
+                                        Some(at) => format!("{}. {title}", at + 1),
+                                        None => title,
+                                    },
+                                    onclick: move |_| on.call(Act::PickBarAction(id.clone())),
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        "actions" => {
+            let off = page.edited.actions.disabled.clone();
+            let own: Vec<(usize, CustomAction)> = page.edited.actions.custom.iter().cloned().enumerate().collect();
+            rsx! {
+                Row {
+                    label: "Built-in actions",
+                    hint: "Press an action to switch it off or back on.".to_string(),
+                    below: rsx! {
+                        div { id: "/actions/disabled", role: "group", "aria-label": "Built-in actions", class: "flex flex-wrap gap-2",
+                            for action in misa_writing::actions::built_in() {
+                                Toggle {
+                                    key: "{action.id}",
+                                    id: "/actions/disabled:{action.id}",
+                                    pressed: !off.contains(&action.id),
+                                    label: action.title.clone(),
+                                    onclick: move |_| on.call(Act::SwitchAction(action.id.clone())),
+                                }
+                            }
+                        }
+                    },
+                }
+                Row {
+                    label: "Your own actions",
+                    hint: "Each one is an instruction the model applies to the selected text.".to_string(),
+                    below: rsx! {
+                        div { id: "/actions/custom", class: "flex flex-col gap-3",
+                            for (index, action) in own {
+                                div { key: "{action.id}", class: "flex flex-col gap-2 rounded-md border p-3",
+                                    div { class: "flex items-center gap-2",
+                                        Typed { path: "/actions/custom/{index}/title", text: page.text(&format!("/actions/custom/{index}/title")), class: "h-8 flex-1", placeholder: "Name".to_string(), on }
+                                        Flag { path: "/actions/custom/{index}/enabled", label: "Use {action.title}", checked: action.enabled, on }
+                                        Button {
+                                            variant: ButtonVariant::Ghost,
+                                            size: ButtonSize::IconSm,
+                                            aria_label: "Remove {action.title}",
+                                            onclick: move |_| on.call(Act::RemoveAction(index)),
+                                            Trash2 { class: "size-4" }
+                                        }
+                                    }
+                                    Textarea {
+                                        id: "/actions/custom/{index}/instruction",
+                                        aria_label: "Instruction for {action.title}",
+                                        rows: 2,
+                                        value: action.instruction.clone(),
+                                        oninput: move |event: FormEvent| on.call(Act::Type { path: format!("/actions/custom/{index}/instruction"), text: event.value() }),
+                                    }
+                                }
+                            }
+                            form {
+                                class: "flex flex-col gap-2",
+                                onsubmit: move |event: FormEvent| {
+                                    event.prevent_default();
+                                    on.call(Act::AddAction);
+                                },
+                                Drafted { name: "action_title", id: "action-title", text: page.draft("action_title"), class: "h-8", placeholder: "Name of a new action, for example Make it shorter", on }
+                                Textarea {
+                                    id: "action-instruction",
+                                    placeholder: "What the model should do with the selected text",
+                                    aria_label: "Instruction for the new action",
+                                    rows: 2,
+                                    value: page.draft("action_instruction"),
+                                    oninput: move |event: FormEvent| on.call(Act::Draft { name: "action_instruction".into(), text: event.value() }),
+                                }
+                                div { class: "flex justify-end",
+                                    Button { id: "add-action", variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit",
+                                        Plus { class: "size-4" }
+                                        "Add action"
+                                    }
+                                }
+                            }
+                            {said("actions")}
+                        }
+                    },
+                }
+            }
+        }
+        "extensions" => {
+            let list = page.extensions.clone();
+            let folder = list.as_ref().map(|list| list.folder.clone()).unwrap_or_default();
+            let found = list.map(|list| list.extensions).unwrap_or_default();
+            rsx! {
+                Row {
+                    label: "Add-ons on this Mac",
+                    hint: format!("Misa looks for add-ons in {folder}"),
+                    below: rsx! {
+                        div { id: "/extensions/allowed", class: "flex flex-col gap-3",
+                            if found.is_empty() {
+                                Says { "No add-ons are in that folder." }
+                            }
+                            for extension in found {
+                                div { key: "{extension.identifier}", class: "flex flex-wrap items-start justify-between gap-x-4 gap-y-2 rounded-md border p-3",
+                                    div { class: "flex min-w-40 flex-1 flex-col gap-0.5 text-sm",
+                                        div { class: "font-medium", "{extension.name} {extension.version}" }
+                                        if !extension.description.is_empty() {
+                                            p { class: "text-muted-foreground", "{extension.description}" }
+                                        }
+                                        if !extension.actions.is_empty() {
+                                            p { class: "text-muted-foreground",
+                                                "Adds: "
+                                                {extension.actions.iter().map(|action| action.title.clone()).collect::<Vec<_>>().join(", ")}
+                                            }
+                                        }
+                                        p { class: "text-muted-foreground", {extension_state(&extension.state)} }
+                                        if let Some(error) = &extension.error {
+                                            Failed { "{error}" }
+                                        }
+                                    }
+                                    Switch {
+                                        id: "add-on:{extension.identifier}",
+                                        checked: extension.state == "on",
+                                        aria_label: "Use {extension.name}",
+                                        disabled: extension.state == "invalid",
+                                        onclick: {
+                                            let identifier = extension.identifier.clone();
+                                            let on_now = extension.state == "on";
+                                            move |_| on.call(Act::SwitchExtension { identifier: identifier.clone(), on: !on_now })
+                                        },
+                                    }
+                                }
+                            }
+                            {said("extensions")}
+                        }
+                    },
+                }
+            }
+        }
+        "apps" => {
+            let rules: Vec<(String, AppRule)> = page.edited.apps.rules.clone().into_iter().collect();
+            rsx! {
+                Row {
+                    label: "Rules per app",
+                    hint: "Change how writing help works in one app. Write the app's identifier, for example com.apple.mail.".to_string(),
+                    below: rsx! {
+                        div { id: "/apps/rules", class: "flex flex-col gap-3",
+                            for (app, rule) in rules {
+                                AppRuleRows { key: "{app}", app: app.clone(), rule, instructions: page.text(&format!("/apps/rules/{}/instructions", escaped(&app))), on }
+                            }
+                            form {
+                                class: "flex items-center gap-2",
+                                onsubmit: move |event: FormEvent| {
+                                    event.prevent_default();
+                                    on.call(Act::AddApp);
+                                },
+                                Drafted { name: "app", id: "add-app", text: page.draft("app"), class: "h-8 flex-1 font-mono", placeholder: "com.apple.mail", on }
+                                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit", aria_label: "Add an app rule",
+                                    Plus { class: "size-4" }
+                                    "Add app"
+                                }
+                            }
+                            {said("apps")}
+                        }
+                    },
+                }
+            }
+        }
+        "stats" => {
+            let lines = page.stats.as_ref().map(counts_lines).unwrap_or_default();
+            let days = page.stats.as_ref().map(|stats| stats.days.clone()).unwrap_or_default();
+            let empty = page.stats.as_ref().is_none_or(|stats| stats.total == recorder::WritingCounts::default());
+            rsx! {
+                Row {
+                    label: "Counts so far",
+                    below: rsx! {
+                        ul { class: "flex flex-col gap-0.5 text-sm text-muted-foreground",
+                            for line in lines {
+                                li { key: "{line}", "{line}" }
+                            }
+                            for day in days.into_iter().rev().take(7) {
+                                li { key: "{day.day}", class: "font-mono text-xs",
+                                    "{day.day}: {day.counts.shown} shown, {day.counts.accepted} accepted, {day.counts.actions_run} actions"
+                                }
+                            }
+                        }
+                        if page.asking == Some(Ask::ClearStats) {
+                            Confirm {
+                                question: "Clear the counts? This cannot be undone.",
+                                yes: "Clear counts",
+                                destructive: true,
+                                on_yes: move |_| on.call(Act::Confirm),
+                                on_cancel: move |_| on.call(Act::Cancel),
+                            }
+                        }
+                        {said("stats")}
+                    },
+                    Button { id: "clear-stats", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: empty, onclick: move |_| on.call(Act::Ask(Ask::ClearStats)),
+                        "Clear counts"
+                    }
+                }
+            }
+        }
+        _ => rsx! {},
+    }
+}
+
+/// One app's rule: its four settings and the button that removes it.
+#[component]
+fn AppRuleRows(app: String, rule: AppRule, instructions: String, on: EventHandler<Act>) -> Element {
+    let at = format!("/apps/rules/{}", escaped(&app));
+    let insert = serde_json::to_value(rule.insert).ok().as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
+    let removed = app.clone();
+    rsx! {
+        div { class: "flex flex-col gap-2 rounded-md border p-3",
+            div { class: "flex items-center justify-between gap-2",
+                span { class: "min-w-0 font-mono text-sm wrap-break-word", "{app}" }
+                Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::IconSm,
+                    aria_label: "Remove the rule for {app}",
+                    onclick: move |_| on.call(Act::RemoveApp(removed.clone())),
+                    Trash2 { class: "size-4" }
+                }
+            }
+            label { class: "flex items-center justify-between gap-2 text-sm",
+                "Suggest in this app"
+                Flag { path: "{at}/suggestions", label: "Suggest in {app}", checked: rule.suggestions, on }
+            }
+            div { class: "flex flex-wrap items-center justify-between gap-2 text-sm",
+                "Put text in by"
+                Picks {
+                    path: "{at}/insert",
+                    label: "Put text in {app} by",
+                    picked: insert,
+                    choices: vec![("type".to_string(), "Typing".to_string()), ("paste".to_string(), "Pasting".to_string())],
+                    on,
+                }
+            }
+            label { class: "flex items-center justify-between gap-2 text-sm",
+                "Type slowly, for an app that drops letters"
+                Flag { path: "{at}/compatibility", label: "Type slowly in {app}", checked: rule.compatibility, on }
+            }
+            Typed { path: "{at}/instructions", text: instructions, class: "h-8", placeholder: "Instructions for the model in this app".to_string(), on }
+        }
+    }
+}
+
+/// The settings, the pause control and the practice field of a running Misa.
+#[component]
+fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
+    let values = serde_json::to_value(&page.edited).unwrap_or_default();
+    let status = page.status.clone();
+    let paused = status.as_ref().and_then(|status| status.paused_until_ms).is_some_and(|until| until > now);
+    let steps = status.as_ref().map(|status| checklist(&page.saved, status).to_vec()).unwrap_or_default();
+    let wrong = page.typed.keys().any(|path| page.problem(path).is_some());
+    rsx! {
+        if let Some(status) = &status {
+            p { id: "writing-status", role: "status", class: "text-sm font-medium", {status_words(status, now)} }
+        }
+        Group { title: "Set up", about: "Writing help works once all four are done.".to_string(),
+            for step in steps {
+                Row { key: "{step.label}", label: step.label, hint: step.hint.to_string(),
+                    span { class: if step.done { "text-sm text-muted-foreground" } else { "text-sm font-medium" },
+                        if step.done { "Done" } else { "To do" }
+                    }
+                }
+            }
+        }
+        Group { title: "Writing help",
+            Row { label: "Writing help", hint: "While off, Misa does not listen to the keyboard.".to_string(),
+                Flag { path: "/enabled", label: "Writing help", checked: page.edited.enabled, on }
+            }
+        }
+        for part in PARTS {
+            Group { key: "{part.name}", title: part.title, about: (!part.about.is_empty()).then(|| part.about.to_string()),
+                for field in part.fields.iter().copied() {
+                    FieldRow {
+                        key: "{field.path}",
+                        field,
+                        value: values.pointer(field.path).cloned().unwrap_or_default(),
+                        text: page.text(field.path),
+                        problem: page.problem(field.path),
+                        draft: page.draft(field.path),
+                        on,
+                    }
+                }
+                Extras { name: part.name, page: page.clone(), on }
+            }
+        }
+        Group { title: "Pause",
+            Row {
+                label: "Pause suggestions",
+                hint: "Stops suggestions in every app for a while. Nothing else changes.".to_string(),
+                below: page.said.get("pause").cloned().map(|words| rsx! { Failed { "{words}" } }),
+                if paused {
+                    Button { id: "resume", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Resume), "Resume" }
+                } else {
+                    Drafted {
+                        name: "pause_minutes",
+                        id: "pause-minutes",
+                        text: page.drafts.get("pause_minutes").cloned().unwrap_or_else(|| PAUSE_MINUTES.to_string()),
+                        class: "h-8 w-20",
+                        placeholder: "Minutes",
+                        on,
+                    }
+                    span { class: "text-sm text-muted-foreground", "minutes" }
+                    Button { id: "pause", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Pause), "Pause" }
+                }
+            }
+        }
+        Group { title: "Try it",
+            Row {
+                label: "Practice field",
+                hint: "Type here to try writing help with the saved settings. Nothing typed here is kept.".to_string(),
+                below: rsx! {
+                    Textarea {
+                        id: "practice",
+                        placeholder: "Type a sentence and stop for a moment",
+                        aria_label: "Practice field",
+                        rows: 4,
+                        value: page.draft("practice"),
+                        oninput: move |event: FormEvent| on.call(Act::Draft { name: "practice".into(), text: event.value() }),
+                    }
+                },
+            }
+        }
+        if page.unsaved() || page.refused.is_some() || wrong {
+            div { class: "sticky bottom-0 flex flex-col gap-2 rounded-lg border bg-background px-4 py-3 shadow-sm",
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    Says {
+                        if wrong {
+                            "Fix the fields marked above, then save."
+                        } else if page.saving {
+                            "Saving..."
+                        } else {
+                            "You have unsaved changes."
+                        }
+                    }
+                    div { class: "flex items-center gap-2",
+                        Button { id: "discard", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled: page.saving, onclick: move |_| on.call(Act::Discard), "Discard" }
+                        Button { id: "save", size: ButtonSize::Sm, disabled: page.saving || wrong || !page.unsaved(), onclick: move |_| on.call(Act::Save), "Save" }
+                    }
+                }
+                if let Some(refused) = &page.refused {
+                    Failed { "Not saved: {refused}" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn WritingView(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
+    rsx! {
+        Page { title: "Writing", about: "Help with text in any app: suggestions, typo fixes, emoji, snippets and actions on selected text.".to_string(),
+            match &page.shown {
+                Shown::Reading => rsx! { Says { "Reading writing help" } },
+                Shown::NotRunning => rsx! { Says { "Misa isn't running. Open Misa to see and change writing help." } },
+                Shown::Failed(error) => rsx! { Failed { "Writing help could not be read: {error}" } },
+                Shown::Live => rsx! { Live { page: page.clone(), now, on } },
+            }
+        }
+    }
+}
+
+/// The page with its state: each piece of work runs away from the page, and
+/// may ask for more work when it ends.
+#[component]
+pub fn WritingPage() -> Element {
+    let start = use_context::<Start>();
+    let shell = use_context::<Shell>();
+    let mut page = use_signal(Writing::default);
+    let data_dir = use_signal(|| start.data_dir.clone());
+
+    let carry_out = move |work: Vec<Do>| {
+        for first in work {
+            spawn(async move {
+                let mut queue = vec![first];
+                while let Some(next) = queue.pop() {
+                    let done = perform(next, &data_dir.peek().clone()).await;
+                    queue.extend(page.write().done(done));
+                }
+            });
+        }
+    };
+    use_effect(move || {
+        if (shell.nav)().open == Section::Writing {
+            let work = page.write().opened();
+            carry_out(work);
+        }
+    });
+
+    rsx! {
+        WritingView {
+            page: page.read().clone(),
+            now: now_ms(),
+            on: move |act: Act| {
+                let work = page.write().act(act);
+                carry_out(work);
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "writing_tests.rs"]
+mod tests;

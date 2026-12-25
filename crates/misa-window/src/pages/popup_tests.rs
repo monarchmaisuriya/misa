@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn snippet(name: &str, text: &str) -> Snippet {
-    Snippet { name: name.into(), text: text.into() }
+    Snippet { name: name.into(), text: text.into(), trigger: None }
 }
 
 fn html(popup: Popup) -> String {
@@ -48,7 +48,7 @@ fn act(popup: &mut Popup, act: Act, misa: &FakeMisa) -> bool {
 
 /// A running Misa that holds `selected`, answers Ask through `runner`, and has two snippets.
 fn misa(selected: Option<&'static str>, runner: &'static str, blocked: Option<&'static str>) -> FakeMisa {
-    let misa = FakeMisa::running(Arc::new(move |method, route, _| match (method, route) {
+    let misa = FakeMisa::running(Arc::new(move |method, route, body| match (method, route) {
         ("get", "/control/state") => {
             (200, json!({ "paused": false, "settings": settings_json(1), "ask": { "runner": runner, "blocked": blocked } }).to_string())
         }
@@ -63,6 +63,21 @@ fn misa(selected: Option<&'static str>, runner: &'static str, blocked: Option<&'
             .to_string(),
         ),
         ("post", "/control/snippets/paste") => (200, "{}".to_string()),
+        ("get", "/control/writing/actions") => (
+            200,
+            json!({ "actions": [
+                { "id": "rephrase", "title": "Rephrase", "group": "Rewrite", "needs_model": true },
+                { "id": "case_upper", "title": "UPPERCASE", "group": "Case", "needs_model": false },
+                { "id": "count", "title": "Count words", "group": "Tools", "needs_model": false },
+                { "id": "custom:shout", "title": "Shout it", "group": "Yours", "needs_model": true },
+            ] })
+            .to_string(),
+        ),
+        ("post", "/control/writing/run") => match body["id"].as_str() {
+            Some("count") => (200, json!({ "kind": "show", "text": "2 words, 10 characters", "pasting": false }).to_string()),
+            Some("rephrase") => (500, json!({ "error": "No model is chosen for actions on selected text." }).to_string()),
+            _ => (200, json!({ "kind": "replace", "text": "MILK, EGGS", "pasting": true }).to_string()),
+        },
         ("post", "/control/ask") => (200, json!({ "answer": "It is a **list**.", "data": [] }).to_string()),
         ("get", route) if route.starts_with("/search?") => {
             let item = |frame: i64| json!({ "type": "OCR", "content": { "frame_id": frame, "app_name": format!("App {frame}"), "text": "the passage", "timestamp": "2026-01-05T08:00:00Z" } });
@@ -81,6 +96,11 @@ fn changes(misa: &FakeMisa) -> Vec<(String, Value)> {
 
 fn selection(popup: &Popup) -> &Selection {
     let Popup::Selection(popup) = popup else { panic!("not the selected-text popup") };
+    popup
+}
+
+fn palette(popup: &Popup) -> &Palette {
+    let Popup::Palette(popup) = popup else { panic!("not the action list") };
     popup
 }
 
@@ -127,9 +147,10 @@ fn moving_stops_at_either_end() {
 }
 
 #[test]
-fn only_the_two_popups_are_known() {
+fn only_the_three_popups_are_known() {
     assert_eq!(Mode::from_argument("selection"), Some(Mode::Selection));
     assert_eq!(Mode::from_argument("snippets"), Some(Mode::Snippets));
+    assert_eq!(Mode::from_argument("palette"), Some(Mode::Palette));
     assert_eq!(Mode::from_argument("notes"), None);
 }
 
@@ -156,15 +177,16 @@ fn a_long_selection_shows_only_its_start() {
 #[test]
 fn each_popup_says_so_when_misa_is_not_running_or_holds_nothing() {
     let stopped = FakeMisa::stopped();
-    for mode in [Mode::Selection, Mode::Snippets] {
+    for mode in [Mode::Selection, Mode::Snippets, Mode::Palette] {
         let shown = html(opened(mode, &stopped));
         assert!(shown.contains("Misa isn&#39;t running. Start Misa, then press the shortcut again."), "{shown}");
         assert!(!shown.contains("<input"), "{shown}");
     }
     let nothing = html(opened(Mode::Selection, &misa(None, "ollama", None)));
-    assert!(nothing.contains("No text was selected. Select text in any app, then press Ctrl Option S."), "{nothing}");
+    assert!(nothing.contains("No text was selected. Select text in any app, then press the shortcut again."), "{nothing}");
     assert!(html(Popup::new(Mode::Selection)).contains("Reading the selected text"));
     assert!(html(Popup::new(Mode::Snippets)).contains("Reading snippets"));
+    assert!(html(Popup::new(Mode::Palette)).contains("Reading the actions"));
 }
 
 #[test]
@@ -315,8 +337,78 @@ fn the_snippet_popup_says_when_there_is_nothing_to_pick() {
 
 #[test]
 fn escape_ends_either_popup() {
-    for mode in [Mode::Selection, Mode::Snippets] {
+    for mode in [Mode::Selection, Mode::Snippets, Mode::Palette] {
         assert_eq!(Popup::new(mode).act(Act::Key(Pressed::Escape)), [Do::Quit]);
     }
     assert_eq!(run(perform(Do::Quit, Path::new("/nowhere"))), None);
+}
+
+#[test]
+fn the_action_list_filters_by_loose_match_and_moves_with_the_arrow_keys() {
+    let misa = misa(Some("milk, eggs"), "ollama", None);
+    let mut popup = opened(Mode::Palette, &misa);
+    let titles = |popup: &Popup| palette(popup).rows().into_iter().map(|action| action.title.clone()).collect::<Vec<_>>();
+    assert_eq!(palette(&popup).held, Held::Text("milk, eggs".into()));
+    assert_eq!(titles(&popup), ["Rephrase", "UPPERCASE", "Count words", "Shout it"]);
+    let shown = html(popup.clone());
+    assert!(shown.contains("milk, eggs") && shown.contains(r#"id="filter""#), "{shown}");
+    assert_eq!(shown.matches(r#"role="option""#).count(), 4);
+    assert_eq!(shown.matches(r#"aria-selected=true"#).count(), 1);
+    popup.act(Act::Key(Pressed::Down));
+    popup.act(Act::Key(Pressed::Down));
+    assert_eq!(palette(&popup).picked, 2);
+    popup.act(Act::Key(Pressed::Up));
+    assert_eq!(palette(&popup).picked, 1);
+    // Letters in order are enough, and a new filter picks the first row again.
+    popup.act(Act::Typed("cnt".into()));
+    assert_eq!((titles(&popup), palette(&popup).picked), (vec!["Count words".to_string()], 0));
+    popup.act(Act::Typed("zzzz".into()));
+    assert!(html(popup.clone()).contains("No action matches."));
+    assert!(popup.act(Act::Key(Pressed::Enter)).is_empty(), "nothing is picked");
+}
+
+#[test]
+fn a_replacing_action_is_run_on_the_held_text_with_paste_and_ends_the_popup() {
+    let misa = misa(Some("milk, eggs"), "ollama", None);
+    let mut popup = opened(Mode::Palette, &misa);
+    popup.act(Act::Typed("upper".into()));
+    let work = popup.act(Act::Key(Pressed::Enter));
+    assert_eq!(work, [Do::Run { id: "case_upper".into(), text: "milk, eggs".into() }]);
+    assert!(palette(&popup).running);
+    assert!(popup.act(Act::Key(Pressed::Enter)).is_empty() && popup.act(Act::Run(0)).is_empty(), "a second run was sent");
+    assert!(carry_out(&mut popup, work, &misa.data_dir()), "the popup stays open over the app Misa pastes into");
+    assert_eq!(changes(&misa), [("/control/writing/run".to_string(), json!({ "id": "case_upper", "text": "milk, eggs", "paste": true }))]);
+    // An action with nothing to show ends the popup too.
+    let mut popup = opened(Mode::Palette, &misa);
+    assert_eq!(popup.done(Done::Ran(Ok(recorder::Ran { kind: recorder::RanKind::Done, text: String::new(), pasting: false }))), [Do::Quit]);
+}
+
+#[test]
+fn an_action_that_answers_shows_its_text_and_a_failed_one_says_why() {
+    let misa = misa(Some("milk, eggs"), "ollama", None);
+    let mut popup = opened(Mode::Palette, &misa);
+    assert!(!act(&mut popup, Act::Run(2), &misa), "the popup ended before the answer was read");
+    assert_eq!(palette(&popup).result.as_deref(), Some("2 words, 10 characters"));
+    let shown = html(popup.clone());
+    assert!(shown.contains("2 words, 10 characters") && !shown.contains(r#"role="option""#), "{shown}");
+    // Typing goes back to the list.
+    popup.act(Act::Typed("re".into()));
+    assert_eq!(palette(&popup).result, None);
+    assert!(!act(&mut popup, Act::Key(Pressed::Enter), &misa));
+    assert_eq!(palette(&popup).failed.as_deref(), Some("The action did not run: No model is chosen for actions on selected text."));
+    assert!(!palette(&popup).running, "a failed action could not be tried again");
+    let shown = html(popup);
+    assert!(shown.contains("No model is chosen for actions on selected text.") && shown.contains(r#"role="alert""#), "{shown}");
+}
+
+#[test]
+fn without_selected_text_the_actions_are_listed_but_say_what_they_need() {
+    let misa = misa(None, "ollama", None);
+    let mut popup = opened(Mode::Palette, &misa);
+    assert_eq!(palette(&popup).held, Held::Nothing);
+    let shown = html(popup.clone());
+    assert_eq!(shown.matches(r#"role="option""#).count(), 4);
+    assert!(shown.contains("These actions need selected text. Select text in any app, then press the shortcut again."), "{shown}");
+    assert!(popup.act(Act::Key(Pressed::Enter)).is_empty() && popup.act(Act::Run(1)).is_empty());
+    assert!(changes(&misa).is_empty());
 }

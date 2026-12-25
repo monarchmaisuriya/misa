@@ -50,6 +50,7 @@ pub mod clipboard;
 pub mod selection;
 pub mod snippets;
 pub mod popups;
+pub mod writing;
 pub mod permission_watch;
 pub mod outside_plugins;
 pub mod plugins;

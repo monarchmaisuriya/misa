@@ -79,17 +79,45 @@ pub struct SettingsState {
     pub memory_notes: bool,
 }
 
-/// `[shortcuts]`, the way `shortcuts` takes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+/// `[shortcuts]`, the way `shortcuts` takes it. The palette and the three
+/// keys are filled with their starting values when Misa sends none.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct ShortcutsState {
     pub selection_popup: bool,
     pub snippet_picker: bool,
+    #[serde(default = "on")]
+    pub palette: bool,
+    #[serde(default = "selection_popup_key")]
+    pub selection_popup_key: String,
+    #[serde(default = "snippet_picker_key")]
+    pub snippet_picker_key: String,
+    #[serde(default = "palette_key")]
+    pub palette_key: String,
+}
+
+fn selection_popup_key() -> String {
+    "Control+Option+S".into()
+}
+
+fn snippet_picker_key() -> String {
+    "Control+Option+V".into()
+}
+
+fn palette_key() -> String {
+    "Option+Command+C".into()
 }
 
 impl Default for ShortcutsState {
     fn default() -> Self {
         let defaults = misa_config::Shortcuts::default();
-        ShortcutsState { selection_popup: defaults.selection_popup, snippet_picker: defaults.snippet_picker }
+        ShortcutsState {
+            selection_popup: defaults.selection_popup,
+            snippet_picker: defaults.snippet_picker,
+            palette: true,
+            selection_popup_key: selection_popup_key(),
+            snippet_picker_key: snippet_picker_key(),
+            palette_key: palette_key(),
+        }
     }
 }
 
@@ -193,7 +221,7 @@ pub async fn quit(data_dir: &Path) -> Result<()> {
 /// Which runner and model one agent job uses, as `/control/models` says.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct JobModels {
-    /// "notes", "ask" or "chat".
+    /// "notes", "ask", "chat" or "writing".
     pub job: String,
     /// What the job uses now.
     pub runner: String,
@@ -284,11 +312,14 @@ pub async fn reopen_with_key(data_dir: &Path, section: Option<&str>, replacing: 
     change(data_dir, "window", serde_json::json!({ "section": section, "replacing": replacing })).await
 }
 
-/// One saved snippet: a name to pick it by and the text it pastes.
+/// One saved snippet: a name to pick it by, the text it pastes, and the
+/// short text that pastes it when typed, if it has one.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Snippet {
     pub name: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
 }
 
 /// The text selected when the selected-text shortcut was pressed. Misa hands
@@ -593,6 +624,187 @@ pub async fn act_on_job(data_dir: &Path, id: i64, act: &str) -> Result<()> {
     request(data_dir, reqwest::Method::POST, &format!("jobs/{id}/{act}"), None).await.map(|_| ())
 }
 
+/// The writing help settings, whether it is working, and the key names a
+/// key text may use.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct WritingState {
+    pub settings: misa_writing::settings::WritingSettings,
+    pub status: WritingStatus,
+    #[serde(default)]
+    pub key_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WritingStatus {
+    pub running: bool,
+    /// Why it is not running, in plain words.
+    pub reason: Option<String>,
+    /// The two macOS grants writing help needs.
+    pub input_monitoring: bool,
+    pub accessibility: bool,
+    pub paused_until_ms: Option<i64>,
+    pub learned: Learned,
+    /// Set when AI actions send the selected text to a cloud model.
+    #[serde(default)]
+    pub cloud_notice: Option<String>,
+}
+
+/// How much Misa has learned from the person's own writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Learned {
+    pub phrases: u64,
+    pub names: u64,
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn writing(data_dir: &Path) -> Result<Option<WritingState>> {
+    read(data_dir, "writing").await
+}
+
+/// Saves every writing help setting at once. Misa saves nothing when it
+/// refuses, and says which setting is wrong.
+pub async fn set_writing(data_dir: &Path, settings: &misa_writing::settings::WritingSettings) -> Result<WritingState> {
+    let reply = request(data_dir, reqwest::Method::PUT, "writing", Some(serde_json::json!({ "settings": settings }))).await?;
+    Ok(serde_json::from_str(&reply)?)
+}
+
+/// The actions that can be run on selected text now. `Ok(None)` when Misa
+/// is not running.
+pub async fn writing_actions(data_dir: &Path) -> Result<Option<Vec<misa_writing::actions::Action>>> {
+    #[derive(Deserialize)]
+    struct List {
+        actions: Vec<misa_writing::actions::Action>,
+    }
+    Ok(read::<List>(data_dir, "writing/actions").await?.map(|list| list.actions))
+}
+
+/// What became of an action: new text for the selection, text to read, or
+/// nothing more to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RanKind {
+    Replace,
+    Show,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Ran {
+    pub kind: RanKind,
+    #[serde(default)]
+    pub text: String,
+    /// Misa is pasting the new text over the selection.
+    #[serde(default)]
+    pub pasting: bool,
+}
+
+/// Runs the action `id` on `text`. With `paste`, Misa pastes a replacement
+/// over the selection itself.
+pub async fn run_writing_action(data_dir: &Path, id: &str, text: &str, paste: bool) -> Result<Ran> {
+    let body = serde_json::json!({ "id": id, "text": text, "paste": paste });
+    let reply = request(data_dir, reqwest::Method::POST, "writing/run", Some(body)).await?;
+    Ok(serde_json::from_str(&reply)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ExtensionList {
+    pub enabled: bool,
+    /// Where add-ons are put to be found.
+    pub folder: String,
+    pub extensions: Vec<Extension>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Extension {
+    pub identifier: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub version: String,
+    /// "on", "off", "changed" (its files changed since it was turned on) or
+    /// "invalid".
+    pub state: String,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<ExtensionAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ExtensionAction {
+    pub id: String,
+    pub title: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn writing_extensions(data_dir: &Path) -> Result<Option<ExtensionList>> {
+    read(data_dir, "writing/extensions").await
+}
+
+/// Turns one add-on on or off and returns the list as it is afterwards.
+pub async fn switch_writing_extension(data_dir: &Path, identifier: &str, on: bool) -> Result<ExtensionList> {
+    let to = if on { "on" } else { "off" };
+    let reply = request(data_dir, reqwest::Method::POST, &format!("writing/extensions/{identifier}/{to}"), None).await?;
+    Ok(serde_json::from_str(&reply)?)
+}
+
+/// What writing help did, in counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct WritingCounts {
+    pub shown: u64,
+    pub accepted: u64,
+    pub words_accepted: u64,
+    pub typos_fixed: u64,
+    pub snippets_expanded: u64,
+    pub emoji_inserted: u64,
+    pub actions_run: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WritingDay {
+    /// "YYYY-MM-DD".
+    pub day: String,
+    #[serde(flatten)]
+    pub counts: WritingCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WritingStats {
+    pub enabled: bool,
+    pub total: WritingCounts,
+    pub average_wait_ms: Option<u64>,
+    #[serde(default)]
+    pub days: Vec<WritingDay>,
+}
+
+/// `Ok(None)` when Misa is not running.
+pub async fn writing_stats(data_dir: &Path) -> Result<Option<WritingStats>> {
+    read(data_dir, "writing/stats").await
+}
+
+/// Empties the counts and returns them as they are afterwards.
+pub async fn clear_writing_stats(data_dir: &Path) -> Result<WritingStats> {
+    Ok(serde_json::from_str(&request(data_dir, reqwest::Method::DELETE, "writing/stats", None).await?)?)
+}
+
+/// Pauses writing help for `minutes`; 0 resumes it. Returns when the pause
+/// ends, if one is on.
+pub async fn pause_writing(data_dir: &Path, minutes: u32) -> Result<Option<i64>> {
+    #[derive(Deserialize)]
+    struct Paused {
+        paused_until_ms: Option<i64>,
+    }
+    let reply = request(data_dir, reqwest::Method::POST, "writing/pause", Some(serde_json::json!({ "minutes": minutes }))).await?;
+    Ok(serde_json::from_str::<Paused>(&reply)?.paused_until_ms)
+}
+
+/// Forgets the phrases and names Misa learned from the person's writing.
+pub async fn forget_learned(data_dir: &Path) -> Result<Learned> {
+    Ok(serde_json::from_str(&request(data_dir, reqwest::Method::DELETE, "writing/learned", None).await?)?)
+}
+
 const NOT_RUNNING: &str = "Misa isn't running";
 
 #[cfg(test)]
@@ -720,5 +932,90 @@ mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         std::fs::write(dir.path().join("config.toml"), format!("api_port = {port}\n")).unwrap();
         assert_eq!(state(dir.path()).await.unwrap(), None);
+    }
+
+    #[test]
+    fn an_older_engine_s_shortcuts_read_with_today_s_keys_and_the_palette_on() {
+        let old: ShortcutsState = serde_json::from_str(r#"{"selection_popup":false,"snippet_picker":true}"#).unwrap();
+        assert_eq!(
+            old,
+            ShortcutsState {
+                selection_popup: false,
+                snippet_picker: true,
+                palette: true,
+                selection_popup_key: "Control+Option+S".into(),
+                snippet_picker_key: "Control+Option+V".into(),
+                palette_key: "Option+Command+C".into(),
+            }
+        );
+        assert_eq!(ShortcutsState { selection_popup: true, ..old }, ShortcutsState::default());
+    }
+
+    #[test]
+    fn a_snippet_without_a_trigger_leaves_the_key_out() {
+        let plain = Snippet { name: "Address".into(), text: "1 Road".into(), trigger: None };
+        assert_eq!(serde_json::to_value(&plain).unwrap(), serde_json::json!({ "name": "Address", "text": "1 Road" }));
+        assert_eq!(serde_json::from_str::<Snippet>(r#"{"name":"Address","text":"1 Road"}"#).unwrap(), plain);
+        let typed = Snippet { trigger: Some(";addr".into()), ..plain };
+        assert_eq!(serde_json::to_value(&typed).unwrap(), serde_json::json!({ "name": "Address", "text": "1 Road", "trigger": ";addr" }));
+    }
+
+    #[tokio::test]
+    async fn the_writing_routes_are_asked_with_their_methods_and_bodies() {
+        use crate::fake_misa::FakeMisa;
+        let state = serde_json::json!({
+            "settings": misa_writing::settings::WritingSettings::default(),
+            "status": { "running": false, "reason": "Writing help is off", "input_monitoring": true, "accessibility": false,
+                "paused_until_ms": null, "learned": { "phrases": 4, "names": 2 } },
+            "key_names": ["Tab", "Grave"],
+        })
+        .to_string();
+        let misa = FakeMisa::running(std::sync::Arc::new(move |method, route, _| {
+            let body = match (method, route) {
+                (_, "/control/writing") => state.clone(),
+                ("get", "/control/writing/actions") => r#"{"actions":[{"id":"copy","title":"Copy","group":"Clipboard","needs_model":false}]}"#.into(),
+                ("post", "/control/writing/run") => r#"{"kind":"show","text":"3 words","pasting":false}"#.into(),
+                (_, "/control/writing/stats") => r#"{"enabled":true,"total":{"shown":3,"accepted":2,"words_accepted":9,"typos_fixed":1,"snippets_expanded":0,"emoji_inserted":0,"actions_run":5},"average_wait_ms":310,"days":[{"day":"2026-12-24","shown":3,"accepted":2,"words_accepted":9,"typos_fixed":1,"snippets_expanded":0,"emoji_inserted":0,"actions_run":5}]}"#.into(),
+                ("post", "/control/writing/pause") => r#"{"paused_until_ms":900000}"#.into(),
+                ("delete", "/control/writing/learned") => r#"{"phrases":0,"names":0}"#.into(),
+                ("post", "/control/writing/extensions/com.example.tools/off") | ("get", "/control/writing/extensions") => r#"{"enabled":true,"folder":"/data/extensions","extensions":[{"identifier":"com.example.tools","name":"Tools","description":"","version":"1","state":"changed","error":null,"actions":[{"id":"ext:com.example.tools:0","title":"Shout","type":"shortcut"}]}]}"#.into(),
+                _ => return (404, r#"{"error":"no such route"}"#.into()),
+            };
+            (200, body)
+        }));
+        let dir = &misa.data_dir();
+        let read = writing(dir).await.unwrap().unwrap();
+        assert_eq!(read.status.reason.as_deref(), Some("Writing help is off"));
+        assert_eq!((read.status.learned.phrases, read.status.learned.names, read.status.accessibility), (4, 2, false));
+        assert_eq!(read.key_names, ["Tab", "Grave"]);
+        assert_eq!(set_writing(dir, &read.settings).await.unwrap(), read);
+        assert_eq!(writing_actions(dir).await.unwrap().unwrap()[0].id, "copy");
+        let ran = run_writing_action(dir, "count", "one two three", true).await.unwrap();
+        assert_eq!((ran.kind, ran.text.as_str(), ran.pasting), (RanKind::Show, "3 words", false));
+        let listed = writing_extensions(dir).await.unwrap().unwrap();
+        assert_eq!((listed.extensions[0].state.as_str(), listed.extensions[0].actions[0].title.as_str()), ("changed", "Shout"));
+        assert_eq!(switch_writing_extension(dir, "com.example.tools", false).await.unwrap(), listed);
+        let stats = writing_stats(dir).await.unwrap().unwrap();
+        assert_eq!((stats.total.words_accepted, stats.average_wait_ms, stats.days[0].day.as_str(), stats.days[0].counts.actions_run), (9, Some(310), "2026-12-24", 5));
+        assert_eq!(clear_writing_stats(dir).await.unwrap(), stats);
+        assert_eq!(pause_writing(dir, 15).await.unwrap(), Some(900000));
+        assert_eq!(forget_learned(dir).await.unwrap(), Learned { phrases: 0, names: 0 });
+        let sent: Vec<_> = misa.all_sent().into_iter().filter(|(method, _, _)| method != "get").collect();
+        assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("put", "/control/writing"));
+        assert_eq!(sent[0].2, serde_json::json!({ "settings": read.settings }));
+        assert_eq!(sent[1].2, serde_json::json!({ "id": "count", "text": "one two three", "paste": true }));
+        assert_eq!(sent[2].1, "/control/writing/extensions/com.example.tools/off");
+        assert_eq!((sent[3].0.as_str(), sent[3].1.as_str()), ("delete", "/control/writing/stats"));
+        assert_eq!(sent[4].2, serde_json::json!({ "minutes": 15 }));
+        assert_eq!((sent[5].0.as_str(), sent[5].1.as_str()), ("delete", "/control/writing/learned"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_writing_save_comes_back_in_misa_s_words() {
+        use crate::fake_misa::FakeMisa;
+        let misa = FakeMisa::running(std::sync::Arc::new(|_, _, _| (400, r#"{"error":"suggestions.max_words: needs 1 to 40"}"#.into())));
+        let refused = set_writing(&misa.data_dir(), &misa_writing::settings::WritingSettings::default()).await.unwrap_err();
+        assert_eq!(refused.to_string(), "suggestions.max_words: needs 1 to 40");
+        assert_eq!(writing(&FakeMisa::stopped().data_dir()).await.unwrap(), None);
     }
 }

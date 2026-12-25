@@ -64,6 +64,7 @@ pub mod incognito;
 pub mod live_ignore;
 pub mod platform;
 pub mod tree;
+pub mod typing;
 pub mod url_filter;
 
 // Re-exports

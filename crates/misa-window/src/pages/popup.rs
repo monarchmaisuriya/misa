@@ -1,9 +1,11 @@
-//! The two popups Misa opens over the app the reader is in: one for the text
+//! The three popups Misa opens over the app the reader is in: one for the text
 //! selected when its shortcut was pressed (ask about it, or search the
-//! recordings for it), and one that picks a saved snippet to paste. A popup
-//! needs no data key: Misa does the reading and the pasting.
+//! recordings for it), one that picks a saved snippet to paste, and one that
+//! picks an action to run on the selected text. A popup needs no data key:
+//! Misa does the reading, the running and the pasting.
 
 use dioxus::prelude::*;
+use misa_writing::actions::Action;
 use std::path::{Path, PathBuf};
 
 use crate::app::Mode;
@@ -84,6 +86,8 @@ pub enum Act {
     Cancel,
     /// A click on a snippet row, by its place among the rows shown.
     Paste(usize),
+    /// A click on an action row, by its place among the rows shown.
+    Run(usize),
 }
 
 /// Work the popup hands to Misa, or its own end.
@@ -94,6 +98,9 @@ pub enum Do {
     Ask { question: String, runner: String },
     Search(String),
     Paste(String),
+    ReadActions,
+    /// Runs the action `id` on the selected text; Misa pastes a replacement itself.
+    Run { id: String, text: String },
     Quit,
 }
 
@@ -113,6 +120,8 @@ pub enum Done {
     Asked(Result<Option<String>, String>),
     Searched(Result<Option<Vec<Place>>, String>),
     Pasted(Result<(), String>),
+    Actions(Held, Actions),
+    Ran(Result<recorder::Ran, String>),
 }
 
 pub async fn perform(todo: Do, data_dir: &Path) -> Option<Done> {
@@ -150,6 +159,19 @@ pub async fn perform(todo: Do, data_dir: &Path) -> Option<Done> {
                 .map_err(|error| format!("{error:#}")),
         ),
         Do::Paste(name) => Done::Pasted(recorder::paste_snippet(data_dir, &name).await.map_err(|error| format!("{error:#}"))),
+        Do::ReadActions => match recorder::writing_actions(data_dir).await {
+            Err(error) => Done::Actions(Held::Nothing, Actions::Failed(format!("{error:#}"))),
+            Ok(None) => Done::Actions(Held::NotRunning, Actions::NotRunning),
+            Ok(Some(list)) => {
+                let held = match recorder::take_selection(data_dir).await {
+                    Err(error) => Held::Failed(format!("{error:#}")),
+                    Ok(Some(text)) if !text.trim().is_empty() => Held::Text(text),
+                    Ok(_) => Held::Nothing,
+                };
+                Done::Actions(held, Actions::List(list))
+            }
+        },
+        Do::Run { id, text } => Done::Ran(recorder::run_writing_action(data_dir, &id, &text, true).await.map_err(|error| format!("{error:#}"))),
     })
 }
 
@@ -236,7 +258,7 @@ impl Selection {
                 self.shown = Shown::Working("Searching your recordings...");
                 return vec![Do::Search(search_words(text))];
             }
-            Act::Send | Act::Key(_) | Act::Paste(_) => {}
+            Act::Send | Act::Key(_) | Act::Paste(_) | Act::Run(_) => {}
         }
         Vec::new()
     }
@@ -252,7 +274,7 @@ impl Selection {
             Done::Asked(Err(error)) => self.shown = Shown::Failed(error),
             Done::Searched(Ok(Some(found))) => self.shown = Shown::Found(found),
             Done::Searched(Err(error)) => self.shown = Shown::Failed(format!("Search failed: {error}")),
-            Done::Snippets(_) | Done::Pasted(_) => {}
+            Done::Snippets(_) | Done::Pasted(_) | Done::Actions(..) | Done::Ran(_) => {}
         }
     }
 }
@@ -308,7 +330,7 @@ impl Snippets {
             Act::Key(Pressed::Down) => self.picked = moved(self.picked, self.rows().len(), 1),
             Act::Key(Pressed::Enter) => return self.paste(self.picked),
             Act::Paste(row) => return self.paste(row),
-            Act::Key(Pressed::Escape) | Act::Ask | Act::Search | Act::Send | Act::Cancel => {}
+            Act::Key(Pressed::Escape) | Act::Ask | Act::Search | Act::Send | Act::Cancel | Act::Run(_) => {}
         }
         Vec::new()
     }
@@ -322,7 +344,96 @@ impl Snippets {
                 self.pasting = false;
                 self.failed = Some(format!("Could not paste: {error}"));
             }
-            Done::Selection(..) | Done::Asked(_) | Done::Searched(_) => {}
+            Done::Selection(..) | Done::Asked(_) | Done::Searched(_) | Done::Actions(..) | Done::Ran(_) => {}
+        }
+        Vec::new()
+    }
+}
+
+/// The actions Misa can run on selected text, as it listed them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Actions {
+    Reading,
+    NotRunning,
+    Failed(String),
+    List(Vec<Action>),
+}
+
+/// The action list: a filter, the actions it keeps, and what the last run
+/// came to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Palette {
+    pub held: Held,
+    pub listed: Actions,
+    pub filter: String,
+    /// The picked row, counted among the rows shown.
+    pub picked: usize,
+    /// An action is running; a second one is not sent.
+    pub running: bool,
+    pub failed: Option<String>,
+    /// The text an action answered with, shown in place of the list.
+    pub result: Option<String>,
+}
+
+impl Palette {
+    fn new() -> Self {
+        Self { held: Held::Reading, listed: Actions::Reading, filter: String::new(), picked: 0, running: false, failed: None, result: None }
+    }
+
+    /// The actions the filter keeps, best match first; all of them in Misa's
+    /// order while the filter is empty.
+    pub fn rows(&self) -> Vec<&Action> {
+        let Actions::List(list) = &self.listed else { return Vec::new() };
+        misa_writing::actions::search(self.filter.trim(), list, list.len())
+    }
+
+    fn run(&mut self, row: usize) -> Vec<Do> {
+        let Held::Text(text) = &self.held else { return Vec::new() };
+        if self.running || self.result.is_some() {
+            return Vec::new();
+        }
+        let Some(id) = self.rows().get(row).map(|action| action.id.clone()) else { return Vec::new() };
+        let text = text.clone();
+        self.running = true;
+        self.failed = None;
+        vec![Do::Run { id, text }]
+    }
+
+    fn act(&mut self, act: Act) -> Vec<Do> {
+        match act {
+            Act::Typed(text) => {
+                self.filter = text;
+                self.picked = 0;
+                self.result = None;
+            }
+            Act::Key(Pressed::Up) => self.picked = moved(self.picked, self.rows().len(), -1),
+            Act::Key(Pressed::Down) => self.picked = moved(self.picked, self.rows().len(), 1),
+            Act::Key(Pressed::Enter) => return self.run(self.picked),
+            Act::Run(row) => return self.run(row),
+            Act::Key(Pressed::Escape) | Act::Ask | Act::Search | Act::Send | Act::Cancel | Act::Paste(_) => {}
+        }
+        Vec::new()
+    }
+
+    fn done(&mut self, done: Done) -> Vec<Do> {
+        match done {
+            Done::Actions(held, listed) => {
+                self.held = held;
+                self.listed = listed;
+            }
+            Done::Ran(Ok(ran)) => match ran.kind {
+                // Misa pastes a replacement into the app behind the popup once the popup is gone.
+                recorder::RanKind::Replace | recorder::RanKind::Done => return vec![Do::Quit],
+                recorder::RanKind::Show => {
+                    self.running = false;
+                    self.result = Some(ran.text);
+                }
+            },
+            Done::Ran(Err(error)) => {
+                self.running = false;
+                self.failed = Some(format!("The action did not run: {error}"));
+            }
+            Done::Selection(..) | Done::Snippets(_) | Done::Asked(_) | Done::Searched(_) | Done::Pasted(_) => {}
         }
         Vec::new()
     }
@@ -333,6 +444,7 @@ impl Snippets {
 pub enum Popup {
     Selection(Selection),
     Snippets(Snippets),
+    Palette(Palette),
 }
 
 impl Popup {
@@ -340,6 +452,7 @@ impl Popup {
         match mode {
             Mode::Selection => Popup::Selection(Selection::new()),
             Mode::Snippets => Popup::Snippets(Snippets::new()),
+            Mode::Palette => Popup::Palette(Palette::new()),
         }
     }
 
@@ -347,6 +460,7 @@ impl Popup {
         match self {
             Popup::Selection(_) => vec![Do::ReadSelection],
             Popup::Snippets(_) => vec![Do::ReadSnippets],
+            Popup::Palette(_) => vec![Do::ReadActions],
         }
     }
 
@@ -357,6 +471,7 @@ impl Popup {
         match self {
             Popup::Selection(popup) => popup.act(act),
             Popup::Snippets(popup) => popup.act(act),
+            Popup::Palette(popup) => popup.act(act),
         }
     }
 
@@ -367,6 +482,7 @@ impl Popup {
                 Vec::new()
             }
             Popup::Snippets(popup) => popup.done(done),
+            Popup::Palette(popup) => popup.done(done),
         }
     }
 
@@ -375,6 +491,7 @@ impl Popup {
         match self {
             Popup::Selection(popup) => matches!(popup.held, Held::Text(_)),
             Popup::Snippets(popup) => matches!(&popup.listed, Listed::List(list) if !list.is_empty()),
+            Popup::Palette(popup) => matches!(&popup.listed, Actions::List(list) if !list.is_empty()),
         }
     }
 }
@@ -399,7 +516,7 @@ fn SelectionView(popup: Selection, on: EventHandler<Act>) -> Element {
     let text = match &popup.held {
         Held::Reading => return rsx! { Says { "Reading the selected text" } },
         Held::NotRunning => return rsx! { Failed { {STOPPED} } },
-        Held::Nothing => return rsx! { Says { "No text was selected. Select text in any app, then press Ctrl Option S." } },
+        Held::Nothing => return rsx! { Says { "No text was selected. Select text in any app, then press the shortcut again." } },
         Held::Failed(error) => return rsx! { Failed { "Could not read the selected text: {error}" } },
         Held::Text(text) => text,
     };
@@ -513,6 +630,81 @@ fn SnippetsView(popup: Snippets, on: EventHandler<Act>) -> Element {
     }
 }
 
+#[component]
+fn PaletteView(popup: Palette, on: EventHandler<Act>) -> Element {
+    let list = match &popup.listed {
+        Actions::Reading => return rsx! { Says { "Reading the actions" } },
+        Actions::NotRunning => return rsx! { Failed { {STOPPED} } },
+        Actions::Failed(error) => return rsx! { Failed { "Could not read the actions: {error}" } },
+        Actions::List(list) => list,
+    };
+    if list.is_empty() {
+        return rsx! { Says { "Every action is switched off. Switch some on in Misa's Settings, under Writing." } };
+    }
+    let rows = popup.rows();
+    let has_text = matches!(popup.held, Held::Text(_));
+    rsx! {
+        match &popup.held {
+            Held::Text(text) => rsx! {
+                p { id: "selected-text", class: "rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground", {preview(text, SNIPPET_PREVIEW)} }
+            },
+            Held::Failed(error) => rsx! { Failed { "Could not read the selected text: {error}" } },
+            _ => rsx! { Says { "These actions need selected text. Select text in any app, then press the shortcut again." } },
+        }
+        Input {
+            id: "filter",
+            placeholder: "Find an action",
+            value: popup.filter.clone(),
+            oninput: move |event: FormEvent| on.call(Act::Typed(event.value())),
+            onmounted: focus,
+        }
+        if let Some(failed) = &popup.failed {
+            Failed { "{failed}" }
+        }
+        if popup.running {
+            Says { "Running the action..." }
+        }
+        if let Some(result) = &popup.result {
+            div { id: "result", class: "flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto",
+                p { class: "text-sm whitespace-pre-wrap", "{result}" }
+                p { class: "text-sm text-muted-foreground", "Type to pick another action, or press Escape to close." }
+            }
+        } else {
+            if rows.is_empty() {
+                Says { "No action matches." }
+            }
+            div { role: "listbox", "aria-label": "Actions", class: "flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto",
+                onkeydown: leave_enter_to_the_button,
+                for (at, action) in rows.into_iter().enumerate() {
+                    button {
+                        key: "{action.id}",
+                        r#type: "button",
+                        role: "option",
+                        "aria-selected": at == popup.picked,
+                        disabled: popup.running || !has_text,
+                        class: if at == popup.picked { "flex w-full shrink-0 items-baseline justify-between gap-2 rounded-md bg-accent px-2 py-1.5 text-left text-sm text-accent-foreground" } else { "flex w-full shrink-0 items-baseline justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/50" },
+                        onclick: move |_| on.call(Act::Run(at)),
+                        span { class: "truncate font-medium", "{action.title}" }
+                        span { class: "shrink-0 text-muted-foreground", "{action.group}" }
+                        // Mounted again each time the pick moves, which keeps the picked row in view.
+                        if at == popup.picked {
+                            span {
+                                class: "hidden",
+                                onmounted: move |event: MountedEvent| {
+                                    spawn(async move {
+                                        let options = ScrollToOptions { behavior: ScrollBehavior::Instant, vertical: ScrollLogicalPosition::Nearest, horizontal: ScrollLogicalPosition::Nearest };
+                                        let _ = event.scroll_to_with_options(options).await;
+                                    });
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The popup's page. Its keys work wherever the cursor is: the frame takes
 /// them when no field holds the cursor.
 #[component]
@@ -543,6 +735,7 @@ pub fn PopupView(popup: Popup, on: EventHandler<Act>) -> Element {
             match popup {
                 Popup::Selection(popup) => rsx! { SelectionView { popup, on } },
                 Popup::Snippets(popup) => rsx! { SnippetsView { popup, on } },
+                Popup::Palette(popup) => rsx! { PaletteView { popup, on } },
             }
         }
     }

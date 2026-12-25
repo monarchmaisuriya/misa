@@ -37,8 +37,8 @@ fn live() -> Settings {
     let mut settings = Settings::default();
     assert!(settings.read(Ok(Some(values())), Path::new("/nowhere")));
     settings.heard_snippets(Ok(Some(vec![
-        Snippet { name: "Address".into(), text: "1 Main St".into() },
-        Snippet { name: "Sign-off".into(), text: "Thanks".into() },
+        Snippet { name: "Address".into(), text: "1 Main St".into(), trigger: None },
+        Snippet { name: "Sign-off".into(), text: "Thanks".into(), trigger: None },
     ])));
     settings.heard_goals(Ok(Some("Ship the billing page".into())));
     settings.heard_daily_note(Ok(Some(daily(true, "18:00", "Write what I did today."))));
@@ -86,6 +86,22 @@ fn misa(refuse: Option<&'static str>) -> FakeMisa {
     }))
 }
 
+/// The whole shortcuts table as the fixture's Misa has it, with `changed` laid over it.
+fn shortcuts(changed: Value) -> Value {
+    let mut all = json!({
+        "selection_popup": true,
+        "snippet_picker": true,
+        "palette": true,
+        "selection_popup_key": "Control+Option+S",
+        "snippet_picker_key": "Control+Option+V",
+        "palette_key": "Option+Command+C",
+    });
+    for (name, value) in changed.as_object().unwrap() {
+        all[name] = value.clone();
+    }
+    all
+}
+
 #[test]
 fn each_control_sends_its_kind_and_value() {
     let mut settings = live();
@@ -112,8 +128,9 @@ fn each_control_sends_its_kind_and_value() {
         ("voice:shortcut:ctrl+option+d", json!({"kind":"voice","value":{"shortcut":"ctrl+option+d","spoken_replies":false}})),
         ("voice:shortcut:off", json!({"kind":"voice","value":{"shortcut":"off","spoken_replies":false}})),
         ("voice:spoken_replies", json!({"kind":"voice","value":{"shortcut":"ctrl+option+space","spoken_replies":true}})),
-        ("shortcuts:selection_popup", json!({"kind":"shortcuts","value":{"selection_popup":false,"snippet_picker":true}})),
-        ("shortcuts:snippet_picker", json!({"kind":"shortcuts","value":{"selection_popup":true,"snippet_picker":false}})),
+        ("shortcuts:selection_popup", json!({"kind":"shortcuts","value":shortcuts(json!({"selection_popup":false}))})),
+        ("shortcuts:snippet_picker", json!({"kind":"shortcuts","value":shortcuts(json!({"snippet_picker":false}))})),
+        ("shortcuts:palette", json!({"kind":"shortcuts","value":shortcuts(json!({"palette":false}))})),
     ] {
         assert_eq!(setting(settings.act(Act::Press(id.to_string()))), sent, "pressing {id}");
     }
@@ -172,6 +189,71 @@ fn snippets_are_saved_by_name_and_removed_as_a_whole_list() {
     settings.act(Act::Type(Field::SnippetText, "  ".into()));
     assert_eq!(settings.act(Act::SaveSnippet), None);
     assert_eq!(list(settings.act(Act::RemoveSnippet("Sign-off".into()))), [pair("Address", "1 Main St")]);
+}
+
+#[test]
+fn a_snippet_s_trigger_is_optional_and_checked_before_it_is_sent() {
+    let triggers = |sent: Option<Send>| match sent {
+        Some(Send::Snippets(list)) => list.into_iter().map(|snippet| (snippet.name, snippet.trigger)).collect::<Vec<_>>(),
+        other => panic!("expected the snippet list, got {other:?}"),
+    };
+    let mut settings = live();
+    settings.act(Act::Type(Field::SnippetName, "Zoom".into()));
+    settings.act(Act::Type(Field::SnippetText, "link".into()));
+    for (typed, problem) in [("a b", "A trigger cannot contain spaces"), (";", "A trigger needs 2 to 32 characters")] {
+        settings.act(Act::Type(Field::SnippetTrigger, typed.into()));
+        assert_eq!(settings.act(Act::SaveSnippet), None, "{typed:?}");
+        assert_eq!(settings.refused.get("snippets").map(String::as_str), Some(problem));
+        // The typed snippet stays so it can be corrected.
+        assert_eq!((settings.typed.snippet_name.as_str(), settings.typed.snippet_trigger.as_str()), ("Zoom", typed));
+        assert!(html(SettingsPage::NotesMemory, settings.clone()).contains(problem));
+    }
+    settings.act(Act::Type(Field::SnippetTrigger, " ;zoom ".into()));
+    assert_eq!(triggers(settings.act(Act::SaveSnippet)).last(), Some(&("Zoom".to_string(), Some(";zoom".to_string()))));
+    assert_eq!(settings.refused.get("snippets"), None);
+    assert_eq!(settings.typed.snippet_trigger, "");
+    // A snippet saved without a trigger has none, and picking a saved one shows its trigger.
+    settings.heard_snippets(Ok(Some(vec![Snippet { name: "Address".into(), text: "1 Main St".into(), trigger: Some(";addr".into()) }])));
+    assert!(html(SettingsPage::NotesMemory, settings.clone()).contains(";addr"));
+    settings.act(Act::EditSnippet("Address".into()));
+    assert_eq!(settings.typed.snippet_trigger, ";addr");
+    settings.act(Act::Type(Field::SnippetTrigger, "".into()));
+    assert_eq!(triggers(settings.act(Act::SaveSnippet)), [("Address".to_string(), None)]);
+}
+
+#[test]
+fn a_popup_key_is_checked_then_sent_with_the_whole_shortcuts_table() {
+    let misa = misa(Some("Command+K"));
+    let mut settings = live();
+    let drawn = html(SettingsPage::NotesMemory, settings.clone());
+    for saved in ["Control+Option+S", "Control+Option+V", "Option+Command+C"] {
+        assert!(drawn.contains(&format!("value=\"{saved}\"")), "{saved} is not in a field");
+    }
+    // A key that has not been changed sends nothing.
+    assert_eq!(settings.act(Act::SaveShortcutKey("palette_key")), None);
+    settings.act(Act::Type(Field::ShortcutKey("palette_key"), "Option+Banana".into()));
+    assert_eq!(settings.act(Act::SaveShortcutKey("palette_key")), None);
+    let problem = settings.refused.get("palette_key").cloned().unwrap();
+    assert!(problem.contains("\"Banana\" is not a key name"), "{problem}");
+    let drawn = html(SettingsPage::NotesMemory, settings.clone());
+    assert!(drawn.contains("is not a key name") && drawn.contains("value=\"Option+Banana\""), "the typed key and its problem stay");
+    // A bare key would fire while typing, so a popup key needs a modifier.
+    settings.act(Act::Type(Field::ShortcutKey("palette_key"), "k".into()));
+    assert_eq!(settings.act(Act::SaveShortcutKey("palette_key")), None);
+    assert_eq!(settings.refused.get("palette_key").map(String::as_str), Some("Add Control, Option or Command, so the key does not fire while you type."));
+    // A good key is sent in its plain spelling; a refusal keeps what was typed.
+    settings.act(Act::Type(Field::ShortcutKey("palette_key"), " cmd + k ".into()));
+    let change = settings.act(Act::SaveShortcutKey("palette_key")).unwrap();
+    assert_eq!(settings.refused.get("palette_key"), None);
+    assert_eq!(change, Send::ShortcutKey { name: "palette_key", value: shortcuts(json!({"palette_key": "Command+K"})) });
+    let ended = run(send(&misa.data_dir(), change.clone()));
+    assert_eq!(misa.sent(), ("post".into(), "/control/settings".into(), json!({"kind": "shortcuts", "value": shortcuts(json!({"palette_key": "Command+K"}))})));
+    assert!(!settings.sent(change.kind(), ended));
+    assert_eq!(settings.typed.shortcut_keys.get("palette_key").map(String::as_str), Some(" cmd + k "));
+    assert!(settings.refused.contains_key("palette_key"));
+    // An accepted key clears the typed text, so the field shows what Misa saved.
+    assert!(settings.sent("palette_key", Ok(())));
+    assert_eq!(settings.typed.shortcut_keys.get("palette_key"), None);
 }
 
 #[test]
@@ -437,6 +519,7 @@ fn without_misa_the_settings_come_from_config_toml_and_cannot_be_changed() {
         Act::SaveGoals,
         Act::SaveSnippet,
         Act::RemoveSnippet("Address".into()),
+        Act::SaveShortcutKey("palette_key"),
         Act::SaveInstructions("Slack".into()),
     ] {
         settings.typed.app = "Signal".into();

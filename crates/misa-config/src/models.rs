@@ -29,15 +29,21 @@ pub enum ModelJob {
     Notes,
     Ask,
     Chat,
+    /// Actions on selected text and longer drafts.
+    Writing,
 }
 
 impl ModelJob {
+    /// Every job, in the order Settings lists them.
+    pub const ALL: [ModelJob; 4] = [ModelJob::Notes, ModelJob::Ask, ModelJob::Chat, ModelJob::Writing];
+
     /// The table name in models.toml.
     pub fn name(self) -> &'static str {
         match self {
             ModelJob::Notes => "notes",
             ModelJob::Ask => "ask",
             ModelJob::Chat => "chat",
+            ModelJob::Writing => "writing",
         }
     }
 }
@@ -54,6 +60,7 @@ pub struct ModelsConfig {
     pub notes: ModelChoice,
     pub ask: ModelChoice,
     pub chat: ModelChoice,
+    pub writing: ModelChoice,
 }
 
 impl ModelsConfig {
@@ -62,6 +69,7 @@ impl ModelsConfig {
             ModelJob::Notes => &self.notes,
             ModelJob::Ask => &self.ask,
             ModelJob::Chat => &self.chat,
+            ModelJob::Writing => &self.writing,
         }
     }
 }
@@ -81,7 +89,7 @@ pub struct JobFileModel<'a> {
 /// Notes (the daily note, call summaries, memory notes): none while
 /// `settings_runner` is none, so "off" in Settings stops every notes job;
 /// otherwise job.md's runner, else `settings_runner`. Ask: its own runner, else `settings_runner`.
-/// Chat: its own runner and model, else what Ask resolves to. The model is
+/// Chat and Writing: their own runner and model, else what Ask resolves to. The model is
 /// the job's choice when it was made for that runner; otherwise Ollama gets
 /// job.md's `model:` line and an agent CLI gets none (its own default).
 pub fn runner_and_model(
@@ -97,7 +105,7 @@ pub fn runner_and_model(
     let runner = match job {
         ModelJob::Notes => daily_note.runner,
         ModelJob::Ask => choice.runner,
-        ModelJob::Chat => {
+        ModelJob::Chat | ModelJob::Writing => {
             let (ask_runner, ask_model) = runner_and_model(ModelJob::Ask, models, settings_runner, daily_note);
             if choice.runner.is_none() && choice.model.is_none() {
                 return (ask_runner, ask_model);
@@ -134,7 +142,7 @@ pub fn load_models_config(data_dir: &Path) -> Result<ModelsConfig, String> {
 pub fn parse_models_config(text: &str) -> Result<ModelsConfig, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("not valid TOML: {e}"))?;
     let mut config = ModelsConfig::default();
-    for job in [ModelJob::Notes, ModelJob::Ask, ModelJob::Chat] {
+    for job in ModelJob::ALL {
         let Some(value) = table.get(job.name()) else { continue };
         let section = value.as_table().ok_or_else(|| format!("{} must be a table", job.name()))?;
         let choice = ModelChoice {
@@ -151,6 +159,7 @@ pub fn parse_models_config(text: &str) -> Result<ModelsConfig, String> {
             ModelJob::Notes => config.notes = choice,
             ModelJob::Ask => config.ask = choice,
             ModelJob::Chat => config.chat = choice,
+            ModelJob::Writing => config.writing = choice,
         }
     }
     Ok(config)
@@ -302,6 +311,25 @@ mod tests {
             runner_and_model(ModelJob::Notes, &models, NotesRunner::Claude, file),
             (NotesRunner::Ollama, Some("llama3.2".to_string()))
         );
+    }
+
+    #[test]
+    fn writing_follows_ask_until_it_has_its_own_choice() {
+        let mut models = ModelsConfig::default();
+        models.ask = ModelChoice { runner: Some(NotesRunner::Claude), model: Some("sonnet".into()) };
+        let file = JobFileModel::default();
+        assert_eq!(
+            runner_and_model(ModelJob::Writing, &models, NotesRunner::Ollama, file),
+            (NotesRunner::Claude, Some("sonnet".to_string()))
+        );
+        models.writing = ModelChoice { runner: Some(NotesRunner::Ollama), model: Some("gemma4:12b".into()) };
+        assert_eq!(
+            runner_and_model(ModelJob::Writing, &models, NotesRunner::Claude, file),
+            (NotesRunner::Ollama, Some("gemma4:12b".to_string()))
+        );
+        let saved = parse_models_config("[writing]\nrunner = \"codex\"\n").unwrap();
+        assert_eq!(saved.writing.runner, Some(NotesRunner::Codex));
+        assert_eq!(ModelJob::ALL.map(ModelJob::name), ["notes", "ask", "chat", "writing"]);
     }
 
     #[test]

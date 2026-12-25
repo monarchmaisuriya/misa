@@ -17,6 +17,10 @@ pub const LONGEST_TEXT: usize = 10_000;
 pub struct Snippet {
     pub name: String,
     pub text: String,
+    /// Typing this in any app puts the text in its place, when the writing
+    /// helper is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
 }
 
 /// Checks a whole list before it is saved.
@@ -25,6 +29,7 @@ pub fn check(snippets: &[Snippet]) -> Result<(), String> {
         return Err(format!("at most {MOST_SNIPPETS} snippets"));
     }
     let mut names = std::collections::HashSet::new();
+    let mut triggers = std::collections::HashSet::new();
     for snippet in snippets {
         let name = snippet.name.trim();
         if name.is_empty() || name.chars().count() > LONGEST_NAME {
@@ -38,6 +43,12 @@ pub fn check(snippets: &[Snippet]) -> Result<(), String> {
         }
         if !names.insert(name.to_lowercase()) {
             return Err(format!("two snippets are named \"{name}\""));
+        }
+        if let Some(trigger) = &snippet.trigger {
+            misa_writing::snippet::valid_trigger(trigger).map_err(|reason| format!("\"{name}\": {reason}"))?;
+            if !triggers.insert(trigger.clone()) {
+                return Err(format!("two snippets use the trigger \"{trigger}\""));
+            }
         }
     }
     Ok(())
@@ -80,7 +91,7 @@ mod tests {
     use super::*;
 
     fn snippet(name: &str, text: &str) -> Snippet {
-        Snippet { name: name.into(), text: text.into() }
+        Snippet { name: name.into(), text: text.into(), trigger: None }
     }
 
     #[test]
@@ -117,5 +128,17 @@ mod tests {
         save(dir.path(), &[snippet("a", "x")]).unwrap();
         assert!(save(dir.path(), &[snippet("", "x")]).is_err());
         assert_eq!(load(dir.path()).unwrap(), vec![snippet("a", "x")]);
+    }
+
+    #[test]
+    fn a_trigger_is_checked_and_used_once_and_old_files_still_load() {
+        let with = |name: &str, trigger: &str| Snippet { trigger: Some(trigger.into()), ..snippet(name, "text") };
+        assert!(check(&[with("a", ";addr"), with("b", ";sig")]).is_ok());
+        assert!(check(&[with("a", "x")]).unwrap_err().contains("2 to 32"));
+        assert!(check(&[with("a", "; a")]).unwrap_err().contains("spaces"));
+        assert!(check(&[with("a", ";addr"), with("b", ";addr")]).unwrap_err().contains("two snippets use the trigger"));
+        let old: Vec<Snippet> = serde_json::from_str(r#"[{"name":"a","text":"t"}]"#).unwrap();
+        assert_eq!(old[0].trigger, None);
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"[{"name":"a","text":"t"}]"#);
     }
 }

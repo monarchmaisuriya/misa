@@ -958,6 +958,11 @@ extern "C" fn tap_callback(
         return Some(event);
     }
 
+    // A key Misa typed itself is not the person's typing.
+    if crate::typing::is_own_event(event.field_i64(cg::EventField(42))) {
+        return Some(event);
+    }
+
     // In a private window only the fact that there was activity is noted.
     if PRIVATE_FOCUS.is_private() {
         if let Some(ref feed) = state.activity_feed {

@@ -161,7 +161,7 @@ fn every_pick_drawn_can_be_pressed_by_its_id_and_the_one_in_force_is_pressed_in(
 
 #[test]
 fn each_field_shows_the_saved_model() {
-    assert_eq!(live().typed, ["".to_string(), "gpt-5".to_string(), "".to_string()]);
+    assert_eq!(live().typed, ["".to_string(), "gpt-5".to_string(), "".to_string(), "".to_string()]);
     assert!(html(live()).contains(r#"value="gpt-5""#));
 }
 
@@ -181,7 +181,7 @@ fn a_read_after_a_save_keeps_a_model_still_being_typed() {
     let mut saved = state();
     saved.jobs[1].chosen_model = Some("gpt-5.1".into());
     models.read(Ok(Some(saved)));
-    assert_eq!(models.typed, ["".to_string(), "gpt-5.1".to_string(), "llama3.3".to_string()]);
+    assert_eq!(models.typed, ["".to_string(), "gpt-5.1".to_string(), "llama3.3".to_string(), "".to_string()]);
 }
 
 #[test]
@@ -282,4 +282,18 @@ fn draws_every_group_and_the_fixed_search_model() {
         assert!(page.contains(&format!(">{label}<")), "{label}");
     }
     assert!(page.contains("granite-embedding"));
+}
+
+#[test]
+fn the_selected_text_actions_job_has_its_own_row_once_misa_lists_it() {
+    assert!(!html(live()).contains(">Actions on selected text<"), "a Misa without the job shows no row for it");
+    let mut state = models_json();
+    state["jobs"].as_array_mut().unwrap().push(json!(
+        { "job": "writing", "runner": "claude", "model": null, "chosen_runner": null, "chosen_model": null, "runner_from_job_file": false }
+    ));
+    let mut models = Models::default();
+    models.read(Ok(Some(serde_json::from_value(state).unwrap())));
+    assert!(html(models.clone()).contains(">Actions on selected text<"));
+    models.act(Act::Type("writing", "sonnet".into()));
+    assert_eq!(sent(models.act(Act::Save("writing"))), ("models", json!({ "job": "writing", "runner": "claude", "model": "sonnet" })));
 }

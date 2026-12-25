@@ -335,6 +335,7 @@ pub fn run(data_dir: PathBuf) {
     }
 
     crate::popups::start(data_dir.clone());
+    crate::writing::service::start(data_dir.clone(), misa_jobs::RunnerPrograms::default());
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     let target = MenuTarget::new(mtm, data_dir, status_item);
     target.refresh();

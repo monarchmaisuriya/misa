@@ -561,6 +561,72 @@ async fn ollama_generate(port: u16, model: &str, prompt: &str) -> Result<String,
         .ok_or_else(|| "ollama's answer has no response field".into())
 }
 
+/// Limits for one short completion. Each one is required: a completion
+/// typed into another app must never run long.
+pub struct CompletionLimits {
+    /// Ollama's `num_predict`: the most tokens to generate, 1 to 2,048.
+    pub max_tokens: u32,
+    /// Ollama's `stop`: generation ends before any of these.
+    pub stop: Vec<String>,
+    /// The whole request is dropped after this long.
+    pub timeout: Duration,
+}
+
+/// `POST /api/generate` for a short completion: the reply stops at
+/// `limits.max_tokens` or a stop text, and a reply cut at the token limit is
+/// a result, not an error, because the caller asked for a short text.
+/// The context size is left to Ollama, so the loaded model is reused.
+/// Options: https://docs.ollama.com/modelfile (num_predict, stop).
+pub async fn ollama_complete(
+    port: u16,
+    model: &str,
+    prompt: &str,
+    limits: &CompletionLimits,
+) -> Result<String, RunnerFault> {
+    if !(1..=2_048).contains(&limits.max_tokens) {
+        return Err(format!("max_tokens must be 1 to 2048, got {}", limits.max_tokens).into());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(limits.timeout)
+        .build()
+        .map_err(|e| format!("building the HTTP client: {e}"))?;
+    let mut options = serde_json::json!({ "num_predict": limits.max_tokens });
+    if !limits.stop.is_empty() {
+        options["stop"] = serde_json::json!(limits.stop);
+    }
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/generate"))
+        .json(&serde_json::json!({
+            "model": model,
+            "prompt": prompt,
+            "stream": false,
+            "think": false,
+            "options": options
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("ollama did not answer within {} ms", limits.timeout.as_millis())
+            } else {
+                format!("ollama is not answering on 127.0.0.1:{port}: {e}")
+            }
+        })?;
+    let status = response.status();
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("ollama answered {status} with a body that is not JSON: {e}"))?;
+    if !status.is_success() {
+        return Err(ollama_refusal(status, &body, model));
+    }
+    body["response"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| "ollama's answer has no response field".into())
+}
+
 /// `POST /api/chat` with `stream: false`, the conversation and the tools the
 /// model may call; returns the reply's `message`, which holds either text in
 /// `content` or calls in `tool_calls`. Format:
@@ -1137,6 +1203,45 @@ pub(crate) mod tests {
             .await
             .unwrap_err().message;
         assert_eq!(err, "ollama ran out of room before the note was finished");
+    }
+
+    #[tokio::test]
+    async fn a_short_completion_sends_its_limits_and_keeps_a_reply_cut_at_the_limit() {
+        let answer = serde_json::json!({ "response": " world and", "done": true, "done_reason": "length" });
+        let (port, server) = fake_ollama_answer(answer).await;
+        let limits = CompletionLimits { max_tokens: 24, stop: vec!["\n".to_string()], timeout: Duration::from_secs(5) };
+        assert_eq!(ollama_complete(port, "llama3.2", "Hello", &limits).await.unwrap(), " world and");
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /api/generate HTTP/1.1\r\n"), "{request}");
+        let body: serde_json::Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "model": "llama3.2",
+                "prompt": "Hello",
+                "stream": false,
+                "think": false,
+                "options": { "num_predict": 24, "stop": ["\n"] }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_completion_gives_up_at_its_timeout_and_names_a_missing_model() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limits = CompletionLimits { max_tokens: 8, stop: Vec::new(), timeout: Duration::from_millis(200) };
+        let fault = ollama_complete(port, "llama3.2", "Hello", &limits).await.unwrap_err();
+        assert!(!fault.setup && fault.message.contains("did not answer within 200 ms"), "{}", fault.message);
+        drop(listener);
+
+        let (port, _server) = fake_ollama_status("404 Not Found", serde_json::json!({ "error": "model not found" })).await;
+        let limits = CompletionLimits { max_tokens: 8, stop: Vec::new(), timeout: Duration::from_secs(5) };
+        let fault = ollama_complete(port, "nope", "Hello", &limits).await.unwrap_err();
+        assert!(fault.setup && fault.message.contains("no model named nope"), "{}", fault.message);
+
+        let zero = CompletionLimits { max_tokens: 0, stop: Vec::new(), timeout: Duration::from_secs(5) };
+        assert!(ollama_complete(port, "m", "Hello", &zero).await.unwrap_err().message.contains("max_tokens"));
     }
 
     #[tokio::test]

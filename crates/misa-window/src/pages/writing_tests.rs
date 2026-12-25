@@ -1,0 +1,489 @@
+use super::*;
+use crate::fake_misa::FakeMisa;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const NOW: i64 = 1_800_000_000_000;
+
+/// Settings with a control of their own, drawn outside the plain fields.
+const OWN_CONTROLS: [&str; 6] =
+    ["/enabled", "/action_bar/actions", "/actions/disabled", "/actions/custom", "/extensions/allowed", "/apps/rules"];
+
+fn html(page: Writing) -> String {
+    #[component]
+    fn Shown(page: Writing) -> Element {
+        rsx! { WritingView { page, now: NOW, on: |_| {} } }
+    }
+    let mut dom = VirtualDom::new_with_props(Shown, ShownProps { page });
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn run<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work)
+}
+
+fn defaults() -> Value {
+    serde_json::to_value(WritingSettings::default()).unwrap()
+}
+
+fn status() -> Value {
+    json!({ "running": false, "reason": "Writing help is switched off.", "input_monitoring": true, "accessibility": false, "paused_until_ms": null, "learned": { "phrases": 12, "names": 3 } })
+}
+
+fn state(settings: &Value) -> String {
+    json!({ "settings": settings, "status": status(), "key_names": ["Tab", "Grave", "Escape"] }).to_string()
+}
+
+fn add_ons(state: &str) -> String {
+    json!({ "enabled": true, "folder": "/tmp/add-ons", "extensions": [
+        { "identifier": "com.example.count", "name": "Word tools", "description": "Counts and sorts.", "version": "1.2.0", "state": state, "error": null, "actions": [{ "id": "ext:com.example.count:0", "title": "Count words", "type": "script" }] },
+        { "identifier": "com.example.broken", "name": "Broken", "description": "", "version": "0.1.0", "state": "invalid", "error": "The manifest has no actions.", "actions": [] },
+    ] })
+    .to_string()
+}
+
+fn counts(shown: u64) -> Value {
+    json!({ "shown": shown, "accepted": shown / 2, "words_accepted": shown, "typos_fixed": 4, "snippets_expanded": 5, "emoji_inserted": 6, "actions_run": 7 })
+}
+
+fn stats(shown: u64) -> String {
+    let mut day = counts(shown);
+    day["day"] = json!("2026-12-24");
+    json!({ "enabled": true, "total": counts(shown), "average_wait_ms": 420, "days": [day] }).to_string()
+}
+
+/// A running Misa that keeps nothing: a saved settings object comes back as
+/// sent, and a suggestion model named `missing` is refused in Misa's words.
+fn misa() -> FakeMisa {
+    FakeMisa::running(Arc::new(|method, route, body| match (method, route) {
+        ("get", "/control/writing") => (200, state(&defaults())),
+        ("put", "/control/writing") if body["settings"]["suggestions"]["model"] == "missing" => {
+            (400, json!({ "error": "The model \"missing\" is not pulled in Ollama." }).to_string())
+        }
+        ("put", "/control/writing") => (200, state(&body["settings"])),
+        ("get", "/control/writing/extensions") => (200, add_ons("off")),
+        ("post", "/control/writing/extensions/com.example.count/on") => (200, add_ons("on")),
+        ("post", "/control/writing/extensions/com.example.broken/on") => (400, json!({ "error": "The manifest has no actions." }).to_string()),
+        ("get", "/control/writing/stats") => (200, stats(40)),
+        ("delete", "/control/writing/stats") => (200, stats(0)),
+        ("post", "/control/writing/pause") if body["minutes"] == 0 => (200, json!({ "paused_until_ms": null }).to_string()),
+        ("post", "/control/writing/pause") => (200, json!({ "paused_until_ms": NOW + 20 * 60_000 }).to_string()),
+        ("delete", "/control/writing/learned") => (200, json!({ "phrases": 0, "names": 0 }).to_string()),
+        _ => (404, "{}".to_string()),
+    }))
+}
+
+fn carry_out(page: &mut Writing, work: Vec<Do>, misa: &FakeMisa) {
+    let mut queue = work;
+    while let Some(next) = queue.pop() {
+        let done = run(perform(next, &misa.data_dir()));
+        queue.extend(page.done(done));
+    }
+}
+
+fn opened(misa: &FakeMisa) -> Writing {
+    let mut page = Writing::default();
+    let work = page.opened();
+    carry_out(&mut page, work, misa);
+    assert_eq!(page.shown, Shown::Live);
+    page
+}
+
+fn press(page: &mut Writing, act: Act, misa: &FakeMisa) {
+    let work = page.act(act);
+    carry_out(page, work, misa);
+}
+
+fn typed(path: &str, text: &str) -> Act {
+    Act::Type { path: path.into(), text: text.into() }
+}
+
+fn draft(name: &str, text: &str) -> Act {
+    Act::Draft { name: name.into(), text: text.into() }
+}
+
+/// The last settings object the page saved.
+fn saved_body(misa: &FakeMisa) -> Value {
+    misa.all_sent().into_iter().rev().find(|(method, route, _)| method == "put" && route == "/control/writing").expect("nothing was saved").2
+}
+
+/// Every path in the settings that ends in a value: a switch, a number, a
+/// text, a list or a table of the person's own entries.
+fn leaves(value: &Value, path: String, found: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (name, inner) in fields {
+                leaves(inner, format!("{path}/{name}"), found);
+            }
+        }
+        _ => found.push(path),
+    }
+}
+
+fn fields() -> Vec<Field> {
+    PARTS.iter().flat_map(|part| part.fields.iter().copied()).collect()
+}
+
+/// A value the field takes that differs from its default, as it is typed.
+fn another(field: &Field, now: &Value) -> String {
+    match field.kind {
+        Kind::Number { min, max, .. } => (if now.as_u64() == Some(max) { min } else { max }).to_string(),
+        // Each key gets its own letter: two commands cannot share a key.
+        Kind::Key => {
+            let at = fields().iter().filter(|other| other.kind == Kind::Key).position(|other| other.path == field.path).unwrap();
+            format!("Control+Option+{}", (b'A' + at as u8) as char)
+        }
+        Kind::Choice(choices) => choices.iter().map(|(value, _)| *value).find(|value| now != value).unwrap().into(),
+        _ if field.path == "/actions/search_url" => "https://example.com/find?q={query}".into(),
+        _ => "Something else".into(),
+    }
+}
+
+#[test]
+fn every_setting_has_a_control_on_the_page() {
+    let mut found = Vec::new();
+    leaves(&defaults(), String::new(), &mut found);
+    let page = html(opened(&misa()));
+    let drawn: Vec<&str> = fields().iter().map(|field| field.path).chain(OWN_CONTROLS).collect();
+    for path in &found {
+        assert!(drawn.contains(&path.as_str()), "{path} has no control");
+        assert!(page.contains(&format!("id=\"{path}")), "{path} is not on the page");
+    }
+    assert_eq!(drawn.len(), found.len(), "a control names a setting that does not exist");
+}
+
+#[test]
+fn a_change_to_every_field_is_saved_as_one_whole_settings_object() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    let before = defaults();
+    let mut expected = before.clone();
+    for field in fields() {
+        let now = before.pointer(field.path).unwrap();
+        let path = field.path.to_string();
+        let (act, value) = match field.kind {
+            Kind::Switch => (Act::Flip(path), json!(!now.as_bool().unwrap())),
+            Kind::Number { .. } => {
+                let text = another(&field, now);
+                (typed(field.path, &text), json!(text.parse::<u64>().unwrap()))
+            }
+            Kind::Choice(_) => {
+                let value = another(&field, now);
+                (Act::Pick { path, value: value.clone() }, json!(value))
+            }
+            Kind::Words { .. } => {
+                press(&mut page, draft(field.path, " Fresh entry "), &misa);
+                let mut list = now.as_array().unwrap().clone();
+                list.push(json!("Fresh entry"));
+                (Act::Add(path), Value::Array(list))
+            }
+            Kind::Text | Kind::LongText | Kind::Key => {
+                let text = another(&field, now);
+                (typed(field.path, &text), json!(text))
+            }
+        };
+        press(&mut page, act, &misa);
+        *expected.pointer_mut(field.path).unwrap() = value;
+    }
+    press(&mut page, Act::Flip("/enabled".into()), &misa);
+    expected["enabled"] = json!(true);
+    assert!(page.unsaved());
+
+    press(&mut page, Act::Save, &misa);
+    assert_eq!(saved_body(&misa), json!({ "settings": expected }));
+    assert!(!page.unsaved(), "what Misa answered is now the saved state");
+    assert_eq!(serde_json::to_value(&page.saved).unwrap(), expected);
+    assert_eq!(page.refused, None);
+}
+
+#[test]
+fn a_refused_save_shows_misa_s_words_and_keeps_the_edits() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    press(&mut page, typed("/suggestions/model", "missing"), &misa);
+    press(&mut page, typed("/personal/instructions", "British spelling."), &misa);
+    press(&mut page, Act::Save, &misa);
+
+    assert_eq!(page.refused.as_deref(), Some("The model \"missing\" is not pulled in Ollama."));
+    assert_eq!(page.edited.suggestions.model, "missing");
+    assert_eq!(page.edited.personal.instructions, "British spelling.");
+    assert_eq!(page.saved, WritingSettings::default());
+    assert!(page.unsaved() && !page.saving);
+    let shown = html(page.clone());
+    assert!(shown.contains("role=\"alert\""));
+    assert!(shown.contains("is not pulled in Ollama."));
+    assert!(shown.contains("British spelling."));
+
+    // The next edit takes the refusal away; Discard goes back to what Misa has.
+    press(&mut page, typed("/suggestions/model", "small"), &misa);
+    assert_eq!(page.refused, None);
+    press(&mut page, Act::Discard, &misa);
+    assert_eq!(page.edited, page.saved);
+}
+
+#[test]
+fn a_limit_the_page_can_check_itself_is_not_sent() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    press(&mut page, typed("/actions/translate_to", " "), &misa);
+    misa.all_sent();
+    press(&mut page, Act::Save, &misa);
+    assert_eq!(misa.all_sent(), Vec::new());
+    assert_eq!(page.refused.as_deref(), Some("actions.translate_to is empty; name a language"));
+    assert_eq!(page.edited.actions.translate_to, " ");
+}
+
+#[test]
+fn a_key_is_checked_as_it_is_typed_and_saved_in_its_one_spelling() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    press(&mut page, typed("/keys/accept_all", "Option+Hyper"), &misa);
+    assert!(page.problem("/keys/accept_all").is_some());
+    assert_eq!(page.edited.keys, page.saved.keys, "a key that cannot be read changes nothing");
+    assert_eq!(page.text("/keys/accept_all"), "Option+Hyper", "what was typed stays in the field");
+    assert!(html(page.clone()).contains("role=\"alert\""));
+    assert_eq!(page.act(Act::Save), Vec::new(), "nothing is saved while a field is wrong");
+
+    press(&mut page, typed("/keys/accept_all", "cmd+k"), &misa);
+    assert_eq!(page.problem("/keys/accept_all"), None);
+    press(&mut page, Act::Save, &misa);
+    assert_eq!(saved_body(&misa)["settings"]["keys"]["accept_all"], "Command+K");
+    assert_eq!(page.text("/keys/accept_all"), "Command+K");
+}
+
+#[test]
+fn a_number_outside_its_range_is_named_and_not_saved() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    for wrong in ["0", "41", "many", ""] {
+        press(&mut page, typed("/suggestions/max_words", wrong), &misa);
+        assert_eq!(page.problem("/suggestions/max_words").as_deref(), Some("Write a number from 1 to 40."), "{wrong:?}");
+        assert_eq!(page.edited.suggestions.max_words, 12);
+        assert_eq!(page.act(Act::Save), Vec::new());
+    }
+    press(&mut page, typed("/suggestions/max_words", "40"), &misa);
+    assert_eq!(page.problem("/suggestions/max_words"), None);
+    assert_eq!(page.edited.suggestions.max_words, 40);
+}
+
+#[test]
+fn list_entries_are_added_once_and_removed() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    for word in ["Misa", "misa-dioxus", "Misa", "  "] {
+        press(&mut page, draft("/typos/ignore_words", word), &misa);
+        press(&mut page, Act::Add("/typos/ignore_words".into()), &misa);
+    }
+    assert_eq!(page.edited.typos.ignore_words, ["Misa", "misa-dioxus"]);
+    press(&mut page, Act::Remove { path: "/typos/ignore_words".into(), index: 0 }, &misa);
+    assert_eq!(page.edited.typos.ignore_words, ["misa-dioxus"]);
+}
+
+#[test]
+fn own_actions_are_added_edited_switched_and_removed() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    press(&mut page, Act::AddAction, &misa);
+    assert_eq!(page.said.get("actions").map(String::as_str), Some("An action needs a name and an instruction."));
+
+    press(&mut page, draft("action_title", "Make it shout!"), &misa);
+    press(&mut page, draft("action_instruction", "Rewrite the text in capital letters."), &misa);
+    press(&mut page, Act::AddAction, &misa);
+    press(&mut page, draft("action_title", "Make it shout"), &misa);
+    press(&mut page, draft("action_instruction", "Louder."), &misa);
+    press(&mut page, Act::AddAction, &misa);
+    let ids: Vec<&str> = page.edited.actions.custom.iter().map(|action| action.id.as_str()).collect();
+    assert_eq!(ids, ["make_it_shout", "make_it_shout_2"], "each action gets its own id from its name");
+    assert!(page.said.is_empty() && page.drafts.is_empty());
+
+    press(&mut page, typed("/actions/custom/0/title", "Shout"), &misa);
+    press(&mut page, Act::Flip("/actions/custom/0/enabled".into()), &misa);
+    press(&mut page, Act::RemoveAction(1), &misa);
+    press(&mut page, Act::Save, &misa);
+    assert_eq!(
+        saved_body(&misa)["settings"]["actions"]["custom"],
+        json!([{ "id": "make_it_shout", "title": "Shout", "instruction": "Rewrite the text in capital letters.", "enabled": false }])
+    );
+}
+
+#[test]
+fn built_in_actions_are_switched_off_and_the_bar_s_actions_are_picked_in_order() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    press(&mut page, Act::SwitchAction("translate".into()), &misa);
+    press(&mut page, Act::SwitchAction("synonyms".into()), &misa);
+    press(&mut page, Act::SwitchAction("translate".into()), &misa);
+    assert_eq!(page.edited.actions.disabled, ["synonyms"]);
+
+    for id in ["shorten", "rephrase", "shorten", "shorten"] {
+        press(&mut page, Act::PickBarAction(id.into()), &misa);
+    }
+    assert_eq!(page.edited.action_bar.actions, ["rephrase", "shorten"]);
+    let shown = html(page);
+    assert!(shown.contains("id=\"/actions/disabled:synonyms\""));
+    assert!(shown.contains("id=\"/action_bar/actions:shorten\""));
+}
+
+#[test]
+fn an_app_rule_is_added_changed_and_removed_and_the_mode_is_picked() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    press(&mut page, Act::AddApp, &misa);
+    assert_eq!(page.said.get("apps").map(String::as_str), Some("Write the app's identifier, for example com.apple.mail."));
+    press(&mut page, draft("app", " com.apple.mail "), &misa);
+    press(&mut page, Act::AddApp, &misa);
+    press(&mut page, draft("app", "com.apple.Notes"), &misa);
+    press(&mut page, Act::AddApp, &misa);
+    press(&mut page, Act::Flip("/apps/rules/com.apple.mail/suggestions".into()), &misa);
+    press(&mut page, Act::Flip("/apps/rules/com.apple.mail/compatibility".into()), &misa);
+    press(&mut page, Act::Pick { path: "/apps/rules/com.apple.mail/insert".into(), value: "paste".into() }, &misa);
+    press(&mut page, typed("/apps/rules/com.apple.mail/instructions", "Formal."), &misa);
+    press(&mut page, Act::RemoveApp("com.apple.Notes".into()), &misa);
+    press(&mut page, Act::Pick { path: "/apps/mode".into(), value: "only_listed".into() }, &misa);
+    assert!(html(page.clone()).contains("id=\"/apps/rules/com.apple.mail/instructions\""));
+
+    press(&mut page, Act::Save, &misa);
+    assert_eq!(
+        saved_body(&misa)["settings"]["apps"],
+        json!({ "mode": "only_listed", "rules": { "com.apple.mail": { "suggestions": false, "insert": "paste", "compatibility": true, "instructions": "Formal." } } })
+    );
+}
+
+#[test]
+fn an_add_on_is_switched_by_its_own_route_and_a_refusal_stays_on_the_page() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    let shown = html(page.clone());
+    for words in ["Word tools", "Counts and sorts.", "Count words", "The manifest has no actions.", "/tmp/add-ons"] {
+        assert!(shown.contains(words), "{words}");
+    }
+
+    press(&mut page, Act::SwitchExtension { identifier: "com.example.count".into(), on: true }, &misa);
+    let asked: Vec<String> = misa.all_sent().into_iter().map(|(method, route, _)| format!("{method} {route}")).collect();
+    assert!(asked.contains(&"post /control/writing/extensions/com.example.count/on".to_string()));
+    assert_eq!(page.extensions.as_ref().unwrap().extensions[0].state, "on");
+    assert_eq!(asked.last().unwrap(), "get /control/writing", "the settings are read again, since Misa changed which add-ons are allowed");
+
+    press(&mut page, Act::SwitchExtension { identifier: "com.example.broken".into(), on: true }, &misa);
+    assert_eq!(page.said.get("extensions").map(String::as_str), Some("The manifest has no actions."));
+}
+
+#[test]
+fn reading_again_keeps_unsaved_edits_but_takes_misa_s_allowed_add_ons() {
+    let mut allowed = defaults();
+    allowed["extensions"]["allowed"] = json!({ "com.example.count": "abc" });
+    let mut page = Writing::default();
+    let read = |settings: &Value| Done::Read(Ok(Some(Box::new(Read { state: serde_json::from_str(&state(settings)).unwrap(), extensions: serde_json::from_str(&add_ons("on")).unwrap(), stats: serde_json::from_str(&stats(1)).unwrap(), models: Vec::new() }))));
+    page.done(read(&defaults()));
+    page.act(typed("/personal/instructions", "Short sentences."));
+    page.done(read(&allowed));
+    assert_eq!(page.edited.personal.instructions, "Short sentences.");
+    assert_eq!(page.edited.extensions.allowed.get("com.example.count").map(String::as_str), Some("abc"));
+    assert_eq!(page.saved.extensions.allowed.len(), 1);
+}
+
+#[test]
+fn pausing_resuming_clearing_and_forgetting_each_use_their_route() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    misa.all_sent();
+    press(&mut page, draft("pause_minutes", "20"), &misa);
+    press(&mut page, Act::Pause, &misa);
+    assert_eq!(misa.sent(), ("post".into(), "/control/writing/pause".into(), json!({ "minutes": 20 })));
+    assert_eq!(page.status.as_ref().unwrap().paused_until_ms, Some(NOW + 20 * 60_000));
+    assert!(html(page.clone()).contains("Writing help is paused for 20 more minutes."));
+    press(&mut page, Act::Resume, &misa);
+    assert_eq!(misa.sent().2, json!({ "minutes": 0 }));
+    assert_eq!(page.status.as_ref().unwrap().paused_until_ms, None);
+
+    press(&mut page, draft("pause_minutes", "0"), &misa);
+    press(&mut page, Act::Pause, &misa);
+    assert_eq!(misa.all_sent(), Vec::new());
+    assert_eq!(page.said.get("pause").map(String::as_str), Some("Write a number of minutes from 1 to 240."));
+
+    // Clearing and forgetting ask first.
+    press(&mut page, Act::Ask(Ask::ClearStats), &misa);
+    assert!(html(page.clone()).contains("Clear the counts?"));
+    assert_eq!(misa.all_sent(), Vec::new());
+    press(&mut page, Act::Cancel, &misa);
+    assert_eq!(page.asking, None);
+    press(&mut page, Act::Ask(Ask::ClearStats), &misa);
+    press(&mut page, Act::Confirm, &misa);
+    assert_eq!(misa.sent().0, "delete");
+    assert_eq!(page.stats.as_ref().unwrap().total.shown, 0);
+
+    press(&mut page, Act::Ask(Ask::Forget), &misa);
+    press(&mut page, Act::Confirm, &misa);
+    assert_eq!(misa.sent(), ("delete".into(), "/control/writing/learned".into(), Value::Null));
+    assert_eq!(page.status.as_ref().unwrap().learned, recorder::Learned { phrases: 0, names: 0 });
+}
+
+#[test]
+fn the_page_says_why_writing_help_is_not_running_and_what_is_left_to_set_up() {
+    let shown = html(opened(&misa()));
+    assert!(shown.contains("Writing help is not running: Writing help is switched off. Accessibility is not allowed for Misa."));
+    assert_eq!(
+        checklist(&WritingSettings::default(), &serde_json::from_value(status()).unwrap()).iter().map(|step| step.done).collect::<Vec<_>>(),
+        [false, true, false, false]
+    );
+    for words in ["12 phrases and 3 names", "Turn on writing help", "Allow Input Monitoring", "Allow Accessibility", "Choose a suggestion model", "id=\"practice\"", "40 suggestions shown"] {
+        assert!(shown.contains(words), "{words}");
+    }
+    assert!(!shown.contains("unsaved"), "with nothing changed there is nothing to save");
+
+    let mut running: recorder::WritingStatus = serde_json::from_value(status()).unwrap();
+    running.running = true;
+    running.reason = None;
+    running.accessibility = true;
+    assert_eq!(status_words(&running, NOW), "Writing help is running.");
+    running.paused_until_ms = Some(NOW + 30_000);
+    assert_eq!(status_words(&running, NOW), "Writing help is paused for 1 more minute.");
+    running.paused_until_ms = Some(NOW - 1);
+    assert_eq!(status_words(&running, NOW), "Writing help is running.");
+}
+
+#[test]
+fn a_stopped_misa_and_a_failed_read_are_said_in_plain_words() {
+    let stopped = FakeMisa::stopped();
+    let mut page = Writing::default();
+    assert!(html(page.clone()).contains("Reading writing help"));
+    let work = page.opened();
+    carry_out(&mut page, work, &stopped);
+    assert_eq!(page.shown, Shown::NotRunning);
+    assert!(html(page.clone()).contains("Misa isn&#39;t running. Open Misa to see and change writing help."));
+    assert_eq!(page.act(Act::Flip("/enabled".into())), Vec::new());
+    assert_eq!(page.act(Act::Save), Vec::new());
+
+    let old = FakeMisa::running(Arc::new(|_, _, _| (404, json!({ "error": "No such route." }).to_string())));
+    let mut page = Writing::default();
+    let work = page.opened();
+    carry_out(&mut page, work, &old);
+    assert!(matches!(page.shown, Shown::Failed(_)));
+    assert!(html(page).contains("role=\"alert\""));
+}
+
+#[test]
+fn writing_is_one_of_the_settings_pages() {
+    assert!(Section::SETTINGS.contains(&Section::Writing));
+    assert_eq!(Section::Writing.name(), "Writing");
+    assert_eq!(Section::from_argument("writing"), Some(Section::Writing));
+}
+
+#[test]
+fn the_status_line_carries_the_helper_reason_and_the_cloud_notice() {
+    let mut value = status();
+    value["running"] = json!(true);
+    value["accessibility"] = json!(true);
+    value["reason"] = json!("Choose a suggestion model in Writing settings");
+    value["cloud_notice"] = json!("AI actions send the selected text to a cloud model.");
+    let mut status: WritingStatus = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        status_words(&status, NOW),
+        "Writing help is running. Choose a suggestion model in Writing settings. AI actions send the selected text to a cloud model."
+    );
+    status.running = false;
+    status.reason = Some(String::new());
+    status.cloud_notice = None;
+    assert_eq!(status_words(&status, NOW), "Writing help is not running.");
+}

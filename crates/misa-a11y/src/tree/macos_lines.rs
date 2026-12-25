@@ -40,7 +40,7 @@ use tracing::warn;
 // ---------------------------------------------------------------------------
 
 unsafe extern "C" {
-    fn AXUIElementCopyParameterizedAttributeValue(
+    pub(crate) fn AXUIElementCopyParameterizedAttributeValue(
         elem: &ax::UiElement,
         attr_name: &cf::String,
         parameter: &cf::Type,
