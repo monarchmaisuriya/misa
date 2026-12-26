@@ -157,14 +157,14 @@ The Maintenance page's **Timings** group shows the average time to read text fro
 Choose Settings > App > Shortcuts and click Try dictation. Hold Ctrl Option D (or your saved shortcut), speak, and let go. Misa turns the speech into text with its own speech model, on this Mac, in the transcript language, and types it into the app in front.
 
 - To type, Misa puts the text on the clipboard, presses Cmd-V, and half a second later puts back what the clipboard held, unless something else changed it meanwhile.
-- Pressing Cmd-V needs Accessibility. Without it, the text stays on the clipboard to paste yourself.
+- Allow Accessibility in System Settings and focus a text field before pressing the shortcut.
 - Hold records until release. Toggle records until the next press. Auto does both. A tap shorter than 0.3 seconds starts a hands-free recording in Auto.
 - Click Cancel to discard. Escape also cancels when writing help is listening for keys. An unfinished two-minute recording is discarded.
 - The shortcut checks the focused field and selection before pasting. For recovery, Copy Last Dictation in the menu bar keeps the last completed shortcut transcript in memory until the next dictation or quit. Chat and cancelled clips are excluded.
 - Before returning to version 0.7.5, choose Hold in Dictation mode. This removes the new setting older versions cannot read.
 - If macOS or another app already uses the shortcut, Misa cannot take it: Settings shows which one owns it beside the shortcut, and you can record another key there.
 - The mic button in Chat uses the same recorder: click to start, click again to put the words in the message box. It calls `POST /control/voice/start` and `POST /control/voice/stop` with the window's control token.
-- Failures are written to Misa's log; there is no notification for them yet.
+- If shortcut dictation fails, Misa displays an error popup.
 
 ## Selected text and snippets
 

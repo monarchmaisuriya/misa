@@ -319,7 +319,7 @@ pub fn bar_symbol(action_id: &str) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{failure, listening, correction, hide, show, show_if, spelled_right};
+pub use macos::{failure, finish_listening, listening, correction, hide, show, show_if, spelled_right};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
@@ -478,6 +478,11 @@ mod macos {
         parts.panel.setFrame_display(NSRect::new(NSPoint::new(screen.x + (screen.width - width) / 2.0, y),
             NSSize::new(width, height)), true);
         parts.panel.orderFrontRegardless();
+    }
+
+    pub fn finish_listening() {
+        // Only the dictation worker waits here. Let earlier Cancel clicks finish before committing.
+        DispatchQueue::main().exec_sync(|| VOICE.with(|slot| status_panel(&mut slot.borrow_mut(), None, false)));
     }
 
     pub fn listening(message: Option<&'static str>) {

@@ -196,7 +196,7 @@ mod macos {
     use global_hotkey::HotKeyState;
     use misa_audio::audio_manager::AudioManager;
     use misa_config::{DictationKey, DictationMode};
-    use crate::writing::overlay::{failure, listening};
+    use crate::writing::overlay::{failure, finish_listening, listening};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
@@ -296,12 +296,27 @@ mod macos {
         if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
         let text = result?.context("No speech detected. Check your microphone and try again.")?;
         let same_target = target();
-        if ACTIVE.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire).is_err() { return Ok(()); }
+        if !commit_if_active(&ACTIVE, id, finish_listening) { return Ok(()); }
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
         if !same_target {
             bail!("The field or cursor changed. Choose Copy Last Dictation in the Misa menu.");
         }
         crate::clipboard::paste_if_focused(&text, target)
+    }
+
+    fn commit_if_active(active: &AtomicU64, id: u64, hide: impl FnOnce()) -> bool {
+        hide();
+        active.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cancel_during_panel_dismissal_prevents_commit() {
+        let active = AtomicU64::new(1);
+        assert!(!commit_if_active(&active, 1, || active.store(0, Ordering::Release)));
+        active.store(2, Ordering::Release);
+        assert!(commit_if_active(&active, 2, || {}));
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
     fn wait_for_finish(events: &mpsc::Receiver<Event>, start: Instant, id: u64, mode: DictationMode) -> Result<bool> {
