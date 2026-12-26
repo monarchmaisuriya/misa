@@ -319,7 +319,7 @@ pub fn bar_symbol(action_id: &str) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{failure, finish_listening, listening, correction, hide, show, show_if, spelled_right};
+pub use macos::{failure, finish_listening, listening, waveform, voice_status, correction, hide, show, show_if, spelled_right};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
@@ -439,13 +439,15 @@ mod macos {
     }
 
     thread_local! {
+        static BARS: RefCell<Vec<Retained<NSBox>>> = const { RefCell::new(Vec::new()) };
         static VOICE: RefCell<Option<Parts>> = const { RefCell::new(None) };
         static ERRORS: RefCell<(Option<Parts>, std::collections::VecDeque<String>)> = RefCell::default();
     }
 
     // The typing panel is cleared on keystrokes. Recording and error notices
     // must stay visible independently, without taking the editor's focus.
-    fn status_panel(slot: &mut Option<Parts>, message: Option<&str>, error: bool) {
+    fn status_panel(slot: &mut Option<Parts>, message: Option<&str>, error: bool, top: bool) {
+        if !error { BARS.with(|bars| bars.borrow_mut().clear()); }
         let Some(message) = message else {
             if let Some(parts) = slot { parts.panel.orderOut(None); }
             return;
@@ -463,30 +465,62 @@ mod macos {
         let limit = (screen.width - 140.0).clamp(120.0, 380.0);
         words.setPreferredMaxLayoutWidth(limit);
         let size = words.sizeThatFits(NSSize::new(limit, screen.height / 2.0));
+        let meter = if !error && message.starts_with("Listening") { 56.0 } else { 0.0 };
         let button = if error { ("close-error", "Dismiss") } else { ("cancel-dictation", "Cancel") };
         let (tx, _) = mpsc::channel();
         let row = add_bar(parts, &content, &[(button.0.into(), button.1.into())], false, true, false,
-            tx, (size.width + 24.0, 9.0), mtm);
-        let width = size.width + row.0 + 36.0;
+            tx, (size.width + meter + 24.0, 9.0), mtm);
+        let width = size.width + meter + row.0 + 36.0;
         let height = size.height.max(row.1) + 18.0;
         words.setFrame(NSRect::new(NSPoint::new(14.0, (height - size.height) / 2.0), size));
         keep(parts, &content, Retained::into_super(Retained::into_super(words)));
         if let Some(shape) = shape {
             shape.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)));
         }
-        let y = if error { screen.y + screen.height - height - 16.0 } else { screen.y + 24.0 };
+        if meter > 0.0 {
+            BARS.with(|bars| {
+                for i in 0..12 {
+                    let bar = rounded_box(1.0, &NSColor::secondaryLabelColor(), None, mtm);
+                    bar.setFrame(NSRect::new(NSPoint::new(size.width + 22.0 + i as f64 * 4.0, height / 2.0 - 1.0), NSSize::new(2.0, 2.0)));
+                    keep(parts, &content, Retained::into_super(bar.clone()));
+                    bars.borrow_mut().push(bar);
+                }
+            });
+        }
+        let y = if error || top { screen.y + screen.height - height - 16.0 } else { screen.y + 24.0 };
         parts.panel.setFrame_display(NSRect::new(NSPoint::new(screen.x + (screen.width - width) / 2.0, y),
             NSSize::new(width, height)), true);
         parts.panel.orderFrontRegardless();
     }
 
+    pub fn voice_status(message: &str, placement: misa_config::dictation::Overlay) {
+        use misa_config::dictation::Overlay;
+        if placement == Overlay::Hidden { return; }
+        let text = message.to_owned();
+        DispatchQueue::main().exec_async(move || VOICE.with(|slot| {
+            status_panel(&mut slot.borrow_mut(), Some(&text), false, placement == Overlay::Top);
+        }));
+    }
+
+    pub fn waveform(levels: [f32; 12]) {
+        DispatchQueue::main().exec_async(move || BARS.with(|bars| {
+            for (bar, level) in bars.borrow().iter().zip(levels) {
+                let mut frame = bar.frame();
+                let height = 2.0 + 15.0 * f64::from(level);
+                frame.origin.y += (frame.size.height - height) / 2.0;
+                frame.size.height = height;
+                bar.setFrame(frame);
+            }
+        }));
+    }
+
     pub fn finish_listening() {
         // Only the dictation worker waits here. Let earlier Cancel clicks finish before committing.
-        DispatchQueue::main().exec_sync(|| VOICE.with(|slot| status_panel(&mut slot.borrow_mut(), None, false)));
+        DispatchQueue::main().exec_sync(|| VOICE.with(|slot| status_panel(&mut slot.borrow_mut(), None, false, false)));
     }
 
     pub fn listening(message: Option<&'static str>) {
-        DispatchQueue::main().exec_async(move || VOICE.with(|slot| status_panel(&mut slot.borrow_mut(), message, false)));
+        DispatchQueue::main().exec_async(move || VOICE.with(|slot| status_panel(&mut slot.borrow_mut(), message, false, false)));
     }
 
     pub fn failure(message: String) {
@@ -494,7 +528,7 @@ mod macos {
         DispatchQueue::main().exec_async(move || ERRORS.with(|slot| {
             let (panel, queue) = &mut *slot.borrow_mut();
             queue.push_back(message);
-            if queue.len() == 1 { status_panel(panel, queue.front().map(String::as_str), true); }
+            if queue.len() == 1 { status_panel(panel, queue.front().map(String::as_str), true, true); }
         }));
     }
 
@@ -502,7 +536,7 @@ mod macos {
         DispatchQueue::main().exec_async(|| ERRORS.with(|slot| {
             let (panel, queue) = &mut *slot.borrow_mut();
             queue.pop_front();
-            status_panel(panel, queue.front().map(String::as_str), true);
+            status_panel(panel, queue.front().map(String::as_str), true, true);
         }));
     }
 

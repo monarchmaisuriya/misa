@@ -300,3 +300,52 @@ fn the_selected_text_actions_job_has_its_own_row_once_misa_lists_it() {
     models.act(Act::Type("writing", "sonnet".into()));
     assert_eq!(sent(models.act(Act::Save("writing"))), ("models", json!({ "job": "writing", "runner": "claude", "model": "sonnet" })));
 }
+
+#[test]
+fn catalog_explains_the_choice_and_keeps_a_rescan_visible() {
+    let page = html(live());
+    assert!(page.contains("Rescan"), "No rescan button in the speech catalog");
+    assert!(page.contains("Multilingual"), "No language coverage");
+    assert!(page.contains("On this Mac"), "No local model filter");
+}
+
+#[test]
+fn actions_follow_current_download_state_and_reject_unavailable_choices() {
+    let mut models = live();
+    models.speech = Some(Ok(serde_json::from_value(json!({
+        "active": "whisper-large-v3-turbo", "languages": ["hindi"], "microphone": true, "accessibility": true,
+        "local": ["whisper-large-v3-turbo"], "transfers": {}
+    })).unwrap()));
+    assert!(models.act(Act::Download("unknown".into(), false)).is_none());
+    assert!(models.act(Act::Download("whisper-large-v3-turbo".into(), false)).is_none());
+    assert!(models.act(Act::Download("parakeet".into(), true)).is_none());
+    assert_eq!(sent(models.act(Act::Download("parakeet".into(), false))), ("models/download", json!({"engine":"parakeet","cancel":false})));
+    let page = html(models.clone());
+    assert!(page.contains("Download parakeet"));
+    assert!(page.contains("Hindi"));
+    models.speech.as_mut().unwrap().as_mut().unwrap().transfers.insert("parakeet".into(), super::super::voice_setup::Transfer {
+        active: true, cancelled: false, written: 50, total: 200, error: None,
+    });
+    assert!(models.act(Act::Download("parakeet".into(), false)).is_none());
+    assert_eq!(sent(models.act(Act::Download("parakeet".into(), true))), ("models/download", json!({"engine":"parakeet","cancel":true})));
+    let page = html(models);
+    assert!(page.contains("Cancel parakeet"));
+    assert!(page.contains("Downloading 25%"));
+}
+
+#[test]
+fn delete_only_appears_for_a_managed_model_outside_both_selections() {
+    let mut models = live();
+    models.speech = Some(Ok(serde_json::from_value(json!({
+        "active": "whisper-tiny", "languages": [], "microphone": true, "accessibility": true,
+        "local": ["whisper-large-v3-turbo", "parakeet", "whisper-tiny"],
+        "managed": ["whisper-large-v3-turbo", "whisper-tiny"], "transfers": {}
+    })).unwrap()));
+    assert!(models.act(Act::RemoveConfirmed("whisper-large-v3-turbo".into())).is_none());
+    assert!(models.act(Act::RemoveConfirmed("whisper-tiny".into())).is_none());
+    assert!(models.act(Act::RemoveConfirmed("parakeet".into())).is_none());
+    assert!(!html(models.clone()).contains("Delete parakeet"));
+    models.speech.as_mut().unwrap().as_mut().unwrap().managed.push("parakeet".into());
+    assert!(html(models.clone()).contains("Delete parakeet"));
+    assert_eq!(sent(models.act(Act::RemoveConfirmed("parakeet".into()))), ("models/remove", json!({"engine":"parakeet","confirmed":true})));
+}

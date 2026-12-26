@@ -30,3 +30,5 @@ pub use screen_lock::{
     record_while_locked, screen_is_locked, set_record_while_locked, set_screen_locked,
     should_pause_audio_for_lock,
 };
+pub mod dictation;
+pub mod voice_history;

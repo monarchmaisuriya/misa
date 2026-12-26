@@ -46,23 +46,97 @@ pub enum TranscriptionEngine {
     Disabled,
 }
 
-// A missing file means either a pending download or a failed one. Keep the
-// claim only while the blocking task is alive, including during unwinding.
-struct Download(Arc<AudioTranscriptionEngine>);
-static DOWNLOADING: std::sync::Mutex<Vec<Arc<AudioTranscriptionEngine>>> = std::sync::Mutex::new(Vec::new());
+/// Automatic startup and manual requests share one transfer per model.
+/// A cancellation suppresses automatic restarts until the next explicit request.
+pub struct Download {
+    model: Arc<AudioTranscriptionEngine>,
+    cancelled: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct Transfer {
+    model: Arc<AudioTranscriptionEngine>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    status: DownloadStatus,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+pub struct DownloadStatus {
+    pub active: bool,
+    pub cancelled: bool,
+    pub written: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+static DOWNLOADS: std::sync::Mutex<Vec<Transfer>> = std::sync::Mutex::new(Vec::new());
 
 impl Download {
-    fn begin(model: Arc<AudioTranscriptionEngine>) -> Option<Self> {
-        let mut active = DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner());
-        if active.contains(&model) { return None; }
-        active.push(model.clone());
-        Some(Self(model))
+    fn begin(model: Arc<AudioTranscriptionEngine>, explicit: bool) -> Option<Self> {
+        let mut transfers = DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if transfers.iter().any(|t| t.model == model && (t.status.active || (!explicit && t.status.cancelled))) {
+            return None;
+        }
+        transfers.retain(|t| t.model != model);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        transfers.push(Transfer {
+            model: model.clone(),
+            cancel: Some(cancel),
+            status: DownloadStatus { active: true, ..Default::default() },
+        });
+        Some(Self { model, cancelled })
+    }
+
+    pub fn start(model: Arc<AudioTranscriptionEngine>, explicit: bool) -> bool {
+        let Some(mut task) = Self::begin(model, explicit) else { return false };
+        tokio::spawn(async move {
+            let model = task.model.clone();
+            let result = tokio::select! {
+                biased;
+                _ = &mut task.cancelled => return,
+                result = download_whisper_model(&model, |written, total| {
+                    Self::update(&model, |t| {
+                        t.status.written = written;
+                        t.status.total = total;
+                    });
+                }) => result,
+            };
+            match result {
+                Ok(path) => info!("whisper model downloaded: {:?}", path),
+                Err(error) => {
+                    warn!("whisper download failed: {}", error);
+                    Self::update(&model, |t| t.status.error = Some(format!("Download failed for {model}. Check the network and free space, then try again.")));
+                }
+            }
+        });
+        true
+    }
+
+    fn update<T>(model: &AudioTranscriptionEngine, change: impl FnOnce(&mut Transfer) -> T) -> Option<T> {
+        DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut()
+            .find(|t| t.model.as_ref() == model).map(change)
+    }
+
+    pub fn status(model: &AudioTranscriptionEngine) -> Option<DownloadStatus> {
+        Self::update(model, |t| t.status.clone())
+    }
+
+    pub fn cancel(model: &AudioTranscriptionEngine) -> bool {
+        Self::update(model, |t| {
+            if let Some(cancel) = t.cancel.take() {
+                t.status.cancelled = cancel.send(()).is_ok();
+                return t.status.cancelled;
+            }
+            false
+        }).unwrap_or(false)
     }
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
-        DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner()).retain(|model| model != &self.0);
+        Self::update(&self.model, |t| {
+            t.status.active = false;
+            t.cancel = None;
+        });
     }
 }
 
@@ -90,28 +164,7 @@ impl TranscriptionEngine {
                             "whisper model is not available locally yet for {:?}; audio transcription disabled until download completes",
                             config
                         );
-                        let Some(download) = Download::begin(config.clone()) else {
-                            return Ok(Self::Disabled);
-                        };
-                        tokio::spawn(async move {
-                            match tokio::task::spawn_blocking(move || {
-                                let _claim = download;
-                                download_whisper_model(config)
-                            })
-                            .await
-                            {
-                                Ok(Ok(path)) => {
-                                    info!("whisper model downloaded in background: {:?}", path)
-                                }
-                                Ok(Err(error)) => {
-                                    warn!("whisper background download failed: {}", error)
-                                }
-                                Err(join_error) => warn!(
-                                    "whisper background download task panicked: {}",
-                                    join_error
-                                ),
-                            }
-                        });
+                        Download::start(config.clone(), false);
                         return Ok(Self::Disabled);
                     }
                 };
@@ -205,6 +258,23 @@ pub enum TranscriptionSession {
 }
 
 impl TranscriptionSession {
+    /// Per-utterance options never change the meeting recorder's shared model.
+    pub fn dictate(&mut self, audio: &[f32], translate: bool, words: &[String], cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<String> {
+        use crate::transcription::whisper::batch::{recognize, join_timed};
+        let Self::Whisper { state, languages, vocabulary, .. } = self else {
+            anyhow::bail!("Choose a speech model before dictating.");
+        };
+        let mut entries = vocabulary.clone();
+        entries.extend(words.iter().map(|word| VocabularyEntry { word: word.clone(), replacement: None }));
+        let mut text = join_timed(&recognize(audio, &[], languages.get(), state, &entries, translate, cancelled)?);
+        for entry in vocabulary.iter() {
+            if let Some(replacement) = &entry.replacement {
+                text = text.replace(&entry.word, replacement);
+            }
+        }
+        Ok(text)
+    }
+
     pub async fn transcribe_detailed(&mut self, audio: &[f32]) -> Result<TranscriptionOutput> {
         self.transcribe(audio)
             .await
@@ -280,10 +350,22 @@ mod tests {
     #[test]
     fn a_download_can_start_again_only_after_the_first_attempt_ends() {
         let model = Arc::new(AudioTranscriptionEngine::WhisperTinyQuantized);
-        let first = Download::begin(model.clone()).unwrap();
-        assert!(Download::begin(model.clone()).is_none());
+        let first = Download::begin(model.clone(), false).unwrap();
+        assert!(Download::begin(model.clone(), false).is_none());
         drop(first);
-        assert!(Download::begin(model).is_some());
+        assert!(Download::begin(model, false).is_some());
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_automatic_restarts_until_an_explicit_request() {
+        let model = Arc::new(AudioTranscriptionEngine::WhisperLargeV3Quantized);
+        let mut first = Download::begin(model.clone(), false).unwrap();
+        assert!(Download::cancel(&model));
+        assert_eq!(first.cancelled.try_recv(), Ok(()));
+        assert!(!Download::cancel(&model));
+        drop(first);
+        assert!(Download::begin(model.clone(), false).is_none());
+        assert!(Download::begin(model, true).is_some());
     }
 
     #[test]

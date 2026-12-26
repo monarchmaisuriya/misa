@@ -310,7 +310,7 @@ async fn read_state<T: serde::de::DeserializeOwned>(data_dir: &Path) -> Result<O
 }
 
 /// Reads `/control/<route>`. `Ok(None)` when Misa is not running.
-async fn read<T: serde::de::DeserializeOwned>(data_dir: &Path, route: &str) -> Result<Option<T>> {
+pub(crate) async fn read<T: serde::de::DeserializeOwned>(data_dir: &Path, route: &str) -> Result<Option<T>> {
     let port = crate::local_api::port(data_dir)?;
     let Some(token) = crate::local_api::token(data_dir, "control-token")? else { return Ok(None) };
     let sent = crate::local_api::client(Duration::from_secs(5))?

@@ -22,7 +22,7 @@ struct OneSecondClip;
 struct SaysHello;
 
 impl Microphone for OneSecondMic {
-    fn open(&self) -> anyhow::Result<Box<dyn Recording>> {
+    fn open(&self, _: &misa_config::dictation::DictationPreferences) -> anyhow::Result<Box<dyn Recording>> {
         Ok(Box::new(OneSecondClip))
     }
 }
@@ -34,7 +34,7 @@ impl Recording for OneSecondClip {
 }
 
 impl Speech for SaysHello {
-    fn transcribe(&self, _samples: Vec<f32>) -> anyhow::Result<String> {
+    fn transcribe(&self, _samples: &[f32], _: &misa_config::dictation::DictationPreferences, _: Option<&std::sync::atomic::AtomicBool>) -> anyhow::Result<String> {
         Ok(" hello misa ".to_string())
     }
 }

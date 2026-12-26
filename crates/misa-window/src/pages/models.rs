@@ -9,9 +9,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use crate::app::{Section, Shell, Start};
-use crate::parts::{IconType, capitalised, Failed, Group, Page, Row, SaveStatus, Says, Sends, TOGGLE};
+use crate::parts::{IconType, capitalised, Confirm, Failed, Group, Page, Row, SaveStatus, Says, Sends, TOGGLE};
 use crate::recorder::{self, JobModels, ModelsState};
 use crate::ui::input::Input;
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+use super::voice_setup::{Speech, DOWNLOAD};
 
 /// The agent jobs, in the order the page lists them.
 pub const JOBS: [&str; 4] = ["notes", "ask", "chat", "writing"];
@@ -49,6 +51,9 @@ pub struct Send {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Act {
     Press(String),
+    Rescan,
+    Download(String, bool),
+    RemoveConfirmed(String),
     Type(&'static str, String),
     /// The job's model field was left, or Enter was pressed in it.
     Save(&'static str),
@@ -57,6 +62,7 @@ pub enum Act {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Models {
     pub shown: Shown,
+    pub speech: Option<Result<Speech, String>>,
     /// Misa's own words for the last refused change of each row, until the
     /// next successful read.
     pub refused: BTreeMap<&'static str, String>,
@@ -98,6 +104,21 @@ impl Models {
     /// What to send for `act`, if anything.
     pub fn act(&mut self, act: Act) -> Option<Send> {
         match act {
+            Act::Rescan => None,
+            Act::RemoveConfirmed(engine) => {
+                let status = self.speech.as_ref()?.as_ref().ok()?;
+                if !status.removable(&engine, &self.live()?.speech_engine) { return None; }
+                Some(Send { row: "speech", route: "models/remove", body: json!({ "engine": engine, "confirmed": true }) })
+            }
+            Act::Download(engine, cancel) => {
+                let status = self.speech.as_ref()?.as_ref().ok()?;
+                if !self.live()?.speech_engines.contains(&engine) || engine == "disabled"
+                    || status.local.contains(&engine)
+                    || status.transfers.get(&engine).is_some_and(|t| t.active) != cancel {
+                    return None;
+                }
+                Some(Send { row: "speech", route: DOWNLOAD, body: json!({ "engine": engine, "cancel": cancel }) })
+            }
             Act::Type(job, text) => {
                 self.typed[index_of(job)?] = text;
                 None
@@ -338,6 +359,131 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
     }
 }
 
+fn model_hint(engine: &str) -> &'static str {
+    match engine {
+        "whisper-tiny" | "whisper-tiny-quantized" => "Multilingual · Favors speed",
+        "whisper-large" | "whisper-large-quantized" => "Multilingual · Favors accuracy",
+        "whisper-large-v3-turbo" | "whisper-large-v3-turbo-quantized" => "Multilingual · Balances speed and accuracy",
+        "disabled" => "Turn off speech recognition for calls and dictation",
+        _ => "Language coverage unknown",
+    }
+}
+
+#[component]
+fn SpeechCatalog(models: Models, on: EventHandler<Act>) -> Element {
+    let mut local_only = use_signal(|| false);
+    let mut removing = use_signal(|| None::<String>);
+    let Some(live) = models.live() else { return rsx! {} };
+    let status = models.speech.as_ref().and_then(|result| result.as_ref().ok());
+    let local = status.map_or(&live.speech_on_mac, |speech| &speech.local);
+    let visible = live.speech_engines.iter().filter(|name| !local_only() || local.contains(name));
+    rsx! {
+        Group { title: "Speech", icon: IconType::AudioLines,
+            Row {
+                label: "Speech to text",
+                hint: "Choose a model for the next start. Quantized models use less space.",
+                below: rsx! {
+                    if let Some(speech) = status {
+                        Says { "Now using {speech.active} · {speech.languages()}" }
+                    }
+                    if let Some(Err(error)) = models.speech.as_ref() {
+                        Failed { "{error}" }
+                    }
+                    if let Some(error) = models.refused.get("speech") {
+                        Failed { "{error}" }
+                    }
+                    if local_only() && local.is_empty() {
+                        Says { "No local models. Turn off On this Mac to see available downloads." }
+                    }
+                },
+                button {
+                    r#type: "button", class: TOGGLE,
+                    "data-state": if local_only() { "on" } else { "off" },
+                    "aria-pressed": "{local_only()}",
+                    onclick: move |_| local_only.toggle(),
+                    "On this Mac"
+                }
+                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Rescan), "Rescan" }
+            }
+            for engine in visible {
+                {
+                    let picked = *engine == live.speech_engine;
+                    let installed = local.contains(engine);
+                    let transfer = status.and_then(|s| s.transfers.get(engine));
+                    let active = transfer.is_some_and(|t| t.active);
+                    let mut hint = model_hint(engine).to_string();
+                    if live.suggested_speech.as_ref() == Some(engine) { hint.push_str(" · Suggested for this Mac"); }
+                    if installed { hint.push_str(" · On this Mac"); }
+                    let id = format!("speech:{engine}");
+                    let name = engine.clone();
+                    let can_download = status.is_some() && engine != "disabled" && !installed;
+                    let label = if active { "Cancel" } else { "Download" };
+                    let removable = status.is_some_and(|s| s.removable(engine, &live.speech_engine));
+                    if installed && status.is_some_and(|s| !s.managed.contains(engine)) {
+                        hint.push_str(" · Protected file (shared or unverified)");
+                    }
+                    let confirm = engine.clone();
+                    let remove = engine.clone();
+                    rsx! {
+                        Row {
+                            key: "{engine}",
+                            label: engine.clone(),
+                            hint,
+                            below: rsx! {
+                                if removable && removing().as_ref() == Some(engine) {
+                                    Confirm {
+                                        question: "Delete {engine} from this Mac? You will need to download it again before use.",
+                                        yes: "Delete model", destructive: true,
+                                        on_cancel: move |_| removing.set(None),
+                                        on_yes: move |_| {
+                                            removing.set(None);
+                                            on.call(Act::RemoveConfirmed(remove.clone()));
+                                        },
+                                    }
+                                }
+                                if let Some(task) = transfer.filter(|_| !installed) {
+                                    if task.active {
+                                        Says { "{task.progress()}" }
+                                    } else if task.cancelled {
+                                        Says { "Download cancelled. Download again to start over." }
+                                    } else if let Some(error) = &task.error {
+                                        Failed { "{error}" }
+                                    }
+                                }
+                            },
+                            if removable && removing().as_ref() != Some(engine) {
+                                Button {
+                                    variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
+                                    aria_label: "Delete {engine}",
+                                    onclick: move |_| removing.set(Some(confirm.clone())),
+                                    "Delete"
+                                }
+                            }
+                            if can_download {
+                                Button {
+                                    variant: ButtonVariant::Outline, size: ButtonSize::Sm,
+                                    aria_label: "{label} {engine}",
+                                    disabled: active && transfer.is_some_and(|t| t.cancelled),
+                                    onclick: move |_| on.call(Act::Download(name.clone(), active)),
+                                    "{label}"
+                                }
+                            }
+                            button {
+                                r#type: "button", class: TOGGLE, "data-pick": "{id}",
+                                "aria-pressed": "{picked}", "aria-label": if picked { "Selected {engine}" } else { "Use {engine}" },
+                                "data-state": if picked { "on" } else { "off" },
+                                disabled: can_download && !picked,
+                                onclick: move |_| on.call(Act::Press(id.clone())),
+                                if picked { Check { class: "size-3.5" } "Selected" } else { "Use" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn ModelsView(models: Models, on: EventHandler<Act>) -> Element {
     let live = match &models.shown {
@@ -348,27 +494,12 @@ pub fn ModelsView(models: Models, on: EventHandler<Act>) -> Element {
         Shown::Failed(error) => return rsx! { Page { title: "AI models", Failed { "{error}" } } },
         Shown::Live(live) => live,
     };
-    let speech = starting(&picks(live), "speech:");
-    let speech_refused = models.refused.get("speech").cloned();
     rsx! {
         Page { title: "AI models", action: rsx! { SaveStatus { state: models.sends.state() } },
+            SpeechCatalog { models: models.clone(), on }
             Group { title: "Agent jobs", icon: IconType::Bot,
                 for job in JOBS {
                     JobRow { key: "{job}", job, models: models.clone(), on }
-                }
-            }
-            Group { title: "Speech", icon: IconType::AudioLines,
-                Row {
-                    label: "Speech to text",
-                    hint: "Misa uses the new engine after it restarts.",
-                    below: rsx! {
-                        div { class: "flex flex-col gap-2",
-                            Choices { name: "Speech to text", picks: speech, on }
-                            if let Some(words) = speech_refused {
-                                Failed { "{words}" }
-                            }
-                        }
-                    },
                 }
             }
             Group { title: "Search", icon: IconType::Search,
@@ -388,6 +519,22 @@ pub fn ModelsPage() -> Element {
     let mut models = use_signal(Models::default);
     let data_dir = use_signal(|| start.data_dir.clone());
 
+    let mut refresh = use_signal(|| 0_u64);
+    use_effect(move || {
+        if (shell.nav)().open != Section::Models { return; }
+        let generation = refresh();
+        spawn(async move {
+            let dir = data_dir.peek().clone();
+            loop {
+                let status = Speech::read(&dir).await;
+                if *refresh.peek() != generation || shell.nav.peek().open != Section::Models { break; }
+                let busy = status.as_ref().is_ok_and(|s| s.transfers.values().any(|t| t.active));
+                models.write().speech = Some(status);
+                if !busy { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        });
+    });
     let reload = move || {
         spawn(async move {
             let read = recorder::models(&data_dir.peek().clone()).await;
@@ -404,6 +551,11 @@ pub fn ModelsPage() -> Element {
         ModelsView {
             models: models.read().clone(),
             on: move |act: Act| {
+                if act == Act::Rescan {
+                    refresh += 1;
+                    reload();
+                    return;
+                }
                 let Some(send) = models.write().act(act) else { return };
                 let Some(first) = models.write().sends.start(send) else { return };
                 spawn(async move {
@@ -411,7 +563,10 @@ pub fn ModelsPage() -> Element {
                     while let Some(send) = next {
                         let sent = recorder::change(&data_dir.peek().clone(), send.route, send.body).await;
                         let kept = models.write().sent(send.row, sent);
-                        if kept {
+                        if matches!(send.route, DOWNLOAD | "models/remove") {
+                            refresh += 1;
+                            if kept { models.write().refused.remove("speech"); }
+                        } else if kept {
                             reload();
                         }
                         next = models.write().sends.ended(kept);

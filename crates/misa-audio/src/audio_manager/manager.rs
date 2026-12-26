@@ -1853,13 +1853,44 @@ mod tests {
         manager.options.write().await.transcription_engine =
             Arc::new(AudioTranscriptionEngine::WhisperLargeV3TurboQuantized);
         assert!(manager.transcription_engine_instance().await.is_none());
+        use misa_core::Language;
+        manager.set_languages(vec![Language::English, Language::Hindi]).await;
+        let load = std::time::Instant::now();
         let (a, b) = tokio::join!(manager.dictation_engine(), manager.dictation_engine());
         let a = a.unwrap();
         assert!(Arc::ptr_eq(&a.whisper_context().unwrap(), &b.unwrap().whisper_context().unwrap()));
+        eprintln!("cold load {} ms", load.elapsed().as_millis());
         let words = std::fs::read(std::env::var("MISA_TEST_SPEECH").unwrap()).unwrap();
         let samples: Vec<f32> = words.chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
-        let text = a.create_session().unwrap().transcribe(&samples).await.unwrap();
-        assert!(text.to_lowercase().contains("weekly report"), "{text}");
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let mut session = a.create_session().unwrap();
+            let setup = start.elapsed();
+            let text = session.dictate(&samples, false, &[], None).unwrap();
+            eprintln!("setup {} ms, total {} ms", setup.as_millis(), start.elapsed().as_millis());
+            assert!(text.to_lowercase().contains("weekly report"));
+        }
+        // Release during a draft. The final pass must still produce the complete phrase.
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = &cancelled;
+            let audio = &samples;
+            let model = a.clone();
+            let draft = scope.spawn(move || {
+                let mut session = model.create_session().unwrap();
+                tx.send(()).unwrap();
+                session.dictate(audio, false, &[], Some(stop))
+            });
+            rx.recv().unwrap();
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let release = std::time::Instant::now();
+            assert!(draft.join().unwrap().is_err());
+            eprintln!("preview stop {} ms", release.elapsed().as_millis());
+            let text = a.create_session().unwrap().dictate(&samples, false, &[], None).unwrap();
+            assert!(text.to_lowercase().contains("weekly report"));
+            eprintln!("release with preview {} ms", release.elapsed().as_millis());
+        });
     }
 
     fn microphone_clip(seconds: usize) -> AudioInput {

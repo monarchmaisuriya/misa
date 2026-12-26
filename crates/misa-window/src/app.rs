@@ -681,6 +681,33 @@ pub fn popup_window() -> Element {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dictation_controls_share_the_live_settings_page() {
+        use crate::pages::settings::{Settings, SettingsView, SettingsPage, Shown, tests::settings_json};
+        #[component]
+        fn Sample() -> Element {
+            let start = use_context_provider(|| Start {
+                data_dir: PathBuf::from("/unused"), section: Some(Section::App), readers: Default::default(),
+            });
+            let values: recorder::SettingsState = serde_json::from_value(settings_json(3131)).unwrap();
+            use_context_provider(|| {
+                let mut shell = Shell::starting(&start);
+                let Reading::Running(mut state) = running(false, None, &[]) else { unreachable!() };
+                state.settings = Some(values.clone());
+                shell.reading.set(Reading::Running(state));
+                shell
+            });
+            let settings = Settings { shown: Shown::Live(values), ..Settings::default() };
+            rsx! { SettingsView { page: SettingsPage::App, settings, appearance: rsx! {}, on: |_| {} } }
+        }
+        let mut dom = VirtualDom::new(Sample);
+        dom.rebuild_in_place();
+        let html = crate::page::keep_sample(dioxus_ssr::render(&dom));
+        for label in ["Try dictation", "Check again", "Microphone, feedback and text settings", "Dictation history"] {
+            assert!(html.contains(label), "missing {label}");
+        }
+    }
+
     fn off(plugins: &[&str]) -> Vec<String> {
         plugins.iter().map(|plugin| plugin.to_string()).collect()
     }

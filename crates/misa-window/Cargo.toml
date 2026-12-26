@@ -14,6 +14,7 @@ name = "misa-timeline"
 path = "src/main.rs"
 
 [dependencies]
+cpal = { path = "../../vendor/cpal" }
 anyhow = "1.0"
 misa-time = { path = "../misa-time" }
 # The window is a web page in the system's WebKit view, drawn by Dioxus.

@@ -157,6 +157,10 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
         .route("/control/ask", post(control::ask))
         .route("/control/voice/start", post(control::start_voice))
         .route("/control/voice/stop", post(control::stop_voice))
+        .route("/control/voice/history", post(crate::voice_history::history))
+        .route("/control/voice/begin", post(crate::voice_history::begin))
+        .route("/control/voice/import/:job", post(crate::voice_history::import)
+            .layer(axum::extract::DefaultBodyLimit::max(misa_config::voice_history::MAX_SAMPLES * 2)))
         .route("/control/selection", get(control::take_selection))
         .route("/control/snippets", get(control::list_snippets).put(control::replace_snippets))
         .route("/control/snippets/paste", post(control::paste_snippet))
@@ -190,6 +194,8 @@ pub(crate) fn models_api() -> Router<Arc<AppState>> {
     Router::new()
         .route("/control/models", get(control::list_models).post(control::choose_model))
         .route("/control/models/speech", post(control::choose_speech_engine))
+        .route("/control/models/download", get(control::speech_status).post(control::download_speech))
+        .route("/control/models/remove", post(control::remove_speech))
 }
 
 impl SCServer {

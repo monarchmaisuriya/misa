@@ -158,13 +158,28 @@ Choose Settings > App > Shortcuts and click Try dictation. Hold Ctrl Option D (o
 
 - To type, Misa puts the text on the clipboard, presses Cmd-V, and half a second later puts back what the clipboard held, unless something else changed it meanwhile.
 - Allow Accessibility in System Settings and focus a text field before pressing the shortcut.
-- Hold records until release. Toggle records until the next press. Auto does both. A tap shorter than 0.3 seconds starts a hands-free recording in Auto.
+- Hold records until release. Toggle records until the next press. Auto does both. In Auto, a tap shorter than the hold threshold starts a hands-free recording. The default threshold is 0.3 seconds.
 - Click Cancel to discard. Escape also cancels when writing help is listening for keys. An unfinished two-minute recording is discarded.
 - The shortcut checks the focused field and selection before pasting. For recovery, Copy Last Dictation in the menu bar keeps the last completed shortcut transcript in memory until the next dictation or quit. Chat and cancelled clips are excluded.
 - Before returning to version 0.7.5, choose Hold in Dictation mode. This removes the new setting older versions cannot read.
 - If macOS or another app already uses the shortcut, Misa cannot take it: Settings shows which one owns it beside the shortcut, and you can record another key there.
 - The mic button in Chat uses the same recorder: click to start, click again to put the words in the message box. It calls `POST /control/voice/start` and `POST /control/voice/stop` with the window's control token.
 - If shortcut dictation fails, Misa displays an error popup.
+
+### Dictation settings
+
+Under Try dictation, open **Microphone, feedback and text settings**. Choose an input and channel, panel position, sounds and whether to paste or copy. Text options include English translation, custom words, replacements, English filler removal and an optional trailing space. The preferences, including custom words and instructions, are stored in a private plaintext file named `dictation.json`. Keep secrets out of them.
+
+- The speech model starts loading during recording. For short phrases, Misa measures the language once. Selecting just one spoken language skips detection. Set the language list to match what you actually speak.
+- **Preview recent speech** transcribes a rolling excerpt after two seconds. It uses extra processing time and is off by default. The complete recording determines the final text.
+- Optional rewriting sends the text and instructions to a locally installed Ollama model through the loopback interface. Leave the model blank to skip rewriting. A failed rewrite leaves the original available through Copy Last Dictation.
+- In **AI models**, compare the available Whisper models, download or cancel, and rescan. Restart Misa after switching the selected speech model. Smaller models trade accuracy for speed.
+
+### Dictation history
+
+Choose **Save dictations** to keep shortcut audio and transcripts on this Mac. History starts off. Turning it off stops new saves and keeps earlier entries. Chat dictation stays out of this archive. History uses the same file encryption as the recorder.
+
+Search the transcript, play a recording, mark a favorite, copy, retry transcription or export a new text or WAV file. Exports are unencrypted. Import accepts local audio and video up to 30 minutes using FFmpeg. Cleanup runs on history access and changes. Favorites and imports are exempt from automatic removal. Removing a favorite can make it eligible for immediate cleanup.
 
 ## Selected text and snippets
 

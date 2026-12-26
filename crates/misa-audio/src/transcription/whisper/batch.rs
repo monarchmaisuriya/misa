@@ -4,6 +4,7 @@ use crate::transcription::VocabularyEntry;
 use anyhow::Result;
 use misa_core::Language;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::debug;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperState};
 
@@ -75,6 +76,19 @@ pub async fn process_with_whisper_timed(
     whisper_state: &mut WhisperState,
     vocabulary: &[VocabularyEntry],
 ) -> Result<Vec<TimedText>> {
+    recognize(audio, pieces, languages, whisper_state, vocabulary, false, None)
+}
+
+pub(crate) fn recognize(
+    audio: &[f32],
+    pieces: &[Range<usize>],
+    languages: Vec<Language>,
+    whisper_state: &mut WhisperState,
+    vocabulary: &[VocabularyEntry],
+    translate: bool,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<TimedText>> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) { anyhow::bail!("Transcription cancelled"); }
     // Pre-check: if audio energy is too low, skip transcription entirely.
     // Whisper hallucinates on silence/near-silence (e.g. "Thank you.", "So, let's go.")
     // and its internal no_speech_prob is unreliable (reports 0.0 on pure silence).
@@ -88,9 +102,9 @@ pub async fn process_with_whisper_timed(
     }
 
     let mut parts = Vec::new();
-    for (language, range) in language_runs(audio, pieces, &languages, whisper_state)? {
+    for (language, range) in language_runs(audio, pieces, &languages, |part| language_probabilities(part, whisper_state))? {
         let offset = range.start as f64 / SAMPLES_PER_SECOND as f64;
-        for mut part in transcribe_in_language(&audio[range], language, whisper_state, vocabulary)? {
+        for mut part in transcribe_in_language(&audio[range], language, whisper_state, vocabulary, translate, cancelled)? {
             part.start += offset;
             part.end += offset;
             parts.push(part);
@@ -132,9 +146,13 @@ fn language_runs(
     audio: &[f32],
     pieces: &[Range<usize>],
     languages: &[Language],
-    whisper_state: &mut WhisperState,
+    mut detect: impl FnMut(&[f32]) -> Result<Vec<f32>>,
 ) -> Result<Vec<(Option<&'static str>, Range<usize>)>> {
-    let main = detect_language(language_probabilities(audio, whisper_state)?, languages.to_vec());
+    if let [language] = languages {
+        return Ok(vec![(Some(language.as_lang_code()), 0..audio.len())]);
+    }
+    let whole_probabilities = detect(audio)?;
+    let main = detect_language(whole_probabilities.clone(), languages.to_vec());
     let Some(main_language) = main.filter(|_| languages.len() > 1) else {
         return Ok(vec![(main, 0..audio.len())]);
     };
@@ -150,8 +168,12 @@ fn language_runs(
         let language = if loudest_second_rms(part) < MIN_RMS_ENERGY {
             None
         } else {
-            let probabilities = language_probabilities(part, whisper_state)?;
-            Some(part_language(&probabilities, main_language, languages))
+            let probabilities = if range == (0..audio.len()) {
+                &whole_probabilities
+            } else {
+                &detect(part)?
+            };
+            Some(part_language(probabilities, main_language, languages))
         };
         parts.push((language, range));
     }
@@ -182,8 +204,23 @@ fn transcribe_in_language(
     language: Option<&str>,
     whisper_state: &mut WhisperState,
     vocabulary: &[VocabularyEntry],
+    translate: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<TimedText>> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    if let Some(flag) = cancelled {
+        if flag.load(Ordering::Acquire) { anyhow::bail!("Transcription cancelled"); }
+        unsafe extern "C" fn stopped(data: *mut std::ffi::c_void) -> bool {
+            // SAFETY: only installed with the borrowed flag below.
+            unsafe { &*data.cast::<AtomicBool>() }.load(Ordering::Acquire)
+        }
+        // SAFETY: full() runs synchronously and finishes its callbacks before
+        // returning. The borrowed flag lives through the call and is only read.
+        unsafe {
+            params.set_abort_callback_user_data(std::ptr::from_ref(flag).cast_mut().cast());
+            params.set_abort_callback(Some(stopped));
+        }
+    }
 
     let audio = at_least_one_second(audio);
 
@@ -207,7 +244,7 @@ fn transcribe_in_language(
 
     params.set_language(language);
     params.set_debug_mode(false);
-    params.set_translate(false);
+    params.set_translate(translate);
 
     // Set initial_prompt from vocabulary to bias Whisper toward custom words
     if !vocabulary.is_empty() {
@@ -217,12 +254,8 @@ fn transcribe_in_language(
             .collect::<Vec<_>>()
             .join(", ");
         // Truncate to ~800 chars to stay within Whisper's 224 token limit
-        let prompt = if prompt.len() > 800 {
-            &prompt[..800]
-        } else {
-            &prompt
-        };
-        debug!("whisper initial_prompt: {}", prompt);
+        let prompt = &prompt[..prompt.floor_char_boundary(800)];
+        anyhow::ensure!(!prompt.contains('\0'), "Remove null characters from speech vocabulary.");
         params.set_initial_prompt(prompt);
     }
 
@@ -256,6 +289,31 @@ fn transcribe_in_language(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detect_only_distinct_language_ranges() {
+        let n = 6 * SAMPLES_PER_SECOND;
+        let both = [Language::English, Language::Hindi];
+        let mut audio = vec![0.1; n + 1];
+        let check = |clip: &[f32], pieces: &[Range<usize>], languages: &[Language], expected: usize| {
+            let mut calls = 0;
+            let runs = language_runs(clip, pieces, languages, |_| {
+                calls += 1;
+                Ok(vec![1.0])
+            }).unwrap();
+            assert_eq!(runs, vec![(Some("en"), 0..clip.len())]);
+            assert_eq!(calls, expected);
+        };
+        check(&audio[..n], &[], &both, 1);
+        check(&audio[..n], &[0..n], &both, 1);
+        check(&audio[..n], &[], &both[..1], 0);
+        check(&audio[..n], &[], &[], 1);
+        check(&audio, &[], &both, 3);
+        let halves = [0..n/2, n/2..n];
+        check(&audio[..n], &halves, &both, 3);
+        audio[..n/2].fill(0.0);
+        check(&audio[..n], &halves, &both, 2);
+    }
 
     #[test]
     fn brief_speech_in_a_quiet_clip_is_worth_transcribing() {

@@ -1,0 +1,208 @@
+//! Per-dictation preferences shared by the settings window and recorder.
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const FILE: &str = "dictation.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Overlay {
+    Bottom,
+    Top,
+    Hidden,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DictationPreferences {
+    pub microphone: Option<String>,
+    /// Zero based. None mixes all available input channels.
+    pub channel: Option<usize>,
+    pub overlay: Overlay,
+    pub live: bool,
+    pub sounds: bool,
+    pub copy_only: bool,
+    pub trailing_space: bool,
+    pub remove_fillers: bool,
+    pub custom_words: Vec<String>,
+    pub replacements: Vec<(String, String)>,
+    pub translate: bool,
+    pub hold_ms: u64,
+    pub post_model: String,
+    pub post_prompt: String,
+}
+
+impl Default for DictationPreferences {
+    fn default() -> Self {
+        Self {
+            microphone: None,
+            channel: None,
+            overlay: Overlay::Bottom,
+            live: false,
+            sounds: false,
+            copy_only: false,
+            trailing_space: false,
+            remove_fillers: false,
+            custom_words: vec![],
+            replacements: vec![],
+            translate: false,
+            hold_ms: 300,
+            post_model: String::new(),
+            post_prompt: "Fix punctuation and spelling. Preserve meaning and return only the corrected text.".into(),
+        }
+    }
+}
+
+impl DictationPreferences {
+    pub fn load(data_dir: &Path) -> Result<Self, String> {
+        let bytes = match std::fs::read(data_dir.join(FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("Cannot read {FILE}: {e}")),
+        };
+        let prefs: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Cannot parse {FILE} at line {}, column {}.", e.line(), e.column()))?;
+        prefs.validate()?;
+        Ok(prefs)
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        self.validate()?;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(data_dir).map_err(|e| format!("Cannot create settings folder: {e}"))?;
+        crate::with_lock(data_dir, "dictation.lock", || {
+            crate::write_private_atomically(data_dir, FILE, &json)
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !(100..=2000).contains(&self.hold_ms) {
+            return Err("Set the Auto hold time between 100 and 2000 milliseconds.".into());
+        }
+        if self.microphone.as_ref().is_some_and(|name| name.trim().is_empty())
+            || self.channel.is_some_and(|n| n >= u16::MAX as usize)
+        {
+            return Err("Choose a microphone and a valid input channel.".into());
+        }
+        if !self.post_model.is_empty() && (self.post_model.contains(char::is_whitespace)
+            || self.post_model.len() > 256 || self.post_prompt.trim().is_empty())
+        {
+            return Err("Enter a model name without spaces and give it rewriting instructions.".into());
+        }
+        if self.custom_words.iter().any(|word| word.trim().is_empty() || word.contains('\0'))
+            || self.replacements.iter().any(|(from, to)| from.trim().is_empty() || to.trim().is_empty() || from.contains('\0') || to.contains('\0'))
+        {
+            return Err("Provide text for each custom word and both sides of each replacement.".into());
+        }
+        Ok(())
+    }
+
+    /// Match the original once so a replacement cannot trigger another rule.
+    pub fn process_text(&self, text: &str) -> String {
+        let mut rules: Vec<_> = self.replacements.iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .chain(self.custom_words.iter().map(|w| (w.as_str(), w.as_str())))
+            .filter(|(from, _)| !from.is_empty())
+            .collect();
+        rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        let mut rest = text.trim();
+        let mut out = String::with_capacity(rest.len());
+        let mut boundary = true;
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '’';
+        while let Some(c) = rest.chars().next() {
+            if boundary {
+                let matches = |term: &str| {
+                    rest.get(..term.len()).is_some_and(|s| s.eq_ignore_ascii_case(term))
+                        && !rest[term.len()..].starts_with(word)
+                };
+                if let Some(&(term, replacement)) = rules.iter().find(|(term, _)| matches(term)) {
+                    out.push_str(replacement);
+                    rest = &rest[term.len()..];
+                    boundary = true;
+                    continue;
+                }
+                if self.remove_fillers {
+                    if let Some(filler) = ["um", "uh", "umm", "uhh"].iter().find(|s| matches(s)) {
+                        rest = rest[filler.len()..].trim_start_matches([',', '.', '…']).trim_start();
+                        continue;
+                    }
+                }
+            }
+            out.push(c);
+            boundary = !word(c);
+            rest = &rest[c.len_utf8()..];
+        }
+        if !out.chars().any(char::is_alphanumeric) {
+            return String::new();
+        }
+        out.truncate(out.trim_end().len());
+        if self.trailing_space {
+            out.push(' ');
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_local_and_paste_with_no_trailing_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = DictationPreferences::load(dir.path()).unwrap();
+        assert!(!prefs.copy_only && !prefs.translate && !prefs.sounds && prefs.post_model.is_empty());
+        assert_eq!(prefs.hold_ms, 300);
+        assert_eq!(prefs.process_text("  Good morning!  "), "Good morning!");
+        assert_eq!(prefs.process_text("Um zehn Uhr"), "Um zehn Uhr");
+        assert_eq!(prefs.process_text("um"), "um");
+        let prefs = DictationPreferences { remove_fillers: true, ..prefs };
+        assert_eq!(prefs.process_text("Um, uh..."), "");
+        assert_eq!(prefs.process_text("Um, number, uh, five."), "number, five.");
+    }
+
+    #[test]
+    fn cleanup_respects_boundaries_and_never_reprocesses_a_replacement() {
+        let prefs = DictationPreferences {
+            custom_words: vec!["GitHub".into(), "Misa".into()],
+            replacements: vec![("get hub".into(), "GitHub".into()), ("github".into(), "repo".into())],
+            trailing_space: true,
+            remove_fillers: false,
+            ..Default::default()
+        };
+        assert_eq!(prefs.process_text("Um, get hub, github! misa, misalign."), "Um, GitHub, repo! Misa, misalign. ");
+        assert_eq!(prefs.process_text("..."), "");
+        assert_eq!(prefs.process_text("数字 42"), "数字 42 ");
+    }
+
+    #[test]
+    fn saves_private_settings_without_touching_existing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let prefs = DictationPreferences {
+            microphone: Some("Test".into()),
+            channel: Some(1),
+            overlay: Overlay::Top,
+            post_model: "local".into(),
+            replacements: vec![("get hub".into(), "GitHub".into())],
+            ..Default::default()
+        };
+        prefs.save(path).unwrap();
+        assert_eq!(DictationPreferences::load(path).unwrap(), prefs);
+        assert!(!path.join("config.toml").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path.join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let invalid = DictationPreferences { custom_words: vec!["bad\0word".into()], ..prefs.clone() };
+        assert!(invalid.save(path).is_err());
+        let broken = DictationPreferences { hold_ms: 0, ..prefs.clone() };
+        assert!(broken.save(path).is_err());
+        assert_eq!(DictationPreferences::load(path).unwrap(), prefs);
+        std::fs::write(path.join(FILE), r#"{"hold_ms":999999}"#).unwrap();
+        assert!(DictationPreferences::load(path).is_err());
+        std::fs::write(path.join(FILE), "{").unwrap();
+        assert!(DictationPreferences::load(path).is_err());
+    }
+}

@@ -34,6 +34,8 @@ pub const CONTROL_ROUTES: &[&str] = &[
     "/control/ask",
     "/control/models",
     "/control/models/speech",
+    "/control/models/download",
+    "/control/models/remove",
     "/control/chats",
     "/control/agent-reads",
     "/control/timings",
@@ -428,6 +430,113 @@ pub async fn choose_model(
 #[derive(Deserialize)]
 pub struct SpeechEngineRequest {
     pub engine: String,
+}
+
+/// Read the recorder's permissions and active configuration, not the window's
+/// permissions or the model saved for the next launch.
+pub async fn speech_status(State(state): State<Arc<AppState>>) -> Response {
+    use misa_audio::core::engine::AudioTranscriptionEngine;
+    use misa_audio::transcription::engine::Download;
+    use misa_core::permissions::{check_accessibility, check_microphone};
+    if state.recorder_control.is_none() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
+    }
+    let active = state.audio_manager.transcription_engine().await;
+    let mut active_name = None;
+    let mut managed = Vec::new();
+    let mut transfers = std::collections::BTreeMap::new();
+    for name in crate::cli::speech_engine_names() {
+        let Ok(engine) = name.parse::<AudioTranscriptionEngine>() else { continue };
+        if engine == *active {
+            active_name = Some(name);
+        }
+        if misa_audio::transcription::whisper::model::managed_download(&engine) {
+            managed.push(name);
+        }
+        if let Some(status) = Download::status(&engine) {
+            transfers.insert(name, status);
+        }
+    }
+    let languages: Vec<_> = state.audio_manager.languages().await.iter().map(ToString::to_string).collect();
+    Json(serde_json::json!({
+        "active": active_name,
+        "managed": managed,
+        "languages": languages,
+        "microphone": check_microphone().is_granted(),
+        "accessibility": check_accessibility().is_granted(),
+        "local": crate::cli::speech_engines_on_mac(),
+        "transfers": transfers,
+    })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadRequest {
+    engine: String,
+    cancel: bool,
+}
+
+pub async fn download_speech(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<DownloadRequest>,
+) -> Response {
+    use misa_audio::core::engine::AudioTranscriptionEngine;
+    use misa_audio::transcription::engine::Download;
+    if state.recorder_control.is_none() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
+    }
+    let engine = match request.engine.parse::<AudioTranscriptionEngine>() {
+        Ok(AudioTranscriptionEngine::Disabled) | Err(_) => return json_error(StatusCode::BAD_REQUEST, "Choose a speech model from AI models."),
+        Ok(engine) => engine,
+    };
+    if request.cancel {
+        if !Download::cancel(&engine) {
+            return json_error(StatusCode::CONFLICT, "This model is no longer downloading. Rescan the list.");
+        }
+    } else if !Download::start(Arc::new(engine), true) {
+        return json_error(StatusCode::CONFLICT, "This model is already downloading.");
+    }
+    Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveRequest {
+    engine: String,
+    confirmed: bool,
+}
+
+pub async fn remove_speech(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RemoveRequest>,
+) -> Response {
+    use misa_audio::core::engine::AudioTranscriptionEngine;
+    use misa_audio::transcription::engine::Download;
+    let Some(control) = state.recorder_control.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "this server has no recorder to control");
+    };
+    let engine = match request.engine.parse::<AudioTranscriptionEngine>() {
+        Ok(AudioTranscriptionEngine::Disabled) | Err(_) => return json_error(StatusCode::BAD_REQUEST, "Choose a speech model from AI models."),
+        Ok(engine) => engine,
+    };
+    if !request.confirmed {
+        return json_error(StatusCode::BAD_REQUEST, "Confirm model deletion first.");
+    }
+    if *state.audio_manager.transcription_engine().await == engine
+        || state.audio_manager.transcription_engine_instance().await.is_some_and(|loaded| loaded.config() == engine) {
+        return json_error(StatusCode::CONFLICT, "Misa is using this model. Choose another and restart Misa first.");
+    }
+    saved(&control.data_dir, "speech model removal", move |dir| {
+        misa_config::with_lock(dir, ".store.bin.lock", || {
+            if crate::cli::stored_speech_engine(dir).map_err(|e| e.to_string())? == request.engine {
+                return Err("This model is selected for the next start. Choose another first.".into());
+            }
+            if Download::status(&engine).is_some_and(|status| status.active) {
+                return Err("This model is still downloading.".into());
+            }
+            misa_audio::transcription::whisper::model::delete_download(&engine).map_err(|e| e.to_string())
+        })
+    }).await
 }
 
 /// Saves the speech engine. Misa uses it from its next start.

@@ -582,6 +582,11 @@ async fn the_agent_token_cannot_read_or_change_models() {
     assert_eq!(saved.status(), StatusCode::UNAUTHORIZED);
     let speech = post(&router, "/control/models/speech", AGENT_TOKEN, json!({ "engine": "whisper-tiny" })).await;
     assert_eq!(speech.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&router, "/control/models/download", &local_host(), AGENT_TOKEN).await.status(), StatusCode::UNAUTHORIZED);
+    let download = post(&router, "/control/models/download", AGENT_TOKEN, json!({"engine":"whisper-tiny","cancel":false})).await;
+    assert_eq!(download.status(), StatusCode::UNAUTHORIZED);
+    let removal = post(&router, "/control/models/remove", AGENT_TOKEN, json!({"engine":"unknown","confirmed":true})).await;
+    assert_eq!(removal.status(), StatusCode::UNAUTHORIZED);
     assert!(!dir.path().join("models.toml").exists());
 }
 
@@ -1038,4 +1043,39 @@ async fn a_snippet_keeps_its_trigger_and_two_snippets_cannot_share_one() {
     assert_eq!(json(get(&router, "/control/snippets", &local_host(), CONTROL_TOKEN).await).await, list);
     let twins = serde_json::json!({"snippets": [{"name": "a", "text": "x", "trigger": ";a1"}, {"name": "b", "text": "y", "trigger": ";a1"}]});
     assert_eq!(put(&router, "/control/snippets", CONTROL_TOKEN, twins).await.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn speech_downloads_only_accept_known_models_and_cancel_an_active_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let route = "/control/models/download";
+    assert_eq!(post(&router, route, CONTROL_TOKEN, json!({"engine":"disabled","cancel":false})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(post(&router, route, CONTROL_TOKEN, json!({"engine":"unknown","cancel":false})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(post(&router, route, CONTROL_TOKEN, json!({"engine":"whisper-tiny","cancel":true})).await.status(), StatusCode::CONFLICT);
+    let view = json(get(&router, route, &local_host(), CONTROL_TOKEN).await).await;
+    assert!(view["microphone"].is_boolean());
+    assert!(view["accessibility"].is_boolean());
+    assert!(view["languages"].is_array());
+    assert!(view["active"].is_string());
+    assert_eq!(view["transfers"], json!({}));
+    assert!(view["managed"].is_array());
+    let removal = post(&router, "/control/models/remove", CONTROL_TOKEN, json!({"engine":"whisper-tiny","confirmed":false})).await;
+    assert_eq!(removal.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn voice_history_and_import_require_the_window_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let history = "/control/voice/history";
+    assert_eq!(post(&router, "/control/voice/begin", AGENT_TOKEN, json!(null)).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&router, history, AGENT_TOKEN, json!("List")).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&router, history, AGENT_TOKEN, json!({"Enable": true})).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&router, "/control/voice/import/1", AGENT_TOKEN, json!("audio")).await.status(), StatusCode::UNAUTHORIZED);
+    let list = post(&router, history, CONTROL_TOKEN, json!("List")).await;
+    assert_eq!(list.status(), StatusCode::OK);
+    assert_eq!(json(list).await["enabled"], false);
+    assert_eq!(post(&router, "/control/voice/import/1", CONTROL_TOKEN, json!("audio")).await.status(), StatusCode::BAD_REQUEST);
+    assert!(!misa_config::voice_history::folder(dir.path()).exists());
 }

@@ -1613,7 +1613,14 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
             )
         }
         Control::Practice => (rsx! {}, Some(rsx! {
+            if let Some(start) = try_consume_context::<Start>() {
+                crate::pages::voice_setup::VoiceSetup { data_dir: start.data_dir }
+            }
             Textarea { aria_label: "Try dictation", rows: 2, placeholder: "Your words appear here" }
+            if let Some(start) = try_consume_context::<Start>() {
+                crate::pages::dictation::DictationSettings { data_dir: start.data_dir.clone() }
+                crate::pages::voice_history::VoiceHistory { data_dir: start.data_dir }
+            }
         })),
         Control::Goals => (rsx! {}, Some(rsx! { Goals { settings: settings.clone(), live, on } })),
         Control::DailyNote => (

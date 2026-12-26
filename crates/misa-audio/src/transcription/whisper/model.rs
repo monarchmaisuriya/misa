@@ -64,28 +64,77 @@ fn download_progress(filename: &str, size: u64) -> ProgressBar {
 
 fn cached_file(repo_cache: &Path, filename: &str) -> Option<PathBuf> {
     let commit = std::fs::read_to_string(repo_cache.join("refs").join(WHISPER_REVISION)).ok()?;
+    if !valid_revision(commit.trim()) { return None; }
     let path = repo_cache.join("snapshots").join(commit.trim()).join(filename);
     path.exists().then_some(path)
 }
 
+fn valid_revision(revision: &str) -> bool {
+    !revision.is_empty() && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+// The Hub cache also holds other programs' files. A receipt identifies only
+// our own completed file, even after a different file replaces it by name.
+#[cfg(unix)]
+fn identity(meta: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("misa {} {} {} {} {}", meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec())
+}
+
+#[cfg(unix)]
+fn owned_download(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let receipt = path.with_extension("bin.misa");
+    let Ok(meta) = path.symlink_metadata() else { return false };
+    meta.is_file() && meta.nlink() == 1
+        && path.ancestors().skip(1).all(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        && receipt.symlink_metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() < 256)
+        && std::fs::read_to_string(receipt).is_ok_and(|value| value == identity(&meta))
+}
+
+#[cfg(not(unix))]
+fn owned_download(_: &Path) -> bool { false }
+
+fn remove_download(path: &Path) -> Result<()> {
+    if !owned_download(path) {
+        return Err(anyhow!("Misa can only delete its own unshared downloads."));
+    }
+    std::fs::remove_file(path)?;
+    std::fs::remove_file(path.with_extension("bin.misa"))?;
+    Ok(())
+}
+
+pub fn managed_download(engine: &AudioTranscriptionEngine) -> bool {
+    *engine != AudioTranscriptionEngine::Disabled && get_cached_whisper_model_path(engine).is_some_and(|path| owned_download(&path))
+}
+
+pub fn delete_download(engine: &AudioTranscriptionEngine) -> Result<()> {
+    if *engine == AudioTranscriptionEngine::Disabled {
+        return Err(anyhow!("Speech is disabled."));
+    }
+    let path = get_cached_whisper_model_path(engine).ok_or_else(|| anyhow!("This model is no longer on this Mac."))?;
+    remove_download(&path)
+}
+
 /// The Hub names the commit and the file size only on its first answer, a
 /// redirect to where the file is stored, so redirects are followed by hand.
-fn download_into(
+async fn download_into(
     repo_cache: &Path,
     endpoint: &str,
     token: Option<&str>,
     filename: &str,
+    report: impl Fn(u64, u64),
 ) -> Result<PathBuf> {
     let url = format!("{endpoint}/{WHISPER_REPO}/resolve/{WHISPER_REVISION}/{filename}");
-    let client = reqwest::blocking::Client::builder()
+    let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(None)
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()?;
     let mut request = client.get(&url);
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    let first = request.send()?;
+    let first = request.send().await?;
     let header = |name: &str| {
         first
             .headers()
@@ -95,36 +144,56 @@ fn download_into(
             .ok_or_else(|| anyhow!("{url} answered {} without {name}", first.status()))
     };
     let commit = header("x-repo-commit")?;
+    if !valid_revision(&commit) { return Err(anyhow!("Unexpected model revision.")); }
     let size: u64 = header("x-linked-size")?.parse()?;
     let location = reqwest::Url::parse(&url)?.join(&header("location")?)?;
 
     let dir = repo_cache.join("snapshots").join(&commit);
     std::fs::create_dir_all(&dir)?;
-    let partial = dir.join(format!("{filename}.downloading"));
-    let mut response = reqwest::blocking::Client::builder()
-        .timeout(None)
+    report(0, size);
+    let mut response = reqwest::Client::builder()
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()?
         .get(location)
-        .send()?
+        .send().await?
         .error_for_status()?;
-    let mut file = std::fs::File::create(&partial)?;
+    // Cancellation drops the future. Only a complete file enters the cache.
+    let partial = tempfile::NamedTempFile::new_in(&dir)?;
+    let mut file = tokio::fs::File::from_std(partial.reopen()?);
     let progress = download_progress(filename, size);
-    let written = std::io::copy(&mut progress.wrap_read(&mut response), &mut file)?;
+    let mut written = 0;
+    while let Some(chunk) = response.chunk().await? {
+        use tokio::io::AsyncWriteExt;
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+        progress.set_position(written);
+        report(written, size);
+    }
     progress.finish();
-    file.sync_all()?;
-    if written != size {
-        let _ = std::fs::remove_file(&partial);
+    file.sync_all().await?;
+    if written != size || size == 0 {
         return Err(anyhow!("{filename}: got {written} of {size} bytes"));
     }
     let path = dir.join(filename);
-    std::fs::rename(&partial, &path)?;
+    let _published = partial.persist_noclobber(&path)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut receipt = tempfile::NamedTempFile::new_in(&dir)?;
+        receipt.write_all(identity(&_published.metadata()?).as_bytes())?;
+        if let Err(error) = receipt.persist_noclobber(path.with_extension("bin.misa")) {
+            tracing::warn!("Cannot mark {filename} as a Misa download: {}", error.error);
+        }
+    }
     std::fs::create_dir_all(repo_cache.join("refs"))?;
-    std::fs::write(repo_cache.join("refs").join(WHISPER_REVISION), &commit)?;
+    let mut revision = tempfile::NamedTempFile::new_in(repo_cache.join("refs"))?;
+    std::io::Write::write_all(&mut revision, commit.as_bytes())?;
+    revision.persist(repo_cache.join("refs").join(WHISPER_REVISION))?;
     Ok(path)
 }
 
-pub fn download_whisper_model(engine: Arc<AudioTranscriptionEngine>) -> Result<PathBuf> {
-    let model_name = whisper_model_filename(&engine);
+pub(crate) async fn download_whisper_model(engine: &AudioTranscriptionEngine, report: impl Fn(u64, u64)) -> Result<PathBuf> {
+    let model_name = whisper_model_filename(engine);
     let home = hugging_face_home()?;
     let repo_cache = whisper_repo_cache(&home);
     if let Some(model_path) = cached_file(&repo_cache, model_name) {
@@ -138,7 +207,8 @@ pub fn download_whisper_model(engine: Arc<AudioTranscriptionEngine>) -> Result<P
         "https://huggingface.co",
         token.as_deref(),
         model_name,
-    )?;
+        report,
+    ).await?;
     info!("model downloaded {}", model_name);
     Ok(model)
 }
@@ -226,7 +296,7 @@ mod tests {
 
     #[test]
     fn only_an_engine_whose_file_is_cached_is_found() {
-        let home = std::env::temp_dir().join(format!("hf-home-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("hf-token-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let repo = whisper_repo_cache(&home);
         std::fs::create_dir_all(repo.join("refs")).unwrap();
@@ -242,13 +312,13 @@ mod tests {
         assert_eq!(large, None);
     }
 
-    #[test]
-    fn a_downloaded_model_is_found_in_the_cache_afterwards() {
+    #[tokio::test]
+    async fn a_downloaded_model_is_found_in_the_cache_afterwards() {
         let cache = std::env::temp_dir().join(format!("whisper-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         let (endpoint, _) = serve_like_the_hub(b"model", 5);
 
-        let path = download_into(&cache, &endpoint, None, "ggml-tiny.bin").unwrap();
+        let path = download_into(&cache, &endpoint, None, "ggml-tiny.bin", |_, _| {}).await.unwrap();
         let found = cached_file(&cache, "ggml-tiny.bin");
         let body = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_dir_all(&cache);
@@ -258,13 +328,40 @@ mod tests {
         assert_eq!(body, b"model");
     }
 
-    #[test]
-    fn a_short_download_is_refused_and_not_cached() {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deletion_requires_an_unshared_file_downloaded_by_misa() {
+        use std::os::unix::fs::symlink;
+        let cache = tempfile::tempdir().unwrap();
+        let (endpoint, _) = serve_like_the_hub(b"model", 5);
+        let path = download_into(&cache.path().canonicalize().unwrap(), &endpoint, None, "ggml-tiny.bin", |_, _| {}).await.unwrap();
+        let foreign = path.with_file_name("ggml-large-v3.bin");
+        std::fs::write(&foreign, b"other").unwrap();
+        assert!(remove_download(&foreign).is_err());
+        let shared = cache.path().join("shared");
+        std::fs::hard_link(&path, &shared).unwrap();
+        assert!(remove_download(&path).is_err());
+        std::fs::remove_file(shared).unwrap();
+        let hidden = cache.path().join("original");
+        std::fs::rename(&path, &hidden).unwrap();
+        symlink(&foreign, &path).unwrap();
+        assert!(remove_download(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        assert!(remove_download(&path).is_err());
+        std::fs::rename(hidden, &path).unwrap();
+        remove_download(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(foreign).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn a_short_download_is_refused_and_not_cached() {
         let cache = std::env::temp_dir().join(format!("whisper-short-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         let (endpoint, _) = serve_like_the_hub(b"mod", 5);
 
-        let result = download_into(&cache, &endpoint, None, "ggml-tiny.bin");
+        let result = download_into(&cache, &endpoint, None, "ggml-tiny.bin", |_, _| {}).await;
         let found = cached_file(&cache, "ggml-tiny.bin");
         let _ = std::fs::remove_dir_all(&cache);
 
@@ -272,8 +369,8 @@ mod tests {
         assert_eq!(found, None);
     }
 
-    #[test]
-    fn a_saved_token_is_sent_with_the_download() {
+    #[tokio::test]
+    async fn a_saved_token_is_sent_with_the_download() {
         let home = std::env::temp_dir().join(format!("hf-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
@@ -281,7 +378,7 @@ mod tests {
         let (endpoint, authorization) = serve_like_the_hub(b"model", 5);
 
         let token = saved_token(&home);
-        let result = download_into(&whisper_repo_cache(&home), &endpoint, token.as_deref(), "ggml-tiny.bin");
+        let result = download_into(&whisper_repo_cache(&home), &endpoint, token.as_deref(), "ggml-tiny.bin", |_, _| {}).await;
         let _ = std::fs::remove_dir_all(&home);
 
         assert!(result.is_ok());

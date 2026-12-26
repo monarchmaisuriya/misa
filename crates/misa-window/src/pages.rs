@@ -14,3 +14,6 @@ pub mod get_started;
 pub mod timeline;
 pub mod timeline_view;
 pub mod writing;
+pub mod voice_setup;
+pub mod dictation;
+pub mod voice_history;
