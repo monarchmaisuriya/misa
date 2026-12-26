@@ -70,6 +70,7 @@ pub trait Microphone: Send + Sync {
 pub trait Recording: Send {
     fn waveform(&self) -> [f32; 12] { [0.0; 12] }
     fn recent(&self) -> Option<Clip> { None }
+    fn live_input(&self) -> Option<(u32, Arc<Mutex<Vec<f32>>>)> { None }
     /// Stops recording and returns what was heard.
     fn finish(self: Box<Self>) -> Result<Clip>;
 }
@@ -124,9 +125,9 @@ impl Dictation {
                 }
             }
         }
-        self.speech.check_model()?;
+        if prefs.engine.helper_arg().is_none() { self.speech.check_model()?; }
         let recording = self.mic.open(prefs)?;
-        self.speech.prepare();
+        if prefs.engine.helper_arg().is_none() { self.speech.prepare(); }
         *active = Some(Active {
             caller,
             started: now,
@@ -153,6 +154,10 @@ impl Dictation {
     }
 
     fn finish_samples(&self, caller: Caller) -> Result<Option<Vec<f32>>> {
+        self.finish_clip(caller)?.as_ref().map(speech_samples).transpose().map(Option::flatten)
+    }
+
+    fn finish_clip(&self, caller: Caller) -> Result<Option<Clip>> {
         let current = {
             let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
             match active.as_ref() {
@@ -163,8 +168,7 @@ impl Dictation {
         let Some(current) = current else {
             return Ok(None);
         };
-        let clip = current.recording.finish()?;
-        speech_samples(&clip)
+        current.recording.finish().map(Some)
     }
 
     pub fn is_listening(&self) -> bool {
@@ -197,7 +201,11 @@ pub fn should_restore_clipboard(count_after_our_write: isize, count_now: isize) 
 pub use macos::{transcribe_file, cancel_shortcut, copy_last, has_last, start_service, sync_shortcut};
 
 #[cfg(target_os = "macos")]
+mod stream;
+
+#[cfg(target_os = "macos")]
 mod macos {
+    use super::stream::Stream;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -215,10 +223,16 @@ mod macos {
         DictationPreferences::load(DATA_DIR.get().context("Dictation is starting.")?).map_err(anyhow::Error::msg)
     }
 
-    pub fn transcribe_file(samples: Vec<f32>) -> Result<String> {
+    pub fn transcribe_file(samples: Vec<f32>, active: &dyn Fn() -> bool) -> Result<String> {
         let prefs = preferences()?;
         let service = super::service().context("Start Misa to transcribe files.")?;
-        let text = service.speech.transcribe(&samples, &prefs, None)?;
+        let text = if prefs.engine.helper_arg().is_some() {
+            let mut stream = Stream::start(&prefs, super::SPEECH_RATE)?;
+            stream.push(&samples)?;
+            stream.finish(active, std::time::Duration::from_secs(600))?
+        } else {
+            service.speech.transcribe(&samples, &prefs, None)?
+        };
         let text = prefs.process_text(&text);
         if text.is_empty() { bail!("No speech detected in the file."); }
         Ok(text)
@@ -306,7 +320,8 @@ mod macos {
         let voice = crate::live_settings::current_config().context("Misa is still starting. Try again.")?.voice;
         if voice.shortcut == DictationKey::OFF { return Ok(()); }
         let mode = voice.mode;
-        let prefs = preferences()?;
+        let mut prefs = preferences()?;
+        crate::voice_routing::apply_closed_lid_input(&mut prefs)?;
         let dir = DATA_DIR.get().context("Dictation is starting.")?;
         let consent = match crate::voice_history::recording_consent(dir) {
             Ok(stamp) => stamp,
@@ -319,8 +334,8 @@ mod macos {
             Some(misa_a11y::typing::paste_target().context("Focus a text field and check Accessibility in System Settings.")?)
         };
         if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
+        let feedback = crate::voice_routing::begin(&prefs.routing, prefs.sounds)?;
         dictation.begin(Caller::Shortcut, start, &prefs)?;
-        if prefs.sounds { play_sound("Pop"); }
         crate::writing::overlay::voice_status("Listening…", prefs.overlay);
         let mut preview = Preview::default();
         match wait_for_finish(dictation, events, start, id, mode, &prefs, &mut preview) {
@@ -333,18 +348,25 @@ mod macos {
         }
         if ACTIVE.load(Ordering::Acquire) != id { return dictation.cancel(Caller::Shortcut); }
         crate::writing::overlay::voice_status("Transcribing…", prefs.overlay);
-        let samples = dictation.finish_samples(Caller::Shortcut)?
+        let clip = dictation.finish_clip(Caller::Shortcut)?.context("Microphone stopped.")?;
+        if let Err(error) = feedback.finish() { failure(error.to_string()); }
+        let mut stream = preview.stream.take();
+        if let Some((session, _)) = &mut stream { session.push(&clip.samples)?; }
+        let samples = super::speech_samples(&clip)?
             .context("Recording too short. Speak for at least 0.3 seconds.")?;
         drop(preview);
-        if prefs.sounds { play_sound("Glass"); }
         if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
-        let result = dictation.speech.transcribe(&samples, &prefs, None);
+        let result = if let Some((session, _)) = stream {
+            session.finish(|| ACTIVE.load(Ordering::Acquire) == id, std::time::Duration::from_secs(30))
+        } else {
+            dictation.speech.transcribe(&samples, &prefs, None)
+        };
         if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
         let mut text = prefs.process_text(&result?);
         if text.is_empty() { bail!("No speech detected. Check your microphone and try again."); }
         if !prefs.post_model.is_empty() {
             crate::writing::overlay::voice_status("Editing…", prefs.overlay);
-            let edited = rewrite(&prefs, &text, id);
+            let edited = crate::voice_providers::rewrite(&prefs, &text, || ACTIVE.load(Ordering::Acquire) == id, dir);
             if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
             match edited {
                 Ok(mut clean) => {
@@ -378,41 +400,6 @@ mod macos {
         crate::clipboard::paste_if_focused(&text, target)
     }
 
-    fn rewrite(prefs: &DictationPreferences, text: &str, id: u64) -> Result<String> {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(async {
-            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(30)).build()?;
-            let send = |endpoint: &str, body: serde_json::Value| {
-                client.post(format!("http://127.0.0.1:11434/api/{endpoint}")).json(&body).send()
-            };
-            let model = &prefs.post_model;
-            let info = send("show", serde_json::json!({"model":model})).await?
-                .error_for_status()?.json::<serde_json::Value>().await?;
-            if !info["model_info"].is_object() || !info["remote_model"].is_null() || !info["remote_host"].is_null() {
-                bail!("Choose an installed local Ollama model");
-            }
-            if ACTIVE.load(Ordering::Acquire) != id { bail!("Cancelled"); }
-            let reply = send("chat", serde_json::json!({
-                "model":model,"stream":false,"think":false,"truncate":false,"shift":false,
-                "messages":[{"role":"system","content":prefs.post_prompt},{"role":"user","content":text}]
-            })).await?.error_for_status()?.json::<serde_json::Value>().await?;
-            let output = reply["message"]["content"].as_str().unwrap_or_default().trim();
-            if output.is_empty() || reply["done_reason"] == "length" { bail!("Incomplete model response"); }
-            Ok(output.to_owned())
-        })
-    }
-
-    fn play_sound(name: &'static str) {
-        let result = thread::Builder::new().name("misa-sound".into()).spawn(move || {
-            if !std::process::Command::new("/usr/bin/afplay").arg(format!("/System/Library/Sounds/{name}.aiff"))
-                .status().is_ok_and(|s| s.success()) {
-                failure("Unable to play dictation sound.".into());
-            }
-        });
-        if let Err(error) = result { failure(format!("Could not start dictation sound: {error}")); }
-    }
-
     fn commit_if_active(active: &AtomicU64, id: u64, hide: impl FnOnce()) -> bool {
         hide();
         active.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
@@ -430,6 +417,7 @@ mod macos {
 
     #[derive(Default)]
     struct Preview {
+        stream: Option<(Stream, Arc<Mutex<Vec<f32>>>)>,
         stop: Arc<std::sync::atomic::AtomicBool>,
         job: Option<thread::JoinHandle<Result<String>>>,
     }
@@ -443,7 +431,18 @@ mod macos {
         }
     }
 
+    fn show_draft(draft: &str, overlay: Overlay) {
+        let tail = draft.trim().chars().rev().take(68).collect::<Vec<_>>();
+        let text: String = tail.into_iter().rev().collect();
+        crate::writing::overlay::voice_status(&format!("Listening · {text}"), overlay);
+    }
+
     fn wait_for_finish(dictation: &Dictation, events: &mpsc::Receiver<Event>, start: Instant, id: u64, mode: DictationMode, prefs: &DictationPreferences, preview: &mut Preview) -> Result<bool> {
+        if prefs.engine.helper_arg().is_some() {
+            let (rate, input) = dictation.active.lock().unwrap_or_else(|e| e.into_inner())
+                .as_ref().and_then(|clip| clip.recording.live_input()).context("No live microphone input.")?;
+            preview.stream = Some((Stream::start(prefs, rate)?, input));
+        }
         let mut locked = false;
         let mut next = Instant::now() + std::time::Duration::from_secs(2);
         loop {
@@ -458,8 +457,21 @@ mod macos {
                 }
                 Ok(Event::Key(HotKeyState::Pressed, _)) if locked => return Ok(true),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some((stream, input)) = &mut preview.stream {
+                        let draft = stream.partial()?;
+                        {
+                            let samples = input.lock().unwrap_or_else(|e| e.into_inner());
+                            stream.push(&samples)?;
+                        }
+                        if ACTIVE.load(Ordering::Acquire) != id { return Ok(false); }
+                        if prefs.overlay != Overlay::Hidden {
+                            if let Some(text) = draft.filter(|s| prefs.live && !s.trim().is_empty()) {
+                                show_draft(&text, prefs.overlay);
+                            }
+                        }
+                    }
                     if prefs.overlay == Overlay::Hidden { continue; }
-                    let due = prefs.live && preview.job.is_none() && Instant::now() >= next;
+                    let due = preview.stream.is_none() && prefs.live && preview.job.is_none() && Instant::now() >= next;
                     let recent = {
                         let active = dictation.active.lock().unwrap_or_else(|e| e.into_inner());
                         let Some(clip) = active.as_ref().filter(|a| a.caller == Caller::Shortcut) else { continue };
@@ -481,9 +493,7 @@ mod macos {
                         if ACTIVE.load(Ordering::Acquire) != id { return Ok(false); }
                         match result {
                             Ok(draft) if !draft.trim().is_empty() => {
-                                let tail = draft.trim().chars().rev().take(68).collect::<Vec<_>>();
-                                let text: String = tail.into_iter().rev().collect();
-                                crate::writing::overlay::voice_status(&format!("Listening · {text}"), prefs.overlay);
+                                show_draft(&draft, prefs.overlay);
                             }
                             Err(error) => {
                                 failure(format!("Live preview unavailable: {error}. Recording continues."));
@@ -614,6 +624,10 @@ mod macos {
     }
 
     impl Recording for MicRecording {
+        fn live_input(&self) -> Option<(u32, Arc<Mutex<Vec<f32>>>)> {
+            Some((self.rate, self.samples.clone()))
+        }
+
         fn recent(&self) -> Option<Clip> {
             let samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
             let start = samples.len().saturating_sub(5 * self.rate as usize);
@@ -641,11 +655,23 @@ mod macos {
         }
     }
 
+    fn unique_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T> {
+        let device = matching.next().context("Selected microphone disconnected. Choose another input in Dictation.")?;
+        if matching.next().is_some() { bail!("Multiple microphones share this name. Choose the system default."); }
+        Ok(device)
+    }
+
+    #[test]
+    fn named_microphone_must_be_unique_when_capture_starts() {
+        assert!(unique_input(0..0).is_err());
+        assert_eq!(unique_input(0..1).unwrap(), 0);
+        assert!(unique_input(0..2).is_err());
+    }
+
     fn open_stream(heard: Arc<Mutex<Vec<f32>>>, errors: mpsc::SyncSender<String>, prefs: DictationPreferences) -> Result<(cpal::Stream, u32)> {
         let host = cpal::default_host();
         let device = match prefs.microphone {
-            Some(name) => host.input_devices()?.find(|d| d.name().ok().as_ref() == Some(&name))
-                .context("Selected microphone disconnected. Choose another input in Dictation.")?,
+            Some(name) => unique_input(host.input_devices()?.filter(|d| d.name().ok().as_ref() == Some(&name)))?,
             None => host.default_input_device().context("No microphone is connected.")?,
         };
         let supported = device.default_input_config().context("the microphone has no usable format")?;

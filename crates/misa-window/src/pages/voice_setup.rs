@@ -63,7 +63,7 @@ impl Speech {
             && !self.transfers.get(engine).is_some_and(|transfer| transfer.active)
     }
 
-    fn guidance(&self, settings: &SettingsState) -> String {
+    fn guidance(&self, settings: &SettingsState, whisper: bool) -> String {
         if !self.microphone || !self.accessibility {
             let missing = match (self.microphone, self.accessibility) {
                 (false, false) => "Microphone and Accessibility",
@@ -79,10 +79,10 @@ impl Speech {
             ShortcutCheck::Broken(why) => return format!("{why} Choose another dictation shortcut above."),
             ShortcutCheck::Works => {}
         }
-        if self.active == "disabled" {
+        if whisper && self.active == "disabled" {
             return "Speech is off. Choose a model in AI models and restart Misa.".into();
         }
-        if !self.local.contains(&self.active) {
+        if whisper && !self.local.contains(&self.active) {
             if let Some(transfer) = self.transfers.get(&self.active).filter(|t| t.active) {
                 return format!("{} for {}. You can cancel in AI models.", transfer.progress(), self.active);
             }
@@ -99,9 +99,15 @@ impl Speech {
 }
 
 #[component]
-pub fn VoiceSetup(data_dir: PathBuf) -> Element {
+pub fn VoiceSetup(data_dir: PathBuf, revision: u64) -> Element {
     let shell = use_context::<Shell>();
-    let dir = use_signal(|| data_dir);
+    let dir = use_signal(|| data_dir.clone());
+    let native = use_memo(use_reactive((&revision,), move |(revision,)| {
+        let _ = revision;
+        misa_config::dictation::DictationPreferences::load(&data_dir).ok()
+            .and_then(|p| p.engine.helper_arg().map(|engine| format!("Apple {engine} · {}", p.locale)))
+    }));
+    let native = native();
     let mut status = use_signal(|| None::<Result<Speech, String>>);
     let mut refresh = use_signal(|| 0_u64);
     use_effect(move || {
@@ -130,8 +136,12 @@ pub fn VoiceSetup(data_dir: PathBuf) -> Element {
                 None => rsx! { Says { "Checking microphone, Accessibility and speech model." } },
                 Some(Err(error)) => rsx! { Failed { "{error}" } },
                 Some(Ok(speech)) => rsx! {
-                    p { class: "text-sm font-medium wrap-break-word", "{speech.active} · {speech.languages()}" }
-                    Says { "{speech.guidance(&settings)}" }
+                    if let Some(name) = &native {
+                        p { class: "text-sm font-medium", "{name}" }
+                    } else {
+                        p { class: "text-sm font-medium wrap-break-word", "{speech.active} · {speech.languages()}" }
+                    }
+                    Says { "{speech.guidance(&settings, native.is_none())}" }
                 },
             }
             div { class: "flex flex-wrap gap-2",
@@ -164,20 +174,21 @@ mod tests {
     fn declined_permissions_identify_what_to_allow_before_practice() {
         let (mut speech, settings) = setup();
         speech.microphone = false;
-        assert!(speech.guidance(&settings).contains("Microphone in System Settings"));
+        assert!(speech.guidance(&settings, true).contains("Microphone in System Settings"));
         speech.accessibility = false;
-        assert!(speech.guidance(&settings).contains("Microphone and Accessibility"));
+        assert!(speech.guidance(&settings, true).contains("Microphone and Accessibility"));
         speech.microphone = true;
-        assert!(speech.guidance(&settings).contains("Accessibility in System Settings"));
+        assert!(speech.guidance(&settings, true).contains("Accessibility in System Settings"));
     }
 
     #[test]
     fn another_local_model_does_not_make_the_active_model_ready() {
         let (mut speech, settings) = setup();
         speech.local = vec!["whisper-large".into()];
-        assert!(speech.guidance(&settings).contains("Download whisper-tiny"));
+        assert!(speech.guidance(&settings, true).contains("Download whisper-tiny"));
         speech.active = "disabled".into();
-        assert!(speech.guidance(&settings).contains("Speech is off"));
+        assert!(speech.guidance(&settings, true).contains("Speech is off"));
+        assert!(!speech.guidance(&settings, false).contains("Speech is off"));
     }
 
     #[test]
@@ -187,10 +198,10 @@ mod tests {
         speech.languages.clear();
         assert_eq!(speech.languages(), "Automatic language detection");
         settings.voice.mode = misa_config::DictationMode::Toggle;
-        assert!(speech.guidance(&settings).contains("Tap Option+Space"));
+        assert!(speech.guidance(&settings, true).contains("Tap Option+Space"));
         settings.voice.shortcut = "Control+Space".into();
-        assert!(speech.guidance(&settings).contains("Waiting"));
+        assert!(speech.guidance(&settings, true).contains("Waiting"));
         settings.voice.shortcut = "off".into();
-        assert!(speech.guidance(&settings).contains("Choose a dictation shortcut"));
+        assert!(speech.guidance(&settings, true).contains("Choose a dictation shortcut"));
     }
 }

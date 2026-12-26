@@ -45,6 +45,10 @@ pub mod meeting_watcher;
 pub mod menu_bar;
 pub mod permission_monitor;
 pub mod voice;
+#[cfg(target_os = "macos")]
+pub mod voice_routing;
+#[cfg(target_os = "macos")]
+mod voice_providers;
 pub mod shortcuts;
 pub mod clipboard;
 pub mod selection;

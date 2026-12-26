@@ -260,6 +260,11 @@ fn main() -> anyhow::Result<()> {
     #[cfg(feature = "heap-prof")]
     let _profiler = dhat::Profiler::new_heap();
 
+    #[cfg(target_os = "macos")]
+    if env::args_os().nth(1).as_deref() == Some(misa_engine::voice_routing::MUTE_ARG.as_ref()) {
+        return misa_engine::voice_routing::hold_mute();
+    }
+
     if env::args_os().nth(1).as_deref() == Some(misa_engine::permission_watch::PRINT_MISSING_ARG.as_ref()) {
         misa_engine::permission_watch::print_missing();
         return Ok(());

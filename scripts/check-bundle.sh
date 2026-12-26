@@ -33,6 +33,8 @@ result $? "bundle id is dev.misa.app"
 result $? "the app is shown as Misa"
 codesign --verify --deep --strict "$app" 2>/dev/null
 result $? "bundle signature verifies"
+test -x "$app/Contents/MacOS/misa-speech" && codesign --verify --strict "$app/Contents/MacOS/misa-speech" 2>/dev/null
+result $? "the on-device speech helper is executable and signed"
 
 window="$app/Contents/Helpers/Misa.app"
 name=$(plutil -extract CFBundleExecutable raw "$window/Contents/Info.plist" 2>/dev/null)

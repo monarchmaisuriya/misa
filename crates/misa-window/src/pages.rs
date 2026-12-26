@@ -16,4 +16,6 @@ pub mod timeline_view;
 pub mod writing;
 pub mod voice_setup;
 pub mod dictation;
+mod routing;
+mod providers;
 pub mod voice_history;

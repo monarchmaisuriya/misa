@@ -7,6 +7,8 @@
 pub mod crypto;
 pub mod data_key;
 pub mod keychain;
+#[cfg(target_os = "macos")]
+pub mod dictation_keys;
 mod migration;
 mod state;
 mod store;

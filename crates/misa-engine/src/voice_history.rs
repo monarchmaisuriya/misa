@@ -12,9 +12,14 @@ static WRITER: Mutex<()> = Mutex::new(());
 static CONSENT: Mutex<Option<(std::path::PathBuf, Option<u64>)>> = Mutex::new(None);
 static TRANSCRIBING: Mutex<()> = Mutex::new(());
 // Only the window that reserved this job can submit or cancel it.
-static RESERVED: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+struct Reservation {
+    dir: std::path::PathBuf,
+    job: u64,
+    generation: u64,
+}
+static RESERVED: Mutex<Option<Reservation>> = Mutex::new(None);
 
-fn reservation() -> Result<std::sync::MutexGuard<'static, Option<(u64, u64)>>> {
+fn reservation() -> Result<std::sync::MutexGuard<'static, Option<Reservation>>> {
     RESERVED.lock().map_err(|_| anyhow::anyhow!("Dictation job stopped."))
 }
 
@@ -24,7 +29,7 @@ fn reserve(dir: &Path) -> Result<u64> {
     let history = load(dir)?;
     ensure!(history.enabled, "Enable dictation history first.");
     let id = rand::random();
-    *reservation()? = Some((id, history.generation));
+    *reservation()? = Some(Reservation { dir: dir.to_owned(), job: id, generation: history.generation });
     Ok(id)
 }
 
@@ -141,14 +146,18 @@ pub fn remember(data_dir: &Path, text: &str, samples: &[f32], generation: u64) -
 }
 
 fn transcription(dir: &Path, job: u64, retry: Option<u64>, pcm: &[u8],
-    transcribe: impl FnOnce(Vec<f32>) -> Result<String>,
+    transcribe: impl FnOnce(Vec<f32>, &dyn Fn() -> bool) -> Result<String>,
 ) -> Result<History> {
     let _job = TRANSCRIBING.try_lock().map_err(|_| anyhow::anyhow!("Another file is being transcribed."))?;
+    let active = |generation: Option<u64>| -> Result<bool> {
+        Ok(reservation()?.as_ref().is_some_and(|r| r.dir == dir && r.job == job
+            && generation.is_none_or(|g| g == r.generation)))
+    };
     let wav_bytes;
     let audio = {
         let _guard = WRITER.lock().map_err(|_| anyhow::anyhow!("Dictation storage stopped."))?;
         let history = load(dir)?;
-        ensure!(history.enabled && *reservation()? == Some((job, history.generation)), "Transcription canceled.");
+        ensure!(history.enabled && active(Some(history.generation))?, "Transcription canceled.");
         if let Some(id) = retry {
             let path = audio_path(dir, id);
             ensure!(history.entries.iter().any(|e| e.id == id) && regular(&path)?, "Recording no longer available.");
@@ -162,10 +171,10 @@ fn transcription(dir: &Path, job: u64, retry: Option<u64>, pcm: &[u8],
     };
     ensure!(!audio.is_empty() && audio.len() % 2 == 0 && audio.len() <= MAX_SAMPLES * 2, "Choose up to 30 minutes of audio.");
     let samples = audio.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.).collect();
-    let result = transcribe(samples);
+    let result = transcribe(samples, &|| matches!(active(None), Ok(true)));
     let _guard = WRITER.lock().map_err(|_| anyhow::anyhow!("Dictation storage stopped."))?;
     let mut history = load(dir)?;
-    ensure!(history.enabled && *reservation()? == Some((job, history.generation)), "Transcription canceled.");
+    ensure!(history.enabled && active(Some(history.generation))?, "Transcription canceled.");
     *reservation()? = None;
     let text = result?;
     ensure!(!text.trim().is_empty(), "No speech found. Try another recording.");
@@ -199,6 +208,7 @@ fn act(dir: &Path, action: Action) -> Result<History> {
             if history.enabled != value {
                 history.generation = history.generation.checked_add(1).context("History generation exhausted.")?;
                 history.enabled = value;
+                reservation()?.take_if(|r| r.dir == dir);
             }
         }
         Action::Keep(keep) => history.keep = keep,
@@ -212,8 +222,7 @@ fn act(dir: &Path, action: Action) -> Result<History> {
         }
         Action::Delete(id) => history.entries.retain(|e| e.id != id),
         Action::Cancel(job) => {
-            let mut pending = reservation()?;
-            if pending.is_some_and(|(id, _)| id == job) { *pending = None; }
+            reservation()?.take_if(|r| r.dir == dir && r.job == job);
             return Ok(history);
         }
         Action::Retry(_, _) => unreachable!(),
@@ -345,27 +354,33 @@ mod tests {
         act(dir, Action::Enable(true)).unwrap();
         let upload = reserve(dir).unwrap();
         act(dir, Action::Cancel(upload)).unwrap();
-        assert!(transcription(dir, upload, None, &[1, 0], |_| panic!("canceled before upload")).is_err());
+        assert!(transcription(dir, upload, None, &[1, 0], |_, _| panic!("canceled before upload")).is_err());
         let active = reserve(dir).unwrap();
-        let result = transcription(dir, active, None, &[1, 0], |_| {
+        let result = transcription(dir, active, None, &[1, 0], |_, running| {
+            assert!(running());
             act(dir, Action::Cancel(active))?;
+            assert!(!running());
             Ok("discard".into())
         });
         assert!(result.is_err());
         assert!(load(dir).unwrap().entries.is_empty());
         let next = reserve(dir).unwrap();
+        let unrelated = tempfile::tempdir().unwrap();
+        act(unrelated.path(), Action::Enable(true)).unwrap();
+        act(unrelated.path(), Action::Enable(false)).unwrap();
         act(dir, Action::Cancel(active)).unwrap();
-        let imported = transcription(dir, next, None, &[1, 0], |_| Ok("keep".into())).unwrap();
+        let imported = transcription(dir, next, None, &[1, 0], |_, _| Ok("keep".into())).unwrap();
         assert_eq!(imported.entries[0].text, "keep");
         assert!(imported.entries[0].imported);
         let retry = reserve(dir).unwrap();
         let id = imported.entries[0].id;
-        let revised = transcription(dir, retry, Some(id), &[], |_| Ok("revised".into())).unwrap();
+        let revised = transcription(dir, retry, Some(id), &[], |_, _| Ok("revised".into())).unwrap();
         assert_eq!(revised.entries[0].text, "revised");
         assert_eq!(revised.entries.len(), 1);
         let disabled = reserve(dir).unwrap();
-        assert!(transcription(dir, disabled, Some(id), &[], |_| {
+        assert!(transcription(dir, disabled, Some(id), &[], |_, running| {
             act(dir, Action::Enable(false))?;
+            assert!(!running());
             act(dir, Action::Enable(true))?;
             Ok("old".into())
         }).is_err());

@@ -6,6 +6,24 @@ const FILE: &str = "dictation.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Whisper,
+    Speech,
+    Dictation,
+}
+
+impl Engine {
+    pub fn helper_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Whisper => None,
+            Self::Speech => Some("speech"),
+            Self::Dictation => Some("dictation"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Overlay {
     Bottom,
     Top,
@@ -15,6 +33,10 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DictationPreferences {
+    pub engine: Engine,
+    pub locale: String,
+    pub routing: crate::routing::Routing,
+    pub provider: crate::providers::Provider,
     pub microphone: Option<String>,
     /// Zero based. None mixes all available input channels.
     pub channel: Option<usize>,
@@ -35,6 +57,10 @@ pub struct DictationPreferences {
 impl Default for DictationPreferences {
     fn default() -> Self {
         Self {
+            engine: Engine::Whisper,
+            locale: "en-US".into(),
+            routing: Default::default(),
+            provider: Default::default(),
             microphone: None,
             channel: None,
             overlay: Overlay::Bottom,
@@ -76,6 +102,14 @@ impl DictationPreferences {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.routing.validate()?;
+        self.provider.validate()?;
+        if self.engine != Engine::Whisper {
+            if self.translate { return Err("Select Whisper for translation.".into()); }
+            if self.locale.len() > 48 || self.locale.split('-').any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                return Err("Enter a language tag such as en-US or hi-IN.".into());
+            }
+        }
         if !(100..=2000).contains(&self.hold_ms) {
             return Err("Set the Auto hold time between 100 and 2000 milliseconds.".into());
         }
@@ -173,6 +207,22 @@ mod tests {
         assert_eq!(prefs.process_text("Um, get hub, github! misa, misalign."), "Um, GitHub, repo! Misa, misalign. ");
         assert_eq!(prefs.process_text("..."), "");
         assert_eq!(prefs.process_text("数字 42"), "数字 42 ");
+    }
+
+    #[test]
+    fn old_settings_stay_local_and_streaming_needs_a_valid_locale() {
+        let mut prefs: DictationPreferences = serde_json::from_str(r#"{"live":true}"#).unwrap();
+        assert_eq!(prefs.engine, Engine::Whisper);
+        assert_eq!(prefs.provider, Default::default());
+        prefs.engine = Engine::Speech;
+        assert!(prefs.validate().is_ok());
+        prefs.translate = true;
+        assert!(prefs.validate().is_err());
+        prefs.translate = false;
+        for bad in ["", "../", "en--US", "en US"] {
+            prefs.locale = bad.into();
+            assert!(prefs.validate().is_err());
+        }
     }
 
     #[test]

@@ -75,6 +75,10 @@ if [ "$adhoc" -eq 1 ]; then
 else
   sign_as="$identity"
 fi
+# Both the window and the recorder use the same signed, on-device recognizer.
+speech="$app/Contents/MacOS/misa-speech"
+MACOSX_DEPLOYMENT_TARGET=13.0 xcrun swiftc -parse-as-library -O "$here/speech.swift" -o "$speech"
+codesign --force --sign "$sign_as" --options runtime "$speech"
 # The inner app first: the outer signature covers it. It needs no entitlement,
 # because it never records.
 codesign --force --sign "$sign_as" --options runtime "$window"

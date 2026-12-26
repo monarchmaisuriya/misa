@@ -31,4 +31,6 @@ pub use screen_lock::{
     should_pause_audio_for_lock,
 };
 pub mod dictation;
+pub mod routing;
+pub mod providers;
 pub mod voice_history;

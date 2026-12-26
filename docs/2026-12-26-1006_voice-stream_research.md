@@ -1,0 +1,16 @@
+# Local streaming dictation for macOS
+
+A useful live transcript must keep its context through pauses and finish once. The reference [Handy 0.10.3](https://handy.computer/) supports a range of models. Its [catalog](https://github.com/cjpais/Handy/blob/v0.10.3/src-tauri/src/catalog/catalog.json) includes Nemotron and Parakeet. Its [controls](https://github.com/cjpais/Handy/blob/v0.10.3/src/components/settings/general/GeneralSettings.tsx) cover output, mute and feedback. The [earlier inventory](2026-12-26-0902_native-dictation_research.md) documents settings and providers. These are workflow references. No Handy code or app is required.
+
+| Choice | Benefit | Limit |
+|---|---|---|
+| Repeated Whisper windows | Uses the installed model | Each preview discards older context. Still needs a final pass. [verified: crates/misa-engine/src/voice.rs, wait_for_finish and record at 946d97b] |
+| One on-device Apple session | Two system recognizers can consume audio as it arrives without a second microphone | Requires macOS 26, a supported locale and installed assets. Different models from Handy. [verified: [SpeechAnalyzer](https://developer.apple.com/documentation/speech/speechanalyzer), [DictationTranscriber](https://developer.apple.com/documentation/speech/dictationtranscriber), local macOS 27.2 SDK interfaces] |
+
+Use the second path for continuous speech, retaining Whisper for existing users, translation and older systems. Keep the existing microphone and final insertion logic. Separate optional text editing from recognition. Audio stays local. Changing providers needs explicit consent before sending text. Hardware, locale availability and internet service responses require separate checks. No performance claims from source inspection.
+
+## Processing and sound
+
+Use the [on-device system model](https://developer.apple.com/documentation/foundationmodels/systemlanguagemodel) on supported Macs. The macOS 27.2 SDK and a synthetic spelling correction verified local availability on the test machine. The provider catalog uses fixed destinations to keep credentials bound to the chosen service. It covers [OpenAI](https://platform.openai.com/docs/api-reference/chat/create), [Groq](https://console.groq.com/docs/api-reference), [Anthropic](https://platform.claude.com/docs/en/api/messages/create), [OpenRouter](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [Cerebras](https://inference-docs.cerebras.ai/api-reference/chat-completions), [Z.ai](https://docs.z.ai/api-reference/llm/chat-completion) and [Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html) in us-east-1. Request tests use synthetic inputs. No paid response or customer credentials are needed for local verification. Custom hosts and automatic model discovery remain outside this set.
+
+The output helper holds the original device while a pipe from the recorder remains open. Closing the pipe releases the mute, including after an unexpected recorder exit. This avoids relying on a callback from a process that may have stopped. It cannot recover if both processes die at once. A selected feedback output handles cues only, leaving the system output choice intact. Closed-lid override uses a separate input with mixed channels.

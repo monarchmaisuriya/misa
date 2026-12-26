@@ -3,13 +3,16 @@ use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::switch::Switch;
 use cpal::traits::{DeviceTrait, HostTrait};
 use dioxus::prelude::*;
-use misa_config::dictation::{DictationPreferences, Overlay};
+use misa_config::dictation::{DictationPreferences, Engine, Overlay};
 use std::path::PathBuf;
 
 #[component]
 pub fn DictationSettings(data_dir: PathBuf) -> Element {
+    let mut updated = use_signal(|| 0u64);
     let mut open = use_signal(|| false);
     rsx! {
+        super::voice_setup::VoiceSetup { revision: updated(), data_dir: data_dir.clone() }
+        crate::ui::textarea::Textarea { aria_label: "Try dictation", rows: 2, placeholder: "Your words appear here" }
         div { class: "flex min-w-0 flex-col gap-3 text-sm",
             button {
                 class: "flex h-8 items-center gap-2 self-start font-medium hover:underline",
@@ -19,7 +22,7 @@ pub fn DictationSettings(data_dir: PathBuf) -> Element {
                 if open() { "Hide dictation settings" } else { "Microphone, feedback and text settings" }
             }
             if open() {
-                Editor { data_dir }
+                Editor { data_dir, saved: move |_| updated += 1 }
             }
         }
     }
@@ -46,13 +49,33 @@ mod tests {
             channel: Some(1),
             ..Default::default()
         }.save(dir.path()).unwrap();
-        let mut dom = VirtualDom::new_with_props(Editor, EditorProps { data_dir: dir.path().to_owned() });
+        let mut dom = VirtualDom::new_with_props(Editor, EditorProps { data_dir: dir.path().to_owned(), saved: None });
         dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html = crate::page::keep_sample(dioxus_ssr::render(&dom));
+        assert!(html.contains("Apple Speech") && html.contains("Apple Dictation"));
+        assert!(html.contains("Rewrite with"));
         assert!(html.contains("Disconnected synthetic input (unavailable)"));
         assert!(html.contains("Choose an available input channel before saving."));
         assert!(!html.contains("Toggle switch"));
         assert!(html.contains(r#"aria-label="Recording sounds""#));
+    }
+
+    #[test]
+    fn streaming_controls_are_available_without_whisper_or_a_cloud_account() {
+        let dir = tempfile::tempdir().unwrap();
+        DictationPreferences {
+            engine: Engine::Dictation,
+            locale: "en-GB".into(),
+            ..Default::default()
+        }.save(dir.path()).unwrap();
+        let mut dom = VirtualDom::new_with_props(Editor, EditorProps { data_dir: dir.path().to_owned(), saved: None });
+        dom.rebuild_in_place();
+        let html = crate::page::keep_sample(dioxus_ssr::render(&dom));
+        for label in ["en-GB", "Check language", "Download language", "Apple Intelligence"] {
+            assert!(html.contains(label), "{label}");
+        }
+        assert!(!html.contains("voice-translate"));
+        assert!(!html.contains("API key"));
     }
 
     #[test]
@@ -135,7 +158,7 @@ const FIELD: &str = "mt-1 block w-full min-w-0 rounded-md border border-input bg
 const ROW: &str = "flex items-center justify-between gap-3";
 
 #[component]
-fn Editor(data_dir: PathBuf) -> Element {
+fn Editor(data_dir: PathBuf, saved: Option<EventHandler<()>>) -> Element {
     let loaded = use_hook(|| DictationPreferences::load(&data_dir));
     let initial = match loaded {
         Ok(value) => value,
@@ -161,6 +184,9 @@ fn Editor(data_dir: PathBuf) -> Element {
             prefs.replacements = parsed;
             prefs.save(&data_dir)
         });
+        if save.is_ok() {
+            if let Some(callback) = saved { callback.call(()); }
+        }
         result.set(Some(save));
     };
     rsx! {
@@ -168,6 +194,7 @@ fn Editor(data_dir: PathBuf) -> Element {
             class: "flex min-w-0 flex-col gap-4",
             oninput: move |_| result.set(None),
             onchange: move |_| result.set(None),
+            EngineSettings { value: draft }
             div { class: "flex min-w-0 flex-col gap-2",
                 div { class: ROW,
                     label { r#for: "voice-input", class: "font-medium", "Microphone" }
@@ -248,18 +275,21 @@ fn Editor(data_dir: PathBuf) -> Element {
                         result.set(None);
                     } }
                 }
+                super::routing::RoutingSettings { value: draft, changed: move |_| result.set(None) }
                 label { "After dictation"
                     select { class: FIELD, onchange: move |evt| draft.write().copy_only = evt.value() == "copy",
                         option { value: "paste", selected: !current.copy_only, "Paste in the focused field" }
                         option { value: "copy", selected: current.copy_only, "Copy to clipboard only" }
                     }
                 }
+                if current.engine == Engine::Whisper {
                 div { class: ROW,
                     label { r#for: "voice-translate", "Translate into English with supported models" }
                     Switch { id: "voice-translate", aria_label: "Translate into English with supported models", checked: current.translate, onclick: move |_| {
                         draft.write().translate ^= true;
                         result.set(None);
                     } }
+                }
                 }
                 div { class: ROW,
                     label { r#for: "voice-fillers", "Remove English fillers like “um” and “uh”" }
@@ -277,7 +307,7 @@ fn Editor(data_dir: PathBuf) -> Element {
                 }
             }
             details {
-                summary { class: "cursor-pointer font-medium", "Vocabulary and local rewriting" }
+                summary { class: "cursor-pointer font-medium", "Vocabulary and rewriting" }
                 div { class: "mt-3 flex flex-col gap-3",
                     p { "Misa stores these preferences in plain text on this Mac. Keep sensitive information out." }
                     label { "Custom spellings, one per line"
@@ -286,10 +316,7 @@ fn Editor(data_dir: PathBuf) -> Element {
                     label { "Replacements, one per line (get hub = GitHub)"
                         textarea { class: FIELD, rows: 3, value: rules(), oninput: move |evt| rules.set(evt.value()) }
                     }
-                    label { "Ollama model"
-                        input { class: FIELD, value: current.post_model, oninput: move |evt| draft.write().post_model = evt.value() }
-                    }
-                    p { "Leave blank to skip rewriting. Enter a local model name to send each transcript to Ollama on this Mac." }
+                    super::providers::ProviderSettings { value: draft, changed: move |_| result.set(None) }
                     if !current.post_model.trim().is_empty() {
                         label { "Rewriting instructions"
                             textarea { class: FIELD, rows: 3, value: current.post_prompt, oninput: move |evt| draft.write().post_prompt = evt.value() }
@@ -310,4 +337,85 @@ fn Editor(data_dir: PathBuf) -> Element {
             }
         }
     }
+}
+
+#[component]
+fn EngineSettings(mut value: Signal<DictationPreferences>) -> Element {
+    let engine = value.read().engine;
+    let locale = value.read().locale.clone();
+    rsx! {
+        div { class: "flex min-w-0 flex-col gap-2",
+            label { "Speech engine"
+                select { class: FIELD, onchange: move |evt| {
+                    let mut prefs = value.write();
+                    prefs.engine = match evt.value().as_str() {
+                        "speech" => Engine::Speech,
+                        "dictation" => Engine::Dictation,
+                        _ => Engine::Whisper,
+                    };
+                    if prefs.engine != Engine::Whisper {
+                        prefs.translate = false;
+                    }
+                },
+                    option { value: "whisper", selected: engine == Engine::Whisper, "Whisper" }
+                    option { value: "speech", selected: engine == Engine::Speech, "Apple Speech · Continuous" }
+                    option { value: "dictation", selected: engine == Engine::Dictation, "Apple Dictation · Continuous" }
+                }
+            }
+            if let Some(kind) = engine.helper_arg() {
+                p { class: "text-muted-foreground", "On-device streaming on macOS 26 or later. English translation requires Whisper." }
+                label { "Spoken language"
+                    input { class: FIELD, value: "{locale}", placeholder: "en-US", maxlength: 48,
+                        oninput: move |evt| value.write().locale = evt.value().trim().to_owned() }
+                }
+                p { class: "text-muted-foreground", "Use a language code such as en-US, en-GB or hi-IN. Availability varies by engine." }
+                for tag in [locale.clone()] { LanguagePack { key: "{kind}-{tag}", kind, locale: tag.clone() } }
+            }
+        }
+    }
+}
+
+#[component]
+fn LanguagePack(kind: &'static str, locale: String) -> Element {
+    let mut busy = use_signal(|| false);
+    let mut status = use_signal(|| None::<Result<bool, String>>);
+    let mut check = move |install: bool| {
+        let tag = locale.clone();
+        busy.set(true);
+        status.set(None);
+        spawn(async move {
+            let result = language_pack(kind, &tag, install).await;
+            status.set(Some(result));
+            busy.set(false);
+        });
+    };
+    let mut inspect = check.clone();
+    rsx! {
+        div { class: "flex flex-wrap items-center gap-2",
+            Button { variant: ButtonVariant::Outline, disabled: busy(), onclick: move |_| inspect(false), "Check language" }
+            Button { variant: ButtonVariant::Outline, disabled: busy(), onclick: move |_| check(true), "Download language" }
+            if busy() { p { role: "status", "Preparing language…" } }
+            if let Some(result) = status() {
+                match result {
+                    Ok(true) => rsx! { p { role: "status", "Language ready." } },
+                    Ok(false) => rsx! { p { role: "status", "Download this language before dictating." } },
+                    Err(error) => rsx! { p { role: "alert", "{error}" } },
+                }
+            }
+        }
+    }
+}
+
+async fn language_pack(kind: &str, locale: &str, install: bool) -> Result<bool, String> {
+    let program = crate::cli::misa_program().map_err(|e| e.to_string())?.with_file_name("misa-speech");
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.kill_on_drop(true).args([kind, locale, if install { "install" } else { "status" }]);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(if install { 600 } else { 15 }), cmd.output())
+        .await.map_err(|_| "Language check timed out. Check the connection.")?
+        .map_err(|e| format!("Cannot start Apple speech. Open the installed Misa app. {e}"))?;
+    if !output.status.success() {
+        return Err(format!("Apple speech unavailable. {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()
+        .and_then(|v| v["ready"].as_bool()).ok_or_else(|| "Missing language status.".into())
 }
