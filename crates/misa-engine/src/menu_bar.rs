@@ -73,6 +73,11 @@ define_class!(
             self.refresh();
         }
 
+        #[unsafe(method(assistTick:))]
+        fn assist_tick(&self, _timer: &AnyObject) {
+            crate::assist::tick();
+        }
+
         #[unsafe(method(refresh:))]
         fn refresh_on_timer(&self, _timer: &AnyObject) {
             self.refresh();
@@ -325,6 +330,7 @@ pub fn run(data_dir: PathBuf) {
     }
 
     crate::popups::start(data_dir.clone());
+    crate::assist::register(data_dir.clone());
     crate::writing::service::start(data_dir.clone(), misa_jobs::RunnerPrograms::default());
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     let target = MenuTarget::new(mtm, data_dir, status_item);
@@ -339,6 +345,12 @@ pub fn run(data_dir: PathBuf) {
             sel!(refresh:),
             None,
             true,
+        )
+    };
+    // SAFETY: The timer retains MenuTarget and invokes assistTick: on the main run loop.
+    let _assist_timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            crate::assist::TICK_SECONDS, target_object, sel!(assistTick:), None, true,
         )
     };
     app.run();

@@ -147,6 +147,7 @@ pub(crate) fn search_api() -> Router<Arc<AppState>> {
 pub(crate) fn control_api() -> Router<Arc<AppState>> {
     use crate::routes::control;
     Router::new()
+        .route("/control/assist", get(crate::assist::read).post(crate::assist::write))
         .route("/control/state", get(control::control_state))
         .route("/control/data-facts", get(control::data_facts))
         .route("/control/recording", post(control::set_recording))

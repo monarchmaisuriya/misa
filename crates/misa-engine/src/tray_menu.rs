@@ -85,6 +85,7 @@ impl IconState {
 pub enum MenuChoice {
     #[cfg(target_os = "macos")]
     CopyLastDictation,
+    Assist,
     Pause,
     Resume,
     Change(ConfigChange),
@@ -143,6 +144,7 @@ pub fn menu_entries(
             item("Stop", "stop.fill", MenuChoice::Pause)
         },
         MenuEntry::Separator,
+        item("Desktop Assist", "cursorarrow.rays", MenuChoice::Assist),
         item("Open Chat", "bubble.left", MenuChoice::Open("chat")),
         item("Open Timeline", "clock.arrow.circlepath", MenuChoice::Open("timeline")),
         item("Open Notes", "note.text", MenuChoice::Open("notes")),
@@ -208,6 +210,12 @@ pub fn apply_menu_choice(
     match choice {
         #[cfg(target_os = "macos")]
         MenuChoice::CopyLastDictation => crate::voice::copy_last().map_err(|e| e.to_string())?,
+        MenuChoice::Assist => {
+            #[cfg(target_os = "macos")]
+            crate::popups::open_popup(data_dir, "assist");
+            #[cfg(not(target_os = "macos"))]
+            return Err("Desktop Assist requires macOS.".into());
+        }
         MenuChoice::Pause => controls.set_paused(true),
         MenuChoice::Resume => controls.set_paused(false),
         MenuChoice::Change(change) => {
@@ -497,7 +505,7 @@ mod tests {
         let entries = menu_entries(&TrayStatus::Recording, false, None, None, LoginItemState::On);
         assert_eq!(
             titles(&entries),
-            ["Recording", "-", "Stop", "-", "Open Chat", "Open Timeline", "Open Notes", "Settings...", "-", "Quit Misa"]
+            ["Recording", "-", "Stop", "-", "Desktop Assist", "Open Chat", "Open Timeline", "Open Notes", "Settings...", "-", "Quit Misa"]
         );
         assert!(entries.iter().all(|e| !matches!(e, MenuEntry::Item { enabled: false, .. } | MenuEntry::Submenu { .. })));
 

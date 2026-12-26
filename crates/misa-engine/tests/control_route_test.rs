@@ -1305,3 +1305,65 @@ async fn objectives_create_retries_reuse_the_same_goal_after_chat_failure() {
     assert!(post(&restarted, OBJECTIVES, CONTROL_TOKEN, keyless).await.status().is_client_error());
     assert_eq!(misa_engine::objectives::list(dir.path()).unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn agent_credentials_cannot_start_stop_or_inspect_assist() {
+    let router = router_with(Some(CONTROL_TOKEN)).await;
+    for (method, body) in [("GET", ""), ("POST", r#"{"op":"start"}"#), ("POST", r#"{"op":"stop"}"#)] {
+        let request = Request::builder()
+            .method(method)
+            .uri("/control/assist")
+            .header("Host", local_host())
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {AGENT_TOKEN}"))
+            .body(Body::from(body)).unwrap();
+        assert_eq!(router.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(get(&router, "/control/assist", &local_host(), CONTROL_TOKEN).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn assist_practice_consumes_the_window_nonce_and_idle_stop_invalidates_it() {
+    // The recorder singleton must not affect other control-route tests.
+    const CHILD: &str = "MISA_ASSIST_ROUTER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "assist_practice_consumes_the_window_nonce_and_idle_stop_invalidates_it"])
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let controls = Arc::new(FakeControls::default());
+    let router = router_with_controls(root.path(), controls.clone()).await;
+    misa_engine::assist::install(root.path().to_path_buf());
+    let route = "/control/assist";
+    let initial = json(get(&router, route, &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(initial["active"], false);
+    let mut start = json!({
+        "op":"start", "start_nonce":initial["start_nonce"],
+        "request": {
+            "mode":"dry_run","provider":"demo","model":"demo","text":"scroll down",
+            "screen":false,"live":false,"mic":false,"speak":false,"record":false,
+            "consent_screen":false,"consent_text":false,"consent_mic":false,"consent_results":false
+        }
+    });
+    let idle = json(post(&router, route, CONTROL_TOKEN, json!({"op":"stop"})).await).await;
+    assert_ne!(idle["start_nonce"], initial["start_nonce"]);
+    assert_eq!(post(&router, route, CONTROL_TOKEN, start.clone()).await.status(), StatusCode::BAD_REQUEST);
+    start["start_nonce"] = idle["start_nonce"].clone();
+    let active = json(post(&router, route, CONTROL_TOKEN, start.clone()).await).await;
+    assert_eq!(active["active"], true, "{active}");
+    assert_eq!(active["phase"], "preparing");
+    assert_eq!(post(&router, route, CONTROL_TOKEN, start.clone()).await.status(), StatusCode::BAD_REQUEST);
+    let stopped = json(post(&router, route, CONTROL_TOKEN, json!({"op":"stop"})).await).await;
+    assert_eq!(stopped["active"], false);
+    misa_engine::assist::visible(active["session_id"].as_str().unwrap());
+    assert_eq!(post(&router, route, CONTROL_TOKEN, start).await.status(), StatusCode::BAD_REQUEST);
+    let after = json(get(&router, route, &local_host(), CONTROL_TOKEN).await).await;
+    assert_eq!(after["active"], false);
+    assert_eq!(after["history"], json!([]));
+    assert!(controls.windows.lock().unwrap().is_empty());
+    assert!(!root.path().join("data/assist").exists());
+}

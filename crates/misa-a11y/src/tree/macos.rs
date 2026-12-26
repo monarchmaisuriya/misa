@@ -1764,6 +1764,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    #[ignore = "reads the live focused window and may change app accessibility flags, requires an isolated desktop"]
     fn test_walk_focused_window_returns_result() {
         let config = TreeWalkerConfig::default();
         let walker = MacosTreeWalker::new(config);
@@ -1774,6 +1775,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    #[ignore = "reads the live focused window and may change app accessibility flags, requires an isolated desktop"]
     fn test_walk_respects_max_nodes() {
         let config = TreeWalkerConfig {
             max_nodes: 10,
@@ -1787,6 +1789,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    #[ignore = "reads the live focused window and may change app accessibility flags, requires an isolated desktop"]
     fn test_walk_respects_max_depth() {
         let config = TreeWalkerConfig {
             max_depth: 2,
@@ -1800,6 +1803,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    #[ignore = "reads the live focused window and may change app accessibility flags, requires an isolated desktop"]
     fn test_walk_timeout_respected() {
         let config = TreeWalkerConfig {
             walk_timeout: std::time::Duration::from_millis(1),

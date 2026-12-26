@@ -16,7 +16,16 @@ pub fn unlock_for_recording(base_dir: &Path) -> anyhow::Result<()> {
 /// True when the data folder holds an encrypted database or any sealed file.
 /// Either one means a key exists somewhere, so a new one must not be made.
 pub fn encrypted_data_exists(base_dir: &Path) -> bool {
-    has_encrypted_database(base_dir) || crate::seal_old_files::first_sealed_file(base_dir).is_some()
+    has_encrypted_database(base_dir) || recovery_file(base_dir).is_some()
+}
+
+// Credentials survive explicit decryption of recordings. They may be
+// the only remaining proof of the original key.
+fn recovery_file(base_dir: &Path) -> Option<std::path::PathBuf> {
+    crate::seal_old_files::first_sealed_file(base_dir).or_else(|| {
+        let file = base_dir.join(crate::assist_provider::KEY_FILE);
+        std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()).then_some(file)
+    })
 }
 
 /// An empty database file holds nothing and opens with any key.
@@ -31,7 +40,7 @@ pub async fn key_opens_data(base_dir: &Path, key: &misa_db::DataKey) -> bool {
     if has_encrypted_database(base_dir) {
         return misa_db::key_opens_database(&base_dir.join("db.sqlite"), key).await;
     }
-    let Some(sealed) = crate::seal_old_files::first_sealed_file(base_dir) else { return false };
+    let Some(sealed) = recovery_file(base_dir) else { return false };
     std::fs::read(sealed).is_ok_and(|bytes| misa_db::sealed::unseal(key, &bytes).is_ok())
 }
 
@@ -54,4 +63,25 @@ fn set(key: misa_db::DataKey, base_dir: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(misa_db::set_data_key(key), "a different data key was already in use");
     misa_db::sealed::set_work_dir(base_dir.join("tmp"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn isolated_provider_keys_prevent_silent_key_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        assert!(!encrypted_data_exists(dir));
+        let old = [1; 32];
+        let file = dir.join("assist-keys.json");
+        let bytes = misa_db::sealed::seal(&old, b"fixture").unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(encrypted_data_exists(dir));
+        assert!(key_opens_data(dir, &old).await);
+        assert!(!key_opens_data(dir, &[2; 32]).await);
+        crate::seal_old_files::unseal_all_files(dir);
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+    }
 }

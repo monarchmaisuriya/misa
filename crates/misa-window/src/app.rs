@@ -36,6 +36,9 @@ pub enum Section {
     Agents,
     Plugins,
     Health,
+    AssistHistory,
+    AssistSettings,
+    AssistOnboarding,
     About,
 }
 
@@ -43,7 +46,7 @@ impl Section {
     /// The pages used every day, in sidebar order, which is also Cmd+1 to Cmd+5.
     pub const DAILY: [Section; 5] = [Section::Chat, Section::Timeline, Section::Calls, Section::Notes, Section::Goals];
     /// The pages under Settings, in the order its menu lists them.
-    pub const SETTINGS: [Section; 10] = [
+    pub const SETTINGS: [Section; 13] = [
         Section::Recording,
         Section::CallsVoice,
         Section::NotesMemory,
@@ -53,6 +56,9 @@ impl Section {
         Section::Agents,
         Section::Plugins,
         Section::Health,
+        Section::AssistHistory,
+        Section::AssistSettings,
+        Section::AssistOnboarding,
         Section::About,
     ];
 
@@ -77,6 +83,9 @@ impl Section {
             Section::Writing => "Writing",
             Section::Plugins => "Plugins and jobs",
             Section::Health => "Maintenance",
+            Section::AssistHistory => "Assist history",
+            Section::AssistSettings => "Desktop assist",
+            Section::AssistOnboarding => "Assist setup",
             Section::About => "About",
         }
     }
@@ -99,6 +108,9 @@ impl Section {
             Section::Writing => "writing",
             Section::Plugins => "plugins",
             Section::Health => "maintenance",
+            Section::AssistHistory => "assist-history",
+            Section::AssistSettings => "assist-settings",
+            Section::AssistOnboarding => "assist-onboarding",
             Section::About => "about",
         }
     }
@@ -138,6 +150,7 @@ pub enum Mode {
     Snippets,
     /// The list of actions to run on the selected text.
     Palette,
+    Assist,
 }
 
 impl Mode {
@@ -145,6 +158,7 @@ impl Mode {
         match value {
             "selection" => Some(Self::Selection),
             "snippets" => Some(Self::Snippets),
+            "assist" => Some(Self::Assist),
             "palette" => Some(Self::Palette),
             _ => None,
         }
@@ -662,6 +676,9 @@ fn Frame() -> Element {
                     div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }
                 }
                 div { class: shown(Section::Goals), crate::pages::goals::GoalsPage {} }
+                if !setup && matches!(open, Section::AssistHistory | Section::AssistSettings | Section::AssistOnboarding) {
+                    crate::pages::assist::Assist { key: "{open:?}", section: Some(open) }
+                }
                 // One holder for the five pages, so typed text stays when moving between them.
                 div { class: if settings_page && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::settings::SettingsPages {} }
                 div { class: if open == Section::Models && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::models::ModelsPage {} }
@@ -680,6 +697,9 @@ fn Frame() -> Element {
 /// A popup's page.
 pub fn popup_window() -> Element {
     use_action_errors();
+    if use_context::<Mode>() == Mode::Assist {
+        return rsx! { crate::pages::assist::Assist {} };
+    }
     rsx! { crate::pages::popup::PopupWindow {} }
 }
 
@@ -733,7 +753,7 @@ mod tests {
 
     #[test]
     fn every_section_is_named_by_its_own_argument() {
-        assert_eq!(Section::all().count(), 15);
+        assert_eq!(Section::all().count(), 18);
         for section in Section::all() {
             assert_eq!(Section::from_argument(section.argument()), Some(section));
             assert_eq!(Section::from_argument(&section.argument().to_uppercase()), Some(section));
@@ -859,4 +879,14 @@ mod tests {
         assert!(WATCH_KEYS.contains("\"5\""));
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn assist_launch_paths_keep_existing_shortcuts() {
+    assert!(Mode::from_argument("assist").is_some());
+    for name in ["assist-history", "assist-settings", "assist-onboarding"] {
+        assert_eq!(Section::from_argument(name).map(Section::argument), Some(name));
+    }
+    assert_eq!(Section::DAILY[4], Section::Goals);
 }

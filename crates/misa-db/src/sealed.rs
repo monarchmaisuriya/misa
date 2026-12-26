@@ -53,6 +53,11 @@ fn cannot_open() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "sealed file is damaged or was sealed with another key")
 }
 
+/// Disk space a new sealed file needs, including its final authentication tag.
+pub fn sealed_size(len: usize) -> usize {
+    HEADER_LEN + len + len.div_ceil(SEGMENT).max(1) * TAG
+}
+
 /// Encrypts `plain` into a sealed file's bytes.
 pub fn seal(key: &DataKey, plain: &[u8]) -> io::Result<Vec<u8>> {
     let mut salt = [0u8; SALT_LEN];
@@ -110,10 +115,15 @@ pub fn read_data_file(path: &Path) -> io::Result<Vec<u8>> {
     if !is_sealed(&bytes) {
         return Ok(bytes);
     }
+    unseal_data(&bytes)
+}
+
+/// Decrypt an already opened file without accepting unsealed content.
+pub fn unseal_data(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let key = data_key().ok_or_else(|| {
         io::Error::new(io::ErrorKind::PermissionDenied, "this recorded file is encrypted and Misa's data key is not loaded")
     })?;
-    unseal(key, &bytes)
+    unseal(key, bytes)
 }
 
 /// Reads a recorded text file, such as a note or a saved chat, as UTF-8.

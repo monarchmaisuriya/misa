@@ -5185,7 +5185,7 @@ dependencies = [
 
 [[package]]
 name = "misa-audio"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5263,7 +5263,7 @@ dependencies = [
 
 [[package]]
 name = "misa-config"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "misa-core",
  "misa-writing",
@@ -5279,7 +5279,7 @@ dependencies = [
 
 [[package]]
 name = "misa-core"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "accessibility",
  "accessibility-sys",
@@ -5305,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "misa-db"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -5336,7 +5336,7 @@ dependencies = [
 
 [[package]]
 name = "misa-engine"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5383,6 +5383,7 @@ dependencies = [
  "nix 0.29.0",
  "objc2",
  "objc2-app-kit",
+ "objc2-avf-audio",
  "objc2-foundation",
  "objc2-local-authentication",
  "objc2-service-management",
@@ -5403,6 +5404,7 @@ dependencies = [
  "tempfile",
  "tikv-jemallocator",
  "tokio",
+ "tokio-tungstenite",
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
@@ -5415,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "misa-events"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "criterion",
@@ -5433,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "misa-jobs"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "futures",
@@ -5452,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "misa-meaning"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -5471,14 +5473,14 @@ dependencies = [
 
 [[package]]
 name = "misa-mic"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "cidre 0.15.1 (git+https://github.com/yury/cidre.git?rev=8481f3f0dc7dd39bb5be80d9424bfac0cad3801a)",
 ]
 
 [[package]]
 name = "misa-plugin"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -5492,7 +5494,7 @@ dependencies = [
 
 [[package]]
 name = "misa-redact"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5512,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "misa-screen"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "accessibility-sys",
  "anyhow",
@@ -5572,7 +5574,7 @@ dependencies = [
 
 [[package]]
 name = "misa-time"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "iana-time-zone",
  "serde",
@@ -5583,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "misa-wasm"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "misa-config",
@@ -5598,7 +5600,7 @@ dependencies = [
 
 [[package]]
 name = "misa-window"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "base64",
@@ -5607,6 +5609,7 @@ dependencies = [
  "dioxus-ssr",
  "icons",
  "image",
+ "libc",
  "misa-config",
  "misa-core",
  "misa-db",
@@ -5633,7 +5636,7 @@ dependencies = [
 
 [[package]]
 name = "misa-writing"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "emojis",
  "nucleo-matcher",
@@ -9462,7 +9465,11 @@ checksum = "edc5f74e248dc973e0dbb7b74c7e0d6fcc301c694ff50049504004ef4d0cdcd9"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.24.0",
 ]
 
@@ -9863,6 +9870,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.8.6",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.10.6",
  "thiserror 1.0.69",
  "utf-8",

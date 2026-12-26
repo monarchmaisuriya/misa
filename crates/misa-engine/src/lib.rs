@@ -1,4 +1,8 @@
 pub mod agent_reads;
+pub mod assist;
+pub mod assist_control;
+pub mod assist_overlay;
+pub mod assist_provider;
 pub mod api_token;
 mod auto_destruct;
 pub mod calendar_speaker_id;

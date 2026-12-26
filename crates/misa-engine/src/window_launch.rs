@@ -16,7 +16,9 @@ pub fn open(app: &Path, data_dir: &Path, section: Option<&str>, replacing: Optio
     if replacing.is_some() && !misa_db::has_data_key() {
         return Err("Misa holds no data key to hand to the window".to_string());
     }
-    if another_window_is_open(replacing) {
+    // Bringing another window forward cannot navigate it to the requested review.
+    let assist = matches!(section, Some("assist-history" | "assist-settings" | "assist-onboarding"));
+    if !assist && another_window_is_open(replacing) {
         return bring_forward(app);
     }
     start(app, data_dir, section)

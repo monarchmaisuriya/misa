@@ -1023,6 +1023,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
         audio_manager.clone(),
         api_token,
     );
+    misa_engine::assist::install(local_data_dir.clone());
     server.control_token = Some(control_token);
     server.data_dir = Some(local_data_dir.clone());
     server.registry = Some(plugin_registry.clone());

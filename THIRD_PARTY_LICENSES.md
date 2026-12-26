@@ -546,7 +546,7 @@ It covers the crates built into the macOS binary (target `aarch64-apple-darwin`)
 
 Licence counts:
 
-- MIT License (MIT): 517 crates
+- MIT License (MIT): 518 crates
 - Apache License 2.0 (Apache-2.0): 45 crates
 - Unicode License v3 (Unicode-3.0): 20 crates
 - Mozilla Public License 2.0 (MPL-2.0): 16 crates
@@ -4576,6 +4576,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - hyper-rustls 0.27.9
+- rustls-native-certs 0.8.3
 - rustls 0.23.46
 
 ```text

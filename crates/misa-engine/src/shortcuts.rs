@@ -16,10 +16,12 @@ pub enum Slot {
     Snippets,
     Palette,
     Rewrite,
+    Assist,
+    Talk,
 }
 
 impl Slot {
-    pub const ALL: [Slot; 5] = [Slot::Dictation, Slot::Selection, Slot::Snippets, Slot::Palette, Slot::Rewrite];
+    pub const ALL: [Slot; 7] = [Slot::Dictation, Slot::Selection, Slot::Snippets, Slot::Palette, Slot::Rewrite, Slot::Assist, Slot::Talk];
 
     fn index(self) -> usize {
         match self {
@@ -28,6 +30,8 @@ impl Slot {
             Slot::Snippets => 2,
             Slot::Palette => 3,
             Slot::Rewrite => 4,
+            Slot::Assist => 5,
+            Slot::Talk => 6,
         }
     }
 
@@ -38,6 +42,8 @@ impl Slot {
             Slot::Snippets => "snippet picker",
             Slot::Palette => "action palette",
             Slot::Rewrite => "dictate and rewrite",
+            Slot::Assist => "Desktop Assist",
+            Slot::Talk => "talk to Assist",
         }
     }
 }
@@ -428,7 +434,7 @@ mod macos {
         #[test]
         fn a_key_another_slot_holds_names_that_slot_and_a_slots_own_key_does_not() {
             let held = wanted(Some(key("Control+Option+D")), &[]).unwrap();
-            let hotkeys = [Some(held), None, None, None, None];
+            let hotkeys = [Some(held), None, None, None, None, None, None];
             assert_eq!(slot_holding(&hotkeys, Slot::Selection, held), Some(Slot::Dictation));
             assert_eq!(slot_holding(&hotkeys, Slot::Dictation, held), None);
             let free = wanted(Some(key("Control+Option+S")), &[]).unwrap();
@@ -503,18 +509,20 @@ mod tests {
 
     #[test]
     fn a_press_goes_to_the_slot_whose_id_it_carries() {
-        let ids = [11, 22, 33, 44, 55];
+        let ids = [11, 22, 33, 44, 55, 66, 77];
         assert_eq!(slot_for(11, ids), Some(Slot::Dictation));
         assert_eq!(slot_for(22, ids), Some(Slot::Selection));
         assert_eq!(slot_for(33, ids), Some(Slot::Snippets));
         assert_eq!(slot_for(44, ids), Some(Slot::Palette));
         assert_eq!(slot_for(55, ids), Some(Slot::Rewrite));
-        assert_eq!(slot_for(66, ids), None);
+        assert_eq!(slot_for(66, ids), Some(Slot::Assist));
+        assert_eq!(slot_for(77, ids), Some(Slot::Talk));
+        assert_eq!(slot_for(88, ids), None);
     }
 
     #[test]
     fn an_unregistered_slot_never_takes_a_press() {
-        assert_eq!(slot_for(0, [0, 22, 0, 0, 0]), None);
+        assert_eq!(slot_for(0, [0, 22, 0, 0, 0, 0, 0]), None);
         assert_eq!(slot_for(5, [0; Slot::ALL.len()]), None);
     }
 

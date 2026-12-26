@@ -4,7 +4,7 @@
 
 Misa is a local memory of your screen and your calls, for macOS. It saves the text on your screen and the words spoken in your calls, on your own Mac. Coding agents such as Claude Code, Codex and OpenCode can then search that memory: "what was the error in the terminal an hour ago?", "what did we decide in the 3 pm call?".
 
-Nothing is sent anywhere unless you turn on a cloud notes runner (see [Notes jobs](#notes-jobs)).
+Recording stays local. Cloud notes, writing, speech and Desktop Assist can send the inputs you select to external providers. See [Desktop Assist](#desktop-assist) and [Notes jobs](#notes-jobs).
 
 ## What Misa records, and when
 
@@ -88,7 +88,7 @@ macOS asks for these the first time Misa needs them. You can also grant them in 
 | Accessibility (named "Device Control and Data Access" on macOS 27.2) | To read screen text directly from apps (faster and more exact than reading pixels), to notice that you are active, to press Cmd-V for dictation, and for writing help: to read the text field you type in and to type into it. |
 | Input Monitoring | To notice keyboard and mouse use, and for writing help's keys. Without it, Misa thinks you are away and stops capturing the screen 60 seconds after it starts. Allowing Accessibility can be enough: Misa may then work without appearing in the Input Monitoring list. |
 
-Stop in the menu stops everything Misa records: screenshots, call audio, clicks, window changes and new calls. The same item then reads Start. Stopping during a call ends that call; if it is still going when you choose Start, Misa detects it again.
+Stop in the menu pauses ordinary recording. End a separate Desktop Assist session with Stop on its own bar. Ordinary recording includes screenshots, call audio, clicks, window changes and new calls. The same item then reads Start. Stopping during a call ends that call; if it is still going when you choose Start, Misa detects it again.
 
 After you allow a permission, Misa closes and opens itself again within a few seconds, because a permission works only in a newly started app. While stopped, it waits until you choose Start. If you started Misa from a terminal, the menu asks you to quit and reopen it.
 
@@ -153,6 +153,35 @@ The Maintenance page's **Timings** group shows the average time to read text fro
 - It works while Misa is not running, except for search, Ask and changing settings.
 - Misa never takes a screenshot of it, so old screens are not recorded again.
 - **Replay has no sound while a call is being recorded**, or while another app uses the microphone, so a replay never ends up in another call's recording. The player shows "Sound off during a call", and the day keeps playing without sound.
+
+## Desktop Assist
+
+Choose **Desktop Assist** from Misa’s menu or use Shift Command Space. Try “scroll down” or “chart” in Practice. Practice uses synthetic steps without screen access, accounts or control. Hold Control Space for a local voice draft and review it before submitting. If the system uses Control Space, try Control Shift Space. Choose other keys in Assist settings if necessary.
+
+Use **List windows** to select one visible window on one display. Screen sharing requires macOS 14 or later and Screen Recording access. The command box is separate from ordinary Chat and Goals. Opening it does not authorize any action.
+
+| Mode | Behavior |
+|---|---|
+| Dry-run | Preview a proposed action without sending input. |
+| Guide | Show a pointer or drawings without moving the physical cursor. Live always uses Guide. |
+| Background | Use supported accessibility controls in the chosen window without moving the cursor or changing focus. |
+| Drive | Require a visible, frontmost target and a supported accessibility control. |
+
+Real actions require Accessibility and Input Monitoring. Only clicks, single-line typing and scrolling are supported. Check the proposed target and use the native confirmation control for clicks and typing. An expired or cancelled proposal cannot run. Enter passwords manually. Manual input interrupts acting sessions. Use the visible **Stop** to end a session. With the Assist popup focused, press Escape twice within one second. Keep Stop visible. If the recorder loses sight of it for half a second, it blocks further work. Stop cannot undo completed actions. Start a new supervised turn to act after Live.
+
+**Sharing.** Each cloud session needs a separate review of the recipient, instructions, tool results and any selected window images or microphone audio. Check the whole window first. Images can contain private text or secrets. Live can send repeated still images and microphone audio while active. Provider keys are separate from ordinary Misa configuration. A subscription sign-in does not set up these API keys. Charges and provider retention may apply. With OpenRouter, both OpenRouter and the pinned model provider receive inputs. For local model processing, select an installed local Ollama model. Practice works without a model.
+
+**Setup.** Unlock encrypted storage before using a provider. For local tasks, run Ollama with a downloaded model that supports images if you share a window. Voice drafts require microphone access and a local speech model. Enter separate API keys for regular and Live providers. Check your account limits and prices before starting.
+
+**Live.** Choose Gemini Live or OpenAI Live for voice guidance. You can share one selected window and play spoken replies. Gemini can generate billable audio even with playback off. Under [Google’s unpaid service terms](https://aistudio.google.com/docs/terms), human reviewers may read inputs. Keep sensitive information out of shared content.
+
+With a shared window, a completed reply can show one pointer or drawing. Misa drops late marks after the next image, even if the window looks unchanged. A local warning appears after 15 seconds without a reply to a typed task or detected end of speech. The warning sends no extra request.
+
+The app limits sessions to 15 minutes. Connections may end sooner. Long sessions may lose earlier context. A reconnect can resend the original typed request with fresh input. It does not replay old recordings or actions. Repeat a voice-only request after reconnecting.
+
+**History.** The recorder keeps up to 200 encrypted session summaries under `data/assist` inside your Misa folder. History replay is a preview. A saved routine contains reusable labeled steps for one application. Review the target again before running it. Steps that require saved typing or lack an unambiguous control cannot be saved. Changing the target or losing permissions can stop a run.
+
+Saving raw media starts off separately for each session. Optional audio and window recordings share a limit of seven days and 2,000,000,000 encrypted bytes. Older media can expire sooner. Exports leave the archive unencrypted and may reveal sensitive text even without pictures or audio. Clear optional recordings before downgrading to a build without this retention policy. Explicit database decryption also decrypts the recorded files. Assist credentials remain sealed separately in `assist-keys.json`. Keep the matching recovery code.
 
 ## Dictation
 
@@ -447,7 +476,7 @@ The database, screenshots, audio, notes and saved chats are encrypted with a key
 - **Recorded data is encrypted, but not everything in `~/.misa` is.** Another program of yours that copies the database or files gets unreadable bytes, and reading the key from the keychain shows you a prompt. Your settings, logs, job files and exports stay plain, and a program that runs while you are signed in can still watch your screen itself. FileVault encrypts the whole disk.
 - **Redaction works by patterns.** It catches secrets with a known shape (keys, tokens, passwords in common formats, card numbers). It does not redact names or postal addresses, and it can miss a secret with an unusual shape.
 - **The image redactor is off.** Misa does not blur secrets inside screenshots. It drops the whole screenshot when the screen text holds a secret, but a secret that appears only as pixels, with no readable text, stays in the screenshot.
-- **Audio is recorded only during detected calls.** Detection works from app names and window text, so it can miss a call in an app it has no rules for. The first seconds of a call are kept for your microphone only, not for the sound your Mac plays, and only on macOS 14.4 and later.
+- **Automatic call audio is recorded only during detected calls.** Detection works from app names and window text, so it can miss a call in an app it has no rules for. The first seconds of a call are kept for your microphone only, not for the sound your Mac plays, and only on macOS 14.4 and later.
 - **The local API listens on 127.0.0.1 only** and needs the token for every request. It returns text only: screenshots never leave Misa through it, and `/search` refuses `include_frames=true` with HTTP 400. The agent tools (`misa mcp` and the skill) return text only too.
 - **macOS on Apple Silicon only.** The source still holds Windows and Linux code paths, but they are not built or tested.
 

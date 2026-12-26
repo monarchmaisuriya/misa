@@ -1284,6 +1284,7 @@ mod tests {
                 Slot::Selection => Status::Registered,
                 Slot::Snippets => Status::Off,
                 Slot::Palette => Status::Taken("HotKey already registered".into()),
+                Slot::Assist | Slot::Talk => unreachable!("Assist shortcuts are session settings"),
                 Slot::Rewrite => unreachable!("rewriting uses per-dictation preferences"),
             }
         });

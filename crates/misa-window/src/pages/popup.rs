@@ -452,6 +452,7 @@ impl Popup {
         match mode {
             Mode::Selection => Popup::Selection(Selection::new()),
             Mode::Snippets => Popup::Snippets(Snippets::new()),
+            Mode::Assist => unreachable!("Assist owns its window"),
             Mode::Palette => Popup::Palette(Palette::new()),
         }
     }

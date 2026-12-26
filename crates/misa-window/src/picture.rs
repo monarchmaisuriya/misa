@@ -255,6 +255,7 @@ mod tests {
         let mut speakers = crate::sound::Speakers::default();
         assert!(speakers.play(&[seal_copy(&wav, "sound.wav")], 1.0), "the sealed sound did not open");
         speakers.stop();
+        crate::pages::assist::check_recordings(&silent_wav());
     }
 
     /// A tenth of a second of 16 kHz mono silence.

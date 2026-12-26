@@ -22,7 +22,7 @@ struct Arguments {
 /// `misa-timeline [--data-dir <folder>] [--section <name> | --popup <mode>] [--key-from-input]`, in any order.
 fn arguments() -> anyhow::Result<Arguments> {
     const USAGE: &str =
-        "usage: misa-timeline [--data-dir <folder>] [--section <name> | --popup <selection|snippets|palette>] [--key-from-input]";
+        "usage: misa-timeline [--data-dir <folder>] [--section <name> | --popup <selection|snippets|palette|assist>] [--key-from-input]";
     let (mut data_dir, mut section, mut popup, mut key_from_input) = (None, None, None, false);
     let mut arguments = std::env::args_os().skip(1);
     while let Some(name) = arguments.next() {
@@ -102,7 +102,10 @@ fn window_config(window: WindowBuilder, data_dir: &std::path::Path) -> Config {
 
 fn popup_window_builder(mode: Mode) -> WindowBuilder {
     let window = WindowBuilder::new().with_resizable(false);
-    if mode == Mode::Palette {
+    if mode == Mode::Assist {
+        window.with_inner_size(LogicalSize::new(360.0, 560.0))
+            .with_decorations(false).with_always_on_top(true).with_title("Desktop assist")
+    } else if mode == Mode::Palette {
         window.with_inner_size(LogicalSize::new(336.0, 288.0))
             .with_titlebar_transparent(true)
             .with_fullsize_content_view(true)

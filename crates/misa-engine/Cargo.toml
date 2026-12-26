@@ -52,6 +52,7 @@ moka = { version = "0.12", features = ["future"] }
 # Server
 axum = { version = "0.7.5", features = ["ws", "multipart"] }
 http-body-util = "0.1"
+tokio-tungstenite = { version = "0.24.0", features = ["rustls-tls-native-roots"] }
 tokio = { version = "1.15", features = ["full", "tracing"] }
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5.2", features = ["cors", "trace"] }
@@ -128,6 +129,7 @@ tempfile = "3.3.0"
 criterion = { workspace = true }
 
 [features]
+assist-fixture = []
 default = []
 metal = ["misa-audio/metal"]
 heap-prof = ["dhat"]
@@ -136,6 +138,26 @@ debug-console = ["console-subscriber"]
 pulseaudio = ["misa-audio/pulseaudio"]
 
 jemalloc = ["tikv-jemallocator"]
+
+[[test]]
+name = "assist_stop"
+path = "tests/assist_stop.rs"
+harness = false
+required-features = ["assist-fixture"]
+
+[[test]]
+name = "assist_ax_loop"
+path = "src/assist_control/loop_probe.rs"
+harness = false
+test = false
+required-features = ["assist-fixture"]
+
+[[test]]
+name = "assist_action_probe"
+path = "src/assist_control/action_probe.rs"
+harness = false
+test = false
+required-features = ["assist-fixture"]
 
 [[bin]]
 name = "misa"
@@ -169,8 +191,9 @@ socket2 = "0.5"
 cidre = { git = "https://github.com/yury/cidre.git", rev = "8481f3f0dc7dd39bb5be80d9424bfac0cad3801a", features = ["ax", "ns", "av", "blocks"] }
 tracing-oslog = { workspace = true }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSTimer", "NSURL", "NSData", "NSDate", "NSGeometry", "NSObject", "NSError", "NSBundle", "NSDictionary", "NSUserDefaults", "NSValue"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "libc", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSMenuItemBadge", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSButtonCell", "NSControl", "NSView", "NSWindow", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSPasteboard", "NSTextField", "NSColor", "NSFont", "NSScreen", "NSSpellChecker", "NSGraphics", "NSText", "NSPasteboardItem", "NSBox", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSRunLoop", "NSTimer", "NSURL", "NSData", "NSDate", "NSGeometry", "NSObject", "NSError", "NSBundle", "NSDictionary", "NSUserDefaults", "NSValue"] }
+objc2-avf-audio = "0.3.2"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "libc", "NSApplication", "NSRunningApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSMenuItemBadge", "NSCell", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSImage", "NSButton", "NSButtonCell", "NSControl", "NSView", "NSWindow", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSPasteboard", "NSTextField", "NSColor", "NSFont", "NSScreen", "NSSpellChecker", "NSGraphics", "NSBezierPath", "NSEvent", "NSText", "NSPasteboardItem", "NSBox", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility"] }
 # Hold-to-talk dictation: the shortcut (Carbon hot keys, no permission needed) and the microphone.
 global-hotkey = "0.11"
 cpal = { path = "../../vendor/cpal" }
