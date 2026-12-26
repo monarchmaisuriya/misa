@@ -320,21 +320,23 @@ pub enum Act {
     Draft { name: String, text: String },
     /// Adds the drafted entry to the list at this path.
     Add(String),
-    Remove { path: String, index: usize },
+    Remove { path: String, entry: String },
+    ConfirmRemoval(u64),
+    CancelRemoval(u64),
     /// Turns a built-in action off or back on.
     SwitchAction(String),
     /// Puts an action on the action bar, or takes it off.
     PickBarAction(String),
     AddAction,
-    RemoveAction(usize),
+    RemoveAction(String),
     AddApp,
     RemoveApp(String),
     SwitchExtension { identifier: String, on: bool },
     Pause,
     Resume,
     Ask(Ask),
-    Cancel,
-    Confirm,
+    Cancel(u64),
+    Confirm(Ask, u64),
     /// A text field was left, or Enter was pressed in it: what it holds is saved.
     Commit,
 }
@@ -402,9 +404,19 @@ pub async fn perform(todo: Do, data_dir: &Path) -> Done {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct Removal {
+    action: Act,
+    before: WritingSettings,
+    target: String,
+    trigger: String,
+}
+
 /// The page's state. `act` and `done` change it and say what work follows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Writing {
+    removal: Option<Removal>,
+    review_id: u64,
     pub shown: Shown,
     /// The settings Misa has.
     pub saved: WritingSettings,
@@ -462,6 +474,7 @@ fn action_id(title: &str, taken: &[CustomAction]) -> String {
 impl Writing {
     /// Called each time the page opens.
     pub fn opened(&mut self) -> Vec<Do> {
+        self.removal = None;
         vec![Do::Read]
     }
 
@@ -571,11 +584,75 @@ impl Writing {
         self.key_names = state.key_names;
     }
 
+    fn removal_target(&self, act: &Act) -> Option<(String, String)> {
+        match act {
+            Act::Remove { path, entry } if matches!(spec(path)?.kind, Kind::Words { .. }) => {
+                let values = self.values();
+                let list = values.pointer(path)?.as_array()?;
+                let mut matches = list.iter().enumerate().filter(|(_, value)| value.as_str() == Some(entry.as_str()));
+                let (index, _) = matches.next()?;
+                matches.next().is_none().then(|| (entry.clone(), format!("remove-{path}-{index}")))
+            }
+            Act::RemoveAction(id) => {
+                let mut matches = self.edited.actions.custom.iter().filter(|action| &action.id == id);
+                let action = matches.next()?;
+                matches.next().is_none().then(|| (format!("action {} ({id})", action.title), format!("remove-action-{id}")))
+            }
+            Act::RemoveApp(app) if self.edited.apps.rules.contains_key(app) => {
+                Some((format!("the rule for {app}"), format!("remove-app-{app}")))
+            }
+            _ => None,
+        }
+    }
+
+    fn available(&self, ask: Ask) -> bool {
+        match ask {
+            Ask::Forget => self.status.as_ref().is_some_and(|status| status.learned.phrases > 0 || status.learned.names > 0),
+            Ask::ClearStats => self.stats.as_ref().is_some_and(|stats| stats.total != recorder::WritingCounts::default()),
+        }
+    }
+
     pub fn act(&mut self, act: Act) -> Vec<Do> {
         if self.shown != Shown::Live {
+            self.asking = None;
+            self.removal = None;
             return Vec::new();
         }
+        let act = match act {
+            Act::Confirm(ask, id) if id != self.review_id || self.asking != Some(ask) => return Vec::new(),
+            Act::Cancel(id) if id != self.review_id => return Vec::new(),
+            Act::ConfirmRemoval(id) | Act::CancelRemoval(id) => {
+                if id != self.review_id {
+                    return Vec::new();
+                }
+                let Some(review) = self.removal.take() else { return Vec::new() };
+                if matches!(act, Act::CancelRemoval(_)) || self.saving || self.edited != review.before
+                    || self.removal_target(&review.action).is_none() {
+                    return Vec::new();
+                }
+                review.action
+            }
+            Act::Remove { .. } | Act::RemoveAction(_) | Act::RemoveApp(_) => {
+                self.asking = None;
+                self.removal = None;
+                if !self.saving {
+                    if let Some((target, trigger)) = self.removal_target(&act) {
+                        self.review_id += 1;
+                        self.removal = Some(Removal { action: act, before: self.edited.clone(), target, trigger });
+                    }
+                }
+                return Vec::new();
+            }
+            other => {
+                if !matches!(other, Act::Confirm(..)) {
+                    self.asking = None;
+                }
+                self.removal = None;
+                other
+            }
+        };
         match act {
+            Act::ConfirmRemoval(_) | Act::CancelRemoval(_) => unreachable!(),
             Act::Flip(path) => {
                 if let Some(on) = self.values().pointer(&path).and_then(Value::as_bool) {
                     self.set(&path, Value::from(!on));
@@ -631,9 +708,9 @@ impl Writing {
                 }
                 self.drafts.remove(&path);
             }
-            Act::Remove { path, index } => {
+            Act::Remove { path, entry } => {
                 if let Some(Value::Array(mut list)) = self.values().pointer(&path).cloned() {
-                    if index < list.len() {
+                    if let Some(index) = list.iter().position(|item| item.as_str() == Some(entry.as_str())) {
                         list.remove(index);
                         self.set(&path, Value::Array(list));
                         return self.changed(path);
@@ -670,11 +747,20 @@ impl Writing {
                 self.said.remove("actions");
                 return self.changed("/actions/custom");
             }
-            Act::RemoveAction(index) => {
-                if index < self.edited.actions.custom.len() {
+            Act::RemoveAction(id) => {
+                if let Some(index) = self.edited.actions.custom.iter().position(|action| action.id == id) {
                     self.edited.actions.custom.remove(index);
-                    // Text typed into the rows below belongs to other actions now.
-                    self.typed.retain(|path, _| !path.starts_with("/actions/custom/"));
+                    for (path, text) in std::mem::take(&mut self.typed) {
+                        let row = path.strip_prefix("/actions/custom/").and_then(|rest| rest.split_once('/'))
+                            .and_then(|(n, field)| n.parse::<usize>().ok().map(|n| (n, field)));
+                        match row {
+                            Some((n, _)) if n == index => continue,
+                            Some((n, field)) if n > index => {
+                                self.typed.insert(format!("/actions/custom/{}/{field}", n - 1), text);
+                            }
+                            _ => { self.typed.insert(path, text); }
+                        }
+                    }
                     return self.changed("/actions/custom");
                 }
             }
@@ -711,9 +797,14 @@ impl Writing {
                 self.said.remove("pause");
                 return vec![Do::Pause(0)];
             }
-            Act::Ask(ask) => self.asking = Some(ask),
-            Act::Cancel => self.asking = None,
-            Act::Confirm => match self.asking.take() {
+            Act::Ask(ask) => {
+                if self.available(ask) {
+                    self.review_id += 1;
+                    self.asking = Some(ask);
+                }
+            }
+            Act::Cancel(_) => self.asking = None,
+            Act::Confirm(_, _) => match self.asking.take().filter(|ask| self.available(*ask)) {
                 Some(Ask::ClearStats) => {
                     self.said.remove("stats");
                     return vec![Do::ClearStats];
@@ -729,6 +820,10 @@ impl Writing {
     }
 
     pub fn done(&mut self, done: Done) -> Vec<Do> {
+        if matches!(done, Done::Read(_) | Done::Settings(_) | Done::Saved(..) | Done::Cleared(_) | Done::Forgot(_)) {
+            self.asking = None;
+            self.removal = None;
+        }
         match done {
             Done::Read(Ok(Some(read))) => {
                 let Read { state, extensions, stats, models } = *read;
@@ -927,14 +1022,17 @@ fn Typed(path: String, text: String, class: String, placeholder: Option<String>,
 
 /// A field for text that is not a setting yet.
 #[component]
-fn Drafted(name: String, id: String, text: String, class: String, placeholder: String, on: EventHandler<Act>) -> Element {
+fn Drafted(label: String, name: String, id: String, text: String, class: String, placeholder: String, on: EventHandler<Act>) -> Element {
     rsx! {
-        Input {
-            id,
-            class,
-            placeholder,
-            value: text,
-            oninput: move |event: FormEvent| on.call(Act::Draft { name: name.clone(), text: event.value() }),
+        div { class: "flex min-w-0 flex-1 flex-col gap-1",
+            label { r#for: "{id}", class: "text-sm", "{label}" }
+            Input {
+                id: id.clone(),
+                class,
+                placeholder,
+                value: text,
+                oninput: move |event: FormEvent| on.call(Act::Draft { name: name.clone(), text: event.value() }),
+            }
         }
     }
 }
@@ -969,7 +1067,7 @@ fn Picks(path: String, label: String, picked: String, choices: Vec<(String, Stri
 
 /// One setting's row, by its kind.
 #[component]
-fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, refused: Option<String>, draft: String, on: EventHandler<Act>) -> Element {
+fn FieldRow(saving: bool, field: Field, value: Value, text: String, problem: Option<String>, refused: Option<String>, draft: String, on: EventHandler<Act>) -> Element {
     let path = field.path.to_string();
     let label = field.label.to_string();
     let hint = (!field.hint.is_empty()).then(|| field.hint.to_string());
@@ -981,13 +1079,13 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, r
             }
         },
         Kind::Number { unit, .. } => rsx! {
-            Row { label, hint, icon: field.icon, below: wrong,
+            Row { label, label_for: path.clone(), hint, icon: field.icon, below: wrong,
                 Typed { path, text, class: "h-8 w-24", on }
                 span { class: "text-sm text-muted-foreground", "{unit}" }
             }
         },
         Kind::Text => rsx! {
-            Row { label, hint, icon: field.icon, below: wrong,
+            Row { label, label_for: path.clone(), hint, icon: field.icon, below: wrong,
                 Typed { path, text, class: "h-8 w-64", on }
             }
         },
@@ -1048,10 +1146,12 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, r
                                     Button {
                                         variant: ButtonVariant::Ghost,
                                         size: ButtonSize::IconSm,
+                                        id: "remove-{path}-{index}",
+                                        disabled: saving,
                                         aria_label: "Remove {entry}",
                                         onclick: {
                                             let path = path.clone();
-                                            move |_| on.call(Act::Remove { path: path.clone(), index })
+                                            move |_| on.call(Act::Remove { path: path.clone(), entry: entry.clone() })
                                         },
                                         Trash2 { class: "size-4" }
                                     }
@@ -1063,7 +1163,7 @@ fn FieldRow(field: Field, value: Value, text: String, problem: Option<String>, r
                                     event.prevent_default();
                                     on.call(Act::Add(adding.clone()));
                                 },
-                                Drafted { name: path.clone(), id: "{path}:add", text: draft, class: "h-8 flex-1", placeholder: add, on }
+                                Drafted { label: add, name: path.clone(), id: "{path}:add", text: draft, class: "h-8 flex-1", placeholder: add, on }
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit", aria_label: "Add to {label}",
                                     Plus { class: "size-4" }
                                     "Add"
@@ -1119,10 +1219,10 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                         if page.asking == Some(Ask::Forget) {
                             Confirm {
                                 question: "Forget the phrases and names Misa learned? This cannot be undone.",
-                                yes: "Forget",
+                                yes: "Forget", return_focus: "forget-learned",
                                 destructive: true,
-                                on_yes: move |_| on.call(Act::Confirm),
-                                on_cancel: move |_| on.call(Act::Cancel),
+                                on_yes: move |_| on.call(Act::Confirm(Ask::Forget, page.review_id)),
+                                on_cancel: move |_| on.call(Act::Cancel(page.review_id)),
                             }
                         }
                         {said("learned")}
@@ -1194,13 +1294,16 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                             for (index, action) in own {
                                 div { key: "{action.id}", class: "flex flex-col gap-2 rounded-md border p-3",
                                     div { class: "flex items-center gap-2",
+                                        label { r#for: "/actions/custom/{index}/title", "Action name" }
                                         Typed { path: "/actions/custom/{index}/title", text: page.text(&format!("/actions/custom/{index}/title")), class: "h-8 flex-1", placeholder: "Name".to_string(), on }
                                         Flag { path: "/actions/custom/{index}/enabled", label: "Use {action.title}", checked: action.enabled, on }
                                         Button {
                                             variant: ButtonVariant::Ghost,
                                             size: ButtonSize::IconSm,
+                                            id: "remove-action-{action.id}",
+                                            disabled: page.saving,
                                             aria_label: "Remove {action.title}",
-                                            onclick: move |_| on.call(Act::RemoveAction(index)),
+                                            onclick: move |_| on.call(Act::RemoveAction(action.id.clone())),
                                             Trash2 { class: "size-4" }
                                         }
                                     }
@@ -1220,7 +1323,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                                     event.prevent_default();
                                     on.call(Act::AddAction);
                                 },
-                                Drafted { name: "action_title", id: "action-title", text: page.draft("action_title"), class: "h-8", placeholder: "Name of a new action, for example Make it shorter", on }
+                                Drafted { label: "New action name", name: "action_title", id: "action-title", text: page.draft("action_title"), class: "h-8", placeholder: "Name of a new action, for example Make it shorter", on }
                                 Textarea {
                                     id: "action-instruction",
                                     placeholder: "What the model should do with the selected text",
@@ -1301,7 +1404,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                     below: rsx! {
                         div { id: "/apps/rules", class: "flex flex-col gap-3",
                             for (app, rule) in rules {
-                                AppRuleRows { key: "{app}", app: app.clone(), rule, instructions: page.text(&format!("/apps/rules/{}/instructions", escaped(&app))), on }
+                                AppRuleRows { saving: page.saving, key: "{app}", app: app.clone(), rule, instructions: page.text(&format!("/apps/rules/{}/instructions", escaped(&app))), on }
                             }
                             form {
                                 class: "flex items-center gap-2",
@@ -1309,7 +1412,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                                     event.prevent_default();
                                     on.call(Act::AddApp);
                                 },
-                                Drafted { name: "app", id: "add-app", text: page.draft("app"), class: "h-8 flex-1 font-mono", placeholder: "com.apple.mail", on }
+                                Drafted { label: "App identifier", name: "app", id: "writing-app", text: page.draft("app"), class: "h-8 flex-1 font-mono", placeholder: "com.apple.mail", on }
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit", aria_label: "Add an app rule",
                                     Plus { class: "size-4" }
                                     "Add app"
@@ -1342,10 +1445,10 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
                         if page.asking == Some(Ask::ClearStats) {
                             Confirm {
                                 question: "Clear the counts? This cannot be undone.",
-                                yes: "Clear counts",
+                                yes: "Clear counts", return_focus: "clear-stats",
                                 destructive: true,
-                                on_yes: move |_| on.call(Act::Confirm),
-                                on_cancel: move |_| on.call(Act::Cancel),
+                                on_yes: move |_| on.call(Act::Confirm(Ask::ClearStats, page.review_id)),
+                                on_cancel: move |_| on.call(Act::Cancel(page.review_id)),
                             }
                         }
                         {said("stats")}
@@ -1363,7 +1466,7 @@ fn Extras(name: String, page: Writing, on: EventHandler<Act>) -> Element {
 
 /// One app's rule: its four settings and the button that removes it.
 #[component]
-fn AppRuleRows(app: String, rule: AppRule, instructions: String, on: EventHandler<Act>) -> Element {
+fn AppRuleRows(saving: bool, app: String, rule: AppRule, instructions: String, on: EventHandler<Act>) -> Element {
     let at = format!("/apps/rules/{}", escaped(&app));
     let insert = serde_json::to_value(rule.insert).ok().as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
     let removed = app.clone();
@@ -1374,6 +1477,8 @@ fn AppRuleRows(app: String, rule: AppRule, instructions: String, on: EventHandle
                 Button {
                     variant: ButtonVariant::Ghost,
                     size: ButtonSize::IconSm,
+                    id: "remove-app-{app}",
+                    disabled: saving,
                     aria_label: "Remove the rule for {app}",
                     onclick: move |_| on.call(Act::RemoveApp(removed.clone())),
                     Trash2 { class: "size-4" }
@@ -1397,6 +1502,7 @@ fn AppRuleRows(app: String, rule: AppRule, instructions: String, on: EventHandle
                 "Type slowly, for an app that drops letters"
                 Flag { path: "{at}/compatibility", label: "Type slowly in {app}", checked: rule.compatibility, on }
             }
+            label { r#for: "{at}/instructions", "Instructions for {app}" }
             Typed { path: "{at}/instructions", text: instructions, class: "h-8", placeholder: "Instructions for the model in this app".to_string(), on }
         }
     }
@@ -1452,6 +1558,7 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                 }
                 for field in part.fields.iter().copied() {
                     FieldRow {
+                        saving: page.saving,
                         key: "{field.path}",
                         field,
                         value: values.pointer(field.path).cloned().unwrap_or_default(),
@@ -1477,6 +1584,7 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                     }
                 } else {
                     Drafted {
+                        label: "Pause for (minutes)",
                         name: "pause_minutes",
                         id: "pause-minutes",
                         text: page.drafts.get("pause_minutes").cloned().unwrap_or_else(|| PAUSE_MINUTES.to_string()),
@@ -1518,6 +1626,16 @@ pub fn WritingView(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
             title: "Writing",
             about: "Help with text in any app: suggestions, typo fixes, emoji, snippets and actions on selected text.".to_string(),
             action: rsx! { SaveStatus { state: page.save_state() } },
+            for review in page.removal.iter() {
+                Confirm {
+                    key: "{page.review_id}",
+                    question: "Remove {review.target}? Misa saves this change automatically.",
+                    yes: "Remove", yes_name: "Remove {review.target}", destructive: true,
+                    return_focus: review.trigger.clone(),
+                    on_yes: move |_| on.call(Act::ConfirmRemoval(page.review_id)),
+                    on_cancel: move |_| on.call(Act::CancelRemoval(page.review_id)),
+                }
+            }
             match &page.shown {
                 Shown::Reading => rsx! { Says { "Reading writing help" } },
                 Shown::NotRunning => rsx! { Says { "Misa isn't running. Open Misa to see and change writing help." } },
@@ -1535,6 +1653,14 @@ pub fn WritingPage() -> Element {
     let start = use_context::<Start>();
     let shell = use_context::<Shell>();
     let mut page = use_signal(Writing::default);
+    let generation = (shell.nav)().generation;
+    use_effect(move || {
+        let _ = (shell.nav)().generation;
+        let _ = (shell.get_started)();
+        let mut state = page.write();
+        state.removal = None;
+        state.asking = None;
+    });
     let data_dir = use_signal(|| start.data_dir.clone());
 
     let carry_out = move |work: Vec<Do>| {
@@ -1560,6 +1686,9 @@ pub fn WritingPage() -> Element {
             page: page.read().clone(),
             now: now_ms(),
             on: move |act: Act| {
+                if shell.nav.peek().generation != generation || *shell.get_started.peek() {
+                    return;
+                }
                 let work = page.write().act(act);
                 carry_out(work);
             },

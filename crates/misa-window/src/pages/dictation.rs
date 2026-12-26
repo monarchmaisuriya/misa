@@ -95,6 +95,23 @@ mod tests {
     }
 
     #[test]
+    fn speech_engine_controls_fit_both_picker_modes() {
+        #[component]
+        fn Picker(expanded: bool) -> Element {
+            let value = use_signal(|| DictationPreferences { engine: Engine::Whisper, ..Default::default() });
+            rsx! { EngineSettings { value, expanded } }
+        }
+        for (name, expanded) in [("dictation-compact", false), ("dictation-expanded", true)] {
+            let mut dom = VirtualDom::new_with_props(Picker, PickerProps { expanded });
+            dom.rebuild_in_place();
+            let body = dioxus_ssr::render(&dom);
+            assert!(body.contains("Speech detection") && body.contains("Speech engine"));
+            assert_eq!(body.matches(r#"type="radio""#).count(), if expanded { ENGINES.len() } else { 0 });
+            crate::pages::settings::tests::sample(name, &body);
+        }
+    }
+
+    #[test]
     fn channel_selection_only_offers_real_inputs() {
         let inputs = Inputs {
             default: Some(1),
@@ -170,7 +187,7 @@ fn parse_rules(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(rules)
 }
 
-const FIELD: &str = "mt-1 block w-full min-w-0 rounded-md border border-input bg-background p-2 text-sm focus-visible:ring-2";
+use crate::parts::FIELD;
 const ROW: &str = "flex items-center justify-between gap-3";
 
 #[component]

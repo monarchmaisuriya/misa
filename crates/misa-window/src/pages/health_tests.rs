@@ -152,7 +152,8 @@ fn cleanup_and_repair_run_only_after_the_confirm() {
     assert_eq!(runs(folder.path()), "");
     for command in [Command::Cleanup, Command::Repair] {
         press(&mut page, command, &data_dir, &misa);
-        press(&mut page, command, &data_dir, &misa);
+        let work = page.act(Act::Confirm(command, page.review_id));
+        carry_out(&mut page, work, &data_dir, &misa);
     }
     assert_eq!(runs(folder.path()), "db cleanup --apply\ndb recover\n");
 }
@@ -256,4 +257,39 @@ fn says_when_misas_state_cannot_be_read_and_keeps_repairs_hidden() {
     assert!(!page.offered(Command::Repair) && page.offered(Command::Unlock));
     let html = html(page);
     assert!(html.contains("so clean up and repair stay hidden. the control token is missing"), "{html}");
+}
+
+#[test]
+fn repeating_cleanup_cannot_confirm_a_command() {
+    let mut page = Health::new(Path::new("/nowhere"), Path::new("/nowhere"));
+    page.done(Done::Read(MisaIs::Quit, None));
+    for _ in 0..2 {
+        assert!(page.act(Act::Press(Command::Cleanup)).is_empty(), "repeated trigger started cleanup");
+    }
+    assert!(page.runs.is_empty());
+    let id = page.review_id;
+    crate::pages::settings::tests::sample("maintenance-cleanup", &html(page.clone()));
+    assert!(page.act(Act::Confirm(Command::Cleanup, id - 1)).is_empty());
+    assert!(page.act(Act::Confirm(Command::Repair, id)).is_empty());
+    let mut stale = page.clone();
+    stale.done(Done::Read(MisaIs::Running, None));
+    assert!(stale.act(Act::Confirm(Command::Cleanup, id)).is_empty());
+    assert_eq!(page.act(Act::Confirm(Command::Cleanup, id)), [Do::Run(Command::Cleanup)]);
+    assert!(page.act(Act::Confirm(Command::Cleanup, id)).is_empty());
+}
+
+#[test]
+fn maintenance_hides_repairs_until_misa_is_known_to_have_quit() {
+    let mut page = Health::new(Path::new("/nowhere"), Path::new("/nowhere"));
+    for (name, state, message) in [
+        ("maintenance-reading", MisaIs::NotRead, "Checking whether Misa is running"),
+        ("maintenance-live", MisaIs::Running, "Quit Misa first"),
+        ("maintenance-failed", MisaIs::Unknown("Missing control token".into()), "Missing control token"),
+    ] {
+        page.done(Done::Read(state, None));
+        assert!(!page.offered(Command::Repair) && !page.offered(Command::Cleanup));
+        let body = html(page.clone());
+        assert!(body.contains(message), "{name}");
+        crate::pages::settings::tests::sample(name, &body);
+    }
 }

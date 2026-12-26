@@ -145,8 +145,8 @@ fn Stage(moment: MomentShown, on_do: EventHandler<Do>) -> Element {
         }
         div { class: "flex shrink-0 items-baseline gap-2 border-t px-4 pt-3 text-sm",
             span { class: "tabular-nums text-muted-foreground", "{moment.time}" }
-            span { class: "shrink-0 font-medium", "{moment.place}" }
-            span { class: "min-w-0 truncate text-muted-foreground", "{moment.title}" }
+            span { class: "max-w-1/3 truncate font-medium", title:"{moment.place}", "{moment.place}" }
+            span { class: "min-w-0 truncate text-muted-foreground", title:"{moment.title}", "{moment.title}" }
         }
         div { class: "flex shrink-0 flex-wrap items-center gap-2 px-4 py-3",
             Button {
@@ -215,8 +215,8 @@ fn Moments(first: usize, total: usize, rows: Vec<Row>, on_do: EventHandler<Do>) 
                     style: "height: {ROW}px",
                     onclick: move |_| on_do.call(Do::Open(row.position)),
                     span { class: "shrink-0 tabular-nums text-xs text-muted-foreground", "{row.time}" }
-                    span { class: "shrink-0 font-medium", "{row.place}" }
-                    span { class: "min-w-0 truncate text-muted-foreground", "{row.title}" }
+                    span { class: "max-w-1/3 shrink-0 truncate font-medium", title: "{row.place}", "{row.place}" }
+                    span { class: "min-w-0 flex-1 truncate text-muted-foreground", title: "{row.title}", "{row.title}" }
                 }
             }
             div { style: "height: {below}px" }
@@ -320,7 +320,7 @@ pub fn TimelineView(shown: Shown, on_do: EventHandler<Do>) -> Element {
     let days = !matches!(shown.body, Body::NoRecordings);
     rsx! {
         div { id: ROOT, class: "flex min-h-0 flex-1 flex-col",
-            header { class: "flex h-14 shrink-0 items-center gap-2 border-b px-4",
+            header { class: "flex min-h-14 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2",
                 if days {
                     Button {
                         variant: ButtonVariant::Ghost,
@@ -331,7 +331,7 @@ pub fn TimelineView(shown: Shown, on_do: EventHandler<Do>) -> Element {
                         ChevronLeft { class: "size-4" }
                     }
                 }
-                h1 { class: "min-w-0 truncate text-sm font-semibold", "{shown.heading}" }
+                h1 { tabindex:"-1", class: "min-w-0 truncate text-lg font-semibold", title:"{shown.heading}", "{shown.heading}" }
                 if days && shown.day_after {
                     Button {
                         variant: ButtonVariant::Ghost,
@@ -344,6 +344,7 @@ pub fn TimelineView(shown: Shown, on_do: EventHandler<Do>) -> Element {
                 }
                 div { class: "relative ml-auto min-w-24 max-w-sm flex-1",
                     Search { class: "pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" }
+                    label { class:"sr-only", r#for: SEARCH, "Search timeline" }
                     Input {
                         id: SEARCH,
                         r#type: InputType::Search,
@@ -373,7 +374,7 @@ pub fn TimelineView(shown: Shown, on_do: EventHandler<Do>) -> Element {
             div { class: "relative flex min-h-0 flex-1",
                 div { class: "flex min-h-0 min-w-0 flex-1 flex-col",
                     match &shown.body {
-                        Body::Loading => rsx! {},
+                        Body::Loading => rsx! { p { class:"p-4", role:"status", "Loading timeline…" } },
                         Body::NoRecordings => rsx! { Message { title: "Nothing recorded yet. Start Misa from the menu bar." } },
                         Body::Failed => rsx! {
                             Message { title: "This day could not be read.",
@@ -647,13 +648,30 @@ pub fn TimelinePage() -> Element {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    #[test]
+    fn selected_moment_keeps_its_time_and_full_title() {
+        for position in [0, 2500, 4999] {
+            let title = "Long window name ".repeat(20);
+            let rows = vec![Row { position, time:"09:07".into(), place:"Safari".into(), title:title.clone(), open:true }];
+            let mut moment = a_moment();
+            moment.picture = PictureShown::Says("No picture for this moment.");
+            let body = draw(a_day(Body::Moment(Box::new(moment)), SideShown::Moments { first:position, total:5000, rows }));
+            crate::app::shared_sample::preview(&format!("timeline-{position}"), &body);
+            let row = body.split_once(&format!("data-row=\"{position}\"")).unwrap().1.split_once("</button>").unwrap().0;
+            assert!(row.contains("09:07") && row.contains("aria-current=\"true\""));
+            assert!(row.contains(&format!("title=\"{title}\"")));
+            assert!(row.contains("max-w-1/3 shrink-0"));
+            assert!(row.contains("min-w-0 flex-1 truncate"));
+        }
+    }
+
     use super::super::calls::Turn;
     use super::super::timeline::Mark;
     use super::*;
     use crate::day::Filter;
 
-    fn draw(shown: Shown) -> String {
+    pub(in crate::pages) fn draw(shown: Shown) -> String {
         #[component]
         fn Drawn(shown: Shown) -> Element {
             rsx! { TimelineView { shown, on_do: |_| {} } }

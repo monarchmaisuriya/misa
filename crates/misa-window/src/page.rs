@@ -22,6 +22,56 @@ const CONTENT_RULES: &str = "<meta http-equiv=\"Content-Security-Policy\" conten
 script-src 'unsafe-inline' 'unsafe-eval' dioxus:; style-src 'unsafe-inline'; img-src dioxus: data:; \
 font-src data:; connect-src dioxus: ws://127.0.0.1:*; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\">";
 
+// Only a newly mounted review or recovery action takes focus. When it
+// disappears, leave focus alone if the user already moved elsewhere.
+const REVIEW_FOCUS: &str = r#"
+(() => {
+    const selector = '[data-misa-review],[data-misa-focus]';
+    let current;
+    const visible = el => el && el.isConnected && el.getClientRects().length &&
+        !el.closest('[inert]') && getComputedStyle(el).visibility === 'visible';
+    new MutationObserver(records => {
+        for (const record of records) {
+            for (const node of record.addedNodes) {
+                if (node.nodeType !== 1 || !node.isConnected) continue;
+                const groups = node.matches(selector) ? [node] : node.querySelectorAll(selector);
+                for (const group of groups) {
+                    if (!visible(group)) continue;
+                    const button = [...group.querySelectorAll('button:enabled')].find(visible);
+                    if (!button) continue;
+                    current = {group, origin: document.activeElement};
+                    button.focus();
+                    return;
+                }
+            }
+        }
+        if (!current || current.group.isConnected) return;
+        const {group, origin} = current;
+        current = null;
+        if (document.activeElement !== document.body) return;
+        const id = group.dataset.misaReview || group.dataset.misaFocus;
+        const target = id ? document.getElementById(id) : origin;
+        if (visible(target) && !target.matches(':disabled') && target !== document.body) target.focus();
+        if (document.activeElement === document.body) {
+            [...document.querySelectorAll('h1[tabindex="-1"]')].find(visible)?.focus();
+        }
+    }).observe(document, {childList:true, subtree:true});
+    window.addEventListener('keydown', e => {
+        if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        const review = e.target.closest?.('[data-misa-review]');
+        if (!review) return;
+        if (e.isComposing || e.keyCode === 229) {
+            if (e.key === 'Enter') e.preventDefault();
+            return;
+        }
+        if (e.key === 'Escape' && !e.repeat) {
+            e.preventDefault();
+            review.querySelector('button[aria-label="Cancel"]')?.click();
+        }
+    });
+})();
+"#;
+
 /// Defines `showAppearance`, which puts the appearance attributes on the root
 /// element, and keeps the `dark` class right: on for the dark theme, and for
 /// the system theme while the Mac is dark.
@@ -44,18 +94,37 @@ pub fn head(prefs: &WindowPrefs) -> String {
             "@font-face{{font-family:\"{family}\";font-weight:{weight};font-style:normal;src:url(data:font/otf;base64,{data}) format(\"opentype\")}}"
         ));
     }
-    format!("{CONTENT_RULES}<style>{fonts}</style><style>{CSS}</style><script>{APPEARANCE}{}</script>", show_appearance(prefs))
+    format!("{CONTENT_RULES}<style>{fonts}</style><style>{CSS}</style><script>{REVIEW_FOCUS}{APPEARANCE}{}</script>", show_appearance(prefs))
 }
 
-/// Keeps a test's page as a whole document in the folder `MISA_WINDOW_SAMPLES`
-/// names, one file per test, so it can be opened and looked at. Without that
-/// variable it only hands the page back.
+/// Export static synthetic states only. Keep every appearance and render
+/// separate, including repeated renders from one test.
 #[cfg(test)]
 pub fn keep_sample(body: String) -> String {
+    keep_case("default", body, &WindowPrefs::default())
+}
+
+#[cfg(test)]
+pub fn keep_case(case: &str, body: String, prefs: &WindowPrefs) -> String {
+    use std::io::Write;
     if let Some(folder) = std::env::var_os("MISA_WINDOW_SAMPLES") {
-        let test = std::thread::current().name().unwrap_or("page").replace("::", ".");
-        let page = format!("<!doctype html><html><head><meta charset=\"utf-8\">{}</head><body>{body}</body></html>", head(&WindowPrefs::default()));
-        std::fs::write(std::path::Path::new(&folder).join(format!("{test}.html")), page).unwrap();
+        let name = std::thread::current().name().unwrap_or("page").replace("::", ".");
+        assert!(!case.is_empty() && case.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+        assert!(name.chars().all(|c| c.is_alphanumeric() || "._-".contains(c)));
+        let appearance = prefs.attributes().map(|(_, value)| value).join("-");
+        let path = std::path::Path::new(&folder);
+        let page = format!("<!doctype html><html><head><meta charset=\"utf-8\">{}</head><body>{body}</body></html>", head(prefs));
+        for index in 1.. {
+            let file = path.join(format!("{name}.{case}.{appearance}.{index}.html"));
+            match std::fs::File::create_new(file) {
+                Ok(mut output) => {
+                    output.write_all(page.as_bytes()).unwrap();
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("Cannot export sample: {e}"),
+            }
+        }
     }
     body
 }
@@ -88,8 +157,8 @@ mod tests {
     }
 
     #[test]
-    fn the_theme_is_shadcns_default_light_and_dark() {
-        // shadcn/ui's default (neutral) theme, as Tailwind writes it.
+    fn neutral_surfaces_and_accessible_control_colours_are_bundled() {
+        // The neutral theme, as Tailwind writes it.
         let light = [
             "--radius:.625rem",
             "--background:oklch(100% 0 0)",
@@ -97,10 +166,10 @@ mod tests {
             "--primary:oklch(20.5% 0 0)",
             "--primary-foreground:oklch(98.5% 0 0)",
             "--muted:oklch(97% 0 0)",
-            "--muted-foreground:oklch(55.6% 0 0)",
-            "--destructive:oklch(57.7% .245 27.325)",
+            "--muted-foreground:oklch(49% 0 0)",
+            "--destructive:oklch(51% .19 27)",
             "--border:oklch(92.2% 0 0)",
-            "--ring:oklch(70.8% 0 0)",
+            "--ring:oklch(45% 0 0)",
             "--sidebar:oklch(98.5% 0 0)",
         ];
         let dark = [
@@ -210,6 +279,19 @@ mod tests {
     fn contrast(one: &str, other: &str) -> f64 {
         let (one, other) = (luminance(one), luminance(other));
         (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    #[test]
+    fn shared_controls_have_visible_focus_and_readable_edges() {
+        for theme in [":root", ".dark"] {
+            for surface in ["--background", "--card", "--muted", "--sidebar"] {
+                for (role, minimum) in [("--input", 3.), ("--ring", 3.), ("--muted-foreground", 4.5),
+                    ("--destructive", 4.5), ("--foreground", 4.5)] {
+                    let ratio = contrast(&token(theme, role), &token(theme, surface));
+                    assert!(ratio >= minimum, "{theme} {role} against {surface}: {ratio:.2}:1 below {minimum}");
+                }
+            }
+        }
     }
 
     #[test]

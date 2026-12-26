@@ -94,12 +94,6 @@ pub fn GetStartedView(
         Page {
             title: "Get started",
             about: "Two choices worth a look before Misa records your day.",
-            action: rsx! {
-                Button { size: ButtonSize::Sm, onclick: move |_| on_done.call(()),
-                    icons::Check {}
-                    "Done"
-                }
-            },
             if let Some(failed) = failed {
                 Failed { "{failed}" }
             }
@@ -132,6 +126,12 @@ pub fn GetStartedView(
                         Cpu { class: "size-4" }
                         "Open Models"
                     }
+                }
+            }
+            div { class: "flex justify-end",
+                Button { id: "finish-setup", size: ButtonSize::Sm, onclick: move |_| on_done.call(()),
+                    icons::Check {}
+                    "Done"
                 }
             }
         }
@@ -213,6 +213,17 @@ mod tests {
             "meaning_model": "m", "suggested_speech": suggested
         })
         .to_string()
+    }
+
+    #[test]
+    fn first_use_orders_speech_and_models_before_done() {
+        let body = html(live("whisper-small", Some("whisper-large")), None);
+        crate::pages::settings::tests::sample("setup-speech", &body);
+        crate::pages::settings::tests::sample("setup-offline", &html(Speech::NotRunning, None));
+        let speech = body.find("Speech").unwrap();
+        let models = body.find("AI models").unwrap();
+        let done = body.find("Done").unwrap();
+        assert!(speech < models && models < done, "Done appears before setup choices");
     }
 
     #[test]

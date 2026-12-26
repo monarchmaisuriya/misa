@@ -151,6 +151,7 @@ impl Overlay {
             bar
         });
         let status=label(&content,frame(73.,26.,138.,18.),13.,mtm);
+        status.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
         let indicators=label(&content,frame(73.,10.,138.,16.),11.,mtm);
         button(&content,&actions,1,"…",frame(219.,11.5,32.,32.),mtm).setToolTip(Some(&NSString::from_str("Session details")));
         let stop=button(&content,&actions,0,"Stop",frame(255.,11.5,58.,32.),mtm);
@@ -202,9 +203,14 @@ impl Overlay {
         }
         let status=headline(&state.status,&state.transcript);
         self.status.setStringValue(&NSString::from_str(status));
-        let info=format!("{}{}{}{}{}",if state.record {"REC · "}else{""},if state.mic {"Mic · "}else{""},
-            if state.screen {"Window · "}else{""},if state.live {"Live · "}else{""},state.provider);
+        let info=indicators(state);
         self.indicators.setStringValue(&NSString::from_str(&info));
+        let detail=if state.provider.is_empty() || info==state.provider {
+            info
+        } else {
+            format!("{info} · {}",state.provider)
+        };
+        self.indicators.setToolTip(Some(&NSString::from_str(&detail)));
         if !self.bar.isVisible() { self.bar.orderFrontRegardless(); }
         if self.stop_visible() { assist::visible(&state.session_id); }
         let left=(x+164.5-230.).max(bounds.min().x).min(bounds.max().x-460.);
@@ -243,7 +249,7 @@ impl Overlay {
             self.consent.orderOut(None);
             if *actions.details.borrow() {
                 self.detail.setFrameOrigin(place(400.));
-                self.summary.setStringValue(&NSString::from_str(&format!("{}\n{}\n\n{}\n\n{}",info,state.status,state.transcript,state.answer)));
+                self.summary.setStringValue(&NSString::from_str(&format!("{}\n{}\n\n{}\n\n{}",detail,state.status,state.transcript,state.answer)));
                 if !self.detail.isVisible() { self.detail.orderFrontRegardless(); }
             } else { self.detail.orderOut(None); }
         }
@@ -280,6 +286,15 @@ pub fn test_bar() -> Option<(Retained<NSPanel>,bool)> {
     VIEW.with(|slot|slot.borrow().as_ref().map(|o|(o.bar.clone(),o.stop_visible())))
 }
 
+fn indicators(state:&State)->String {
+    let mut flags=Vec::new();
+    if state.record { flags.push("REC"); }
+    if state.mic { flags.push("Mic"); }
+    if state.screen { flags.push("Window"); }
+    if state.live { flags.push("Live"); }
+    if flags.is_empty() { state.provider.clone() } else { flags.join(" · ") }
+}
+
 fn headline<'a>(status:&'a str, transcript:&'a str)->&'a str {
     if transcript.is_empty() || status==crate::assist_provider::NO_REPLY {status} else {transcript}
 }
@@ -287,6 +302,19 @@ fn headline<'a>(status:&'a str, transcript:&'a str)->&'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sharing_flags_fit_on_the_bar_without_a_provider_suffix() {
+        let mut state=State { provider:"openai-live".into(), ..Default::default() };
+        assert_eq!(indicators(&state),"openai-live");
+        state.live=true;
+        state.record=true;
+        state.mic=true;
+        state.screen=true;
+        assert_eq!(indicators(&state),"REC · Mic · Window · Live");
+        state.mic=false;
+        assert_eq!(indicators(&state),"REC · Window · Live");
+    }
+
     #[test]
     fn warning_overrides_old_transcript_until_recovery() {
         assert_eq!(headline("No reply after 15s","Earlier"),"No reply after 15s");

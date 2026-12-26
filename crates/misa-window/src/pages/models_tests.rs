@@ -341,13 +341,14 @@ fn delete_only_appears_for_a_managed_model_outside_both_selections() {
         "local": ["whisper-large-v3-turbo", "parakeet", "whisper-tiny"],
         "managed": ["whisper-large-v3-turbo", "whisper-tiny"], "transfers": {}
     })).unwrap()));
-    assert!(models.act(Act::RemoveConfirmed("whisper-large-v3-turbo".into())).is_none());
-    assert!(models.act(Act::RemoveConfirmed("whisper-tiny".into())).is_none());
-    assert!(models.act(Act::RemoveConfirmed("parakeet".into())).is_none());
+    assert!(models.act(Act::RemoveConfirmed("whisper-large-v3-turbo".into(), models.review_id)).is_none());
+    assert!(models.act(Act::RemoveConfirmed("whisper-tiny".into(), models.review_id)).is_none());
+    assert!(models.act(Act::RemoveConfirmed("parakeet".into(), models.review_id)).is_none());
     assert!(!html(models.clone()).contains("Delete parakeet"));
     models.speech.as_mut().unwrap().as_mut().unwrap().managed.push("parakeet".into());
     assert!(html(models.clone()).contains("Delete parakeet"));
-    assert_eq!(sent(models.act(Act::RemoveConfirmed("parakeet".into()))), ("models/remove", json!({"engine":"parakeet","confirmed":true})));
+    models.act(Act::ReviewRemoval("parakeet".into()));
+    assert_eq!(sent(models.act(Act::RemoveConfirmed("parakeet".into(), models.review_id))), ("models/remove", json!({"engine":"parakeet","confirmed":true})));
 }
 
 #[test]
@@ -367,4 +368,135 @@ fn ai_models_lists_every_dictation_engine_above_call_models() {
         assert!(page[..calls].contains(label), "{label}");
     }
     assert!(page.contains("Save dictation model"));
+}
+
+fn with_removable_model() -> Models {
+    let mut models = live();
+    models.speech = Some(Ok(serde_json::from_value(json!({
+        "active": "whisper-tiny", "languages": [], "microphone": true, "accessibility": true,
+        "local": ["whisper-large-v3-turbo", "parakeet", "whisper-tiny"],
+        "managed": ["parakeet"], "transfers": {}
+    })).unwrap()));
+    models
+}
+
+#[test]
+fn model_removal_requires_a_current_review() {
+    let mut models = with_removable_model();
+    let mut pending = models.clone();
+    assert!(pending.can_remove("parakeet"));
+    let scan = pending.begin_read(1);
+    assert!(!pending.can_remove("parakeet"));
+    pending.finish_read(scan, 1, Ok(Some(state())));
+    assert!(pending.can_remove("parakeet"));
+    let body = html(models.clone());
+    assert!(body.contains("Delete parakeet"));
+    crate::pages::settings::tests::sample("models-live", &body);
+    assert!(models.act(Act::RemoveConfirmed("parakeet".into(), models.review_id)).is_none(), "unreviewed deletion produced a request");
+    let request = Act::ReviewRemoval("parakeet".into());
+    assert!(models.act(request.clone()).is_none());
+    let stale = Act::RemoveConfirmed("parakeet".into(), models.review_id);
+    models.act(Act::CancelRemoval(models.review_id));
+    assert!(models.act(stale.clone()).is_none());
+    models.act(request);
+    assert!(models.act(stale).is_none());
+    let confirm = Act::RemoveConfirmed("parakeet".into(), models.review_id);
+    let mut changed = models.clone();
+    changed.speech.as_mut().unwrap().as_mut().unwrap().active = "parakeet".into();
+    assert!(changed.act(confirm.clone()).is_none());
+    crate::pages::settings::tests::sample("models-delete", &html(models.clone()));
+    assert_eq!(sent(models.act(confirm.clone())), ("models/remove", json!({"engine":"parakeet","confirmed":true})));
+    assert!(models.act(confirm).is_none());
+}
+
+#[test]
+fn delayed_rescan_cannot_enable_deletion_of_the_selected_engine() {
+    let mut models = with_removable_model();
+    assert!(models.can_remove("parakeet"));
+    let older = models.begin_read(1);
+    assert!(!models.can_remove("parakeet"));
+    let current = models.begin_read(1);
+    let mut selected = state();
+    selected.speech_engine = "parakeet".into();
+    models.finish_read(current, 1, Ok(Some(selected)));
+    models.finish_read(older, 1, Ok(Some(state())));
+    assert_eq!(models.live().unwrap().speech_engine, "parakeet");
+    assert!(!models.can_remove("parakeet"));
+}
+
+#[test]
+fn a_speech_read_from_the_previous_visit_is_stale_even_without_rescan() {
+    let previous = Scan { visit: 1, refresh: 3 };
+    assert!(previous.matches(1, 3));
+    assert!(!previous.matches(3, 3));
+    assert!(!previous.matches(1, 4));
+    let mut models = live();
+    let scan = models.begin_read(1);
+    models.finish_read(scan, 3, Ok(None));
+    assert!(models.reading && models.live().is_some());
+}
+
+#[test]
+fn each_job_label_names_its_model_field() {
+    let body = html(live());
+    for job in ["notes", "ask", "chat"] {
+        assert!(body.contains(&format!("for=\"{job}-model\"")), "{job} has no model label");
+    }
+}
+
+#[test]
+fn an_old_cancel_cannot_dismiss_a_reopened_model_review() {
+    let mut models = with_removable_model();
+    let open = Act::ReviewRemoval("parakeet".into());
+    models.act(open.clone());
+    let cancel = Act::CancelRemoval(models.review_id);
+    let stale = Act::RemoveConfirmed("parakeet".into(), models.review_id);
+    models.act(cancel.clone());
+    assert!(models.removing.is_none());
+    models.act(open);
+    models.act(cancel);
+    assert!(models.act(stale).is_none());
+    assert_eq!(models.removing.as_deref(), Some("parakeet"));
+    let mut filtered = models.clone();
+    filtered.act(Act::FilterChanged);
+    assert!(filtered.removing.is_none());
+    let confirm = Act::RemoveConfirmed("parakeet".into(), models.review_id);
+    assert_eq!(sent(models.act(confirm.clone())), ("models/remove", json!({"engine":"parakeet","confirmed":true})));
+    assert!(models.act(confirm).is_none());
+}
+
+#[test]
+fn reopening_the_same_model_mounts_a_new_cancel_button() {
+    use crate::app::shared_sample::{activate, target};
+    use dioxus::html::{set_event_converter, SerializedHtmlEventConverter};
+    fn fixture() -> Element {
+        let mut models = use_signal(with_removable_model);
+        rsx! {
+            SpeechCatalog {
+                models: models(),
+                on: move |act| assert!(models.write().act(act).is_none()),
+            }
+        }
+    }
+    set_event_converter(Box::new(SerializedHtmlEventConverter));
+    let mut dom = VirtualDom::new(fixture);
+    let trigger = target(&dom.rebuild_to_vec(), "remove-model-parakeet");
+    let first = activate(&mut dom, trigger);
+    let _ = target(&first, "Cancel");
+    let replaced = activate(&mut dom, trigger);
+    activate(&mut dom, target(&replaced, "Cancel"));
+    assert!(!dioxus_ssr::render(&dom).contains("Delete parakeet from this Mac?"));
+}
+
+#[test]
+fn models_shows_the_current_read_state() {
+    for (name, shown, message) in [
+        ("models-reading", Shown::Reading, "Reading models"),
+        ("models-failed", Shown::Failed("Cannot read models".into()), "Cannot read models"),
+        ("models-offline", Shown::NotRunning, "Open Misa to see and change models"),
+    ] {
+        let body = html(Models { shown, ..Models::default() });
+        assert!(body.contains(message), "{name}");
+        crate::pages::settings::tests::sample(name, &body);
+    }
 }

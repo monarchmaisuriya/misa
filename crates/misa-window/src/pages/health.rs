@@ -137,6 +137,7 @@ pub enum MisaIs {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Act {
     Press(Command),
+    Confirm(Command, u64),
     Cancel,
 }
 
@@ -201,6 +202,7 @@ pub struct Health {
     pub timings: Option<Result<Timings, String>>,
     pub runs: BTreeMap<Command, Run>,
     pub asking: Option<Command>,
+    review_id: u64,
 }
 
 impl Health {
@@ -212,6 +214,7 @@ impl Health {
             timings: None,
             runs: BTreeMap::new(),
             asking: None,
+            review_id: 0,
         }
     }
 
@@ -231,15 +234,21 @@ impl Health {
                 self.asking = None;
                 vec![]
             }
-            Act::Press(command) => {
+            Act::Press(command) | Act::Confirm(command, _) => {
+                if let Act::Confirm(_, id) = act {
+                    if self.review_id != id || self.asking != Some(command) {
+                        return vec![];
+                    }
+                }
+                self.asking = None;
                 if !self.offered(command) || self.runs.get(&command) == Some(&Run::Running) {
                     return vec![];
                 }
-                if command.question().is_some() && self.asking != Some(command) {
+                if command.question().is_some() && matches!(act, Act::Press(_)) {
+                    self.review_id += 1;
                     self.asking = Some(command);
                     return vec![];
                 }
-                self.asking = None;
                 self.runs.insert(command, Run::Running);
                 vec![Do::Run(command)]
             }
@@ -296,7 +305,7 @@ pub fn timing_rows(timings: &Timings) -> Vec<(&'static str, String)> {
 }
 
 #[component]
-fn CommandRow(command: Command, run: Option<Run>, asking: bool, on: EventHandler<Act>) -> Element {
+fn CommandRow(review_id: u64, command: Command, run: Option<Run>, asking: bool, on: EventHandler<Act>) -> Element {
     let running = run == Some(Run::Running);
     let below = (asking || run.is_some()).then(|| {
         rsx! {
@@ -307,7 +316,8 @@ fn CommandRow(command: Command, run: Option<Run>, asking: bool, on: EventHandler
                         yes: command.button(),
                         yes_name: format!("{}: {}", command.name(), command.button()),
                         destructive: command.destructive(),
-                        on_yes: move |_| on.call(Act::Press(command)),
+                        return_focus: command.id(),
+                        on_yes: move |_| on.call(Act::Confirm(command, review_id)),
                         on_cancel: move |_| on.call(Act::Cancel),
                     }
                 }
@@ -348,6 +358,7 @@ pub fn HealthView(page: Health, on: EventHandler<Act>) -> Element {
                     command,
                     run: page.runs.get(&command).cloned(),
                     asking: page.asking == Some(command),
+                    review_id: page.review_id,
                     on,
                 }
             }
@@ -390,6 +401,12 @@ pub fn HealthPage() -> Element {
     let data_dir = use_signal(|| start.data_dir.clone());
     let mut page = use_signal(|| Health::new(&start.data_dir, &misa_core::paths::default_misa_data_dir()));
 
+    let generation = (shell.nav)().generation;
+    use_effect(move || {
+        let _ = (shell.nav)().generation;
+        let _ = (shell.get_started)();
+        page.write().asking = None;
+    });
     let carry_out = move |work: Vec<Do>| {
         for first in work {
             spawn(async move {
@@ -413,6 +430,9 @@ pub fn HealthPage() -> Element {
         HealthView {
             page: page.read().clone(),
             on: move |act: Act| {
+                if shell.nav.peek().generation != generation || *shell.get_started.peek() {
+                    return;
+                }
                 let work = page.write().act(act);
                 carry_out(work);
             },

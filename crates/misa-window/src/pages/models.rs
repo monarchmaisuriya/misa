@@ -53,7 +53,10 @@ pub enum Act {
     Press(String),
     Rescan,
     Download(String, bool),
-    RemoveConfirmed(String),
+    ReviewRemoval(String),
+    RemoveConfirmed(String, u64),
+    CancelRemoval(u64),
+    FilterChanged,
     Type(&'static str, String),
     /// The job's model field was left, or Enter was pressed in it.
     Save(&'static str),
@@ -61,6 +64,10 @@ pub enum Act {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Models {
+    removing: Option<String>,
+    read_version: u64,
+    reading: bool,
+    review_id: u64,
     pub shown: Shown,
     pub speech: Option<Result<Speech, String>>,
     /// Misa's own words for the last refused change of each row, until the
@@ -75,7 +82,33 @@ pub struct Models {
     pub sends: Sends<Send>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Scan {
+    visit: u64,
+    refresh: u64,
+}
+
+impl Scan {
+    fn matches(self, visit: u64, refresh: u64) -> bool {
+        self == Self { visit, refresh }
+    }
+}
+
 impl Models {
+    fn begin_read(&mut self, visit: u64) -> Scan {
+        self.removing = None;
+        self.reading = true;
+        self.read_version += 1;
+        Scan { visit, refresh: self.read_version }
+    }
+
+    fn finish_read(&mut self, scan: Scan, visit: u64, read: anyhow::Result<Option<ModelsState>>) {
+        if scan.matches(visit, self.read_version) {
+            self.reading = false;
+            self.read(read);
+        }
+    }
+
     pub fn live(&self) -> Option<&ModelsState> {
         match &self.shown {
             Shown::Live(live) => Some(live),
@@ -85,6 +118,7 @@ impl Models {
 
     /// Takes what Misa answered when asked for the models.
     pub fn read(&mut self, read: anyhow::Result<Option<ModelsState>>) {
+        self.removing = None;
         self.shown = match read {
             Ok(Some(live)) => Shown::Live(live),
             Ok(None) => Shown::NotRunning,
@@ -101,13 +135,35 @@ impl Models {
         }
     }
 
+    fn can_remove(&self, engine: &str) -> bool {
+        !self.reading && self.sends.state() != crate::parts::SaveState::Saving && self.live().is_some_and(|live| {
+            live.speech_engines.iter().any(|item| item == engine)
+                && self.speech.as_ref().and_then(|read| read.as_ref().ok())
+                    .is_some_and(|status| status.removable(engine, &live.speech_engine))
+        })
+    }
+
     /// What to send for `act`, if anything.
     pub fn act(&mut self, act: Act) -> Option<Send> {
+        if matches!(act, Act::CancelRemoval(id) if id != self.review_id) {
+            return None;
+        }
+        if !matches!(act, Act::RemoveConfirmed(..)) {
+            self.removing = None;
+        }
         match act {
-            Act::Rescan => None,
-            Act::RemoveConfirmed(engine) => {
-                let status = self.speech.as_ref()?.as_ref().ok()?;
-                if !status.removable(&engine, &self.live()?.speech_engine) { return None; }
+            Act::Rescan | Act::FilterChanged | Act::CancelRemoval(_) => None,
+            Act::ReviewRemoval(engine) => {
+                if self.can_remove(&engine) {
+                    self.review_id += 1;
+                    self.removing = Some(engine);
+                }
+                None
+            }
+            Act::RemoveConfirmed(engine, id) => {
+                if id != self.review_id || self.removing.take()? != engine || !self.can_remove(&engine) {
+                    return None;
+                }
                 Some(Send { row: "speech", route: "models/remove", body: json!({ "engine": engine, "confirmed": true }) })
             }
             Act::Download(engine, cancel) => {
@@ -328,6 +384,7 @@ fn JobRow(job: &'static str, models: Models, on: EventHandler<Act>) -> Element {
     rsx! {
         Row {
             label,
+            label_for: "{job}-model",
             hint: uses(state),
             below: rsx! {
                 div { class: "flex flex-col gap-2",
@@ -372,7 +429,7 @@ fn model_hint(engine: &str) -> &'static str {
 #[component]
 fn SpeechCatalog(models: Models, on: EventHandler<Act>) -> Element {
     let mut local_only = use_signal(|| false);
-    let mut removing = use_signal(|| None::<String>);
+    let review_id = models.review_id;
     let Some(live) = models.live() else { return rsx! {} };
     let status = models.speech.as_ref().and_then(|result| result.as_ref().ok());
     let local = status.map_or(&live.speech_on_mac, |speech| &speech.local);
@@ -400,7 +457,7 @@ fn SpeechCatalog(models: Models, on: EventHandler<Act>) -> Element {
                     r#type: "button", class: TOGGLE,
                     "data-state": if local_only() { "on" } else { "off" },
                     "aria-pressed": "{local_only()}",
-                    onclick: move |_| local_only.toggle(),
+                    onclick: move |_| { on.call(Act::FilterChanged); local_only.toggle(); },
                     "On this Mac"
                 }
                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Rescan), "Rescan" }
@@ -423,22 +480,21 @@ fn SpeechCatalog(models: Models, on: EventHandler<Act>) -> Element {
                         hint.push_str(" · Protected file (shared or unverified)");
                     }
                     let confirm = engine.clone();
-                    let remove = engine.clone();
                     rsx! {
                         Row {
                             key: "{engine}",
                             label: engine.clone(),
                             hint,
                             below: rsx! {
-                                if removable && removing().as_ref() == Some(engine) {
+                                for remove in models.removing.iter().filter(|pending| removable && *pending == engine).cloned() {
                                     Confirm {
+                                        key: "{review_id}",
                                         question: "Delete {engine} from this Mac? You will need to download it again before use.",
                                         yes: "Delete model", destructive: true,
-                                        on_cancel: move |_| removing.set(None),
-                                        on_yes: move |_| {
-                                            removing.set(None);
-                                            on.call(Act::RemoveConfirmed(remove.clone()));
-                                        },
+                                        return_focus: "remove-model-{engine}",
+                                        yes_name: "Delete {engine}",
+                                        on_cancel: move |_| on.call(Act::CancelRemoval(review_id)),
+                                        on_yes: move |_| on.call(Act::RemoveConfirmed(remove.clone(), review_id)),
                                     }
                                 }
                                 if let Some(task) = transfer.filter(|_| !installed) {
@@ -451,11 +507,13 @@ fn SpeechCatalog(models: Models, on: EventHandler<Act>) -> Element {
                                     }
                                 }
                             },
-                            if removable && removing().as_ref() != Some(engine) {
+                            if removable {
                                 Button {
+                                    id: "remove-model-{engine}",
+                                    disabled: !models.can_remove(engine),
                                     variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
                                     aria_label: "Delete {engine}",
-                                    onclick: move |_| removing.set(Some(confirm.clone())),
+                                    onclick: move |_| on.call(Act::ReviewRemoval(confirm.clone())),
                                     "Delete"
                                 }
                             }
@@ -528,28 +586,41 @@ pub fn ModelsPage() -> Element {
     let start = use_context::<Start>();
     let shell = use_context::<Shell>();
     let mut models = use_signal(Models::default);
+    let visit = (shell.nav)().generation;
+    use_effect(move || {
+        let _ = (shell.nav)().generation;
+        let _ = (shell.get_started)();
+        models.write().removing = None;
+    });
     let data_dir = use_signal(|| start.data_dir.clone());
 
     let mut refresh = use_signal(|| 0_u64);
     use_effect(move || {
         if (shell.nav)().open != Section::Models { return; }
-        let generation = refresh();
+        let scan = Scan { visit: (shell.nav)().generation, refresh: refresh() };
+        models.write().speech = None;
         spawn(async move {
             let dir = data_dir.peek().clone();
             loop {
                 let status = Speech::read(&dir).await;
-                if *refresh.peek() != generation || shell.nav.peek().open != Section::Models { break; }
+                if !scan.matches(shell.nav.peek().generation, *refresh.peek()) || shell.nav.peek().open != Section::Models { break; }
                 let busy = status.as_ref().is_ok_and(|s| s.transfers.values().any(|t| t.active));
-                models.write().speech = Some(status);
+                if models.peek().speech.as_ref() != Some(&status) {
+                    let mut state = models.write();
+                    state.removing = None;
+                    state.speech = Some(status);
+                }
                 if !busy { break; }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });
     });
     let reload = move || {
+        let mut models = models;
+        let scan = models.write().begin_read(shell.nav.peek().generation);
         spawn(async move {
             let read = recorder::models(&data_dir.peek().clone()).await;
-            models.write().read(read);
+            models.write().finish_read(scan, shell.nav.peek().generation, read);
         });
     };
     use_effect(move || {
@@ -562,7 +633,11 @@ pub fn ModelsPage() -> Element {
         ModelsView {
             models: models.read().clone(),
             on: move |act: Act| {
+                if shell.nav.peek().generation != visit || *shell.get_started.peek() {
+                    return;
+                }
                 if act == Act::Rescan {
+                    models.write().act(act);
                     refresh += 1;
                     reload();
                     return;
@@ -575,6 +650,7 @@ pub fn ModelsPage() -> Element {
                         let sent = recorder::change(&data_dir.peek().clone(), send.route, send.body).await;
                         let kept = models.write().sent(send.row, sent);
                         if matches!(send.route, DOWNLOAD | "models/remove") {
+                            models.write().speech = None;
                             refresh += 1;
                             if kept { models.write().refused.remove("speech"); }
                         } else if kept {

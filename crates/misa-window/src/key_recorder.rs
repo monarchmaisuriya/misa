@@ -124,11 +124,11 @@ pub fn KeyRecorder(
     let off = caps.is_empty();
     let listening = heard.read().is_some();
     rsx! {
-        div { class: "flex items-center gap-1.5",
+        div { class: "flex min-w-0 max-w-full items-center gap-1.5",
             button {
                 id: "{id}",
                 r#type: "button",
-                class: "{crate::parts::TOGGLE} min-w-24 data-[listening=true]:border-ring data-[listening=true]:ring-[3px] data-[listening=true]:ring-ring/50",
+                class: "{crate::parts::TOGGLE} min-w-24 data-[listening=true]:h-auto data-[listening=true]:min-h-8 data-[listening=true]:whitespace-normal data-[listening=true]:border-ring data-[listening=true]:ring-[3px] data-[listening=true]:ring-ring",
                 disabled,
                 "aria-label": if off { format!("{label}: off. Press to record a key.") } else { format!("{label}: {saved}. Press to record another key.") },
                 "data-listening": listening,

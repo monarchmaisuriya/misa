@@ -81,7 +81,8 @@ impl Draft {
 #[derive(Default)]
 struct Desk {
     popup: bool, state: State, seen: review::Snapshot, sent: u64, dir: PathBuf,
-    draft: Draft, review: bool, consent: [bool; 4], error: String, busy: bool,
+    draft: Draft, review: bool, generation: u64, consent: [bool; 4], error: String, busy: bool,
+    key_review: Option<KeyReview>,
     hidden_answer: String, escape: Option<std::time::Instant>,
 }
 
@@ -92,21 +93,79 @@ impl Desk {
         false
     }
 
+    fn launch_review(&mut self, generation:u64) -> Option<Result<Value,&'static str>> {
+        if !self.review || self.generation!=generation || self.busy { return None; }
+        let result=self.draft.launch(&self.state,self.consent);
+        if result.is_ok() { self.reset_review(); }
+        Some(result)
+    }
+
+    fn edit(&mut self, generation:u64, change:impl FnOnce(&mut Draft)) {
+        if self.generation==generation && !self.review && !self.busy && !self.state.active {
+            change(&mut self.draft);
+        }
+    }
+
+    fn revise(&mut self, generation:u64, change:impl FnOnce(&mut Self)) {
+        if self.review && self.generation==generation { change(self); }
+    }
+
+    fn pick_target(&mut self, generation:u64, shown:&[Value], index:Option<usize>) {
+        if self.state.targets!=shown { return; }
+        self.edit(generation,|draft|draft.target=index.and_then(|i|shown.get(i).cloned()));
+    }
+
+    fn microphone(&self) -> Option<(u64,String,Value)> {
+        let s=&self.state;
+        if self.busy || self.review || self.draft.op!="start" || s.recorder_id.is_empty() { return None; }
+        let body=if s.active && s.mic && !s.live && !s.session_id.is_empty() {
+            json!({"op":"mic_stop","session_id":s.session_id})
+        } else if !s.active && !s.mic && !s.start_nonce.is_empty() {
+            json!({"op":"mic_start","start_nonce":s.start_nonce})
+        } else { return None };
+        Some((self.generation,s.recorder_id.clone(),body))
+    }
+
+    fn take_microphone(&mut self, shown:&Option<(u64,String,Value)>) -> Option<Value> {
+        let current=self.microphone()?;
+        if shown.as_ref()!=Some(&current) { return None; }
+        self.generation+=1;
+        Some(current.2)
+    }
+
     fn reset_review(&mut self) {
+        self.generation+=1;
+        self.key_review = None;
         self.consent = [false; 4];
         self.review = false;
+    }
+
+    fn polled(&mut self, sent:u64, result:anyhow::Result<Option<State>>) {
+        if sent != self.sent { return; }
+        match result {
+            Ok(Some(state)) => self.update(sent, state),
+            other => {
+                self.reset_review();
+                self.state.start_nonce.clear();
+                self.error = other.err().map_or_else(|| "Open Misa to reconnect.".into(), |e| e.to_string());
+            }
+        }
     }
 
     fn update(&mut self, sent: u64, state: State) {
         if !self.seen.accept(sent, &state.recorder_id, state.revision) { return; }
         let restart = self.state.recorder_id != state.recorder_id;
-        if restart || self.state.start_nonce != state.start_nonce || self.state.providers != state.providers {
+        if self.state.revision != state.revision { self.key_review=None; }
+        if restart || self.state.start_nonce != state.start_nonce || self.state.providers != state.providers
+            || self.state.session_id != state.session_id || self.state.active != state.active
+            || self.draft.target.as_ref().is_some_and(|t| !state.targets.contains(t)) {
             self.reset_review();
             self.draft.target = None;
             self.draft.record = false;
         }
         if !state.draft_session_id.is_empty() && state.draft_session_id == state.session_id
             && self.state.draft_session_id != state.draft_session_id && !state.mic && !state.transcript.is_empty() {
+            self.reset_review();
             self.draft.text = state.transcript.clone();
         }
         if self.state.session_id != state.session_id { self.hidden_answer.clear(); self.escape=None; }
@@ -178,17 +237,7 @@ pub fn Assist(#[props(default)] section: Option<Section>) -> Element {
                 if !desk.peek().busy {
                     let sent = { let mut d = desk.write(); d.sent += 1; d.sent };
                     let result = recorder::read::<State>(&dir, "assist").await;
-                    let mut d = desk.write();
-                    if sent == d.sent {
-                        match result {
-                            Ok(Some(state)) => d.update(sent, state),
-                            other => {
-                                d.reset_review();
-                                d.state.start_nonce.clear();
-                                d.error = other.err().map_or_else(|| "Open Misa to reconnect.".into(), |e| e.to_string());
-                            }
-                        }
-                    }
+                    desk.write().polled(sent, result);
                 }
                 tokio::time::sleep(Duration::from_millis(700)).await;
             }
@@ -225,17 +274,23 @@ pub fn Assist(#[props(default)] section: Option<Section>) -> Element {
             }
         });
     }
+    rsx! { AssistBody { section } }
+}
+
+#[component]
+fn AssistBody(section: Option<Section>) -> Element {
+    let desk=use_context::<DeskSignal>();
     let d = desk.read();
     rsx! {
         style { {include_str!("assist/style.css")} }
         div { class: if section.is_none() { "assist popup" } else { "assist page" },
-            if !d.error.is_empty() { div { role: "alert", class: "warn", "{d.error}" } }
             if d.state.active || d.busy {
                 div { class: "row active",
-                    strong { "{d.state.status}" }
+                    strong { role:"status", "{d.state.status}" }
                     button { class: "stop", onclick: move |_| send(desk,json!({"op":"stop"})), "Stop" }
                 }
             }
+            if !d.error.is_empty() { div { role: "alert", class: "warn", "{d.error}" } }
             if d.state.recorder_id.is_empty() {
                 p { role: "status", "Connecting to Misa…" }
             } else {
@@ -250,8 +305,9 @@ pub fn Assist(#[props(default)] section: Option<Section>) -> Element {
     }
 }
 
-fn review(mut desk: DeskSignal) {
+fn review(mut desk: DeskSignal, generation:u64) {
     let mut d = desk.write();
+    if d.generation!=generation || d.review || d.busy { return; }
     d.error.clear();
     d.reset_review();
     match d.draft.provider(&d.state) {
@@ -260,20 +316,17 @@ fn review(mut desk: DeskSignal) {
     }
 }
 
-fn start(mut desk: DeskSignal) {
-    let result = {
-        let d = desk.peek();
-        if !d.review { return; }
-        d.draft.launch(&d.state, d.consent)
-    };
+fn start(mut desk: DeskSignal, generation:u64) {
+    let Some(result)=desk.write().launch_review(generation) else { return };
     match result {
         Ok(body) => send(desk, body),
         Err(e) => desk.write().error = e.into(),
     }
 }
 
-fn choose(mut desk: DeskSignal, id: String) {
+fn choose(mut desk: DeskSignal, generation:u64, id: String) {
     let mut d = desk.write();
+    if d.generation!=generation || d.review || d.busy || d.state.active { return; }
     let live = d.state.providers.iter().any(|p| p.id == id && p.live);
     d.reset_review();
     d.draft = Draft { provider: id, text: d.draft.text.clone(),
@@ -291,33 +344,29 @@ fn Command() -> Element {
     let local_action = draft.op != "start";
     let talk = crate::key_recorder::keycaps(&s.talk_key).join(" ");
     let mic = s.mic && !s.live;
+    let generation=d.generation;
+    let targets=s.targets.clone();
+    let microphone=d.microphone();
     rsx! {
         div { style: "display:contents",
             header {
-                div { class:"row", span { class:"dot" } strong { "Desktop assist" } }
-                button { title:"Settings", "aria-label":"Assist settings", onclick:move |_| open(desk,"assist-settings"),
-                    icons::Settings { class:"size-4" } }
+                strong { "Desktop assist" }
             }
             if d.review {
                 Review {}
             } else {
                 div { class:"ask",
-                    button { disabled:local_action || d.busy || (s.active && !mic), title:"Record a local draft",
+                    button { disabled:microphone.is_none(), title:if mic {"Finish local recording"} else {"Record a local draft"},
                         "aria-label":if mic {"Finish local recording"} else {"Record a local draft"},
                         onclick:move |_| {
-                            let body = {
-                                let snapshot = desk.peek();
-                                let state = &snapshot.state;
-                                if state.mic { json!({"op":"mic_stop","session_id":state.session_id}) }
-                                else { json!({"op":"mic_start","start_nonce":state.start_nonce}) }
-                            };
+                            let Some(body)=desk.write().take_microphone(&microphone) else { return };
                             send(desk, body);
                         },
                         if mic { "■" } else { icons::Mic { class:"size-4" } }
                     }
                     input { r#type:"text", autofocus:true, placeholder:"What should I help with?", "aria-label":"Instructions",
-                        value:"{draft.text}", disabled:s.active || local_action, oninput:move |e| desk.write().draft.text=e.value(),
-                        onkeydown:move |e| if e.key()==Key::Enter { review(desk) } }
+                        value:"{draft.text}", disabled:s.active || local_action, oninput:move |e| desk.write().edit(generation,|draft|draft.text=e.value()),
+                        onkeydown:move |e| if e.key()==Key::Enter && !e.is_composing() { review(desk,generation) } }
                 }
                 small { style:"margin:6px 0",
                     if !talk.is_empty() { "Hold {talk} to dictate. " }
@@ -327,12 +376,12 @@ fn Command() -> Element {
                     if local_action {
                         div { class:"row",
                             strong { if draft.op=="insert" {"Insert locally"} else {"Run locally"} }
-                            button { onclick:move |_|desk.write().draft=Draft::default(), "Cancel" }
+                            button { onclick:move |_|desk.write().edit(generation,|draft|*draft=Draft::default()), "Cancel" }
                         }
                     } else {
                     div { class:"row",
                         select { class:"grow", "aria-label":"Provider", value:"{draft.provider}",
-                            onchange:move |e| choose(desk,e.value()),
+                            onchange:move |e| choose(desk,generation,e.value()),
                             for p in &s.providers { option { value:"{p.id}", "{p.label}" } }
                         }
                         label { input { r#type:"checkbox", checked:live, onchange:move |e| {
@@ -340,19 +389,19 @@ fn Command() -> Element {
                                 ("gemini",true)=>"gemini-live", (_,true)=>"openai-live",
                                 ("gemini-live",false)=>"gemini", _=>"openai",
                             };
-                            choose(desk,id.into());
+                            choose(desk,generation,id.into());
                         } } "Live" }
                     }
                     if draft.provider=="ollama" {
                         input { placeholder:"Installed model", "aria-label":"Local model", value:"{draft.model}",
-                            oninput:move |e| desk.write().draft.model=e.value() }
+                            oninput:move |e| desk.write().edit(generation,|draft|draft.model=e.value()) }
                     }
                     }
                     div { class:"modes",
                         for (id,label) in [("dry_run","Dry-run"),("background","Background"),("drive","Drive"),("guide","Guide")] {
                             button { "aria-pressed":if draft.mode==id {"true"} else {"false"},
                                 disabled:(local_action && !matches!(id,"drive"|"background")) || (live && id!="guide") || (demo && matches!(id,"background"|"drive")),
-                                onclick:move |_| desk.write().draft.mode=id.into(), "{label}" }
+                                onclick:move |_| desk.write().edit(generation,|draft|draft.mode=id.into()), "{label}" }
                         }
                     }
                     small {
@@ -370,7 +419,7 @@ fn Command() -> Element {
                             button { disabled:d.busy, onclick:move |_| send(desk,json!({"op":"refresh"})), "List windows" }
                             select { class:"grow", "aria-label":"Select window", onchange:move |e| {
                                 let mut d=desk.write();
-                                d.draft.target=e.value().parse::<usize>().ok().and_then(|i|d.state.targets.get(i).cloned());
+                                d.pick_target(generation,&targets,e.value().parse().ok());
                             },
                                 option { value:"", selected:draft.target.is_none(), "No screen" }
                                 for (i,t) in s.targets.iter().enumerate() {
@@ -381,10 +430,10 @@ fn Command() -> Element {
                         }
                     }
                     button { class:"primary", style:"margin:8px 0", disabled:d.busy || s.start_nonce.is_empty(),
-                        onclick:move |_| review(desk), "Review session" }
+                        onclick:move |_| review(desk,generation), "Review session" }
                 }
                 div { class:"scroll",
-                    if !s.onboarded { button { onclick:move |_| open(desk,"assist-onboarding"), "Set up desktop assist" } }
+                    if d.popup && !s.onboarded { button { onclick:move |_| open(desk,"assist-onboarding"), "Set up desktop assist" } }
                     if s.active {
                         h3 { "Now · {s.provider} · {elapsed(s.started)}s" }
                         p { "{s.transcript}" }
@@ -433,8 +482,8 @@ fn Command() -> Element {
                 }
             }
             footer {
-                button { onclick:move |_|open(desk,"assist-history"), "History" }
-                button { onclick:move |_|open(desk,"assist-settings"), "Settings" }
+                button { "aria-label":"Assist history", onclick:move |_|open(desk,"assist-history"), "History" }
+                button { "aria-label":"Assist settings", onclick:move |_|open(desk,"assist-settings"), "Settings" }
                 if d.popup { button { onclick:move |_|dioxus::desktop::window().close(), "Close" } }
             }
         }
@@ -451,10 +500,11 @@ fn Review() -> Element {
     let Some(p)=d.state.providers.iter().find(|p|p.id==draft.provider) else {
         return rsx! { p { role:"alert", "Provider unavailable. Review the session again." } };
     };
+    let generation=d.generation;
     let ready=draft.launch(&d.state,d.consent).is_ok();
     let model=if p.id=="ollama" { &draft.model } else { &p.model };
     rsx! {
-        div { class:"scroll",
+        div { class:"scroll", tabindex:"0", role:"region", "aria-label":"Session review",
             h2 { "Review this session" }
             if draft.op=="start" { strong { "{p.label} · {model}" } } else { strong { "Local action · no provider" } }
             if p.id=="openrouter" { p { "OpenRouter sends this request to OpenAI only." } }
@@ -462,7 +512,7 @@ fn Review() -> Element {
             if draft.op=="insert" { p { "Insert the previous answer into the selected window." } }
             if draft.op=="run_routine" { p { "Run the saved steps in this window." } }
             if let Some(t)=&draft.target {
-                p { "Only the selected window is shared. " {t["title"].as_str().unwrap_or("")} }
+                p { "Only the selected window is shared. " {t["app"].as_str().unwrap_or("")} " · " {t["title"].as_str().unwrap_or("")} }
             }
             if p.live {
                 p { "Live can guide you but cannot act. Late marks may be dropped. After 15 seconds without a reply, Misa shows a local warning without sending another request." }
@@ -485,21 +535,27 @@ fn Review() -> Element {
                 }
                 for (i,label) in ["Send instructions","Send action results","Share selected-window images","Stream microphone audio"].into_iter().enumerate() {
                     if i<2 || (i==2 && draft.target.is_some()) || (i==3 && p.live) {
-                        label { input { r#type:"checkbox", checked:d.consent[i], onchange:move |e| desk.write().consent[i]=e.checked() } "{label}" }
+                        label { input { r#type:"checkbox", checked:d.consent[i], onchange:move |e| desk.write().revise(generation,|d|d.consent[i]=e.checked()) } "{label}" }
                     }
                 }
             }
             if draft.op=="start" && p.id!="demo" {
-                label { input { r#type:"checkbox", checked:draft.speak, onchange:move |e|desk.write().draft.speak=e.checked() } if p.live { "Play spoken replies" } else { "Read the answer aloud" } }
+                label { input { r#type:"checkbox", checked:draft.speak, onchange:move |e|desk.write().revise(generation,|d|d.draft.speak=e.checked()) } if p.live { "Play spoken replies" } else { "Read the answer aloud" } }
             }
             if p.live || draft.target.is_some() {
-                label { input { r#type:"checkbox", checked:draft.record, onchange:move |e|desk.write().draft.record=e.checked() }
+                label { input { r#type:"checkbox", checked:draft.record, onchange:move |e| {
+                    desk.write().revise(generation,|d| {
+                        d.generation+=1;
+                        d.draft.record=e.checked();
+                        d.consent=[false;4];
+                    });
+                } }
                     "Save media locally, up to 7 days and 2 GB across sessions" }
             }
         }
         div { class:"row",
-            button { onclick:move |_|desk.write().reset_review(), "Back" }
-            button { class:"primary", disabled:d.busy || !ready, onclick:move |_|start(desk), "Start session" }
+            button { onclick:move |_|desk.write().revise(generation,Desk::reset_review), "Back" }
+            button { class:"primary", disabled:d.busy || !ready, onclick:move |_|start(desk,generation), "Start session" }
         }
     }
 }
@@ -510,7 +566,8 @@ fn Settings() -> Element {
     let d=desk.read();
     let s=&d.state;
     rsx! {
-        h2 { "Desktop assist" }
+        h1 { tabindex:"-1", class:"text-2xl font-semibold", "Desktop assist" }
+        if s.active { p { role:"status", "Stop the session before changing keys or shortcuts." } }
         p { "With the command box focused, press Escape twice within one second to stop. Otherwise use the floating Stop button." }
         for (id,label,key) in [("ask","Open command box",&s.ask_key),("talk","Hold to dictate locally",&s.talk_key)] {
             div { class:"row block", strong { "{label}" }
@@ -538,12 +595,52 @@ fn Settings() -> Element {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct KeyReview {
+    ticket: uuid::Uuid,
+    provider: Provider,
+    clear: bool,
+    edit: u64,
+    revision: u64,
+}
+
+impl Desk {
+    fn review_key(&mut self, mut request:KeyReview) {
+        request.ticket=uuid::Uuid::new_v4();
+        self.key_review=Some(request);
+    }
+
+    fn cancel_key(&mut self, ticket:uuid::Uuid) {
+        if self.key_review.as_ref().is_some_and(|r|r.ticket==ticket) { self.key_review=None; }
+    }
+
+    fn can_change_key(&self, review: &KeyReview, edit: u64) -> bool {
+        !self.busy && !self.state.active && !self.state.start_nonce.is_empty()
+            && review.edit == edit && review.revision == self.state.revision
+            && self.state.providers.iter().find(|p| p.id == review.provider.id) == Some(&review.provider)
+            && review.provider.cloud && (!review.clear || review.provider.key_set)
+    }
+
+    fn accept_key(&mut self, review:&KeyReview, edit:u64) -> bool {
+        if self.key_review.as_ref() != Some(review) { return false; }
+        self.key_review = None;
+        self.can_change_key(review,edit)
+    }
+}
+
 #[component]
 fn Credential(provider: Provider) -> Element {
-    let desk=use_context::<DeskSignal>();
+    let mut desk=use_context::<DeskSignal>();
     let mut secret=use_signal(String::new);
-    let save=provider.id.clone();
-    let clear=provider.id.clone();
+    let mut edit=use_signal(||0u64);
+    let d=desk.read();
+    let locked=d.busy || d.state.active || d.state.start_nonce.is_empty();
+    let id=provider.id.clone();
+    let key_set=provider.key_set;
+    let request=KeyReview { ticket:uuid::Uuid::nil(),provider:provider.clone(),clear:false,edit:edit(),revision:d.state.revision };
+    let clear=KeyReview { clear:true,..request.clone() };
+    let review=d.key_review.clone().filter(|r|r.provider.id==id && d.can_change_key(r,edit()));
+    let action=if key_set {"Replace"} else {"Save"};
     rsx! {
         div { class:"block",
             strong { "{provider.label} · {provider.model}" }
@@ -551,16 +648,47 @@ fn Credential(provider: Provider) -> Element {
             div { class:"row",
                 div { class:"grow",
                     input { r#type:"password", autocomplete:"off", "aria-label":"Key for {provider.label}",
-                        placeholder:if provider.key_set {"Key saved"} else {"API key"},
-                        value:"{secret}", oninput:move |e|secret.set(e.value()) }
+                        placeholder:if key_set {"Key saved"} else {"API key"},
+                        value:"{secret}", oninput:move |e| {
+                            desk.write().key_review=None;
+                            edit+=1;
+                            secret.set(e.value());
+                        } }
                 }
-                button { disabled:secret.read().trim().is_empty() || desk.read().busy,
+                button { id:"save-{id}", "aria-label":"{action} key for {provider.label}",
+                    disabled:secret.read().trim().is_empty() || locked,
                     onclick:move |_| {
-                        let key=secret.take();
-                        send(desk,json!({"op":"set_key","provider":save,"key":key}));
-                    }, "Save key" }
-                if provider.key_set {
-                    button { disabled:desk.read().busy, onclick:move |_|send(desk,json!({"op":"set_key","provider":clear,"key":""})), "Clear key" }
+                        if !desk.peek().can_change_key(&request,edit()) || secret.peek().trim().is_empty() { return; }
+                        if key_set { desk.write().review_key(request.clone()); }
+                        else {
+                            let key=secret.take();
+                            send(desk,json!({"op":"set_key","provider":request.provider.id,"key":key}));
+                        }
+                    }, "{action} key" }
+                if key_set {
+                    button { id:"clear-{id}", "aria-label":"Clear key for {provider.label}", disabled:locked,
+                        onclick:move |_| {
+                            if desk.peek().can_change_key(&clear,edit()) { desk.write().review_key(clear.clone()); }
+                        }, "Clear key" }
+                }
+            }
+            for intent in review.into_iter() {
+                div { key:"{intent.ticket}",
+                    crate::parts::Confirm {
+                        question:if intent.clear {format!("Clear the saved key for {}? This provider will need a key before use.",provider.label)}
+                            else {format!("Replace the saved key for {}? The previous key will be removed from this Mac.",provider.label)},
+                        yes:if intent.clear {"Clear key"} else {"Replace key"},
+                        yes_name:format!("Confirm {} for {}",if intent.clear {"clear"} else {"replacement"},provider.label),
+                        return_focus:format!("{}-{id}",if intent.clear {"clear"} else {"save"}),
+                        destructive:true,
+                        on_cancel:move |_|desk.write().cancel_key(intent.ticket),
+                        on_yes:move |_| {
+                            if !desk.write().accept_key(&intent,edit()) { return; }
+                            if !intent.clear && secret.peek().trim().is_empty() { return; }
+                            let key=if intent.clear { String::new() } else { secret.take() };
+                            send(desk,json!({"op":"set_key","provider":intent.provider.id,"key":key}));
+                        }
+                    }
                 }
             }
         }
@@ -582,11 +710,11 @@ fn Setup() -> Element {
     rsx! {
         div { style:"margin:auto;max-width:640px;padding:24px",
             small { "Set up desktop assist · {step()+1} of 5" }
-            h2 { "{title}" }
+            h1 { tabindex:"-1", class:"text-2xl font-semibold", "{title}" }
             p { "{body}" }
             div { class:"row",
                 if step()>0 { button { onclick:move |_|step-=1, "Back" } }
-                if step()<4 { button { class:"primary", onclick:move |_|step+=1, "Continue" } }
+                if step()<4 { button { class:"primary", "aria-label":"Continue to {steps[step()+1].0}", onclick:move |_|step+=1, "Continue" } }
                 else {
                     button { onclick:move |_|send(desk,json!({"op":"onboard"})), "Finish setup" }
                     if desk.read().state.onboarded { strong { "Setup complete" } }
@@ -612,6 +740,137 @@ mod tests {
         d.draft.provider="openai-live".into();
         d.draft.mode="guide".into();
         d
+    }
+
+    #[test]
+    fn changing_session_or_losing_a_target_expires_consent() {
+        for switch in [false,true] {
+            let mut d=cloud();
+            let target=json!({"title":"Sample"});
+            d.state.targets.push(target.clone());
+            d.draft.target=Some(target.clone());
+            d.review=true;
+            d.consent=[true;4];
+            let mut state=State{recorder_id:"mac".into(),start_nonce:"one".into(),
+                providers:d.state.providers.clone(),..Default::default()};
+            if switch {
+                state.session_id="another".into();
+                state.targets.push(target);
+            }
+            d.update(2,state);
+            assert!(!d.review);
+            assert_eq!(d.consent,[false;4]);
+        }
+    }
+
+    #[test]
+    fn microphone_actions_are_bound_to_the_displayed_session() {
+        let mut d=cloud();
+        let start=d.microphone();
+        d.state.start_nonce="two".into();
+        assert!(d.take_microphone(&start).is_none());
+        d.state.active=true;
+        d.state.mic=true;
+        d.state.session_id="first".into();
+        let finish=d.microphone();
+        d.state.session_id="second".into();
+        assert!(d.take_microphone(&finish).is_none());
+        let current=d.microphone();
+        assert_eq!(d.take_microphone(&current),Some(json!({"op":"mic_stop","session_id":"second"})));
+        assert!(d.take_microphone(&current).is_none());
+        d.state.active=false;
+        d.state.mic=false;
+        assert!(d.take_microphone(&finish).is_none());
+        let idle=d.microphone();
+        d.state.recorder_id="restarted".into();
+        assert!(d.take_microphone(&idle).is_none());
+        let current=d.microphone();
+        assert_eq!(d.take_microphone(&current),Some(json!({"op":"mic_start","start_nonce":"two"})));
+        assert!(d.take_microphone(&current).is_none());
+    }
+
+    #[test]
+    fn old_start_cannot_authorize_a_new_review() {
+        let mut d=cloud();
+        d.review=true;
+        let first=d.generation;
+        d.reset_review();
+        d.review=true;
+        d.consent=[true;4];
+        d.revise(first,|d|d.consent[0]=false);
+        d.revise(first,Desk::reset_review);
+        d.edit(first,|draft|draft.text="stale".into());
+        assert!(d.draft.text.is_empty());
+        assert!(d.launch_review(first).is_none());
+        let current=d.generation;
+        assert_eq!(d.launch_review(current).unwrap().unwrap()["start_nonce"],"one");
+        assert!(d.launch_review(current).is_none());
+    }
+
+    #[test]
+    fn refreshing_targets_cannot_redirect_a_window_choice() {
+        let mut d=cloud();
+        let shown=vec![json!({"app":"Editor","title":"Sample"}),json!({"app":"Other","title":"Sample"})];
+        d.state.targets=shown.clone();
+        d.state.targets.reverse();
+        d.pick_target(d.generation,&shown,Some(0));
+        assert!(d.draft.target.is_none());
+        d.pick_target(d.generation,&d.state.targets.clone(),Some(1));
+        assert_eq!(d.draft.target,Some(shown[0].clone()));
+    }
+
+    #[test]
+    fn reopening_a_key_review_refuses_the_old_approval() {
+        let mut d=cloud();
+        let request=KeyReview{ticket:uuid::Uuid::nil(),provider:d.state.providers[0].clone(),clear:true,edit:0,revision:0};
+        d.review_key(request.clone());
+        let old=d.key_review.clone().unwrap();
+        d.cancel_key(old.ticket);
+        d.review_key(request);
+        let current=d.key_review.clone().unwrap();
+        d.cancel_key(old.ticket);
+        assert!(!d.accept_key(&old,0));
+        assert!(d.accept_key(&current,0));
+    }
+
+    #[test]
+    fn key_changes_require_the_same_input_and_provider_once() {
+        for clear in [false,true] {
+            let mut d=cloud();
+            let provider=d.state.providers[0].clone();
+            let intent=KeyReview{ticket:uuid::Uuid::new_v4(),provider:provider.clone(),clear,edit:2,revision:d.state.revision};
+            assert!(!d.accept_key(&intent,2));
+            d.key_review=Some(intent.clone());
+            assert!(!d.accept_key(&intent,3));
+            d.key_review=Some(intent.clone());
+            d.state.providers[0].id="other".into();
+            assert!(!d.accept_key(&intent,2));
+            d.state.providers[0]=provider.clone();
+            d.key_review=Some(intent.clone());
+            d.state.providers[0].key_set=false;
+            assert!(!d.accept_key(&intent,2));
+            d.state.providers[0]=provider;
+            d.key_review=Some(intent.clone());
+            d.reset_review();
+            assert!(!d.accept_key(&intent,2));
+            d.key_review=Some(intent.clone());
+            let effects:Vec<_>=(0..2).filter(|_|d.accept_key(&intent,2)).map(|_|(intent.provider.id.as_str(),intent.clear)).collect();
+            assert_eq!(effects,vec![("openai-live",clear)]);
+        }
+    }
+
+    #[test]
+    fn saved_keys_offer_named_actions() {
+        let html=dioxus_ssr::render_element(rsx! { KeyExample {} });
+        crate::app::shared_sample::preview("assist-key",&html);
+        assert!(html.contains("Clear key for Voice"));
+        assert!(html.contains("Replace key for Voice"));
+    }
+
+    #[component]
+    fn KeyExample() -> Element {
+        use_context_provider(|| Signal::new(cloud()));
+        rsx! { AssistBody { section:Section::AssistSettings } }
     }
 
     #[test]
@@ -655,6 +914,79 @@ mod tests {
 mod session_tests {
     use super::*;
 
+    fn command_sample() -> Element {
+        let input=use_context::<std::rc::Rc<std::cell::RefCell<Option<Desk>>>>();
+        use_context_provider(|| Signal::new(input.borrow_mut().take().unwrap()));
+        rsx! { AssistBody { section:None } }
+    }
+
+    fn command_dom(d:Desk) -> VirtualDom {
+        let mut dom=VirtualDom::new(command_sample);
+        dom.insert_any_root_context(Box::new(std::rc::Rc::new(std::cell::RefCell::new(Some(d)))));
+        dom
+    }
+
+    #[tokio::test]
+    async fn missing_token_expires_review_and_keeps_the_draft() {
+        let dir=tempfile::tempdir().unwrap();
+        let result=recorder::read::<State>(dir.path(),"assist").await;
+        assert!(matches!(&result,Ok(None)));
+        let mut d=Desk::default();
+        d.popup=true;
+        d.state.recorder_id="sample".into();
+        d.state.start_nonce="previous".into();
+        d.review=true;
+        d.consent=[true;4];
+        d.draft.text="Retained instructions".into();
+        let old=d.generation;
+        d.polled(d.sent,result);
+        assert!(!d.review && d.consent==[false;4] && d.state.start_nonce.is_empty());
+        assert!(d.launch_review(old).is_none());
+        let mut dom=command_dom(d);
+        dom.rebuild_in_place();
+        let html=dioxus_ssr::render(&dom);
+        assert!(html.contains("Open Misa to reconnect.") && html.contains("Retained instructions"));
+        assert!(!html.contains("Start session"));
+        crate::app::shared_sample::preview("assist-offline",&html);
+    }
+
+    #[test]
+    fn composed_enter_waits_and_long_names_stay_text_in_review() {
+        use dioxus::core::Mutation;
+        use dioxus::html::{Code,Location,Modifiers,PlatformEventData,SerializedHtmlEventConverter,SerializedKeyboardData,set_event_converter};
+        use std::{any::Any,rc::Rc};
+        set_event_converter(Box::new(SerializedHtmlEventConverter));
+        let mut d=Desk::default();
+        d.popup=true;
+        d.state.recorder_id="sample".into();
+        d.state.start_nonce="fresh".into();
+        let name=format!("<button>Misleading</button>{}", "W".repeat(256));
+        d.state.providers.push(Provider { id:"demo".into(),label:name.clone(),model:"Local".into(),ready:true,cloud:false,live:false,key_set:false });
+        d.draft.text="Read this window".into();
+        d.draft.target=Some(json!({"app":"Example","title":name}));
+        d.state.targets.push(d.draft.target.clone().unwrap());
+        let mut dom=command_dom(d);
+        let changes=dom.rebuild_to_vec();
+        let field=changes.edits.iter().find_map(|edit|match edit {
+            Mutation::NewEventListener { name,id } if name=="keydown"=>Some(*id),
+            _=>None,
+        }).unwrap();
+        for composing in [true,false] {
+            let key=SerializedKeyboardData::new(Key::Enter,Code::Enter,Location::Standard,false,Modifiers::empty(),composing);
+            let data=PlatformEventData::new(Box::new(key));
+            dom.runtime().handle_event("keydown",Event::new(Rc::new(data) as Rc<dyn Any>,true),field);
+            dom.process_events();
+            dom.render_immediate_to_vec();
+            let html=dioxus_ssr::render(&dom);
+            assert_eq!(html.contains("Review this session"),!composing);
+            assert!(!html.contains("<button>Misleading</button>"));
+            if !composing {
+                assert_eq!(html.matches("Misleading").count(),2);
+                crate::app::shared_sample::preview("assist-long",&html);
+            }
+        }
+    }
+
     #[test]
     fn two_escape_presses_are_limited_to_one_session_and_one_second() {
         let mut d=Desk::default();
@@ -687,7 +1019,7 @@ mod session_tests {
             d.popup=true;
             d.state.recorder_id="test".into();
             d.state.start_nonce="fresh".into();
-            d.state.onboarded=true;
+            d.state.onboarded=false;
             d.state.talk_key="Control+Space".into();
             d.state.providers=vec![
                 Provider { id:"demo".into(),label:"Practice".into(),model:"Local".into(),ready:true,cloud:false,live:false,key_set:false },
@@ -700,7 +1032,7 @@ mod session_tests {
                 d.draft.provider="openai-live".into();
                 d.draft.mode="guide".into();
                 d.draft.text="Explain the chart".into();
-                d.draft.target=Some(json!({"title":"Sample workbook"}));
+                d.draft.target=Some(json!({"app":"Editor","title":"Sample workbook"}));
                 d.state.targets.push(d.draft.target.clone().unwrap());
             }
             Signal::new(d)
@@ -712,22 +1044,78 @@ mod session_tests {
     }
 
     #[test]
+    fn onboarding_steps_reach_practice_without_starting() {
+        use crate::app::shared_sample::{activate,target,preview};
+        use dioxus::html::{set_event_converter,SerializedHtmlEventConverter};
+        fn sample() -> Element {
+            use_context_provider(|| {
+                let mut d=Desk::default();
+                d.state.recorder_id="example".into();
+                d.state.start_nonce="nonce".into();
+                Signal::new(d)
+            });
+            rsx! { AssistBody { section:Section::AssistOnboarding } }
+        }
+        set_event_converter(Box::new(SerializedHtmlEventConverter));
+        let mut dom=VirtualDom::new(sample);
+        let mut changes=dom.rebuild_to_vec();
+        for (i,title) in ["Agent","Share","Permissions","Voice","Practice"].into_iter().enumerate() {
+            if i>0 { changes=activate(&mut dom,target(&changes,&format!("Continue to {title}"))); }
+            let body=dioxus_ssr::render(&dom);
+            assert!(body.contains(&format!(">{title}</h1>")));
+            assert!(!body.contains("Start session"));
+            if i==4 {
+                assert!(!body.contains(">Set up desktop assist<"));
+                assert!(body.contains("Finish setup") && body.contains("Review session"));
+            }
+            preview(&format!("assist-setup-{i}"),&body);
+        }
+    }
+
+    #[test]
+    fn stop_precedes_long_status_and_errors() {
+        #[component]
+        fn Active() -> Element {
+            use_context_provider(|| {
+                let mut d=Desk::default();
+                d.popup=true;
+                d.state.active=true;
+                d.state.status="Running".repeat(120);
+                d.state.recorder_id="sample".into();
+                d.error="Unreachable".repeat(120);
+                Signal::new(d)
+            });
+            rsx! { AssistBody { section:None } }
+        }
+        let body=dioxus_ssr::render_element(rsx! { Active {} });
+        assert!(body.find(">Stop<").unwrap()<body.find("Unreachable").unwrap());
+        crate::app::shared_sample::preview("assist-active",&body);
+    }
+
+    #[test]
     fn command_box_shows_four_modes_and_local_voice_hint() {
         let html=crate::page::keep_sample(dioxus_ssr::render_element(rsx! { Example { review:false } }));
         for item in ["Dry-run","Background","Drive","Guide","Release to review locally","Review session","History","Settings"] {
             assert!(html.contains(item),"{item}");
         }
+        crate::app::shared_sample::preview("assist-command",&html);
+        assert_eq!(html.matches("Assist settings").count(),1);
+        assert!(!html.contains("title=\"Settings\""));
+        assert!(html.contains("Assist history"));
         assert!(!html.contains("Start session"));
+        assert_eq!(html.matches(">Set up desktop assist<").count(),1);
     }
 
     #[test]
     fn live_review_discloses_the_selected_window_and_every_data_type() {
         let html=crate::page::keep_sample(dioxus_ssr::render_element(rsx! { Example { review:true } }));
-        for label in ["Only the selected window is shared","Live can guide you but cannot act","Sample workbook",
+        for label in ["Only the selected window is shared","Live can guide you but cannot act","Editor","Sample workbook",
             "Send instructions","Send action results","Share selected-window images","Stream microphone audio",
             "Late marks may be dropped","local warning","7 days and 2 GB","Play spoken replies","may charge","Start session"] {
             assert!(html.contains(label),"{label}");
         }
+        crate::app::shared_sample::preview("assist-review",&html);
+        assert!(html.contains("aria-label=\"Session review\""));
         assert!(!html.contains("checked=\"true\""));
     }
 }

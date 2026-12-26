@@ -14,7 +14,7 @@ use crate::parts::{Confirm, Failed, Says};
 use crate::recorder::{self, AskState, Snippet};
 use crate::search;
 use crate::ui::button::{Button, ButtonVariant};
-use crate::ui::input::Input;
+use crate::parts::FIELD;
 
 /// The most characters of the selected text that Ask sends.
 pub const ASKED_TEXT: usize = 4_000;
@@ -82,8 +82,8 @@ pub enum Act {
     Ask,
     Search,
     /// Yes to sending the selected text to a cloud service.
-    Send,
-    Cancel,
+    Send(u64),
+    Cancel(u64),
     /// A click on a snippet row, by its place among the rows shown.
     Paste(usize),
     /// A click on an action row, by its place among the rows shown.
@@ -206,11 +206,12 @@ pub struct Selection {
     pub asking_to_send: Option<&'static str>,
     /// The reader said yes to that service since this popup opened.
     sending_allowed: bool,
+    review_id: u64,
 }
 
 impl Selection {
     fn new() -> Self {
-        Self { held: Held::Reading, ready: None, question: String::new(), shown: Shown::Nothing, asking_to_send: None, sending_allowed: false }
+        Self { held: Held::Reading, ready: None, question: String::new(), shown: Shown::Nothing, asking_to_send: None, sending_allowed: false, review_id: 0 }
     }
 
     pub fn working(&self) -> bool {
@@ -231,6 +232,7 @@ impl Selection {
             return Vec::new();
         }
         if let (Some(service), false) = (search::cloud_service(&ready.runner), self.sending_allowed) {
+            self.review_id += 1;
             self.asking_to_send = Some(service);
             if matches!(self.shown, Shown::Failed(_)) {
                 self.shown = Shown::Nothing;
@@ -243,13 +245,16 @@ impl Selection {
 
     fn act(&mut self, act: Act) -> Vec<Do> {
         match act {
-            Act::Typed(text) => self.question = text,
+            Act::Typed(text) => {
+                self.asking_to_send = None;
+                self.question = text;
+            }
             Act::Ask | Act::Key(Pressed::Enter) => return self.ask(),
-            Act::Send if self.asking_to_send.take().is_some() => {
+            Act::Send(id) if id == self.review_id && self.asking_to_send.take().is_some() => {
                 self.sending_allowed = true;
                 return self.ask();
             }
-            Act::Cancel => self.asking_to_send = None,
+            Act::Cancel(id) if id == self.review_id => self.asking_to_send = None,
             Act::Search => {
                 let Held::Text(text) = &self.held else { return Vec::new() };
                 if self.working() || self.asking_to_send.is_some() {
@@ -258,7 +263,7 @@ impl Selection {
                 self.shown = Shown::Working("Searching your recordings...");
                 return vec![Do::Search(search_words(text))];
             }
-            Act::Send | Act::Key(_) | Act::Paste(_) | Act::Run(_) => {}
+            Act::Send(_) | Act::Cancel(_) | Act::Key(_) | Act::Paste(_) | Act::Run(_) => {}
         }
         Vec::new()
     }
@@ -266,6 +271,8 @@ impl Selection {
     fn done(&mut self, done: Done) {
         match done {
             Done::Selection(held, ready) => {
+                self.asking_to_send = None;
+                self.sending_allowed = false;
                 self.held = held;
                 self.ready = ready;
             }
@@ -330,7 +337,7 @@ impl Snippets {
             Act::Key(Pressed::Down) => self.picked = moved(self.picked, self.rows().len(), 1),
             Act::Key(Pressed::Enter) => return self.paste(self.picked),
             Act::Paste(row) => return self.paste(row),
-            Act::Key(Pressed::Escape) | Act::Ask | Act::Search | Act::Send | Act::Cancel | Act::Run(_) => {}
+            Act::Key(Pressed::Escape) | Act::Ask | Act::Search | Act::Send(_) | Act::Cancel(_) | Act::Run(_) => {}
         }
         Vec::new()
     }
@@ -410,7 +417,7 @@ impl Palette {
             Act::Key(Pressed::Down) => self.picked = moved(self.picked, self.rows().len(), 1),
             Act::Key(Pressed::Enter) => return self.run(self.picked),
             Act::Run(row) => return self.run(row),
-            Act::Key(Pressed::Escape) | Act::Ask | Act::Search | Act::Send | Act::Cancel | Act::Paste(_) => {}
+            Act::Key(Pressed::Escape) | Act::Ask | Act::Search | Act::Send(_) | Act::Cancel(_) | Act::Paste(_) => {}
         }
         Vec::new()
     }
@@ -467,6 +474,9 @@ impl Popup {
 
     pub fn act(&mut self, act: Act) -> Vec<Do> {
         if act == Act::Key(Pressed::Escape) {
+            if let Popup::Selection(selection) = self {
+                if selection.asking_to_send.take().is_some() { return Vec::new(); }
+            }
             return vec![Do::Quit];
         }
         match self {
@@ -523,9 +533,9 @@ fn SelectionView(popup: Selection, on: EventHandler<Act>) -> Element {
     };
     let busy = popup.working() || popup.asking_to_send.is_some();
     rsx! {
-        p { id: "selected-text", class: "rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground", {preview(text, PREVIEW)} }
-        Input {
-            id: "question",
+        p { id: "selected-text", class: "max-h-24 shrink-0 overflow-y-auto rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground [overflow-wrap:anywhere]", {preview(text, PREVIEW)} }
+        input {
+            id: "question", class: FIELD, "aria-label": "Question about selected text",
             placeholder: "Ask about the selected text, or leave empty to summarise",
             value: popup.question.clone(),
             oninput: move |event: FormEvent| on.call(Act::Typed(event.value())),
@@ -544,10 +554,10 @@ fn SelectionView(popup: Selection, on: EventHandler<Act>) -> Element {
         if let Some(service) = popup.asking_to_send {
             div { onkeydown: leave_enter_to_the_button,
                 Confirm {
-                    question: "This sends the selected text, raw and unredacted, to {service}. Send?",
-                    yes: "Send",
-                    on_yes: move |_| on.call(Act::Send),
-                    on_cancel: move |_| on.call(Act::Cancel),
+                    question: "This sends your question and the unredacted selected text to {service}. Send?",
+                    yes: "Send", yes_name: "Send to {service}", return_focus: "question",
+                    on_yes: move |_| on.call(Act::Send(popup.review_id)),
+                    on_cancel: move |_| on.call(Act::Cancel(popup.review_id)),
                 }
             }
         }
@@ -593,8 +603,8 @@ fn SnippetsView(popup: Snippets, on: EventHandler<Act>) -> Element {
     }
     let rows = popup.rows();
     rsx! {
-        Input {
-            id: "filter",
+        input {
+            id: "filter", class: FIELD, "aria-label": "Filter snippets",
             placeholder: "Filter snippets",
             value: popup.filter.clone(),
             oninput: move |event: FormEvent| on.call(Act::Typed(event.value())),
@@ -615,9 +625,9 @@ fn SnippetsView(popup: Snippets, on: EventHandler<Act>) -> Element {
                     role: "option",
                     "aria-selected": at == popup.picked,
                     disabled: popup.pasting,
-                    class: if at == popup.picked { "flex w-full shrink-0 items-baseline gap-2 rounded-md bg-accent px-2 py-1.5 text-left text-sm text-accent-foreground" } else { "flex w-full shrink-0 items-baseline gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/50" },
+                    class: if at == popup.picked { "flex w-full shrink-0 items-baseline gap-2 rounded-md border-l-2 border-primary bg-accent px-2 py-1.5 text-left text-sm text-accent-foreground" } else { "flex w-full shrink-0 items-baseline gap-2 rounded-md border-l-2 border-transparent px-2 py-1.5 text-left text-sm hover:bg-accent/50" },
                     onclick: move |_| on.call(Act::Paste(at)),
-                    span { class: "shrink-0 font-medium", "{snippet.name}" }
+                    span { class: "max-w-1/2 shrink-0 truncate font-medium", title: "{snippet.name}", "{snippet.name}" }
                     span { class: "truncate text-muted-foreground", {preview(&snippet.text, SNIPPET_PREVIEW)} }
                     // Mounted again each time the pick moves, which keeps the picked row in view.
                     if at == popup.picked {
@@ -671,7 +681,7 @@ fn PaletteView(popup: Palette, on: EventHandler<Act>) -> Element {
             if searchable {
                 input {
                     id: "filter",
-                    class: "min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground",
+                    class: "min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground",
                     "aria-label": "Find an action",
                     placeholder: "Find an action",
                     value: popup.filter.clone(),
@@ -728,18 +738,18 @@ fn PaletteView(popup: Palette, on: EventHandler<Act>) -> Element {
                             "aria-label": "{action.title}, {action.group}",
                             title: "{action.title} · {action.group}",
                             disabled: popup.running || !has_text,
-                            class: "flex h-[29px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] hover:bg-accent aria-selected:bg-sky-500/12 disabled:opacity-50 focus-visible:outline-2 focus-visible:-outline-offset-2",
+                            class: "flex h-[29px] w-full items-center gap-2.5 rounded-md px-2.5 text-left text-sm hover:bg-accent aria-selected:bg-accent disabled:text-muted-foreground focus-visible:outline-2 focus-visible:-outline-offset-2",
                             onclick: move |_| on.call(Act::Run(at)),
                             span {
                                 "aria-hidden": "true",
-                                class: if at == popup.picked { "text-sky-700 dark:text-sky-300" } else { "text-muted-foreground" },
+                                class: if at == popup.picked { "text-accent-foreground" } else { "text-muted-foreground" },
                                 {action_icon(&action.id)}
                             }
                             span { class: "min-w-0 flex-1 truncate font-medium", "{action.title}" }
                             if at == popup.picked {
                                 span {
                                     "aria-hidden": "true",
-                                    class: "text-sky-700 dark:text-sky-300",
+                                    class: "text-accent-foreground",
                                     onmounted: move |event: MountedEvent| {
                                         spawn(async move {
                                             let options = ScrollToOptions { behavior: ScrollBehavior::Instant, vertical: ScrollLogicalPosition::Nearest, horizontal: ScrollLogicalPosition::Nearest };
@@ -773,16 +783,17 @@ pub fn PopupView(popup: Popup, on: EventHandler<Act>) -> Element {
             id: "popup",
             tabindex: "-1",
             class: "flex h-full w-full flex-col bg-popover text-sm text-popover-foreground outline-none",
-            class: if palette { "action-palette" } else { "gap-3 p-3" },
+            class: if palette { "action-palette" } else { "gap-3 overflow-y-auto p-3" },
             onmounted: move |event| {
                 if !has_field {
                     focus(event);
                 }
             },
             onkeydown: move |event: KeyboardEvent| {
+                if event.is_composing() { return; }
                 let pressed = match event.key() {
                     // Enter that ends a composed character is part of typing it.
-                    Key::Enter if !event.is_composing() => Pressed::Enter,
+                    Key::Enter => Pressed::Enter,
                     Key::Escape => Pressed::Escape,
                     Key::ArrowUp => Pressed::Up,
                     Key::ArrowDown => Pressed::Down,

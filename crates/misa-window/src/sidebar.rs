@@ -10,6 +10,8 @@ use crate::ui::sidenav::{
 };
 use dioxus::prelude::*;
 
+const NEW_CHAT: &str = "New chat";
+
 /// Everything the sidebar shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SidebarState {
@@ -22,6 +24,26 @@ pub struct SidebarState {
     pub footer_action: Option<FooterAction>,
     pub chats: Chats,
     pub open_chat: Option<String>,
+    pub new_chat_asked: u32,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ChatRemoval {
+    ticket: uuid::Uuid,
+    pub chat: ChatSummary,
+    nav: Nav,
+    selected: Option<String>,
+    new_chat_asked: u32,
+}
+
+impl ChatRemoval {
+    pub fn valid(&self, nav: Nav, new_chat_asked: u32, selected: &Option<String>, chats: &Chats) -> bool {
+        let Chats::List(list) = chats else { return false };
+        let mut matching = list.chats.iter().filter(|item| item.id == self.chat.id);
+        nav == self.nav && new_chat_asked == self.new_chat_asked && selected == &self.selected && self.chat.objective_status.is_none()
+            && !self.chat.id.starts_with("goal-")
+            && matching.next() == Some(&self.chat) && matching.next().is_none()
+    }
 }
 
 /// The Cmd key that opens a daily page.
@@ -81,7 +103,8 @@ pub fn Sidebar(
     on_settings: EventHandler<()>,
     on_new_chat: EventHandler<()>,
     on_open_chat: EventHandler<String>,
-    on_delete_chat: EventHandler<String>,
+    on_delete_chat: EventHandler<ChatRemoval>,
+    #[props(default)] deleting: bool,
     on_footer: EventHandler<FooterAction>,
 ) -> Element {
     let sidenav = use_context::<crate::ui::sidenav::SidenavContext>();
@@ -94,6 +117,15 @@ pub fn Sidebar(
         Chats::List(list) => (list.chats.clone(), list.unreadable),
         _ => (Vec::new(), 0),
     };
+    let mut pending = use_signal(|| None::<ChatRemoval>);
+    let nav = state.nav;
+    let new_chat_asked = state.new_chat_asked;
+    if pending.peek().as_ref().is_some_and(|review| {
+        deleting || !chat_on || !open || !review.valid(nav, new_chat_asked, &state.open_chat, &state.chats)
+    }) {
+        pending.set(None);
+    }
+    let review = pending();
     let note = chats_note(&state.chats);
     let footer_action = state.footer_action;
     let dot = if state.recording { "bg-red-500" } else { "bg-muted-foreground/40" };
@@ -114,9 +146,12 @@ pub fn Sidebar(
                     if chat_on {
                         button {
                             class: "inline-flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-sidenav-accent hover:text-sidenav-accent-foreground focus-visible:ring-2 focus-visible:ring-sidenav-ring outline-hidden",
-                            "aria-label": "New chat",
-                            title: "New chat",
-                            onclick: move |_| on_new_chat.call(()),
+                            "aria-label": NEW_CHAT,
+                            title: NEW_CHAT,
+                            onclick: move |_| {
+                                pending.set(None);
+                                on_new_chat.call(());
+                            },
                             icons::Plus { class: "size-4" }
                         }
                     }
@@ -175,6 +210,31 @@ pub fn Sidebar(
                 if chat_on && !matches!(state.chats, Chats::NotRunning) {
                     SidenavGroup { class: "group-data-[collapsible=Icon]:hidden",
                         SidenavGroupLabel { "Chats" }
+                        if deleting {
+                            p { role: "status", class: "px-2 text-sm", "Deleting chat…" }
+                        }
+                        for request in review.into_iter() {
+                            div { key: "{request.ticket}", class: "min-w-0 text-sm [overflow-wrap:anywhere]",
+                                crate::parts::Confirm {
+                                    question: "Delete “{request.chat.title}” and its messages? This cannot be undone.",
+                                    return_focus: "delete-chat-{request.chat.id}",
+                                    yes: "Delete chat", yes_name: "Confirm deletion of {request.chat.title}",
+                                    destructive: true,
+                                    on_cancel: {
+                                        let ticket=request.ticket;
+                                        move |_| {
+                                            if pending.peek().as_ref().is_some_and(|r|r.ticket==ticket) { pending.set(None); }
+                                        }
+                                    },
+                                    on_yes: move |_| {
+                                        if pending.peek().as_ref() == Some(&request) {
+                                            pending.set(None);
+                                            on_delete_chat.call(request.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         SidenavGroupContent {
                             if let Some(note) = note {
                                 p { class: "px-2 py-1 text-xs text-muted-foreground", "{note}" }
@@ -199,13 +259,17 @@ pub fn Sidebar(
                                                 span { class: "shrink-0 text-xs text-muted-foreground", "Answering" }
                                             }
                                         }
-                                        if chat.objective_status.is_none() {
+                                        if !deleting && chat.objective_status.is_none() && !chat.id.starts_with("goal-") {
                                             SidenavMenuAction {
+                                                id: "delete-chat-{chat.id}",
                                                 show_on_hover: true,
                                                 aria_label: format!("Delete chat {}", chat.title),
                                                 onclick: {
-                                                    let id = chat.id.clone();
-                                                    move |_| on_delete_chat.call(id.clone())
+                                                    let selected=state.open_chat.clone();
+                                                    let chat=chat.clone();
+                                                    move |_| pending.set(Some(ChatRemoval {
+                                                        ticket:uuid::Uuid::new_v4(),chat:chat.clone(),nav,new_chat_asked,selected:selected.clone()
+                                                    }))
                                                 },
                                                 icons::Trash2 { class: "size-4" }
                                             }
@@ -257,6 +321,66 @@ pub fn Sidebar(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deleting_a_saved_chat_requires_a_named_review() {
+        use crate::app::shared_sample::{activate, click, target};
+        use dioxus::html::{set_event_converter, SerializedHtmlEventConverter};
+        use std::{cell::RefCell, rc::Rc};
+        type Removed = Rc<RefCell<Vec<String>>>;
+        fn fixture() -> Element {
+            let removed = use_context::<Removed>();
+            rsx! {
+                SidenavWrapper { default_open: true,
+                    Sidebar {
+                        state: state(),
+                        on_show: |_| {}, on_settings: |_| {}, on_open_chat: |_| {},
+                        on_new_chat: |_| {}, on_footer: |_| {},
+                        on_delete_chat: move |request: ChatRemoval| removed.borrow_mut().push(request.chat.id)
+                    }
+                }
+            }
+        }
+        set_event_converter(Box::new(SerializedHtmlEventConverter));
+        let removed = Removed::default();
+        let mut dom = VirtualDom::new(fixture);
+        dom.insert_any_root_context(Box::new(removed.clone()));
+        let first = dom.rebuild_to_vec();
+        crate::app::shared_sample::preview("sidebar-saved", &dioxus_ssr::render(&dom));
+        let prompt = activate(&mut dom, target(&first, "Delete chat Plan the week"));
+        assert!(removed.borrow().is_empty(), "delete fired before review");
+        let body = dioxus_ssr::render(&dom);
+        assert!(body.contains("Delete “Plan the week” and its messages? This cannot be undone."));
+        assert_eq!(body.matches("id=\"delete-chat-a1\"").count(),1);
+        assert!(body.contains("data-misa-review=\"delete-chat-a1\""));
+        crate::app::shared_sample::preview("sidebar-confirm", &body);
+        activate(&mut dom, target(&prompt, "Cancel"));
+        assert!(removed.borrow().is_empty());
+        let prompt = activate(&mut dom, target(&first, "Delete chat Plan the week"));
+        click(&dom, target(&prompt, "Cancel"));
+        click(&dom, target(&first, "Delete chat Plan the week"));
+        click(&dom, target(&prompt, "Cancel"));
+        let prompt = activate(&mut dom, target(&prompt, "Confirm deletion of Plan the week"));
+        assert!(removed.borrow().is_empty(), "old approval accepted a reopened review");
+        assert!(dioxus_ssr::render(&dom).contains("Delete “Plan the week”"));
+        click(&dom, target(&first, "Delete chat Budget"));
+        let next = activate(&mut dom, target(&prompt, "Confirm deletion of Plan the week"));
+        assert!(removed.borrow().is_empty());
+        let replaced = dioxus_ssr::render(&dom);
+        assert!(replaced.contains("Delete “Budget”"));
+        assert!(replaced.contains("data-misa-review=\"delete-chat-b2\""));
+        crate::app::shared_sample::preview("sidebar-replaced", &replaced);
+        activate(&mut dom, target(&next, "Cancel"));
+        let prompt = activate(&mut dom, target(&first, "Delete chat Plan the week"));
+        click(&dom, target(&first, "New chat"));
+        activate(&mut dom, target(&prompt, "Confirm deletion of Plan the week"));
+        assert!(removed.borrow().is_empty());
+        let prompt = activate(&mut dom, target(&first, "Delete chat Plan the week"));
+        let confirm = target(&prompt, "Confirm deletion of Plan the week");
+        click(&dom, confirm);
+        activate(&mut dom, confirm);
+        assert_eq!(&*removed.borrow(), &["a1"]);
+    }
+
     use super::*;
     use crate::recorder::ChatList;
     use crate::ui::sidenav::SidenavWrapper;
@@ -277,6 +401,7 @@ mod tests {
                 unreadable: 0,
             }),
             open_chat: Some("a1".into()),
+            new_chat_asked: 0,
         }
     }
 
@@ -356,6 +481,37 @@ mod tests {
         let dot = |html: String| html.split("data-recording=").nth(1).unwrap().split("</span>").next().unwrap().to_string();
         assert!(!dot(expanded).contains("title="));
         assert!(dot(html(state(), false)).contains("title=\"Recording\""));
+    }
+
+    #[test]
+    fn removal_is_bound_to_the_original_chat_and_visit() {
+        let mut view = state();
+        let Chats::List(list) = &mut view.chats else { unreachable!() };
+        let request = ChatRemoval { ticket:uuid::Uuid::new_v4(),nav:view.nav, new_chat_asked:view.new_chat_asked, selected:view.open_chat.clone(), chat:list.chats[0].clone() };
+        let valid = |s:&SidebarState| request.valid(s.nav, s.new_chat_asked, &s.open_chat, &s.chats);
+        assert!(valid(&view));
+        view.new_chat_asked += 1;
+        assert!(!valid(&view));
+        view.new_chat_asked = request.new_chat_asked;
+        view.open_chat = Some("b2".into());
+        assert!(!valid(&view));
+        view.open_chat = request.selected.clone();
+        view.nav.show(Section::Calls, &[]);
+        view.nav.show(Section::Chat, &[]);
+        assert!(!valid(&view));
+        view.nav = request.nav;
+        let Chats::List(list) = &mut view.chats else { unreachable!() };
+        list.chats[0].messages += 1;
+        assert!(!valid(&view));
+        for status in ["active","paused","completed","unavailable"] {
+            let mut view = state();
+            let Chats::List(list) = &mut view.chats else { unreachable!() };
+            list.chats[0].objective_status = Some(status.into());
+            assert!(!valid(&view));
+            let body = html(view,true);
+            assert!(!body.contains("Delete chat Plan the week"));
+            assert!(body.contains("Delete chat Budget"));
+        }
     }
 
     #[test]

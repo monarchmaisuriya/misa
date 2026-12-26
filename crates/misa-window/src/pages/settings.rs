@@ -201,6 +201,8 @@ pub enum Field {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Act {
     Press(String),
+    Confirm(u64),
+    Cancel(u64),
     Type(Field, String),
     Add(Adds),
     SaveGoals,
@@ -225,7 +227,7 @@ pub enum Send {
     Setting { kind: &'static str, under: &'static str, value: Value },
     /// The whole `[shortcuts]` table with the key `name` changed.
     ShortcutKey { name: &'static str, value: Value },
-    Snippets(Vec<Snippet>),
+    Snippets(Vec<Snippet>, Option<u64>),
     Goals(String),
     DailyNote { enabled: bool, time: String, instructions: String },
     IconImage { state: &'static str, kind: &'static str, path: PathBuf },
@@ -239,7 +241,7 @@ impl Send {
             Send::Setting { under, .. } => under,
             Send::IconImage { kind, .. } => kind,
             Send::ShortcutKey { name, .. } => name,
-            Send::Snippets(_) => "snippets",
+            Send::Snippets(..) => "snippets",
             Send::Goals(_) => "goals",
             Send::DailyNote { .. } => "daily_note",
             Send::Quit => "quit",
@@ -252,7 +254,7 @@ pub async fn send(data_dir: &Path, send: Send) -> anyhow::Result<()> {
     match send {
         Send::Setting { kind, value, .. } => recorder::set_setting(data_dir, kind, value).await,
         Send::ShortcutKey { value, .. } => recorder::set_setting(data_dir, "shortcuts", value).await,
-        Send::Snippets(list) => recorder::set_snippets(data_dir, &list).await,
+        Send::Snippets(list, _) => recorder::set_snippets(data_dir, &list).await,
         Send::Goals(text) => recorder::set_goals(data_dir, &text).await,
         Send::DailyNote { enabled, time, instructions } => recorder::set_daily_note(data_dir, enabled, &time, &instructions).await,
         Send::IconImage { state, path, .. } => recorder::use_icon_image(data_dir, state, &path).await,
@@ -276,9 +278,25 @@ pub struct Typed {
     pub instructions: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Review {
+    trigger: String,
+    question: String,
+    label: String,
+    change: Send,
+    snippets: Option<Vec<Snippet>>,
+    before: SettingsState,
+}
+
 /// Everything the five pages show.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Settings {
+    pub(crate) review: Option<Review>,
+    pub(crate) review_id: u64,
+    pub(crate) snippet_edit: u64,
+    pub(crate) read_version: u64,
+    pub(crate) awaiting_settings: bool,
+    pub(crate) snippet_version: u64,
     pub shown: Shown,
     /// Misa's own words for the last refused change of each kind, until the
     /// next successful read.
@@ -296,6 +314,13 @@ pub struct Settings {
     pub sends: Sends<Send>,
 }
 
+#[derive(Debug, PartialEq)]
+enum Refresh {
+    None,
+    Lists,
+    Settings,
+}
+
 impl Settings {
     pub fn live(&self) -> Option<&SettingsState> {
         match &self.shown {
@@ -304,10 +329,32 @@ impl Settings {
         }
     }
 
+    fn begin_read(&mut self) -> u64 {
+        self.read_version += 1;
+        self.read_version
+    }
+
+    fn begin_snippets(&mut self) -> u64 {
+        self.snippet_version += 1;
+        self.snippet_version
+    }
+
+    fn finish_read(&mut self, version: u64, read: anyhow::Result<Option<SettingsState>>, dir: &Path) -> bool {
+        version == self.read_version && self.read(read, dir)
+    }
+
+    fn finish_snippets(&mut self, version: u64, read: anyhow::Result<Option<Vec<Snippet>>>) {
+        if version == self.snippet_version && self.live().is_some() {
+            self.heard_snippets(read);
+        }
+    }
+
     /// Takes a read of the settings. Without a running Misa they come from
     /// config.toml. True when Misa is running, so its snippets and goals can
     /// be read next.
     pub fn read(&mut self, read: anyhow::Result<Option<SettingsState>>, data_dir: &Path) -> bool {
+        self.review = None;
+        self.awaiting_settings = false;
         self.shown = match read {
             Ok(Some(live)) => Shown::Live(live),
             Ok(None) => match misa_config::load_user_config(data_dir) {
@@ -321,6 +368,7 @@ impl Settings {
         }
         let live = self.live().is_some();
         if !live {
+            self.snippet_version += 1;
             self.snippets = None;
             self.goals_saved = None;
             self.daily_saved = None;
@@ -328,17 +376,30 @@ impl Settings {
         live
     }
 
-    /// The running config, as the window's state check last read it. True
-    /// when the page was not live before, so snippets and goals are read too.
-    pub fn heard(&mut self, live: SettingsState) -> bool {
-        let was_live = self.live().is_some();
-        if self.live() != Some(&live) {
-            self.shown = Shown::Live(live);
+    // A shell poll may have started before the last save. For values
+    // that seed whole-table or list writes, request a versioned read.
+    fn heard(&mut self, live: SettingsState) -> Refresh {
+        if self.awaiting_settings || self.live() == Some(&live) {
+            return Refresh::None;
         }
-        !was_live
+        self.review = None;
+        let refresh = match self.live() {
+            Some(old) if old.apps != live.apps || old.spoken_languages != live.spoken_languages
+                || old.excluded_apps != live.excluded_apps || old.shortcuts != live.shortcuts
+                || old.voice != live.voice || old.notifications != live.notifications => {
+                self.awaiting_settings = true;
+                return Refresh::Settings;
+            }
+            Some(_) => Refresh::None,
+            None if matches!(self.shown, Shown::Reading) => Refresh::Lists,
+            None => return Refresh::Settings,
+        };
+        self.shown = Shown::Live(live);
+        refresh
     }
 
     pub fn heard_snippets(&mut self, read: anyhow::Result<Option<Vec<Snippet>>>) {
+        self.review = None;
         match read {
             Ok(list) => self.snippets = list,
             Err(error) => {
@@ -387,6 +448,28 @@ impl Settings {
         }
     }
 
+    // A second whole-list write must start from the accepted list, even
+    // between the response and the next read from the recorder.
+    fn finish_change(&mut self, change: Send, result: anyhow::Result<()>) -> bool {
+        if !self.sent(change.kind(), result) {
+            return false;
+        }
+        self.read_version += 1;
+        self.review = None;
+        self.awaiting_settings = true;
+        if let (Shown::Live(values), Send::Setting { kind: "spoken_languages", value, .. }) = (&mut self.shown, &change) {
+            values.spoken_languages = serde_json::from_value(value.clone()).expect("spoken languages are a list of names");
+        }
+        if let Send::Snippets(list, edit) = change {
+            self.snippet_version += 1;
+            self.snippets = Some(list);
+            if edit == Some(self.snippet_edit) {
+                self.clear_snippet();
+            }
+        }
+        true
+    }
+
     /// Takes how a change ended. True when Misa accepted it, so the settings
     /// are read again; a refused one keeps Misa's words.
     pub fn sent(&mut self, kind: &'static str, sent: anyhow::Result<()>) -> bool {
@@ -399,10 +482,54 @@ impl Settings {
         }
     }
 
+    fn review(&mut self, trigger: String, question: String, label: String, change: Send) -> Option<Send> {
+        if self.sends.state() == crate::parts::SaveState::Saving {
+            return None;
+        }
+        self.review_id += 1;
+        self.review = Some(Review { trigger, question, label, change, snippets: self.snippets.clone(), before: self.live()?.clone() });
+        None
+    }
+
     /// What `act` sends to Misa, if anything.
     pub fn act(&mut self, act: Act) -> Option<Send> {
+        if !matches!(act, Act::Confirm(_) | Act::Cancel(_)) {
+            self.review = None;
+        }
         match act {
-            Act::Press(id) => self.press(&id),
+            Act::Confirm(id) | Act::Cancel(id) => {
+                if id != self.review_id {
+                    return None;
+                }
+                let review = self.review.take()?;
+                if self.live()? != &review.before || matches!(act, Act::Cancel(_)) || self.snippets != review.snippets || self.sends.state() == crate::parts::SaveState::Saving {
+                    return None;
+                }
+                if matches!(review.change, Send::Setting { .. }) && self.press(&review.trigger).as_ref() != Some(&review.change) {
+                    return None;
+                }
+                Some(review.change)
+            }
+            Act::Press(id) => {
+                let change = self.press(&id)?;
+                let values = self.live()?;
+                let (target, consequence) = if let Some(app) = id.strip_prefix("app_rule_removed:") {
+                    (app, "The default recording rules will apply.")
+                } else if let Some(app) = id.strip_prefix("excluded_apps_removed:") {
+                    if values.excluded_apps.iter().filter(|name| *name == app).count() != 1 {
+                        return None;
+                    }
+                    (app, "Misa may record this app again.")
+                } else if let Some(language) = id.strip_prefix("spoken_languages:remove:") {
+                    if values.spoken_languages.iter().filter(|name| *name == language).count() != 1 {
+                        return None;
+                    }
+                    (language, "This removes it from your spoken languages.")
+                } else {
+                    return Some(change);
+                };
+                self.review(id.clone(), format!("Remove {target}? {consequence}"), format!("Remove {target}"), change)
+            }
             Act::Type(field, text) => {
                 self.type_in(field, text);
                 None
@@ -437,6 +564,9 @@ impl Settings {
     }
 
     fn type_in(&mut self, field: Field, text: String) {
+        if matches!(field, Field::SnippetName | Field::SnippetText | Field::SnippetTrigger) {
+            self.snippet_edit += 1;
+        }
         let typed = &mut self.typed;
         match field {
             Field::Language => typed.language = text,
@@ -455,6 +585,17 @@ impl Settings {
     }
 
     /// The pick with this id, if it can be pressed now.
+    fn snapshot_busy(&self) -> bool {
+        self.awaiting_settings || self.sends.state() == crate::parts::SaveState::Saving
+    }
+
+    // These controls write a whole table or list. Their other fields must
+    // come from the read after the previous change, even for a new key.
+    fn can_pick(&self, kind: &str) -> bool {
+        !matches!(kind, "app_rule" | "app_rule_removed" | "spoken_languages" | "excluded_apps_removed"
+            | "shortcuts" | "voice" | "notifications") || !self.snapshot_busy()
+    }
+
     fn press(&self, id: &str) -> Option<Send> {
         let values = self.live()?;
         layout(values)
@@ -463,6 +604,7 @@ impl Settings {
             .flat_map(|row| picks(row.control))
             .find(|pick| pick.id == id)
             .filter(|pick| pick.allowed)
+            .filter(|pick| self.can_pick(pick.kind))
             .map(|mut pick| {
                 // An app's switch sends the instructions on screen: the saved ones would undo an edit sent a moment before this.
                 let typed = pick.value.get("app").and_then(Value::as_str).and_then(|app| self.typed.instructions.get(app));
@@ -474,6 +616,9 @@ impl Settings {
     }
 
     fn add(&mut self, adds: Adds) -> Option<Send> {
+        if self.snapshot_busy() {
+            return None;
+        }
         let values = self.live()?;
         let field = match adds {
             Adds::Language => &self.typed.language,
@@ -493,6 +638,14 @@ impl Settings {
             }
             Adds::App => ("excluded_apps_added", json!(typed)),
             Adds::RuleApp => {
+                // Match the recorder's app-rule key so adding a spelling
+                // variant cannot reset privacy switches or instructions.
+                if let Some(app) = values.apps.keys().find(|name| name.trim().eq_ignore_ascii_case(&typed)) {
+                    let message = format!("A rule for {app} already exists. Edit its switches or instructions above.");
+                    self.refused.insert("app_rule", message);
+                    return None;
+                }
+                self.refused.remove("app_rule");
                 let everything_on = AppRuleState { record: true, pictures: true, call_audio: true, instructions: String::new() };
                 ("app_rule", app_rule_value(&typed, &everything_on))
             }
@@ -525,6 +678,7 @@ impl Settings {
     /// Puts a saved snippet in the fields so it can be changed.
     fn edit_snippet(&mut self, name: &str) {
         let Some(snippet) = self.snippets.iter().flatten().find(|snippet| snippet.name == name).cloned() else { return };
+        self.snippet_edit += 1;
         self.typed.snippet_name = snippet.name;
         self.typed.snippet_text = snippet.text;
         self.typed.snippet_trigger = snippet.trigger.unwrap_or_default();
@@ -533,6 +687,10 @@ impl Settings {
     /// The typed snippet: a saved name is changed in place, a new one is
     /// added at the end. Misa keeps the whole list, so the whole list is sent.
     fn save_snippet(&mut self) -> Option<Send> {
+        self.live()?;
+        if self.sends.state() == crate::parts::SaveState::Saving {
+            return None;
+        }
         let mut list = self.snippets.clone()?;
         let name = self.typed.snippet_name.trim().to_string();
         let text = self.typed.snippet_text.clone();
@@ -546,14 +704,24 @@ impl Settings {
             self.refused.insert("snippets", problem);
             return None;
         }
+        if list.iter().filter(|snippet| snippet.name == name).count() > 1 {
+            return None;
+        }
         match list.iter_mut().find(|snippet| snippet.name == name) {
-            Some(saved) => (saved.text, saved.trigger) = (text, trigger),
+            Some(saved) => {
+                (saved.text, saved.trigger) = (text, trigger);
+                return self.review("add-snippet".into(), format!("Replace the saved text and trigger for {name}?"),
+                    format!("Replace {name}"), Send::Snippets(list, Some(self.snippet_edit)));
+            }
             None => list.push(Snippet { name, text, trigger }),
         }
+        Some(Send::Snippets(list, Some(self.snippet_edit)))
+    }
+
+    fn clear_snippet(&mut self) {
         self.typed.snippet_name.clear();
         self.typed.snippet_text.clear();
         self.typed.snippet_trigger.clear();
-        Some(Send::Snippets(list))
     }
 
     /// The recorded key in its plain spelling, with the rest of its table as
@@ -561,6 +729,9 @@ impl Settings {
     /// sent. Only dictation takes `off`; a popup has its switch.
     fn record_key(&mut self, kind: &'static str, recorded: &str) -> Option<Send> {
         let values = self.live()?;
+        if self.snapshot_busy() {
+            return None;
+        }
         let (voice, mut shortcuts) = (values.voice.clone(), values.shortcuts.clone());
         self.refused.remove(kind);
         let key = match misa_writing::keys::KeyCombo::parse(recorded) {
@@ -589,15 +760,23 @@ impl Settings {
         Some(Send::ShortcutKey { name: kind, value: serde_json::to_value(shortcuts).expect("shortcuts settings serialize") })
     }
 
-    fn remove_snippet(&self, name: &str) -> Option<Send> {
+    fn remove_snippet(&mut self, name: &str) -> Option<Send> {
+        self.live()?;
         let mut list = self.snippets.clone()?;
+        if list.iter().filter(|snippet| snippet.name == name).count() != 1 {
+            return None;
+        }
         list.retain(|snippet| snippet.name != name);
-        Some(Send::Snippets(list))
+        self.review(format!("remove-snippet:{name}"), format!("Remove the saved snippet {name} and its trigger?"),
+            format!("Remove {name}"), Send::Snippets(list, None))
     }
 
     /// `app`'s rule with the typed instructions and its switches as they are,
     /// when the instructions differ from the saved ones.
     fn save_instructions(&self, app: &str) -> Option<Send> {
+        if self.snapshot_busy() {
+            return None;
+        }
         let mut rule = self.live()?.apps.get(app)?.clone();
         let typed = self.typed.instructions.get(app)?.trim();
         if typed == rule.instructions {
@@ -1231,7 +1410,7 @@ fn Remove(id: String, name: String, live: bool, on: EventHandler<Act>) -> Elemen
 
 /// A field and its Add button; Return adds too.
 #[component]
-fn AddField(adds: Adds, typed: String, on: EventHandler<Act>) -> Element {
+fn AddField(adds: Adds, disabled: bool, typed: String, on: EventHandler<Act>) -> Element {
     let (field, id, name, placeholder) = match adds {
         Adds::Language => (Field::Language, "add-language", "Add language", "Add a language, such as Hindi"),
         Adds::App => (Field::App, "add-app", "Add app", "Add an app by name"),
@@ -1239,18 +1418,20 @@ fn AddField(adds: Adds, typed: String, on: EventHandler<Act>) -> Element {
     };
     rsx! {
         form {
-            class: "flex items-center gap-2",
+            class: "flex flex-wrap items-center gap-2",
             onsubmit: move |event| {
                 event.prevent_default();
                 on.call(Act::Add(adds));
             },
+            label { r#for: "{id}-field", class: "text-sm", "{name}" }
             Input {
+                id: "{id}-field",
                 class: "h-8 flex-1",
                 placeholder,
                 value: typed,
                 oninput: move |event: FormEvent| on.call(Act::Type(field.clone(), event.value())),
             }
-            Button { id, variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit", aria_label: name,
+            Button { id, disabled, variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit", aria_label: name,
                 Plus { class: "size-4" }
                 "Add"
             }
@@ -1260,8 +1441,12 @@ fn AddField(adds: Adds, typed: String, on: EventHandler<Act>) -> Element {
 
 #[component]
 fn AppRules(rules: Vec<AppRuleRow>, settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
+    let editable = live && !settings.snapshot_busy();
     rsx! {
         div { class: "flex flex-col gap-3",
+            if live && !editable {
+                Says { "Waiting for saved settings. You can still edit instructions." }
+            }
             for rule in rules {
                 div { key: "{rule.app}", class: "flex flex-col gap-2 rounded-md border p-3",
                     div { class: "flex flex-wrap items-center justify-between gap-x-4 gap-y-2",
@@ -1270,10 +1455,10 @@ fn AppRules(rules: Vec<AppRuleRow>, settings: Settings, live: bool, on: EventHan
                             for pick in rule.switches.clone() {
                                 label { key: "{pick.id}", class: "flex items-center gap-2 text-sm text-muted-foreground",
                                     "{pick.label}"
-                                    Flip { name: format!("{} for {}", pick.label, rule.app), pick, live, on }
+                                    Flip { name: format!("{} for {}", pick.label, rule.app), pick, live: editable, on }
                                 }
                             }
-                            Remove { id: rule.remove.id.clone(), name: rule.remove.label.clone(), live, on }
+                            Remove { id: rule.remove.id.clone(), name: rule.remove.label.clone(), live: editable, on }
                         }
                     }
                     if live {
@@ -1281,6 +1466,17 @@ fn AppRules(rules: Vec<AppRuleRow>, settings: Settings, live: bool, on: EventHan
                             app: rule.app.clone(),
                             text: settings.typed.instructions.get(&rule.app).cloned().unwrap_or(rule.instructions.clone()),
                             on,
+                        }
+                        if settings.typed.instructions.get(&rule.app).is_some_and(|text| text.trim() != rule.instructions) {
+                            Button {
+                                disabled: !editable, variant: ButtonVariant::Outline, size: ButtonSize::Sm,
+                                aria_label: "Save instructions for {rule.app}",
+                                onclick: {
+                                    let app = rule.app.clone();
+                                    move |_| on.call(Act::SaveInstructions(app.clone()))
+                                },
+                                "Save instructions"
+                            }
                         }
                     } else if rule.instructions.is_empty() {
                         p { class: "text-sm text-muted-foreground", "No instructions" }
@@ -1290,7 +1486,7 @@ fn AppRules(rules: Vec<AppRuleRow>, settings: Settings, live: bool, on: EventHan
                 }
             }
             if live {
-                AddField { adds: Adds::RuleApp, typed: settings.typed.rule_app.clone(), on }
+                AddField { adds: Adds::RuleApp, disabled: !editable, typed: settings.typed.rule_app.clone(), on }
             }
         }
     }
@@ -1300,7 +1496,9 @@ fn AppRules(rules: Vec<AppRuleRow>, settings: Settings, live: bool, on: EventHan
 fn Instructions(app: String, text: String, on: EventHandler<Act>) -> Element {
     let (typing, saving) = (app.clone(), app.clone());
     rsx! {
+        label { r#for: "instructions-{app}", class: "text-sm", "Instructions for {app}" }
         Input {
+            id: "instructions-{app}",
             class: "h-8",
             placeholder: "Instructions for this app's records",
             value: text,
@@ -1315,6 +1513,7 @@ fn Snippets(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
     let Some(list) = settings.snippets.clone() else {
         return rsx! { Says { if live { "Reading snippets" } else { "Open Misa to see and change snippets." } } };
     };
+    let saving = settings.sends.state() == crate::parts::SaveState::Saving;
     let changing = list.iter().any(|snippet| snippet.name == settings.typed.snippet_name.trim());
     rsx! {
         div { class: "flex flex-col gap-3",
@@ -1339,7 +1538,7 @@ fn Snippets(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
                         }
                         span { class: "truncate text-sm text-muted-foreground", "{snippet.text}" }
                     }
-                    Remove { id: "remove-snippet:{snippet.name}", name: "Remove {snippet.name}", live: true, on }
+                    Remove { id: "remove-snippet:{snippet.name}", name: "Remove {snippet.name}", live: live && !saving, on }
                 }
             }
             form {
@@ -1348,11 +1547,13 @@ fn Snippets(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
                     event.prevent_default();
                     on.call(Act::SaveSnippet);
                 },
-                Input {
-                    class: "h-8",
-                    placeholder: "Snippet name",
-                    value: settings.typed.snippet_name.clone(),
-                    oninput: move |event: FormEvent| on.call(Act::Type(Field::SnippetName, event.value())),
+                label { class: "flex flex-col gap-1 text-sm", "Snippet name"
+                    Input {
+                        class: "h-8",
+                        placeholder: "Snippet name",
+                        value: settings.typed.snippet_name.clone(),
+                        oninput: move |event: FormEvent| on.call(Act::Type(Field::SnippetName, event.value())),
+                    }
                 }
                 label { class: "flex flex-col gap-1 text-sm",
                     "Trigger (optional)"
@@ -1363,15 +1564,17 @@ fn Snippets(settings: Settings, live: bool, on: EventHandler<Act>) -> Element {
                         oninput: move |event: FormEvent| on.call(Act::Type(Field::SnippetTrigger, event.value())),
                     }
                 }
-                Textarea {
-                    placeholder: "Text to paste",
-                    aria_label: "Text to paste",
-                    rows: 3,
-                    value: settings.typed.snippet_text.clone(),
-                    oninput: move |event: FormEvent| on.call(Act::Type(Field::SnippetText, event.value())),
+                label { class: "flex flex-col gap-1 text-sm", "Text to paste"
+                    Textarea {
+                        placeholder: "Text to paste",
+                        aria_label: "Text to paste",
+                        rows: 3,
+                        value: settings.typed.snippet_text.clone(),
+                        oninput: move |event: FormEvent| on.call(Act::Type(Field::SnippetText, event.value())),
+                    }
                 }
                 div { class: "flex justify-end",
-                    Button { id: "add-snippet", variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit",
+                    Button { id: "add-snippet", disabled: !live || saving, variant: ButtonVariant::Outline, size: ButtonSize::Sm, button_type: "submit",
                         Plus { class: "size-4" }
                         if changing { "Change snippet" } else { "Add snippet" }
                     }
@@ -1450,7 +1653,7 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
         _ => None,
     };
     let (beside, below) = match row.control.clone() {
-        Control::Switch(pick) => (rsx! { Flip { pick, live, on } }, None),
+        Control::Switch(pick) => (rsx! { Flip { live: live && settings.can_pick(pick.kind), pick, on } }, None),
         Control::Stepper { seconds, less, more } => (
             rsx! {
                 div { role: "group", "aria-label": "Continuous beat in seconds", class: "flex items-center gap-2",
@@ -1512,7 +1715,7 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
             Some(rsx! {
                 div { role: "group", "aria-label": row.label, class: "flex flex-wrap gap-2",
                     for pick in picks {
-                        Choice { key: "{pick.id}", pick, live, on }
+                        Choice { key: "{pick.id}", live: live && settings.can_pick(pick.kind), pick, on }
                     }
                 }
             }),
@@ -1553,7 +1756,7 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                                 li { key: "{name}", class: "flex min-h-10 items-center justify-between gap-2 py-1 pr-1 pl-3 text-sm",
                                     span { class: "min-w-0 wrap-break-word", "{name}" }
                                     if let Some(pick) = remove {
-                                        Remove { id: pick.id, name: "Remove {name}", live: live && pick.allowed, on }
+                                        Remove { id: pick.id, name: "Remove {name}", live: live && pick.allowed && !settings.snapshot_busy(), on }
                                     } else {
                                         span { class: "shrink-0 pr-2 text-sm text-muted-foreground", "Built in" }
                                     }
@@ -1564,6 +1767,7 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                     if live {
                         AddField {
                             adds: add,
+                            disabled: settings.snapshot_busy(),
                             typed: if add == Adds::Language { settings.typed.language.clone() } else { settings.typed.app.clone() },
                             on,
                         }
@@ -1584,11 +1788,11 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                         saved: key,
                         needs_modifier: true,
                         allow_off: kind == "voice",
-                        disabled: !live,
+                        disabled: !live || settings.snapshot_busy(),
                         on_key: move |key| on.call(Act::RecordKey(kind, key)),
                     }
                     if let Some(pick) = switch {
-                        Flip { pick, live, on }
+                        Flip { pick, live: live && !settings.snapshot_busy(), on }
                     }
                 },
                 match check {
@@ -1692,6 +1896,16 @@ pub fn SettingsView(page: SettingsPage, settings: Settings, appearance: Element,
                     AlertDescription { "Misa isn't running. These are the settings in config.toml; open Misa to change them." }
                 }
             }
+            for review in settings.review.iter().filter(|_| live) {
+                crate::parts::Confirm {
+                    key: "{settings.review_id}",
+                    question: review.question.clone(), yes: review.label.clone(), destructive: true,
+                    yes_name: "{review.label} after review",
+                    return_focus: review.trigger.clone(),
+                    on_yes: move |_| on.call(Act::Confirm(settings.review_id)),
+                    on_cancel: move |_| on.call(Act::Cancel(settings.review_id)),
+                }
+            }
             if let Some(note) = login_note {
                 Alert {
                     AlertDescription { "{note}" }
@@ -1717,14 +1931,22 @@ pub fn SettingsPages() -> Element {
     let shell = use_context::<Shell>();
     let mut settings = use_signal(Settings::default);
     let data_dir = use_signal(|| start.data_dir.clone());
-    let page = SettingsPage::of((shell.nav)().open);
+    let nav = (shell.nav)();
+    let page = SettingsPage::of(nav.open);
+    use_effect(move || {
+        let _ = (shell.nav)().generation;
+        let _ = (shell.get_started)();
+        settings.write().review = None;
+    });
 
     // Snippets and goals are read once Misa is known to be running.
     let read_lists = move || {
+        let mut settings = settings;
+        let version = settings.write().begin_snippets();
         spawn(async move {
             let dir = data_dir.peek().clone();
             let snippets = recorder::snippets(&dir).await;
-            settings.write().heard_snippets(snippets);
+            settings.write().finish_snippets(version, snippets);
             let goals = recorder::goals(&dir).await;
             settings.write().heard_goals(goals);
             let daily = recorder::daily_note(&dir).await;
@@ -1732,10 +1954,13 @@ pub fn SettingsPages() -> Element {
         });
     };
     let reload = move || {
+        let mut settings = settings;
+        let version = settings.write().begin_read();
         spawn(async move {
             let dir = data_dir.peek().clone();
             let read = recorder::settings(&dir).await;
-            if settings.write().read(read, &dir) {
+            let live = settings.write().finish_read(version, read, &dir);
+            if live {
                 read_lists();
             }
         });
@@ -1747,9 +1972,8 @@ pub fn SettingsPages() -> Element {
             let dir = data_dir.peek().clone();
             let mut next = Some(first);
             while let Some(change) = next {
-                let kind = change.kind();
-                let sent = send(&dir, change).await;
-                let kept = settings.write().sent(kind, sent);
+                let sent = send(&dir, change.clone()).await;
+                let kept = settings.write().finish_change(change, sent);
                 if kept {
                     reload();
                 }
@@ -1774,8 +1998,11 @@ pub fn SettingsPages() -> Element {
         if matches!(settings.peek().shown, Shown::Reading) || settings.peek().live() == Some(&live) {
             return;
         }
-        if settings.write().heard(live) {
-            read_lists();
+        let refresh = settings.write().heard(live);
+        match refresh {
+            Refresh::Settings => reload(),
+            Refresh::Lists => read_lists(),
+            Refresh::None => {}
         }
     });
 
@@ -1786,6 +2013,9 @@ pub fn SettingsPages() -> Element {
             settings: settings.read().clone(),
             appearance: rsx! { crate::pages::appearance::Appearance {} },
             on: move |act: Act| {
+                if shell.nav.peek().generation != nav.generation || *shell.get_started.peek() {
+                    return;
+                }
                 if let Act::ChooseImage { state, kind } = act {
                     spawn(async move {
                         let picked = rfd::AsyncFileDialog::new().set_title("Use as icon").pick_file().await;

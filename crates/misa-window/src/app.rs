@@ -175,13 +175,15 @@ pub fn hidden(section: Section, plugins_off: &[String]) -> bool {
 pub struct Nav {
     pub open: Section,
     pub last_settings: Section,
+    /// Distinguishes returning to a page from staying on it during review.
+    pub generation: u64,
 }
 
 impl Nav {
     /// The window opens on the page it was asked for, or on Chat.
     pub fn starting(asked: Option<Section>) -> Self {
         let open = asked.unwrap_or(Section::Chat);
-        Nav { open, last_settings: if open.is_settings() { open } else { Section::Recording } }
+        Nav { open, generation: 0, last_settings: if open.is_settings() { open } else { Section::Recording } }
     }
 
     /// Opens `section` unless its plugin is off. True when it opened.
@@ -189,7 +191,10 @@ impl Nav {
         if hidden(section, plugins_off) {
             return false;
         }
-        self.open = section;
+        if self.open != section {
+            self.generation += 1;
+            self.open = section;
+        }
         if section.is_settings() {
             self.last_settings = section;
         }
@@ -205,6 +210,7 @@ impl Nav {
     /// Recording, any other page for Timeline.
     pub fn settle(&mut self, plugins_off: &[String]) {
         if hidden(self.open, plugins_off) {
+            self.generation += 1;
             self.open = if self.open.is_settings() { Section::Recording } else { Section::Timeline };
         }
     }
@@ -596,15 +602,16 @@ fn Frame() -> Element {
         footer_action: footer_action(&reading, app.is_some()),
         chats: shell.chats.read().clone(),
         open_chat: shell.chat.read().clone(),
+        new_chat_asked: (shell.new_chat_asked)(),
     };
     let data_dir = start.data_dir.clone();
     let delete_dir = start.data_dir.clone();
+    let mut deleting = use_signal(|| false);
     let open = (shell.nav)().open;
     let chat_hidden = hidden(Section::Chat, shell.reading.read().plugins_off());
     let notes_hidden = hidden(Section::Notes, shell.reading.read().plugins_off());
     // Get started covers the open page until setup is done or a page is opened.
     let setup = (shell.get_started)();
-    let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
     let settings_page = crate::pages::settings::SettingsPage::of(open).is_some();
     rsx! {
         Sidebar {
@@ -635,13 +642,25 @@ fn Frame() -> Element {
                 chat.set(Some(id));
                 shell.show(Section::Chat);
             },
-            on_delete_chat: move |id: String| {
+            deleting: deleting(),
+            on_delete_chat: move |request: crate::sidebar::ChatRemoval| {
+                if *deleting.peek() || !(sidenav.open)() || hidden(Section::Chat, shell.reading.peek().plugins_off())
+                    || !request.valid(*shell.nav.peek(), *shell.new_chat_asked.peek(), &shell.chat.peek(), &shell.chats.peek()) {
+                    return;
+                }
+                deleting.set(true);
+                let id = request.chat.id;
                 let data_dir = delete_dir.clone();
                 spawn(async move {
                     let deleted = recorder::delete_chat(&data_dir, &id).await;
+                    deleting.set(false);
                     let (mut chat, mut changed, mut refused) = (shell.chat, shell.chats_changed, shell.refused);
                     match deleted {
                         Ok(()) => {
+                            let mut chats = shell.chats;
+                            if let Chats::List(list) = &mut *chats.write() {
+                                list.chats.retain(|row| row.id != id);
+                            }
                             if chat.peek().as_deref() == Some(id.as_str()) {
                                 chat.set(None);
                                 let mut asked = shell.new_chat_asked;
@@ -663,19 +682,13 @@ fn Frame() -> Element {
                 ondoubleclick: move |_| dioxus::desktop::window().toggle_maximized(),
             }
             main { class: "flex min-h-0 flex-1 flex-col", "data-section": open.argument(),
-                if !chat_hidden {
-                    // Kept while another page shows, so an answer still arrives and typed text stays.
-                    div { class: "{shown(Section::Chat)} animate-enter-rise",
-                        crate::pages::chat::ChatPage {}
-                    }
-                }
-                // Kept too, so a running export finishes and the open call stays open.
-                div { class: "{shown(Section::Timeline)} animate-enter-rise", crate::pages::timeline_view::TimelinePage {} }
-                div { class: shown(Section::Calls), crate::pages::calls::CallsPage {} }
-                if !notes_hidden {
-                    div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }
-                }
-                div { class: shown(Section::Goals), crate::pages::goals::GoalsPage {} }
+                {daily_pages(open, setup,
+                    (!chat_hidden).then(|| rsx! { crate::pages::chat::ChatPage {} }),
+                    rsx! { crate::pages::timeline_view::TimelinePage {} },
+                    rsx! { crate::pages::calls::CallsPage {} },
+                    (!notes_hidden).then(|| rsx! { crate::pages::notes::NotesPage {} }),
+                    rsx! { crate::pages::goals::GoalsPage {} },
+                )}
                 if !setup && matches!(open, Section::AssistHistory | Section::AssistSettings | Section::AssistOnboarding) {
                     crate::pages::assist::Assist { key: "{open:?}", section: Some(open) }
                 }
@@ -691,6 +704,22 @@ fn Frame() -> Element {
                 }
             }
         }
+    }
+}
+
+// Keep daily pages mounted so drafts, replies and running exports survive navigation.
+fn daily_pages(open: Section, setup: bool, chat: Option<Element>, timeline: Element, calls: Element, notes: Option<Element>, goals: Element) -> Element {
+    let shown = |section: Section| if open == section && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" };
+    rsx! {
+        if let Some(chat) = chat {
+            div { class: "{shown(Section::Chat)} animate-enter-rise", {chat} }
+        }
+        div { class: "{shown(Section::Timeline)} animate-enter-rise", {timeline} }
+        div { class: shown(Section::Calls), {calls} }
+        if let Some(notes) = notes {
+            div { class: shown(Section::Notes), {notes} }
+        }
+        div { class: shown(Section::Goals), {goals} }
     }
 }
 
@@ -772,11 +801,11 @@ mod tests {
 
     #[test]
     fn the_window_opens_on_the_named_page_or_chat() {
-        assert_eq!(Nav::starting(None), Nav { open: Section::Chat, last_settings: Section::Recording });
+        assert_eq!(Nav::starting(None), Nav { open: Section::Chat, generation: 0, last_settings: Section::Recording });
         assert_eq!(Nav::starting(Some(Section::Notes)).open, Section::Notes);
         assert_eq!(
             Nav::starting(Some(Section::Agents)),
-            Nav { open: Section::Agents, last_settings: Section::Agents }
+            Nav { open: Section::Agents, generation: 0, last_settings: Section::Agents }
         );
     }
 
@@ -873,6 +902,15 @@ mod tests {
         assert!(!Reading::NotRunning.recording());
     }
     #[test]
+    fn returning_to_chat_requires_a_new_review() {
+        let mut nav = Nav::starting(None);
+        let reviewed = nav;
+        assert!(nav.show(Section::Calls, &[]));
+        assert!(nav.show(Section::Chat, &[]));
+        assert_ne!(nav, reviewed);
+    }
+
+    #[test]
     fn goals_open_from_the_fifth_shortcut() {
         assert_eq!(Section::from_argument("goals").map(Section::name), Some("Goals"));
         assert_eq!(shortcut("5"), Section::from_argument("goals").map(Shortcut::Show));
@@ -889,4 +927,155 @@ fn assist_launch_paths_keep_existing_shortcuts() {
         assert_eq!(Section::from_argument(name).map(Section::argument), Some(name));
     }
     assert_eq!(Section::DAILY[4], Section::Goals);
+}
+
+#[cfg(test)]
+pub(crate) mod shared_sample {
+    use super::*;
+    use crate::parts::{Confirm, FIELD, Failed, Group, Page, SaveState, SaveStatus, Says};
+    use crate::window_prefs::Theme;
+    use crate::ui::{button::Button, switch::Switch};
+    use dioxus::core::{AttributeValue, ElementId, Mutation, Mutations};
+    use dioxus::html::{PlatformEventData, SerializedHtmlEventConverter, SerializedMouseData, set_event_converter};
+    use std::{any::Any, cell::Cell, rc::Rc};
+
+    #[component]
+    fn Sample() -> Element {
+        let saved = use_context::<Rc<Cell<usize>>>();
+        let mut reviewing = use_signal(|| false);
+        let mut status = use_signal(|| SaveState::Idle);
+        let mut show = use_signal(|| true);
+        rsx! {
+            Page { title: "Practice", action: rsx! { SaveStatus { state: status() } },
+                Group { title: "Reminder",
+                    label { r#for: "sample-name", "Name"
+                        input { id: "sample-name", class: FIELD, value: "Weekly review" }
+                    }
+                    div { class: "flex items-center justify-between gap-2",
+                        label { r#for: "sample-switch", "Show details" }
+                        Switch { id: "sample-switch", aria_label: "Show details", checked: show(), onclick: move |_| show.toggle() }
+                    }
+                    if show() { Says { "Changes stay in this preview." } }
+                }
+                Button { id: "review-sample", disabled: reviewing() || status() != SaveState::Idle,
+                    onclick: move |_| reviewing.set(true), "Review changes"
+                }
+                if reviewing() {
+                    Confirm {
+                        question: "Save changes to this practice reminder?",
+                        yes: "Save changes", yes_name: "Save changes", return_focus: "review-sample",
+                        on_cancel: move |_| reviewing.set(false),
+                        on_yes: move |_| {
+                            reviewing.set(false);
+                            status.set(SaveState::Refused);
+                        }
+                    }
+                }
+                if status() == SaveState::Refused {
+                    Failed { "Could not save. Your draft is still here." }
+                    div { "data-misa-focus": "sample-name",
+                        Button { id: "retry-sample", onclick: move |_| {
+                            if status() == SaveState::Refused {
+                                status.set(SaveState::Saved);
+                                saved.set(saved.get() + 1);
+                            }
+                        }, "Try again" }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn target(changes: &Mutations, label: &str) -> ElementId {
+        changes.edits.iter().find_map(|edit| match edit {
+            Mutation::SetAttribute { name: "id" | "aria-label", value: AttributeValue::Text(text), id, .. }
+                if text == label => Some(*id),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing control {label}"))
+    }
+
+    pub(crate) fn click(dom: &VirtualDom, id: ElementId) {
+        let data = PlatformEventData::new(Box::<SerializedMouseData>::default());
+        dom.runtime().handle_event("click", Event::new(Rc::new(data) as Rc<dyn Any>, true), id);
+    }
+
+    pub(crate) fn activate(dom: &mut VirtualDom, id: ElementId) -> Mutations {
+        click(dom, id);
+        dom.process_events();
+        dom.render_immediate_to_vec()
+    }
+
+    fn sample(dom: &VirtualDom, name: &str, expected: &str) {
+        let body = dioxus_ssr::render(dom);
+        assert!(body.contains(expected), "{name}: missing {expected}");
+        preview(name, &body);
+    }
+
+    pub(crate) fn preview(name: &str, body: &str) {
+        for theme in [Theme::Light, Theme::Dark] {
+            let prefs = WindowPrefs { theme, ..WindowPrefs::default() };
+            crate::page::keep_case(name, format!(r#"<div class="flex h-full">{body}</div>"#), &prefs);
+        }
+    }
+
+    #[test]
+    fn daily_pages_keep_local_state_across_visits() {
+        #[component]
+        fn Probe(section: Section) -> Element {
+            let mut edits = use_signal(|| 0);
+            let name = section.argument();
+            rsx! { button { id: "edit-{name}", onclick: move |_| edits += 1, "{name}:{edits}" } }
+        }
+        fn sample_pages() -> Element {
+            let mut nav = use_signal(|| Nav::starting(None));
+            let probe = |section: Section| rsx! { Probe { section } };
+            rsx! {
+                for section in Section::DAILY {
+                    button { id: "visit-{section.argument()}", onclick: move |_| { nav.write().show(section, &[]); }, "{section.argument()}" }
+                }
+                {daily_pages(nav().open, false, Some(probe(Section::Chat)), probe(Section::Timeline),
+                    probe(Section::Calls), Some(probe(Section::Notes)), probe(Section::Goals))}
+            }
+        }
+        set_event_converter(Box::new(SerializedHtmlEventConverter));
+        let mut dom = VirtualDom::new(sample_pages);
+        let changes = dom.rebuild_to_vec();
+        for visit in 1..=2 {
+            for section in Section::DAILY {
+                let name = section.argument();
+                activate(&mut dom, target(&changes, &format!("visit-{name}")));
+                activate(&mut dom, target(&changes, &format!("edit-{name}")));
+                let html = dioxus_ssr::render(&dom);
+                assert_eq!(html.matches("class=\"hidden").count(), 4);
+                let visible = html.split_once("class=\"flex min-h-0 flex-1 flex-col").unwrap().1.split_once("</div>").unwrap().0;
+                assert!(visible.contains(&format!("{name}:{visit}")), "{visible}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_then_retry_saves_once() {
+        set_event_converter(Box::new(SerializedHtmlEventConverter));
+        let saved = Rc::new(Cell::new(0usize));
+        let mut dom = VirtualDom::new(Sample);
+        dom.insert_any_root_context(Box::new(saved.clone()));
+        let first = dom.rebuild_to_vec();
+        let review = target(&first, "review-sample");
+        sample(&dom, "sample-idle", "Review changes");
+        let prompt = activate(&mut dom, review);
+        sample(&dom, "sample-confirm", "Save changes to this practice reminder?");
+        activate(&mut dom, target(&prompt, "Cancel"));
+        sample(&dom, "sample-cancelled", "Weekly review");
+        assert!(!dioxus_ssr::render(&dom).contains("Save changes"));
+        assert_eq!(saved.get(), 0);
+        let prompt = activate(&mut dom, review);
+        let failure = activate(&mut dom, target(&prompt, "Save changes"));
+        sample(&dom, "sample-failed", "Your draft is still here.");
+        assert_eq!(saved.get(), 0);
+        let retry = target(&failure, "retry-sample");
+        click(&dom, retry);
+        activate(&mut dom, retry);
+        sample(&dom, "sample-saved", "Saved");
+        assert_eq!(saved.get(), 1);
+    }
 }

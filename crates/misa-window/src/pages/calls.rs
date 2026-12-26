@@ -268,7 +268,7 @@ fn CallList(calls: Calls, on_open: EventHandler<i64>, on_older: EventHandler<()>
     rsx! {
         Page { title: "Calls",
             match &calls.listed {
-                Listed::Loading => rsx! {},
+                Listed::Loading => rsx! { p { role:"status", "Loading calls…" } },
                 Listed::Failed(error) => rsx! { Failed { "Couldn't read the calls: {error}" } },
                 Listed::Ready if calls.calls.is_empty() => rsx! {
                     Empty {
@@ -294,8 +294,8 @@ fn CallList(calls: Calls, on_open: EventHandler<i64>, on_older: EventHandler<()>
                                                 move |_| on_open.call(id)
                                             },
                                             span { class: "w-12 shrink-0 tabular-nums text-muted-foreground", "{clock(call.start)}" }
-                                            span { class: "shrink-0 font-medium", "{capitalised(&call.app)}" }
-                                            span { class: "min-w-0 flex-1 truncate text-muted-foreground", {call.title.clone().unwrap_or_default()} }
+                                            span { class: "max-w-1/3 truncate font-medium", title: capitalised(&call.app), "{capitalised(&call.app)}" }
+                                            span { class: "min-w-0 flex-1 truncate text-muted-foreground", title: call.title.clone(), {call.title.clone().unwrap_or_default()} }
                                             span { class: "shrink-0 text-muted-foreground", "{length(call)}" }
                                             icons::ChevronRight { class: "size-4 shrink-0 text-muted-foreground" }
                                         }
@@ -358,7 +358,7 @@ pub fn CallsView(calls: Calls, on_open: EventHandler<i64>, on_back: EventHandler
             }
             div { role: "document", "aria-label": "What was said", class: "flex flex-col gap-5",
                 match &calls.said {
-                    Said::Loading => rsx! {},
+                    Said::Loading => rsx! { p { role:"status", "Loading transcript…" } },
                     Said::Failed(error) => rsx! { Failed { "Couldn't read what was said: {error}" } },
                     Said::Turns(turns) if turns.is_empty() => rsx! { Says { "Nothing was transcribed in this call." } },
                     Said::Turns(turns) => rsx! {
@@ -444,6 +444,13 @@ pub fn CallsPage() -> Element {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_calls_explain_the_wait() {
+        let body = html(Calls::default());
+        assert!(body.contains("role=\"status\"") && body.contains("Loading calls"));
+        assert!(!body.contains("No calls yet"));
+    }
+
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -528,6 +535,7 @@ mod tests {
         assert!(!calls.more);
 
         let list = html(calls.clone());
+        crate::app::shared_sample::preview("calls-list", &list);
         assert!(list.contains("<h1") && list.contains(">Calls<"));
         let (newer, older) = (date_in_words(day_of(&calls.calls[0])), date_in_words(day_of(&calls.calls[1])));
         assert!(list.find(&format!(">{newer}<")).unwrap() < list.find(&format!(">{older}<")).unwrap());
@@ -542,6 +550,7 @@ mod tests {
             (false, "Yes, after the tests pass."),
         ]);
         let shown = html(calls.clone());
+        crate::app::shared_sample::preview("calls-detail", &shown);
         assert!(shown.contains(">Standup<") && shown.contains("Zoom · ") && shown.contains(" · 1 h 15 min"));
         assert!(shown.contains("aria-label=\"What was said\"") && shown.contains(">You<") && shown.contains(">Them<"));
         assert!(shown.contains("aria-label=\"Export to video\"") && shown.contains("All calls"));
@@ -580,13 +589,20 @@ mod tests {
         open(&mut calls, standup, &folder, &readers).await;
         let said = calls.said.clone();
 
+        assert_eq!(calls.start_export(), Some(standup));
         let again = calls.listed(read_calls(&readers, folder.path(), None).await);
+        assert_eq!(calls.export_shown(), Some(&Export::Running));
+        assert_eq!(calls.start_export(), None);
         assert_eq!(again, Some((standup, calls.calls[0].clips.clone())));
         assert_eq!((calls.open, &calls.said), (Some(standup), &said));
 
         calls.open(earlier).unwrap();
         calls.heard(standup, Ok(Vec::new()));
         assert_eq!(calls.said, Said::Loading);
+        calls.exported(standup, Outcome::Done { output:String::new(), printed:String::new() });
+        assert_eq!(calls.export_shown(), None);
+        calls.open(standup).unwrap();
+        assert_eq!(calls.export_shown(), Some(&Export::Done));
 
         calls.close();
         assert!(html(calls).contains("Google Meet"), "back on the list");

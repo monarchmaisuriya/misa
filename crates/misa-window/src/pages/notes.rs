@@ -144,7 +144,9 @@ pub fn NotesView(
                 }
                 if let Some(failed) = &notes.failed {
                     Failed { "{failed}" }
-                } else if notes.read && notes.notes.is_empty() {
+                } else if !notes.read {
+                    p { role:"status", "Loading notes…" }
+                } else if notes.notes.is_empty() {
                     Empty {
                         EmptyHeader {
                             EmptyMedia { variant: EmptyMediaVariant::Icon, NotebookPen {} }
@@ -152,7 +154,7 @@ pub fn NotesView(
                             EmptyDescription { "{NO_NOTES}" }
                         }
                     }
-                } else if notes.read {
+                } else {
                     ul { class: "flex flex-col divide-y overflow-hidden rounded-lg border",
                         for listed in notes.notes.iter().cloned() {
                             li { key: "{listed.path.display()}",
@@ -246,6 +248,13 @@ pub fn NotesPage() -> Element {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_notes_explain_the_wait() {
+        let body = html(Notes::default(), None);
+        assert!(body.contains("role=\"status\"") && body.contains("Loading notes"));
+        assert!(!body.contains("No notes yet"));
+    }
+
     use super::*;
 
     fn write(folder: &Path, job: &str, file: &str, text: &str) -> PathBuf {
@@ -291,6 +300,7 @@ mod tests {
         notes.reload(folder.path(), false);
         assert_eq!(notes.open_note().unwrap().date.to_string(), "2026-12-03");
         let shown = html(notes.clone(), None);
+        crate::app::shared_sample::preview("notes-detail", &shown);
         assert!(shown.contains(">Thu 3 Dec 2026<") && shown.contains(">Daily<"));
         assert!(shown.contains("role=\"document\"") && shown.contains("Shipped") && shown.contains(">calls<"));
         assert!(shown.contains("All notes") && shown.contains("Open folder"));
@@ -299,6 +309,7 @@ mod tests {
         // The list shows in place of the note, and a pick opens that note.
         notes.picking = true;
         let listed = html(notes.clone(), None);
+        crate::app::shared_sample::preview("notes-list", &listed);
         assert!(listed.contains(">Notes<") && listed.contains("Tue 1 Dec 2026") && listed.contains("aria-current=\"true\""));
         let older = notes.notes[1].path.clone();
         notes.pick(&older);

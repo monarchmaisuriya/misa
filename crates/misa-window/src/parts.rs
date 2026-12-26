@@ -25,8 +25,11 @@ pub fn date_in_words(date: NaiveDate) -> String {
     }
 }
 
+/// A labelled native field inside a form.
+pub const FIELD: &str = "mt-1 block w-full min-w-0 rounded-md border border-input bg-background p-2 text-sm text-foreground placeholder:text-muted-foreground aria-invalid:border-destructive";
+
 /// shadcn/ui's outline toggle, small.
-pub const TOGGLE: &str = "inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-md border border-input bg-transparent px-2.5 text-sm font-medium whitespace-nowrap shadow-xs transition outline-none hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98] data-[state=on]:bg-accent data-[state=on]:text-accent-foreground";
+pub const TOGGLE: &str = "inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-md border border-input bg-transparent px-2.5 text-sm font-medium whitespace-nowrap shadow-xs transition outline-none hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98] data-[state=on]:bg-accent data-[state=on]:text-accent-foreground";
 
 /// A row of a list that opens what it names when pressed.
 pub const LIST_ROW: &str = "flex w-full animate-enter-fade items-center gap-3 px-4 py-row text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:bg-accent aria-[current=true]:bg-accent";
@@ -41,19 +44,19 @@ pub fn now_ms() -> i64 {
 #[component]
 pub fn Page(title: String, about: Option<String>, action: Option<Element>, children: Element) -> Element {
     rsx! {
-        div { class: "min-h-0 flex-1 overflow-y-auto scrollbar-thin",
+        div { class: "min-h-0 min-w-0 flex-1 overflow-y-auto scrollbar-thin [overflow-wrap:anywhere]",
             // Keyed by the title, so a page that takes another's place enters like any other.
             for title in [title] {
-                div { key: "{title}", class: "mx-auto flex w-full max-w-3xl animate-enter-rise flex-col gap-page px-6 py-page",
+                div { key: "{title}", class: "mx-auto flex w-full max-w-3xl animate-enter-rise flex-col gap-page px-[min(1.5rem,5%)] py-page",
                     header { class: "flex flex-wrap items-start justify-between gap-x-4 gap-y-2",
                         div { class: "flex min-w-0 flex-col gap-1",
-                            h1 { class: "text-2xl font-semibold tracking-tight", "{title}" }
+                            h1 { tabindex: "-1", class: "text-2xl font-semibold tracking-tight", "{title}" }
                             if let Some(about) = &about {
                                 p { class: "text-sm text-muted-foreground", "{about}" }
                             }
                         }
                         if let Some(action) = action.clone() {
-                            div { class: "flex shrink-0 items-center gap-2", {action} }
+                            div { class: "flex max-w-full flex-wrap items-center gap-2", {action} }
                         }
                     }
                     {children.clone()}
@@ -70,7 +73,7 @@ pub fn Group(title: String, about: Option<String>, icon: Option<IconType>, child
     rsx! {
         section { class: "flex flex-col gap-3", "aria-label": "{title}",
             div { class: "flex flex-col gap-1",
-                h2 { class: "flex items-center gap-2 text-sm font-medium",
+                h2 { class: "flex items-center gap-2 text-xl font-semibold",
                     if let Some(icon) = icon {
                         DioxusIcon { icon, class: "size-4 shrink-0 text-muted-foreground" }
                     }
@@ -88,22 +91,33 @@ pub fn Group(title: String, about: Option<String>, icon: Option<IconType>, child
 /// One row of a group: what it is at the left, its control at the right.
 /// `below` holds anything that belongs to the row and needs its full width.
 #[component]
-pub fn Row(label: String, hint: Option<String>, icon: Option<IconType>, below: Option<Element>, children: Element) -> Element {
+pub fn Row(
+    label: String,
+    #[props(into, optional)] label_for: Option<String>,
+    hint: Option<String>,
+    icon: Option<IconType>,
+    below: Option<Element>,
+    children: Element,
+) -> Element {
     rsx! {
         div { class: "flex animate-enter-fade flex-col gap-row",
             div { class: "flex flex-wrap items-center justify-between gap-x-4 gap-y-2",
-                div { class: "flex min-w-40 flex-1 items-start gap-3",
+                div { class: "flex min-w-0 flex-auto basis-40 items-start gap-3",
                     if let Some(icon) = icon {
                         DioxusIcon { icon, class: "mt-0.5 size-4 shrink-0 text-muted-foreground" }
                     }
                     div { class: "flex min-w-0 flex-col gap-0.5",
-                        div { class: "text-sm font-medium", "{label}" }
+                        if let Some(id) = label_for {
+                            label { class: "text-sm font-medium", r#for: id, "{label}" }
+                        } else {
+                            div { class: "text-sm font-medium", "{label}" }
+                        }
                         if let Some(hint) = hint {
                             p { class: "text-sm text-muted-foreground", "{hint}" }
                         }
                     }
                 }
-                div { class: "flex shrink-0 flex-wrap items-center justify-end gap-2", {children} }
+                div { class: "flex max-w-full flex-wrap items-center justify-end gap-2", {children} }
             }
             {below}
         }
@@ -226,16 +240,17 @@ pub fn Confirm(
     yes: String,
     /// The yes button's spoken name, when its label alone does not say enough.
     yes_name: Option<String>,
+    #[props(into, optional)] return_focus: Option<String>,
     #[props(default)] destructive: bool,
     on_yes: EventHandler<()>,
     on_cancel: EventHandler<()>,
 ) -> Element {
     rsx! {
-        Alert {
+        Alert { class: "misa-confirm",
             CircleHelp { class: "size-4" }
             AlertDescription { "{question}" }
-            div { class: "mt-3 flex justify-end gap-2",
-                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_cancel.call(()),
+            div { class: "mt-3 flex flex-wrap justify-end gap-2", "data-misa-review": return_focus.as_deref().unwrap_or(""),
+                Button { aria_label: "Cancel", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on_cancel.call(()),
                     X {}
                     "Cancel"
                 }
@@ -389,6 +404,26 @@ mod tests {
         let refused = html(SaveState::Refused);
         assert!(refused.starts_with("<p role=\"status\" class=\"flex h-5 min-w-16 "), "{refused}");
         assert!(refused.contains("Not saved") && refused.contains("<svg") && refused.contains("text-destructive"), "{refused}");
+    }
+
+    #[test]
+    fn row_labels_only_the_requested_field() {
+        #[component]
+        fn Fields() -> Element {
+            rsx! {
+                Row { label: "Word limit", label_for: "/suggestions/max_words",
+                    input { id: "/suggestions/max_words" }
+                }
+                Row { label: "Summary", "Ready" }
+            }
+        }
+        let mut dom = VirtualDom::new(Fields);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert_eq!(html.matches("<label ").count(), 1, "{html}");
+        let (name, rest) = html.split_once("</label>").unwrap();
+        assert!(name.contains("for=\"/suggestions/max_words\"") && name.ends_with(">Word limit"), "{html}");
+        assert!(rest.contains("id=\"/suggestions/max_words\"") && rest.contains(">Summary</div>"), "{html}");
     }
 
     #[component]

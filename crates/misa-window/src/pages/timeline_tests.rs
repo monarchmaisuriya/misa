@@ -807,10 +807,7 @@ fn slowest_but_five_percent(mut times: Vec<Duration>) -> Duration {
     times[times.len() * 95 / 100]
 }
 
-/// A day of 5,000 screens: working out what to draw must fit well inside one
-/// frame (16 ms), and the page must hold only the rows near the ones in view.
-#[tokio::test]
-async fn a_long_day_is_worked_out_in_time() {
+async fn long_day() -> Page {
     let folder = Folder(tempfile::tempdir().unwrap());
     std::fs::create_dir(folder.path().join("data")).unwrap();
     let db = folder.database().await;
@@ -826,7 +823,47 @@ async fn a_long_day_is_worked_out_in_time() {
     insert.commit().await.unwrap();
     db.pool.close().await;
 
-    let mut page = Page::new(folder).await;
+    Page::new(folder).await
+}
+
+#[tokio::test]
+async fn seeking_a_long_day_keeps_the_selected_time_in_view() {
+    let mut page = long_day().await;
+    page.act(Do::GoBefore).await;
+    page.act(Do::ToggleList).await;
+    for position in [0usize, 2500, 4999] {
+        page.act(Do::Open(position)).await;
+        assert!(matches!(page.timeline.take_scroll(), Some(Scroll::Moment { row, .. }) if row == position));
+        let top = (position as f64 * ROW - 4. * ROW).clamp(0., 4990. * ROW);
+        page.act(Do::Scrolled { top, height: 10. * ROW }).await;
+        let shown = page.shown();
+        let SideShown::Moments { rows, total:5000, .. } = &shown.side else { panic!() };
+        let mut selected = rows.iter().filter(|r|r.open);
+        let row = selected.next().unwrap();
+        assert!(selected.next().is_none());
+        assert_eq!(row.position, position);
+        assert!((top..top + 10. * ROW).contains(&(row.position as f64 * ROW)));
+        assert_eq!(row.time, local(at(position as f64 / 10.), "%H:%M"));
+        let Body::Moment(moment) = &shown.body else { panic!() };
+        assert!(moment.time.starts_with(&row.time));
+        let html = crate::pages::timeline_view::tests::draw(shown.clone());
+        let selected = html.split_once(&format!("data-row=\"{position}\"")).unwrap().1.split_once("</button>").unwrap().0;
+        assert!(selected.contains("aria-current=\"true\"") && selected.contains(&row.time));
+        use crate::window_prefs::{Density, Theme, WindowPrefs};
+        for theme in [Theme::Light, Theme::Dark] {
+            for density in [Density::Compact, Density::Comfortable] {
+                let prefs = WindowPrefs { theme, density, ..WindowPrefs::default() };
+                crate::page::keep_case(&format!("seek-{position}"), format!(r#"<div class="flex h-full">{html}</div>"#), &prefs);
+            }
+        }
+    }
+}
+
+/// A day of 5,000 screens: working out what to draw must fit well inside one
+/// frame (16 ms), and the page must hold only the rows near the ones in view.
+#[tokio::test]
+async fn a_long_day_is_worked_out_in_time() {
+    let mut page = long_day().await;
     let started = Instant::now();
     page.act(Do::GoBefore).await;
     let read = started.elapsed();

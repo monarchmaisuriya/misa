@@ -35,7 +35,7 @@ pub fn Switch(
             role: "switch",
             aria_checked: "{checked}",
             disabled,
-            aria_label: aria_label.as_deref().unwrap_or("Toggle switch"),
+            aria_label: aria_label.as_deref(),
             "data-state": "{state}",
             class: "{track_class}",
             onclick: move |_| {

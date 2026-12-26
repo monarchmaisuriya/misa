@@ -2,25 +2,24 @@
 // window until dismissed, even when the originating page has closed.
 const card = document.createElement("aside");
 card.setAttribute("aria-label", "Misa errors");
-card.style.cssText = "position:fixed;inset:14px 14px auto auto;z-index:2147483647;max-width:min(360px,calc(100vw - 28px));background:var(--popover,Canvas);color:var(--popover-foreground,CanvasText);border:1px solid var(--border,GrayText);border-radius:12px;padding:12px 14px;box-shadow:0 6px 24px #0002;font:13px/1.45 system-ui;overflow-wrap:anywhere";
+card.className = "misa-errors";
 const title = document.createElement("strong");
 const message = document.createElement("div");
-message.setAttribute("role","alert");
-message.style.cssText = "margin-top:4px;max-height:55vh;overflow:auto;white-space:pre-wrap";
 const close = document.createElement("button");
 close.textContent = "Dismiss";
-close.style.cssText = "float:right;margin-left:16px;cursor:pointer;text-decoration:underline";
 card.append(close, title, message);
 const pending = [];
 function draw() {
     if (!pending.length) { card.remove(); return; }
     title.textContent = pending.length > 1 ? "Misa · " + pending.length + " errors" : "Misa";
-    message.textContent = pending[0];
+    // Inline failures already announce themselves beside the field.
+    message.setAttribute("role", pending[0].inline ? "group" : "alert");
+    message.textContent = pending[0].text;
     if (!card.isConnected) document.body.append(card);
 }
 close.onclick = () => { pending.shift(); draw(); };
-function report(text) {
-    pending.push(text);
+function report(text, inline = false) {
+    pending.push({text, inline});
     if (pending.length === 1) draw();
     else title.textContent = "Misa · " + pending.length + " errors";
 }
@@ -44,7 +43,7 @@ new MutationObserver(records => {
     for (const el of changed) {
         const text = el.textContent.trim();
         if (!text || !el.isConnected || !el.getClientRects().length) continue;
-        if (!pending.some(error => text.includes(error) || error.includes(text))) report(text);
+        if (!pending.some(({text: error}) => text.includes(error) || error.includes(text))) report(text, true);
     }
     changed.clear();
 }).observe(document.body, {subtree:true, childList:true, characterData:true});

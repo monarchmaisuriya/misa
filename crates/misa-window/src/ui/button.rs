@@ -34,14 +34,14 @@ impl ButtonVariant {
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Default => "bg-primary text-primary-foreground shadow-xs hover:bg-primary/90",
+            Self::Default => "bg-primary text-primary-foreground shadow-xs hover:underline underline-offset-4",
             Self::Destructive => {
-                "bg-destructive text-white shadow-xs hover:bg-destructive/90 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 dark:bg-destructive/60"
+                "bg-destructive text-destructive-foreground shadow-xs hover:underline underline-offset-4"
             }
             Self::Warning => "bg-warning text-warning-foreground hover:bg-warning/90",
             Self::Success => "bg-success text-success-foreground hover:bg-success/90",
             Self::Outline => {
-                "border bg-background shadow-xs hover:bg-accent hover:text-accent-foreground dark:bg-input/30 dark:border-input dark:hover:bg-input/5"
+                "border border-input bg-background shadow-xs hover:bg-accent hover:text-accent-foreground"
             }
             Self::Secondary => "bg-secondary text-secondary-foreground shadow-xs hover:bg-secondary/80",
             Self::Ghost => "hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50",
@@ -54,9 +54,9 @@ impl ButtonSize {
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Default => "h-9 px-4 py-2 has-[>svg]:px-3",
-            Self::Sm => "h-8 rounded-md gap-1.5 px-3 has-[>svg]:px-2.5",
-            Self::Lg => "h-10 rounded-md px-6 has-[>svg]:px-4",
+            Self::Default => "min-h-9 px-4 py-2 has-[>svg]:px-3",
+            Self::Sm => "min-h-8 rounded-md gap-1.5 px-3 has-[>svg]:px-2.5",
+            Self::Lg => "min-h-10 rounded-md px-6 has-[>svg]:px-4",
             Self::Icon => "size-9",
             Self::IconSm => "size-8 rounded-md",
             Self::IconXs => "size-6 rounded-md",
@@ -86,7 +86,7 @@ pub fn Button(
     let icon_only = matches!(size, ButtonSize::Icon | ButtonSize::IconSm | ButtonSize::IconXs);
     let title = title.as_deref().or(aria_label.as_deref().filter(|_| icon_only));
     let merged_class = tw_merge!(
-        "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px] aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive w-fit hover:cursor-pointer active:scale-[0.98] active:opacity-100 touch-manipulation [-webkit-tap-highlight-color:transparent] select-none [-webkit-touch-callout:none]",
+        "inline-flex items-center justify-center gap-2 max-w-full whitespace-normal [overflow-wrap:anywhere] rounded-md text-sm font-medium transition disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 outline-none focus-visible:border-ring aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive w-fit hover:cursor-pointer active:scale-[0.98] active:opacity-100 touch-manipulation [-webkit-tap-highlight-color:transparent] select-none [-webkit-touch-callout:none]",
         if icon_only && title.is_some() { "disabled:cursor-default" } else { "disabled:pointer-events-none" },
         variant.as_str(),
         size.as_str(),

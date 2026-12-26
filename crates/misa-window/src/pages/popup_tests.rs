@@ -18,6 +18,93 @@ fn html(popup: Popup) -> String {
     crate::page::keep_sample(dioxus_ssr::render(&dom))
 }
 
+#[test]
+fn popup_reviews_are_bound_to_the_question_and_escape_cancels_first() {
+    let mut popup=Popup::new(Mode::Selection);
+    popup.done(Done::Selection(Held::Text("Long text ".repeat(80)),Some(AskState{runner:"claude".into(),blocked:None})));
+    assert!(popup.act(Act::Ask).is_empty());
+    let body=html(popup.clone());
+    let first=selection(&popup).review_id;
+    crate::app::shared_sample::preview("selection-review",&body);
+    assert!(popup.act(Act::Key(Pressed::Escape)).is_empty());
+    assert!(popup.act(Act::Send(first)).is_empty());
+    assert!(popup.act(Act::Ask).is_empty());
+    let old_send=Act::Send(selection(&popup).review_id);
+    let old_cancel=Act::Cancel(selection(&popup).review_id);
+    popup.act(Act::Typed("Summarise".into()));
+    assert!(popup.act(old_send.clone()).is_empty());
+    assert!(popup.act(Act::Ask).is_empty());
+    assert!(popup.act(old_send).is_empty());
+    assert!(popup.act(old_cancel).is_empty());
+    assert!(selection(&popup).asking_to_send.is_some());
+    let current=selection(&popup).review_id;
+    assert!(matches!(popup.act(Act::Send(current)).as_slice(),[Do::Ask{runner,..}] if runner=="claude"));
+    assert!(popup.act(Act::Send(current)).is_empty());
+    assert!(body.contains("data-misa-review=\"question\""));
+    assert!(body.contains("aria-label=\"Question about selected text\""));
+}
+
+#[test]
+fn popup_keys_wait_for_composition_then_request_one_paste() {
+    use dioxus::core::Mutation;
+    use dioxus::html::{Code,Location,Modifiers,PlatformEventData,SerializedHtmlEventConverter,SerializedKeyboardData,set_event_converter};
+    use std::{any::Any,cell::RefCell,rc::Rc};
+    fn sample() -> Element {
+        let work=use_context::<Rc<RefCell<Vec<Do>>>>();
+        let mut state=use_signal(|| {
+            let mut popup=Popup::new(Mode::Snippets);
+            popup.done(Done::Snippets(Listed::List(vec![snippet("First","A"),snippet("Second","B")])));
+            popup
+        });
+        rsx! { PopupView { popup:state(), on:move |act| work.borrow_mut().extend(state.write().act(act)) } }
+    }
+    set_event_converter(Box::new(SerializedHtmlEventConverter));
+    let work=Rc::new(RefCell::new(Vec::<Do>::new()));
+    let mut dom=VirtualDom::new(sample);
+    dom.insert_any_root_context(Box::new(work.clone()));
+    let changes=dom.rebuild_to_vec();
+    let field=changes.edits.iter().find_map(|edit|match edit {
+        Mutation::NewEventListener { name,id } if name=="input"=>Some(*id),
+        _=>None,
+    }).unwrap();
+    for (key,code,composing,count) in [
+        (Key::ArrowDown,Code::ArrowDown,false,0),
+        (Key::Enter,Code::Enter,true,0),
+        (Key::Enter,Code::Enter,false,1),
+        (Key::Enter,Code::Enter,false,1),
+    ] {
+        let event=SerializedKeyboardData::new(key,code,Location::Standard,false,Modifiers::empty(),composing);
+        let data=PlatformEventData::new(Box::new(event));
+        dom.runtime().handle_event("keydown",Event::new(Rc::new(data) as Rc<dyn Any>,true),field);
+        dom.process_events();
+        dom.render_immediate_to_vec();
+        assert_eq!(work.borrow().len(),count);
+    }
+    assert_eq!(*work.borrow(),vec![Do::Paste("Second".into())]);
+}
+
+#[test]
+fn keyboard_picks_have_a_visible_marker() {
+    let mut list=Popup::new(Mode::Snippets);
+    list.done(Done::Snippets(Listed::List(vec![snippet(&"Long".repeat(60),"Body"),snippet("Weekly","Review")])));
+    let body=html(list.clone());
+    crate::app::shared_sample::preview("snippet-picker",&body);
+    list.act(Act::Key(Pressed::Down));
+    assert_eq!(list.act(Act::Key(Pressed::Enter)),vec![Do::Paste("Weekly".into())]);
+    assert!(list.act(Act::Key(Pressed::Enter)).is_empty());
+    let mut actions=Popup::new(Mode::Palette);
+    actions.done(Done::Actions(Held::Text("Sample".into()),Actions::List(vec![
+        Action{id:"shorten".into(),title:"Shorten".repeat(20),group:"AI".into(),needs_model:true},
+    ])));
+    let palette=html(actions.clone());
+    crate::app::shared_sample::preview("action-picker",&palette);
+    assert_eq!(actions.act(Act::Key(Pressed::Enter)),vec![Do::Run{id:"shorten".into(),text:"Sample".into()}]);
+    assert!(actions.act(Act::Key(Pressed::Enter)).is_empty());
+    assert!(body.contains("aria-label=\"Filter snippets\""));
+    assert!(body.contains("border-l-2"));
+    assert!(!palette.contains("sky-"));
+}
+
 fn run<T>(work: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work)
 }
@@ -214,17 +301,19 @@ fn ask_with_a_cloud_runner_asks_first_once_for_each_popup() {
     let mut popup = opened(Mode::Selection, &misa);
     act(&mut popup, Act::Ask, &misa);
     let shown = html(popup.clone());
-    assert!(shown.contains("This sends the selected text, raw and unredacted, to Anthropic. Send?"), "{shown}");
+    assert!(shown.contains("This sends your question and the unredacted selected text to Anthropic. Send?"), "{shown}");
     act(&mut popup, Act::Key(Pressed::Enter), &misa);
     act(&mut popup, Act::Search, &misa);
-    act(&mut popup, Act::Cancel, &misa);
+    let first=selection(&popup).review_id;
+    act(&mut popup, Act::Cancel(first), &misa);
     assert!(changes(&misa).is_empty(), "the text left before the reader said yes");
     assert_eq!(selection(&popup).asking_to_send, None);
 
-    act(&mut popup, Act::Send, &misa);
+    act(&mut popup, Act::Send(first), &misa);
     assert!(changes(&misa).is_empty(), "a yes with no question open sent the text");
     act(&mut popup, Act::Ask, &misa);
-    act(&mut popup, Act::Send, &misa);
+    let current=selection(&popup).review_id;
+    act(&mut popup, Act::Send(current), &misa);
     assert_eq!(changes(&misa).len(), 1);
     assert_eq!(selection(&popup).shown, Shown::Answer("It is a **list**.".into()));
 

@@ -136,8 +136,8 @@ pub fn draft_stretch(minutes: u32, now_ms: i64) -> (i64, i64) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     Install,
-    /// The first press asks; the confirm's press sends the same act again.
     Remove(String),
+    ConfirmRemove(u64),
     CancelRemove,
     ShowToken,
     HideToken,
@@ -145,8 +145,8 @@ pub enum Act {
     Allow { agent: String, tool: String, allowed: bool },
     TypeName(String),
     Draft(u32),
-    SendDraft,
-    CancelDraft,
+    SendDraft(u64),
+    CancelDraft(u64),
     CopyDraft(usize),
 }
 
@@ -242,6 +242,12 @@ pub struct Agents {
     /// The last install or remove: what it was, and how it went.
     pub change: Option<(String, Run)>,
     pub asking_remove: Option<String>,
+    review_id: u64,
+    list_id: u64,
+    token_id: u64,
+    token_pending: bool,
+    draft_id: u64,
+    runner_pending: Option<(String, u32)>,
     /// Read only when the person presses Show.
     pub token: Option<String>,
     pub token_note: Option<String>,
@@ -258,19 +264,42 @@ pub struct Agents {
 impl Agents {
     /// Called each time the page opens: hides the token and reads everything again.
     pub fn opened(&mut self) -> Vec<Do> {
-        self.token = None;
-        self.token_note = None;
+        self.left();
         self.reread()
     }
 
     /// Called when the reader goes to another page: a token left showing is
     /// taken off the page, which stays loaded while hidden.
     pub fn left(&mut self) {
+        self.asking_remove = None;
+        self.invalidate_draft();
+        self.token_id += 1;
+        self.token_pending = false;
         self.token = None;
         self.token_note = None;
     }
 
+    fn invalidate_draft(&mut self) {
+        self.draft_id += 1;
+        self.runner_pending = None;
+        self.draft_ask = None;
+        self.draft_status = None;
+    }
+
+    // Capture the intent when work is created, before spawning. Even a new
+    // request for the same text must not accept an earlier result.
+    fn intent(&self, work: &Do) -> impl Fn(&Self) -> bool + use<> {
+        let list = matches!(work, Do::List | Do::ReadTrust | Do::ReadDrafts).then_some(self.list_id);
+        let token = matches!(work, Do::ReadToken).then_some(self.token_id);
+        let draft = matches!(work, Do::AskRunner { .. } | Do::Draft(_)).then_some(self.draft_id);
+        move |now| list.is_none_or(|id| id == now.list_id)
+            && token.is_none_or(|id| id == now.token_id) && draft.is_none_or(|id| id == now.draft_id)
+    }
+
     fn reread(&mut self) -> Vec<Do> {
+        self.list_id += 1;
+        self.asking_remove = None;
+        self.skills.clear();
         self.list = Some(Run::Running);
         vec![Do::List, Do::ReadTrust, Do::ReadDrafts]
     }
@@ -298,23 +327,44 @@ impl Agents {
         matches!(self.draft_status, Some(DraftStatus::Sending))
     }
 
+    fn can_remove(&self, agent: &str) -> bool {
+        !self.changing() && self.skills.iter().filter(|skill| skill.agent == agent && skill.installed()).count() == 1
+    }
+
     pub fn act(&mut self, act: Act) -> Vec<Do> {
+        if !matches!(act, Act::ConfirmRemove(_)) {
+            self.asking_remove = None;
+        }
         match act {
             Act::Install => self.start_change(INSTALL.into(), &["install-skills"]),
             Act::Remove(agent) => {
-                if self.asking_remove.as_ref() != Some(&agent) {
+                if self.can_remove(&agent) {
+                    self.invalidate_draft();
+                    self.review_id += 1;
                     self.asking_remove = Some(agent);
+                }
+                Vec::new()
+            }
+            Act::ConfirmRemove(id) => {
+                if id != self.review_id {
                     return Vec::new();
                 }
-                self.asking_remove = None;
+                let Some(agent) = self.asking_remove.take().filter(|agent| self.can_remove(agent)) else { return Vec::new() };
                 self.start_change(format!("Remove from {agent}"), &["install-skills", "--remove", "--agent", &agent])
             }
             Act::CancelRemove => {
                 self.asking_remove = None;
                 Vec::new()
             }
-            Act::ShowToken => vec![Do::ReadToken],
+            Act::ShowToken => {
+                self.token_id += 1;
+                self.token_pending = true;
+                self.token_note = None;
+                vec![Do::ReadToken]
+            }
             Act::HideToken => {
+                self.token_id += 1;
+                self.token_pending = false;
                 self.token = None;
                 Vec::new()
             }
@@ -324,31 +374,38 @@ impl Agents {
                 vec![Do::Allow { agent, tool, allowed }]
             }
             Act::TypeName(name) => {
-                self.draft_name = name;
+                if name != self.draft_name {
+                    self.invalidate_draft();
+                    self.draft_name = name;
+                }
                 Vec::new()
             }
             Act::Draft(minutes) => {
                 if self.drafting() {
                     return Vec::new();
                 }
-                self.draft_ask = None;
+                self.invalidate_draft();
                 let name = self.draft_name.trim().to_string();
                 if name.is_empty() {
                     self.draft_status = Some(DraftStatus::Refused("Name the skill first, such as file-expenses.".into()));
                     return Vec::new();
                 }
                 self.draft_status = Some(DraftStatus::Sending);
+                self.runner_pending = Some((name.clone(), minutes));
                 vec![Do::AskRunner { name, minutes }]
             }
-            Act::SendDraft => match self.draft_ask.take() {
+            Act::SendDraft(id) if id == self.draft_id => match self.draft_ask.take() {
                 Some(ask) => {
                     self.draft_status = Some(DraftStatus::Sending);
                     vec![Do::Draft(ask)]
                 }
                 None => Vec::new(),
             },
-            Act::CancelDraft => {
-                self.draft_ask = None;
+            Act::SendDraft(_) => Vec::new(),
+            Act::CancelDraft(id) => {
+                if id == self.draft_id && self.draft_ask.is_some() {
+                    self.invalidate_draft();
+                }
                 Vec::new()
             }
             Act::CopyDraft(index) => match &self.drafts {
@@ -358,9 +415,21 @@ impl Agents {
         }
     }
 
+    // A completed installation or removal affects the next visit too.
+    // Only its refresh can cross visits, never an old read or approval.
+    fn finish(&mut self, done: Done, current: bool, visible: bool) -> Vec<Do> {
+        if !current && !matches!(done, Done::Changed(..)) { return Vec::new(); }
+        let work = self.done(done);
+        if visible { work } else {
+            self.list = None;
+            Vec::new()
+        }
+    }
+
     pub fn done(&mut self, done: Done) -> Vec<Do> {
         match done {
             Done::Listed(outcome) => {
+                self.asking_remove = None;
                 self.skills = match &outcome {
                     Outcome::Done { printed, .. } => printed.lines().filter_map(Skill::read).collect(),
                     _ => Vec::new(),
@@ -396,6 +465,10 @@ impl Agents {
                 vec![Do::ReadTrust]
             }
             Done::Runner { name, minutes, read } => {
+                if !self.runner_pending.as_ref().is_some_and(|(n, m)| n == &name && *m == minutes) {
+                    return Vec::new();
+                }
+                self.runner_pending = None;
                 let refuse = |reason: &str| Some(DraftStatus::Refused(reason.to_string()));
                 match read {
                     Err(error) => self.draft_status = refuse(&error),
@@ -413,6 +486,9 @@ impl Agents {
                 Vec::new()
             }
             Done::Drafted(name, sent) => {
+                if !self.drafting() || self.runner_pending.is_some() || self.draft_name.trim() != name {
+                    return Vec::new();
+                }
                 match sent {
                     Ok(()) => {
                         self.draft_status = Some(DraftStatus::Queued(name));
@@ -423,6 +499,9 @@ impl Agents {
                 Vec::new()
             }
             Done::Token(read) => {
+                if !std::mem::take(&mut self.token_pending) {
+                    return Vec::new();
+                }
                 match read {
                     Ok(Some(token)) => self.token = Some(token),
                     Ok(None) => self.token_note = Some("Misa writes the token the first time it starts.".into()),
@@ -470,10 +549,13 @@ fn Skills(agents: Agents, on: EventHandler<Act>) -> Element {
                         let agent = skill.agent.clone();
                         rsx! {
                             Confirm {
+                                key: "{agents.review_id}",
                                 question: format!("Remove the Misa skill from {}?", runner_label(&skill.agent)),
                                 yes: "Remove",
                                 destructive: true,
-                                on_yes: move |_| on.call(Act::Remove(agent.clone())),
+                                return_focus: "remove-{agent}",
+                                yes_name: format!("Remove from {}", runner_label(&agent)),
+                                on_yes: move |_| on.call(Act::ConfirmRemove(agents.review_id)),
                                 on_cancel: move |_| on.call(Act::CancelRemove),
                             }
                         }
@@ -481,6 +563,7 @@ fn Skills(agents: Agents, on: EventHandler<Act>) -> Element {
                     if skill.installed() && !matches!(&agents.change, Some((what, Run::Running)) if what.ends_with(&format!(" {}", skill.agent))) {
                         Button {
                             id: "remove-{skill.agent}",
+                            disabled: agents.changing(),
                             variant: ButtonVariant::Outline,
                             size: ButtonSize::Sm,
                             aria_label: format!("Remove from {}", runner_label(&skill.agent)),
@@ -619,6 +702,7 @@ fn DraftSkill(agents: Agents, on: EventHandler<Act>) -> Element {
             icon: IconType::WandSparkles,
             about: "Misa sends what it recorded in that time to chat's model, which writes a SKILL.md for the task.",
             div { class: "flex flex-col gap-row",
+                label { r#for: "draft-name", class: "text-sm font-medium", "Skill name" }
                 div { class: "flex flex-wrap items-center gap-2",
                     Input {
                         id: "draft-name",
@@ -642,10 +726,12 @@ fn DraftSkill(agents: Agents, on: EventHandler<Act>) -> Element {
                 }
                 if let Some(ask) = agents.draft_ask.clone() {
                     Confirm {
+                        key: "{agents.draft_id}",
                         question: format!("Send what Misa recorded in the last {} minutes to {}?", ask.minutes, ask.service),
                         yes: format!("Send to {}", ask.service),
-                        on_yes: move |_| on.call(Act::SendDraft),
-                        on_cancel: move |_| on.call(Act::CancelDraft),
+                        return_focus: "draft-{ask.minutes}",
+                        on_yes: move |_| on.call(Act::SendDraft(agents.draft_id)),
+                        on_cancel: move |_| on.call(Act::CancelDraft(agents.draft_id)),
                     }
                 }
                 match agents.draft_status.clone() {
@@ -712,25 +798,45 @@ pub fn AgentsPage() -> Element {
     let start = use_context::<Start>();
     let shell = use_context::<Shell>();
     let mut agents = use_signal(Agents::default);
+    let generation = (shell.nav)().generation;
     let data_dir = use_signal(|| start.data_dir.clone());
 
     let carry_out = move |work: Vec<Do>| {
         for first in work {
+            let mut visit = shell.nav.peek().generation;
+            let mut intent = agents.peek().intent(&first);
             spawn(async move {
                 let misa = cli::misa_program().ok();
                 let mut queue = vec![first];
                 while let Some(next) = queue.pop() {
+                    let current = || {
+                        let nav = shell.nav.peek();
+                        nav.open == Section::Agents && nav.generation == visit && !*shell.get_started.peek()
+                            && intent(&agents.peek())
+                    };
+                    if !current() {
+                        if matches!(next, Do::Change { .. }) { agents.write().change = None; }
+                        return;
+                    }
                     let done = perform(next, &data_dir.peek().clone(), misa.as_deref(), now_ms()).await;
-                    queue.extend(agents.write().done(done));
+                    let changed = matches!(done, Done::Changed(..));
+                    let fresh = current();
+                    let nav = shell.nav.peek();
+                    let visible = nav.open == Section::Agents && !*shell.get_started.peek();
+                    queue.extend(agents.write().finish(done, fresh, visible).into_iter().rev());
+                    if changed && visible {
+                        visit = nav.generation;
+                        intent = agents.peek().intent(&Do::List);
+                    }
                 }
             });
         }
     };
     use_effect(move || {
-        if (shell.nav)().open == Section::Agents {
+        if (shell.nav)().open == Section::Agents && !(shell.get_started)() {
             let work = agents.write().opened();
             carry_out(work);
-        } else if agents.peek().token.is_some() {
+        } else {
             agents.write().left();
         }
     });
@@ -739,6 +845,9 @@ pub fn AgentsPage() -> Element {
         AgentsView {
             agents: agents.read().clone(),
             on: move |act: Act| {
+                if shell.nav.peek().open != Section::Agents || shell.nav.peek().generation != generation || *shell.get_started.peek() {
+                    return;
+                }
                 let work = agents.write().act(act);
                 carry_out(work);
             },

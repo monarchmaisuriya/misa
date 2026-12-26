@@ -213,6 +213,16 @@ mod tests {
     }
 
     #[test]
+    fn locked_assist_history_propagates_unlock_failure() {
+        let args = Arguments { section: Some(Section::AssistHistory), ..arguments(false) };
+        let result = unlock_data(&args, &mut &[][..], |section| {
+            assert_eq!(section.as_deref(), Some("assist-history"));
+            anyhow::bail!("offline")
+        }, || anyhow::bail!("locked"));
+        assert_eq!(result.unwrap_err().to_string(), "locked");
+    }
+
+    #[test]
     fn without_misa_the_window_reads_the_keychain() {
         let read = Cell::new(false);
         let unlocked = unlock_data(

@@ -131,6 +131,14 @@ fn shortcuts(changed: Value) -> Value {
     all
 }
 
+fn reviewed(settings: &mut Settings, act: Act) -> Option<Send> {
+    assert_eq!(settings.act(act), None);
+    let id = settings.review_id;
+    let result = settings.act(Act::Confirm(id));
+    assert_eq!(settings.act(Act::Confirm(id)), None);
+    result
+}
+
 #[test]
 fn each_control_sends_its_kind_and_value() {
     let mut settings = live();
@@ -160,7 +168,13 @@ fn each_control_sends_its_kind_and_value() {
         ("shortcuts:snippet_picker", json!({"kind":"shortcuts","value":shortcuts(json!({"snippet_picker":false}))})),
         ("shortcuts:palette", json!({"kind":"shortcuts","value":shortcuts(json!({"palette":false}))})),
     ] {
-        assert_eq!(setting(settings.act(Act::Press(id.to_string()))), sent, "pressing {id}");
+        let act = Act::Press(id.to_string());
+        let change = if id.starts_with("spoken_languages:remove:") || id.starts_with("excluded_apps_removed:") {
+            reviewed(&mut settings, act)
+        } else {
+            settings.act(act)
+        };
+        assert_eq!(setting(change), sent, "pressing {id}");
     }
     assert_eq!(settings.act(Act::Press("no_such_control".into())), None);
 }
@@ -194,10 +208,20 @@ fn typed_entries_are_added_through_misa() {
 }
 
 #[test]
+fn replacing_a_saved_snippet_keeps_the_draft_until_review() {
+    let mut settings = live();
+    settings.act(Act::EditSnippet("Address".into()));
+    settings.act(Act::Type(Field::SnippetText, "2 Side St".into()));
+    assert_eq!(settings.act(Act::SaveSnippet), None, "replacement sent before review");
+    assert_eq!(settings.typed.snippet_name, "Address");
+    assert_eq!(settings.typed.snippet_text, "2 Side St");
+}
+
+#[test]
 fn snippets_are_saved_by_name_and_removed_as_a_whole_list() {
     let mut settings = live();
     let list = |sent: Option<Send>| match sent {
-        Some(Send::Snippets(list)) => list.into_iter().map(|snippet| (snippet.name, snippet.text)).collect::<Vec<_>>(),
+        Some(Send::Snippets(list, _)) => list.into_iter().map(|snippet| (snippet.name, snippet.text)).collect::<Vec<_>>(),
         other => panic!("expected the snippet list, got {other:?}"),
     };
     let pair = |name: &str, text: &str| (name.to_string(), text.to_string());
@@ -209,20 +233,21 @@ fn snippets_are_saved_by_name_and_removed_as_a_whole_list() {
     assert_eq!(settings.act(Act::EditSnippet("Address".into())), None);
     assert_eq!((settings.typed.snippet_name.as_str(), settings.typed.snippet_text.as_str()), ("Address", "1 Main St"));
     settings.act(Act::Type(Field::SnippetText, "2 Side St".into()));
-    assert_eq!(list(settings.act(Act::SaveSnippet)), [pair("Address", "2 Side St"), pair("Sign-off", "Thanks")]);
+    assert_eq!(list(reviewed(&mut settings, Act::SaveSnippet)), [pair("Address", "2 Side St"), pair("Sign-off", "Thanks")]);
+    settings.act(Act::Type(Field::SnippetName, String::new()));
     // An empty name or text sends nothing.
     settings.act(Act::Type(Field::SnippetText, "text".into()));
     assert_eq!(settings.act(Act::SaveSnippet), None);
     settings.act(Act::Type(Field::SnippetName, "Name".into()));
     settings.act(Act::Type(Field::SnippetText, "  ".into()));
     assert_eq!(settings.act(Act::SaveSnippet), None);
-    assert_eq!(list(settings.act(Act::RemoveSnippet("Sign-off".into()))), [pair("Address", "1 Main St")]);
+    assert_eq!(list(reviewed(&mut settings, Act::RemoveSnippet("Sign-off".into()))), [pair("Address", "1 Main St")]);
 }
 
 #[test]
 fn a_snippet_s_trigger_is_optional_and_checked_before_it_is_sent() {
     let triggers = |sent: Option<Send>| match sent {
-        Some(Send::Snippets(list)) => list.into_iter().map(|snippet| (snippet.name, snippet.trigger)).collect::<Vec<_>>(),
+        Some(Send::Snippets(list, _)) => list.into_iter().map(|snippet| (snippet.name, snippet.trigger)).collect::<Vec<_>>(),
         other => panic!("expected the snippet list, got {other:?}"),
     };
     let mut settings = live();
@@ -237,8 +262,10 @@ fn a_snippet_s_trigger_is_optional_and_checked_before_it_is_sent() {
         assert!(html(SettingsPage::NotesMemory, settings.clone()).contains(problem));
     }
     settings.act(Act::Type(Field::SnippetTrigger, " ;zoom ".into()));
-    assert_eq!(triggers(settings.act(Act::SaveSnippet)).last(), Some(&("Zoom".to_string(), Some(";zoom".to_string()))));
+    let saved = settings.act(Act::SaveSnippet).unwrap();
+    assert_eq!(triggers(Some(saved.clone())).last(), Some(&("Zoom".to_string(), Some(";zoom".to_string()))));
     assert_eq!(settings.refused.get("snippets"), None);
+    assert!(settings.finish_change(saved, Ok(())));
     assert_eq!(settings.typed.snippet_trigger, "");
     // A snippet saved without a trigger has none, and picking a saved one shows its trigger.
     settings.heard_snippets(Ok(Some(vec![Snippet { name: "Address".into(), text: "1 Main St".into(), trigger: Some(";addr".into()) }])));
@@ -246,7 +273,7 @@ fn a_snippet_s_trigger_is_optional_and_checked_before_it_is_sent() {
     settings.act(Act::EditSnippet("Address".into()));
     assert_eq!(settings.typed.snippet_trigger, ";addr");
     settings.act(Act::Type(Field::SnippetTrigger, "".into()));
-    assert_eq!(triggers(settings.act(Act::SaveSnippet)), [("Address".to_string(), None)]);
+    assert_eq!(triggers(reviewed(&mut settings, Act::SaveSnippet)), [("Address".to_string(), None)]);
 }
 
 #[test]
@@ -363,7 +390,7 @@ fn app_rules_send_the_whole_rule_with_one_switch_turned() {
     assert_eq!(press("app_rule:Slack:record"), slack(false, true, true, "Work chat"));
     assert_eq!(press("app_rule:Slack:pictures"), slack(true, false, true, "Work chat"));
     assert_eq!(press("app_rule:Slack:call_audio"), slack(true, true, false, "Work chat"));
-    assert_eq!(press("app_rule_removed:Slack"), json!({"kind": "app_rule_removed", "value": "Slack"}));
+    assert_eq!(setting(reviewed(&mut settings, Act::Press("app_rule_removed:Slack".into()))), json!({"kind": "app_rule_removed", "value": "Slack"}));
     // A switch sends the instructions on screen, so it cannot undo an edit that was saved a moment before it.
     settings.act(Act::Type(Field::Instructions("Slack".into()), "Team chat".into()));
     assert_eq!(setting(settings.act(Act::Press("app_rule:Slack:record".into()))), slack(false, true, true, "Team chat"));
@@ -507,7 +534,7 @@ fn each_change_goes_to_its_own_route() {
         ("post".into(), "/control/menu-icon-image".into(), json!({"state": "inactive", "source_path": "/tmp/icon.png"}))
     );
     assert_eq!(
-        sent(settings.act(Act::RemoveSnippet("Sign-off".into()))),
+        sent(reviewed(&mut settings, Act::RemoveSnippet("Sign-off".into()))),
         ("put".into(), "/control/snippets".into(), json!({"snippets": [{"name": "Address", "text": "1 Main St"}]}))
     );
     settings.act(Act::Type(Field::Goals, "Hire a designer".into()));
@@ -650,11 +677,11 @@ fn a_failed_read_keeps_the_refusals_and_says_what_failed() {
 #[test]
 fn the_running_config_replaces_what_is_shown_and_asks_for_the_rest_once() {
     let mut settings = Settings::default();
-    assert!(settings.heard(values()), "snippets and goals are not read");
-    assert!(!settings.heard(values()));
+    assert_eq!(settings.heard(values()), Refresh::Lists);
+    assert_eq!(settings.heard(values()), Refresh::None);
     let mut changed = values();
     changed.capture_mode = "continuous".into();
-    assert!(!settings.heard(changed.clone()));
+    assert_eq!(settings.heard(changed.clone()), Refresh::None);
     assert_eq!(settings.live(), Some(&changed));
 }
 
@@ -708,15 +735,38 @@ fn the_app_page_says_when_macos_has_the_login_item_off() {
 fn a_refused_press_is_said_on_the_row_that_holds_the_pressed_control_and_on_no_other() {
     let rows: Vec<Row> = layout(&values()).into_iter().flat_map(|(_, rows)| rows).collect();
     let mut pressed = 0;
+    let mut removals = Vec::new();
     for row in &rows {
         for pick in picks(row.control.clone()).into_iter().filter(|pick| pick.allowed) {
-            let under = live().act(Act::Press(pick.id.clone())).unwrap_or_else(|| panic!("{} cannot be pressed", pick.id)).kind();
+            let mut settings = live();
+            let sent = settings.act(Act::Press(pick.id.clone()));
+            let change = if matches!(pick.kind, "app_rule_removed" | "excluded_apps_removed" | "spoken_languages") {
+                assert_eq!(sent, None, "{} sent before approval", pick.id);
+                let review = settings.review.as_ref().expect("removal needs approval");
+                assert_eq!(review.trigger, pick.id);
+                let expected = Send::Setting { kind: pick.kind, under: pick.under, value: pick.value };
+                assert_eq!(review.change, expected);
+                let id = settings.review_id;
+                let approved = settings.act(Act::Confirm(id)).expect("approved removal must send");
+                assert_eq!(approved, expected);
+                assert_eq!(settings.act(Act::Confirm(id)), None);
+                removals.push(pick.id.clone());
+                approved
+            } else {
+                assert!(settings.review.is_none(), "{} unexpectedly needs approval", pick.id);
+                sent.unwrap_or_else(|| panic!("{} cannot be pressed", pick.id))
+            };
+            let under = change.kind();
+            assert!(!settings.sent(under, Err(anyhow::anyhow!("refused"))));
+            assert_eq!(settings.refused.get(under).map(String::as_str), Some("refused"));
             let shown_on: Vec<&str> = rows.iter().filter(|row| row.kinds.contains(&under)).map(|row| row.label).collect();
             assert_eq!(shown_on, [row.label], "a refused press of {} is stored under {under}", pick.id);
             pressed += 1;
         }
     }
-    assert!(pressed > 20, "{pressed}");
+    removals.sort();
+    assert_eq!(removals, ["app_rule_removed:Slack", "excluded_apps_removed:Notes App", "spoken_languages:remove:english", "spoken_languages:remove:hindi"]);
+    assert!(pressed >= 60, "{pressed}");
 }
 
 #[test]
@@ -735,4 +785,436 @@ fn about_has_its_own_page_and_says_what_misa_is_its_version_and_who_made_it() {
         assert!(drawn.contains(words), "{words}");
     }
     assert!(!html(SettingsPage::App, live()).contains("Made by"));
+}
+
+#[test]
+fn settings_reviews_expire_on_cancel_edit_refresh_or_target_change() {
+    for action in [
+        Act::Press("spoken_languages:remove:hindi".into()),
+        Act::Press("excluded_apps_removed:Notes App".into()),
+        Act::Press("app_rule_removed:Slack".into()),
+        Act::RemoveSnippet("Address".into()),
+        Act::SaveSnippet,
+    ] {
+        let mut state = live();
+        state.act(Act::EditSnippet("Address".into()));
+        state.act(Act::Type(Field::SnippetText, "Changed".into()));
+        let draft = state.typed.clone();
+        assert_eq!(state.act(action.clone()), None);
+        let first = state.review_id;
+        assert!(state.review.is_some());
+        assert_eq!(state.act(Act::Cancel(first)), None);
+        assert_eq!(state.act(Act::Confirm(first)), None);
+        assert_eq!(state.typed, draft);
+        for invalidate in 0..5 {
+            let mut state = state.clone();
+            assert_eq!(state.act(action.clone()), None);
+            let id = state.review_id;
+            match invalidate {
+                0 => assert_eq!(state.act(Act::Type(Field::SnippetText, "Another".into())), None),
+                1 => assert_eq!(state.act(Act::RemoveSnippet("Sign-off".into())), None),
+                2 => state.shown = Shown::Reading,
+                3 => state.snippets.as_mut().unwrap().reverse(),
+                _ => { state.read(Ok(Some(values())), Path::new("/nowhere")); }
+            }
+            assert_eq!(state.act(Act::Confirm(id)), None);
+        }
+        assert!(reviewed(&mut state, action).is_some());
+    }
+}
+
+#[test]
+fn saved_snippets_require_unique_targets_and_an_idle_sender() {
+    let mut state = live();
+    let remove = Act::RemoveSnippet("Address".into());
+    assert_eq!(state.act(remove.clone()), None);
+    let busy = state.sends.start(Send::Goals("Draft".into()));
+    assert!(busy.is_some());
+    assert_eq!(state.act(Act::Confirm(state.review_id)), None);
+    assert_eq!(state.sends.ended(true), None);
+    let list = state.snippets.as_mut().unwrap();
+    list.push(list[0].clone());
+    assert_eq!(state.act(remove), None);
+    assert!(state.review.is_none());
+    assert_eq!(state.act(Act::RemoveSnippet("Missing".into())), None);
+    assert!(state.review.is_none());
+}
+
+pub(crate) fn sample(name: &str, body: &str) {
+    use crate::window_prefs::{Theme, WindowPrefs};
+    for theme in [Theme::Light, Theme::Dark] {
+        let prefs = WindowPrefs { theme, ..WindowPrefs::default() };
+        crate::page::keep_case(name, format!(r#"<div class="flex h-full">{body}</div>"#), &prefs);
+    }
+}
+
+#[test]
+fn settings_views_show_live_offline_and_review_controls() {
+    for (page, name) in [
+        (SettingsPage::Recording, "recording"),
+        (SettingsPage::CallsVoice, "calls-voice"),
+        (SettingsPage::NotesMemory, "notes-memory"),
+        (SettingsPage::App, "app"),
+        (SettingsPage::About, "about"),
+    ] {
+        let mut state = live();
+        let body = html(page, state.clone());
+        assert!(body.contains(page.title()));
+        sample(&format!("settings-{name}"), &body);
+        state.shown = Shown::FromFile(values());
+        state.snippets = None;
+        let body = html(page, state);
+        assert!(body.contains("open Misa to change them"));
+        sample(&format!("offline-{name}"), &body);
+    }
+    let mut state = live();
+    state.act(Act::EditSnippet("Address".into()));
+    state.act(Act::Type(Field::SnippetText, "Changed".into()));
+    assert_eq!(state.act(Act::SaveSnippet), None);
+    let body = html(SettingsPage::NotesMemory, state);
+    assert!(body.contains("Replace Address") && body.contains("Cancel"));
+    sample("replace-snippet", &body);
+}
+
+#[test]
+fn snippet_changes_never_queue_an_older_list() {
+    let mut state = live();
+    let old = state.snippets.clone();
+    let version = state.begin_snippets();
+    let removal = reviewed(&mut state, Act::RemoveSnippet("Address".into())).unwrap();
+    let change = state.sends.start(removal).unwrap();
+    state.act(Act::Type(Field::SnippetName, "New".into()));
+    state.act(Act::Type(Field::SnippetText, "Third".into()));
+    assert_eq!(state.act(Act::SaveSnippet), None, "older list submitted while saving");
+    assert!(state.finish_change(change, Ok(())));
+    assert_eq!(state.sends.ended(true), None);
+    state.finish_snippets(version, Ok(old));
+    let Some(Send::Snippets(list, _)) = state.act(Act::SaveSnippet) else { panic!("expected next list") };
+    assert_eq!(list.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Sign-off", "New"]);
+}
+
+#[test]
+fn refused_replacement_retains_the_draft_for_retry() {
+    let mut state = live();
+    state.act(Act::EditSnippet("Address".into()));
+    state.act(Act::Type(Field::SnippetText, "Replacement".into()));
+    let draft = state.typed.clone();
+    let replacement = reviewed(&mut state, Act::SaveSnippet).unwrap();
+    let change = state.sends.start(replacement).unwrap();
+    assert!(!state.finish_change(change.clone(), Err(anyhow::anyhow!("Not saved"))));
+    assert_eq!(state.sends.ended(false), None);
+    assert_eq!(state.typed, draft, "refusal lost the edited snippet");
+    assert_eq!(reviewed(&mut state, Act::SaveSnippet), Some(change));
+}
+
+#[test]
+fn app_and_language_fields_have_visible_names() {
+    let recording = html(SettingsPage::Recording, live());
+    let voice = html(SettingsPage::CallsVoice, live());
+    for id in ["add-app-field", "add-rule-app-field", "instructions-Slack", "add-language-field"] {
+        let label = format!("for=\"{id}\"");
+        assert!(recording.contains(&label) || voice.contains(&label), "missing label {id}");
+    }
+}
+
+#[test]
+fn adding_a_rule_never_replaces_an_existing_privacy_choice() {
+    let mut state = live();
+    let mut saved = values();
+    saved.apps.get_mut("Slack").unwrap().record = false;
+    state.read(Ok(Some(saved)), Path::new("/nowhere"));
+    state.act(Act::Type(Field::RuleApp, " slack ".into()));
+    assert_eq!(state.act(Act::Add(Adds::RuleApp)), None, "adding an existing app enabled recording");
+    assert_eq!(state.typed.rule_app, " slack ");
+    assert!(!state.live().unwrap().apps["Slack"].record);
+}
+
+#[test]
+fn adding_a_language_never_restores_a_removed_language() {
+    let mut state = live();
+    let version = state.begin_read();
+    let removal = reviewed(&mut state, Act::Press("spoken_languages:remove:hindi".into())).unwrap();
+    let change = state.sends.start(removal).unwrap();
+    state.act(Act::Type(Field::Language, "Tamil".into()));
+    assert_eq!(state.act(Act::Add(Adds::Language)), None, "language add queued the old list");
+    assert!(state.finish_change(change, Ok(())));
+    assert_eq!(state.sends.ended(true), None);
+    assert!(!state.finish_read(version, Ok(Some(values())), Path::new("/nowhere")));
+    assert_eq!(state.heard(values()), Refresh::None);
+    assert_eq!(state.act(Act::Add(Adds::Language)), None);
+    let accepted = state.live().unwrap().clone();
+    assert_eq!(accepted.spoken_languages, vec!["english"]);
+    let latest = state.begin_read();
+    assert!(state.finish_read(latest, Ok(Some(accepted)), Path::new("/nowhere")));
+    assert_eq!(setting(state.act(Act::Add(Adds::Language))), json!({"kind":"spoken_languages","value":["english","Tamil"]}));
+}
+
+#[test]
+fn successful_snippet_write_preserves_a_newer_draft() {
+    let mut state = live();
+    state.act(Act::EditSnippet("Address".into()));
+    state.act(Act::Type(Field::SnippetText, "Replacement".into()));
+    let request = reviewed(&mut state, Act::SaveSnippet).unwrap();
+    let change = state.sends.start(request).unwrap();
+    state.act(Act::Type(Field::SnippetText, "Still typing".into()));
+    assert!(state.finish_change(change, Ok(())));
+    assert_eq!(state.sends.ended(true), None);
+    assert_eq!(state.typed.snippet_text, "Still typing");
+    assert_eq!(state.snippets.unwrap()[0].text, "Replacement");
+}
+
+#[test]
+fn a_second_switch_cannot_restore_recording_and_blur_cannot_restore_a_rule() {
+    let mut state = live();
+    let record = state.act(Act::Press("app_rule:Slack:record".into())).unwrap();
+    let first = state.sends.start(record).unwrap();
+    let pictures = Act::Press("app_rule:Slack:pictures".into());
+    assert_eq!(state.act(pictures.clone()), None, "old rule submitted while saving");
+    assert!(state.finish_change(first, Ok(())));
+    assert_eq!(state.sends.ended(true), None);
+    assert_eq!(state.act(pictures.clone()), None);
+    let mut fresh = values();
+    fresh.apps.get_mut("Slack").unwrap().record = false;
+    let version = state.begin_read();
+    assert!(state.finish_read(version, Ok(Some(fresh)), Path::new("/nowhere")));
+    assert_eq!(setting(state.act(pictures))["value"]["record"], false);
+    let remove = reviewed(&mut state, Act::Press("app_rule_removed:Slack".into())).unwrap();
+    let request = state.sends.start(remove).unwrap();
+    state.act(Act::Type(Field::Instructions("Slack".into()), "Keep this draft".into()));
+    let blur = Act::SaveInstructions("Slack".into());
+    assert_eq!(state.act(blur.clone()), None);
+    assert!(state.finish_change(request, Ok(())));
+    assert_eq!(state.sends.ended(true), None);
+    assert_eq!(state.act(blur.clone()), None);
+    let mut fresh = values();
+    fresh.apps.remove("Slack");
+    let version = state.begin_read();
+    assert!(state.finish_read(version, Ok(Some(fresh)), Path::new("/nowhere")));
+    assert_eq!(state.heard(values()), Refresh::Settings);
+    assert_eq!(state.act(blur), None);
+    assert_eq!(state.typed.instructions["Slack"], "Keep this draft");
+}
+
+#[test]
+fn an_older_shell_poll_cannot_restore_a_language_after_reload() {
+    let mut state = live();
+    let removal = reviewed(&mut state, Act::Press("spoken_languages:remove:hindi".into())).unwrap();
+    let request = state.sends.start(removal).unwrap();
+    assert!(state.finish_change(request, Ok(())));
+    state.sends.ended(true);
+    let version = state.begin_read();
+    let mut fresh = values();
+    fresh.spoken_languages = vec!["english".into()];
+    assert!(state.finish_read(version, Ok(Some(fresh)), Path::new("/nowhere")));
+    let accepted = state.live().unwrap().clone();
+    assert_eq!(state.heard(values()), Refresh::Settings);
+    state.act(Act::Type(Field::Language, "Tamil".into()));
+    assert_eq!(state.act(Act::Add(Adds::Language)), None);
+    let latest = state.begin_read();
+    assert!(state.finish_read(latest, Ok(Some(accepted)), Path::new("/nowhere")));
+    assert_eq!(setting(state.act(Act::Add(Adds::Language)))["value"], json!(["english", "Tamil"]));
+}
+
+#[test]
+fn switching_snippets_mounts_a_fresh_cancel_and_rejects_old_approval() {
+    use crate::app::shared_sample::{activate, click, target};
+    use dioxus::html::{set_event_converter, SerializedHtmlEventConverter};
+    use std::{cell::RefCell, rc::Rc};
+    type Changes = Rc<RefCell<Vec<Send>>>;
+    fn fixture() -> Element {
+        let changes = use_context::<Changes>();
+        let mut state = use_signal(live);
+        rsx! {
+            SettingsView {
+                page: SettingsPage::NotesMemory,
+                settings: state(),
+                appearance: rsx! {},
+                on: move |act| {
+                    if let Some(change) = state.write().act(act) {
+                        changes.borrow_mut().push(change);
+                    }
+                }
+            }
+        }
+    }
+    set_event_converter(Box::new(SerializedHtmlEventConverter));
+    let changes = Changes::default();
+    let mut dom = VirtualDom::new(fixture);
+    dom.insert_any_root_context(Box::new(changes.clone()));
+    let first = dom.rebuild_to_vec();
+    let address = target(&first, "remove-snippet:Address");
+    let sign_off = target(&first, "remove-snippet:Sign-off");
+    let start = activate(&mut dom, address);
+    sample("snippet-first", &dioxus_ssr::render(&dom));
+    click(&dom, sign_off);
+    let replaced = activate(&mut dom, target(&start, "Remove Address after review"));
+    assert!(changes.borrow().is_empty());
+    let body = dioxus_ssr::render(&dom);
+    assert!(body.contains("data-misa-review=\"remove-snippet:Sign-off\""));
+    sample("snippet-second", &body);
+    activate(&mut dom, target(&replaced, "Cancel"));
+    assert!(changes.borrow().is_empty());
+    let prompt = activate(&mut dom, sign_off);
+    let confirm = target(&prompt, "Remove Sign-off after review");
+    click(&dom, confirm);
+    activate(&mut dom, confirm);
+    assert!(matches!(changes.borrow().as_slice(), [Send::Snippets(list, None)] if list.len() == 1 && list[0].name == "Address"));
+}
+
+#[test]
+fn a_shell_change_blocks_writes_from_old_rules_and_languages_until_readback() {
+    let mut state = live();
+    let mut fresh = values();
+    fresh.apps.get_mut("Slack").unwrap().record = false;
+    fresh.spoken_languages = vec!["english".into()];
+    let older = state.begin_read();
+    assert_eq!(state.heard(fresh.clone()), Refresh::Settings);
+    let latest = state.begin_read();
+    state.act(Act::Type(Field::Language, "Tamil".into()));
+    let pictures = Act::Press("app_rule:Slack:pictures".into());
+    assert_eq!(state.act(pictures.clone()), None);
+    assert_eq!(state.act(Act::Add(Adds::Language)), None);
+    assert_eq!(state.typed.language, "Tamil");
+    for id in ["app_rule_removed:Slack", "spoken_languages:remove:hindi", "excluded_apps_removed:Notes App"] {
+        assert_eq!(state.act(Act::Press(id.into())), None);
+        assert!(state.review.is_none());
+    }
+    state.act(Act::Type(Field::Instructions("Slack".into()), "New draft".into()));
+    assert_eq!(state.act(Act::SaveInstructions("Slack".into())), None);
+    assert!(!state.finish_read(older, Ok(Some(values())), Path::new("/nowhere")));
+    assert_eq!(state.act(pictures.clone()), None);
+    assert!(state.finish_read(latest, Ok(Some(fresh)), Path::new("/nowhere")));
+    let rule = setting(state.act(pictures));
+    assert_eq!(rule["value"]["record"], false);
+    assert_eq!(rule["value"]["instructions"], "New draft");
+    assert_eq!(setting(state.act(Act::Add(Adds::Language)))["value"], json!(["english", "Tamil"]));
+}
+
+#[test]
+fn toggling_shortcut_listening_does_not_send_a_setting() {
+    use crate::app::shared_sample::{activate, target};
+    use dioxus::html::{set_event_converter, SerializedHtmlEventConverter};
+    fn fixture() -> Element {
+        rsx! {
+            SettingsView {
+                page: SettingsPage::App,
+                settings: live(),
+                appearance: rsx! {},
+                on: |_| -> () { panic!("listening alone should not change settings") },
+            }
+        }
+    }
+    set_event_converter(Box::new(SerializedHtmlEventConverter));
+    let mut dom = VirtualDom::new(fixture);
+    let button = target(&dom.rebuild_to_vec(), "key:voice");
+    activate(&mut dom, button);
+    let listening = dioxus_ssr::render(&dom);
+    assert!(listening.contains("Press the new key"));
+    sample("shortcut-listening", &listening);
+    activate(&mut dom, button);
+    assert!(!dioxus_ssr::render(&dom).contains("Press the new key"));
+}
+
+#[test]
+fn overlapping_shortcut_voice_and_quiet_hours_edits_wait_for_fresh_values() {
+    for (first, second, key) in [
+        ("shortcuts:selection_popup", "shortcuts:snippet_picker", Some("palette_key")),
+        ("voice:Toggle", "voice:spoken_replies", Some("voice")),
+        ("notifications", "notifications:quiet_end:07:00", None),
+    ] {
+        let mut state = live();
+        let change = state.act(Act::Press(first.into())).unwrap();
+        let request = state.sends.start(change).unwrap();
+        let next = Act::Press(second.into());
+        let record = key.map(|name| Act::RecordKey(name, "Command+K".into()));
+        assert_eq!(state.act(next.clone()), None, "{first} still saving");
+        if let Some(act) = record.clone() {
+            assert_eq!(state.act(act), None);
+        }
+        assert!(state.finish_change(request, Ok(())));
+        assert_eq!(state.sends.ended(true), None);
+        assert_eq!(state.act(next.clone()), None, "{first} awaiting readback");
+        if let Some(act) = record.clone() {
+            assert_eq!(state.act(act), None);
+        }
+        let mut fresh = values();
+        fresh.shortcuts.selection_popup = false;
+        fresh.voice.mode = misa_config::DictationMode::Toggle;
+        fresh.notifications.enabled = false;
+        let version = state.begin_read();
+        assert!(state.finish_read(version, Ok(Some(fresh)), Path::new("/nowhere")));
+        let value = setting(state.act(next));
+        match first {
+            "shortcuts:selection_popup" => {
+                assert_eq!(value["value"]["selection_popup"], false);
+                assert_eq!(value["value"]["snippet_picker"], false);
+                let Some(Send::ShortcutKey { value, .. }) = state.act(record.unwrap()) else { panic!("missing key change") };
+                assert_eq!(value["selection_popup"], false);
+            }
+            "voice:Toggle" => {
+                assert_eq!(value["value"]["mode"], "toggle");
+                assert_eq!(setting(state.act(record.unwrap()))["value"]["mode"], "toggle");
+            }
+            _ => assert_eq!(value["value"]["enabled"], false),
+        }
+    }
+}
+
+#[test]
+fn a_late_shell_poll_cannot_restore_shortcuts_voice_or_notifications() {
+    for id in ["shortcuts:snippet_picker", "voice:spoken_replies", "notifications:quiet_end:07:00"] {
+        let mut state = live();
+        let mut fresh = values();
+        match id {
+            "shortcuts:snippet_picker" => fresh.shortcuts.selection_popup = false,
+            "voice:spoken_replies" => fresh.voice.mode = misa_config::DictationMode::Toggle,
+            _ => fresh.notifications.enabled = false,
+        }
+        let version = state.begin_read();
+        assert!(state.finish_read(version, Ok(Some(fresh.clone())), Path::new("/nowhere")));
+        assert_eq!(state.heard(values()), Refresh::Settings, "{id}");
+        assert_eq!(state.live(), Some(&fresh));
+        let next = Act::Press(id.into());
+        assert_eq!(state.act(next.clone()), None);
+        assert_eq!(state.act(Act::RecordKey("voice", "Command+K".into())), None);
+        let latest = state.begin_read();
+        assert!(state.finish_read(latest, Ok(Some(fresh)), Path::new("/nowhere")));
+        let change = setting(state.act(next));
+        match id {
+            "shortcuts:snippet_picker" => assert_eq!(change["value"]["selection_popup"], false),
+            "voice:spoken_replies" => assert_eq!(change["value"]["mode"], "toggle"),
+            _ => assert_eq!(change["value"]["enabled"], false),
+        }
+    }
+}
+
+#[test]
+fn app_appearance_remains_available_during_reads_and_failures() {
+    use crate::pages::appearance::AppearanceView;
+    use crate::window_prefs::{Theme, WindowPrefs};
+
+    #[component]
+    fn AppSample(settings: Settings, prefs: WindowPrefs) -> Element {
+        rsx! { SettingsView {
+            page: SettingsPage::App, settings,
+            appearance: rsx! { AppearanceView { prefs, on: |_| {} } },
+            on: |_| {}
+        } }
+    }
+    for (case, shown, message) in [
+        ("app-appearance", Shown::Live(values()), "Start at login"),
+        ("app-reading", Shown::Reading, "Reading settings"),
+        ("app-failed", Shown::Failed("Cannot read settings".into()), "Cannot read settings"),
+        ("app-offline", Shown::FromFile(values()), "open Misa to change them"),
+    ] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let prefs = WindowPrefs { theme, ..WindowPrefs::default() };
+            let settings = Settings { shown: shown.clone(), ..Settings::default() };
+            let mut dom = VirtualDom::new_with_props(AppSample, AppSampleProps { settings, prefs });
+            dom.rebuild_in_place();
+            let body = dioxus_ssr::render(&dom);
+            assert!(body.contains(message) && body.contains("data-pick=\"data-theme:"), "{case}");
+            crate::page::keep_case(case, format!(r#"<div class="flex h-full">{body}</div>"#), &prefs);
+        }
+    }
 }

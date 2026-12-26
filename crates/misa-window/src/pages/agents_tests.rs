@@ -124,7 +124,7 @@ fn remove_runs_for_one_agent_only_after_the_confirm() {
     assert!(agents.change.is_none() && agents.asking_remove.is_none(), "Cancel ran a removal");
 
     agents.act(Act::Remove("claude".into()));
-    let work = agents.act(Act::Remove("claude".into()));
+    let work = agents.act(Act::ConfirmRemove(agents.review_id));
     assert!(!html(agents.clone()).contains(r#"id="remove-claude""#), "Remove hides while it runs");
     carry_out(&mut agents, work, folder.path(), Some(&misa));
     assert_eq!(runs(folder.path()), "install-skills --remove --agent claude\ninstall-skills --list\n");
@@ -198,7 +198,7 @@ fn a_draft_goes_to_a_cloud_runner_only_after_a_confirm_that_names_its_service() 
     let page = html(agents.clone());
     assert!(page.contains("Send what Misa recorded in the last 60 minutes to Anthropic?") && page.contains("Send to Anthropic"), "{page}");
 
-    let work = agents.act(Act::SendDraft);
+    let work = agents.act(Act::SendDraft(agents.draft_id));
     carry_out(&mut agents, work, &misa.data_dir(), None);
     let sent = posts(&misa);
     assert_eq!(sent.len(), 1);
@@ -216,8 +216,8 @@ fn cancelling_the_cloud_ask_sends_nothing() {
     let work = agents.act(Act::Draft(30));
     carry_out(&mut agents, work, &misa.data_dir(), None);
     assert_eq!(agents.draft_ask.as_ref().map(|ask| ask.service), Some("OpenAI"));
-    assert!(agents.act(Act::CancelDraft).is_empty());
-    assert!(agents.act(Act::SendDraft).is_empty(), "nothing is left to send after Cancel");
+    assert!(agents.act(Act::CancelDraft(agents.draft_id)).is_empty());
+    assert!(agents.act(Act::SendDraft(agents.draft_id)).is_empty(), "nothing is left to send after Cancel");
     assert!(posts(&misa).is_empty());
 }
 
@@ -250,6 +250,8 @@ fn a_draft_is_refused_in_words_when_it_cannot_start() {
         assert_eq!(agents.draft_status, Some(DraftStatus::Refused(words.into())));
         assert_eq!(agents.draft_name, "file-expenses", "a refused draft keeps its name");
     }
+    agents.act(Act::TypeName("x".into()));
+    agents.act(Act::Draft(30));
     let blocked = Done::Runner { name: "x".into(), minutes: 30, read: Ok(Some(Some(AskState { runner: "claude".into(), blocked: Some("Claude is not signed in.".into()) }))) };
     assert!(agents.done(blocked).is_empty());
     assert_eq!(agents.draft_status, Some(DraftStatus::Refused("Claude is not signed in.".into())));
@@ -334,4 +336,140 @@ fn a_skill_line_is_read_only_in_the_shape_misa_prints() {
     assert_eq!(Skill::read("Installing Misa's skill"), None);
     assert_eq!(Skill::read(""), None);
     assert_eq!(draft_stretch(30, 2_000_000), (200_000, 2_000_000));
+}
+
+#[test]
+fn repeating_remove_cannot_confirm_a_skill_change() {
+    let mut agents = Agents::default();
+    agents.done(Done::Listed(Outcome::Done { output: LIST.into(), printed: LIST.into() }));
+    for _ in 0..2 {
+        assert!(agents.act(Act::Remove("claude".into())).is_empty(), "repeated trigger removed the skill");
+    }
+    assert!(agents.change.is_none());
+    let id = agents.review_id;
+    assert!(agents.act(Act::ConfirmRemove(id - 1)).is_empty());
+    crate::pages::settings::tests::sample("agents-remove", &html(agents.clone()));
+    let mut hidden = agents.clone();
+    hidden.left();
+    assert!(hidden.act(Act::ConfirmRemove(id)).is_empty());
+    let mut uninstalled = agents.clone();
+    uninstalled.skills.clear();
+    assert!(uninstalled.act(Act::ConfirmRemove(id)).is_empty());
+    let work = agents.act(Act::ConfirmRemove(id));
+    assert!(matches!(work.as_slice(), [Do::Change { arguments, .. }] if arguments.as_slice() == ["install-skills", "--remove", "--agent", "claude"]));
+    assert!(agents.act(Act::ConfirmRemove(id)).is_empty());
+}
+
+#[test]
+fn leaving_invalidates_pending_agent_reads() {
+    let mut agents = Agents::default();
+    agents.act(Act::ShowToken);
+    agents.act(Act::TypeName("first".into()));
+    agents.act(Act::Draft(30));
+    agents.left();
+    agents.opened();
+    agents.done(Done::Token(Ok(Some(String::new()))));
+    agents.done(Done::Runner { name: "first".into(), minutes: 30, read: Ok(Some(Some(AskState { runner: "claude".into(), blocked: None }))) });
+    assert!(agents.token.is_none() && agents.draft_ask.is_none(), "prior visit restored private state");
+}
+
+#[test]
+fn changing_a_draft_expires_approval_and_keeps_new_edits() {
+    let mut agents = Agents::default();
+    agents.act(Act::TypeName("first".into()));
+    agents.act(Act::Draft(30));
+    agents.done(Done::Runner { name: "first".into(), minutes: 30, read: Ok(Some(Some(AskState { runner: "claude".into(), blocked: None }))) });
+    assert!(agents.draft_ask.is_some());
+    agents.act(Act::TypeName("second".into()));
+    assert!(agents.act(Act::SendDraft(agents.draft_id)).is_empty(), "edited draft kept prior consent");
+    agents.done(Done::Drafted("first".into(), Ok(())));
+    assert_eq!(agents.draft_name, "second");
+}
+
+#[test]
+fn identical_replacement_intents_reject_old_work_and_approval() {
+    let mut agents = Agents::default();
+    let first = agents.act(Act::ShowToken);
+    let current = agents.intent(&first[0]);
+    agents.left();
+    agents.opened();
+    agents.act(Act::ShowToken);
+    assert!(!current(&agents));
+    agents.act(Act::HideToken);
+
+    let runner = || Done::Runner {
+        name: "plan".into(), minutes: 30,
+        read: Ok(Some(Some(AskState { runner: "claude".into(), blocked: None }))),
+    };
+    agents.act(Act::TypeName("plan".into()));
+    let read = agents.act(Act::Draft(30));
+    let first_read = agents.intent(&read[0]);
+    agents.done(runner());
+    let old = agents.draft_id;
+    agents.act(Act::TypeName("other".into()));
+    agents.act(Act::TypeName("plan".into()));
+    agents.act(Act::Draft(30));
+    assert!(!first_read(&agents));
+    agents.done(runner());
+    assert!(agents.act(Act::SendDraft(old)).is_empty());
+    let id = agents.draft_id;
+    let send = agents.act(Act::SendDraft(id));
+    assert!(matches!(send.as_slice(), [Do::Draft(_)]));
+    assert!(agents.act(Act::SendDraft(id)).is_empty());
+    let active = agents.intent(&send[0]);
+    assert!(active(&agents));
+    agents.act(Act::TypeName("changed".into()));
+    assert!(!active(&agents));
+    agents.done(Done::Drafted("plan".into(), Ok(())));
+    assert_eq!(agents.draft_name, "changed");
+    assert!(html(agents).contains("for=\"draft-name\""));
+}
+
+#[test]
+fn a_completed_skill_change_invalidates_lists_from_before_completion() {
+    let mut agents = Agents::default();
+    let installed = || Done::Listed(Outcome::Done { output: LIST.into(), printed: LIST.into() });
+    agents.done(installed());
+    agents.act(Act::Remove("claude".into()));
+    assert_eq!(agents.act(Act::ConfirmRemove(agents.review_id)).len(), 1);
+    agents.left();
+    agents.opened();
+    let earlier = agents.intent(&Do::List);
+    agents.done(installed());
+    let changed = || Done::Changed("Remove".into(), Outcome::Done { output: String::new(), printed: String::new() });
+    let mut away = agents.clone();
+    away.left();
+    assert!(away.finish(changed(), false, false).is_empty());
+    assert!(away.list.is_none() && away.skills.is_empty() && !away.changing());
+    assert!(away.opened().contains(&Do::List));
+    let refresh = agents.finish(changed(), false, true);
+    assert!(!agents.can_remove("claude"), "previous list still permits removal");
+    assert!(!earlier(&agents), "older list can still replace the new snapshot");
+    assert!(refresh.contains(&Do::List));
+    let latest = agents.intent(&Do::List);
+    agents.finish(Done::Listed(Outcome::Done { output: String::new(), printed: String::new() }), latest(&agents), true);
+    agents.finish(installed(), earlier(&agents), true);
+    assert!(!agents.can_remove("claude"));
+    agents.opened();
+    agents.done(installed());
+    assert!(agents.can_remove("claude"));
+}
+
+#[test]
+fn agent_read_states_keep_skills_visible_and_the_token_hidden() {
+    let mut agents = Agents::default();
+    agents.done(Done::Listed(Outcome::Done { output: LIST.into(), printed: LIST.into() }));
+    agents.done(Done::Trust(Ok(Some((Vec::new(), BTreeMap::new())))));
+    agents.done(Done::Drafts(Ok(Some(Vec::new()))));
+    let live = html(agents.clone());
+    assert!(live.contains("No agent reads yet.") && live.contains("remove-claude"));
+    assert!(!live.contains("token-copy"));
+    crate::pages::settings::tests::sample("agents-live", &live);
+
+    agents.done(Done::Trust(Ok(None)));
+    agents.done(Done::Drafts(Ok(None)));
+    let offline = html(agents);
+    assert!(offline.matches("Misa is not running").count() >= 2);
+    assert!(offline.contains("remove-claude") && !offline.contains("token-copy"));
+    crate::pages::settings::tests::sample("agents-offline", &offline);
 }

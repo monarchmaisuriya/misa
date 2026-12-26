@@ -373,6 +373,17 @@ fn a_number_outside_its_range_is_named_and_not_saved() {
 }
 
 #[test]
+fn removing_a_saved_word_waits_for_review_before_editing_or_saving() {
+    let mut page = Writing { shown: Shown::Live, ..Writing::default() };
+    page.edited.typos.ignore_words = vec!["First".into(), "Second".into()];
+    page.saved = page.edited.clone();
+    let work = page.act(Act::Remove { path: "/typos/ignore_words".into(), entry: "First".into() });
+    assert_eq!(page.edited.typos.ignore_words, ["First", "Second"], "word removed before review");
+    assert!(work.is_empty(), "save queued before review");
+    assert!(!page.saving);
+}
+
+#[test]
 fn list_entries_are_added_once_and_removed() {
     let misa = misa();
     let mut page = opened(&misa);
@@ -381,7 +392,9 @@ fn list_entries_are_added_once_and_removed() {
         press(&mut page, Act::Add("/typos/ignore_words".into()), &misa);
     }
     assert_eq!(page.edited.typos.ignore_words, ["Misa", "misa-dioxus"]);
-    press(&mut page, Act::Remove { path: "/typos/ignore_words".into(), index: 0 }, &misa);
+    press(&mut page, Act::Remove { path: "/typos/ignore_words".into(), entry: "Misa".into() }, &misa);
+    let review = page.review_id;
+    press(&mut page, Act::ConfirmRemoval(review), &misa);
     assert_eq!(page.edited.typos.ignore_words, ["misa-dioxus"]);
 }
 
@@ -404,7 +417,9 @@ fn own_actions_are_added_edited_switched_and_removed() {
 
     press(&mut page, typed("/actions/custom/0/title", "Shout"), &misa);
     press(&mut page, Act::Flip("/actions/custom/0/enabled".into()), &misa);
-    press(&mut page, Act::RemoveAction(1), &misa);
+    press(&mut page, Act::RemoveAction("make_it_shout_2".into()), &misa);
+    let review = page.review_id;
+    press(&mut page, Act::ConfirmRemoval(review), &misa);
     assert_eq!(
         saved_body(&misa)["settings"]["actions"]["custom"],
         json!([{ "id": "make_it_shout", "title": "Shout", "instruction": "Rewrite the text in capital letters.", "enabled": false }])
@@ -444,6 +459,8 @@ fn an_app_rule_is_added_changed_and_removed_and_the_mode_is_picked() {
     press(&mut page, Act::Pick { path: "/apps/rules/com.apple.mail/insert".into(), value: "paste".into() }, &misa);
     press(&mut page, typed("/apps/rules/com.apple.mail/instructions", "Formal."), &misa);
     press(&mut page, Act::RemoveApp("com.apple.Notes".into()), &misa);
+    let review = page.review_id;
+    press(&mut page, Act::ConfirmRemoval(review), &misa);
     press(&mut page, Act::Pick { path: "/apps/mode".into(), value: "only_listed".into() }, &misa);
     assert!(html(page.clone()).contains("id=\"/apps/rules/com.apple.mail/instructions\""));
 
@@ -509,15 +526,18 @@ fn pausing_resuming_clearing_and_forgetting_each_use_their_route() {
     press(&mut page, Act::Ask(Ask::ClearStats), &misa);
     assert!(html(page.clone()).contains("Clear the counts?"));
     assert_eq!(misa.all_sent(), Vec::new());
-    press(&mut page, Act::Cancel, &misa);
+    let id = page.review_id;
+    press(&mut page, Act::Cancel(id), &misa);
     assert_eq!(page.asking, None);
     press(&mut page, Act::Ask(Ask::ClearStats), &misa);
-    press(&mut page, Act::Confirm, &misa);
+    let id = page.review_id;
+    press(&mut page, Act::Confirm(Ask::ClearStats, id), &misa);
     assert_eq!(misa.sent().0, "delete");
     assert_eq!(page.stats.as_ref().unwrap().total.shown, 0);
 
     press(&mut page, Act::Ask(Ask::Forget), &misa);
-    press(&mut page, Act::Confirm, &misa);
+    let id = page.review_id;
+    press(&mut page, Act::Confirm(Ask::Forget, id), &misa);
     assert_eq!(misa.sent(), ("delete".into(), "/control/writing/learned".into(), Value::Null));
     assert_eq!(page.status.as_ref().unwrap().learned, recorder::Learned { phrases: 0, names: 0 });
 }
@@ -642,3 +662,148 @@ fn the_look_group_offers_only_values_misa_takes_and_each_row_has_an_icon() {
     assert!(page.contains("aria-label=\"Look\"") && page.contains("id=\"/appearance/opacity:0.45\""), "the Look group is not drawn");
 }
 
+
+#[test]
+fn writing_reviews_bind_identity_and_revision_before_one_save() {
+    let mut base = Writing { shown: Shown::Live, ..Writing::default() };
+    base.edited.typos.ignore_words = vec!["First".into(), "Second".into()];
+    for id in ["first", "second"] {
+        base.edited.actions.custom.push(CustomAction {
+            id: id.into(), title: id.into(), instruction: "Rewrite this".into(), enabled: true,
+        });
+        base.edited.apps.rules.insert(format!("com.example.{id}"), AppRule::default());
+    }
+    base.saved = base.edited.clone();
+    base.typed.insert("/actions/custom/1/title".into(), "Unsent".into());
+    for action in [
+        Act::Remove { path: "/typos/ignore_words".into(), entry: "First".into() },
+        Act::RemoveAction("first".into()),
+        Act::RemoveApp("com.example.first".into()),
+    ] {
+        let mut state = base.clone();
+        assert!(state.act(action.clone()).is_empty());
+        assert!(state.removal.is_some());
+        assert_eq!(state.edited, base.edited);
+        let id = state.review_id;
+        for invalidate in 0..7 {
+            let mut stale = state.clone();
+            match invalidate {
+                0 => assert!(stale.act(Act::CancelRemoval(id)).is_empty()),
+                1 => stale.edited.actions.custom.reverse(),
+                2 => stale.edited.typos.ignore_words.reverse(),
+                3 => stale.shown = Shown::NotRunning,
+                4 => stale.saving = true,
+                5 => assert!(stale.act(Act::RemoveAction("second".into())).is_empty()),
+                _ => assert!(stale.act(draft("app", "example")).is_empty()),
+            }
+            let before = stale.edited.clone();
+            assert!(stale.act(Act::ConfirmRemoval(id)).is_empty());
+            assert_eq!(stale.edited, before);
+        }
+        let mut expected = state.edited.clone();
+        match action {
+            Act::Remove { .. } => { expected.typos.ignore_words.remove(0); }
+            Act::RemoveAction(_) => { expected.actions.custom.remove(0); }
+            Act::RemoveApp(app) => { expected.apps.rules.remove(&app); }
+            _ => unreachable!(),
+        }
+        let work = state.act(Act::ConfirmRemoval(id));
+        assert!(matches!(work.as_slice(), [Do::Save(value)] if value == &expected));
+        assert!(state.act(Act::ConfirmRemoval(id)).is_empty());
+        assert_eq!(state.edited, expected);
+        let index = expected.actions.custom.len() - 1;
+        assert_eq!(state.typed[&format!("/actions/custom/{index}/title")], "Unsent");
+    }
+    base.edited.typos.ignore_words.push("First".into());
+    base.edited.actions.custom.push(base.edited.actions.custom[0].clone());
+    for action in [
+        Act::Remove { path: "/typos/ignore_words".into(), entry: "First".into() },
+        Act::RemoveAction("first".into()),
+        Act::RemoveApp("missing".into()),
+    ] {
+        assert!(base.act(action).is_empty());
+        assert!(base.removal.is_none());
+    }
+}
+
+#[test]
+fn writing_view_shows_cancel_before_autosave() {
+    let mut state = Writing { shown: Shown::Live, ..Writing::default() };
+    state.edited.typos.ignore_words = vec!["First".into(), "Second".into()];
+    state.saved = state.edited.clone();
+    assert!(state.act(Act::Remove { path: "/typos/ignore_words".into(), entry: "First".into() }).is_empty());
+    let body = html(state.clone());
+    assert!(body.contains("Remove First?") && body.contains("Cancel"));
+    crate::pages::settings::tests::sample("writing-remove", &body);
+    let previous = state.review_id;
+    assert!(state.act(Act::Remove { path: "/typos/ignore_words".into(), entry: "Second".into() }).is_empty());
+    assert!(state.act(Act::ConfirmRemoval(previous)).is_empty());
+    let replaced = html(state.clone());
+    assert!(replaced.contains("Remove Second?") && !replaced.contains("Remove First?"));
+    crate::pages::settings::tests::sample("writing-second", &replaced);
+    state.act(Act::CancelRemoval(state.review_id));
+    let body = html(state);
+    assert!(!body.contains("Remove First?") && !body.contains("Remove Second?"));
+    crate::pages::settings::tests::sample("writing-cancelled", &body);
+}
+
+#[test]
+fn forget_cannot_approve_a_later_clear_request() {
+    let mut state = Writing { shown: Shown::Live, ..Writing::default() };
+    state.status = Some(serde_json::from_value(status()).unwrap());
+    state.stats = Some(serde_json::from_str(&stats(4)).unwrap());
+    state.act(Act::Ask(Ask::Forget));
+    let stale = Act::Confirm(Ask::Forget, state.review_id);
+    state.act(Act::Ask(Ask::ClearStats));
+    assert!(state.act(stale.clone()).is_empty(), "old approval cleared statistics");
+    let clear = Act::Confirm(Ask::ClearStats, state.review_id);
+    assert!(matches!(state.act(clear.clone()).as_slice(), [Do::ClearStats]));
+    assert!(state.act(clear).is_empty());
+    state.act(Act::Ask(Ask::Forget));
+    assert!(state.act(stale).is_empty());
+    let forget = Act::Confirm(Ask::Forget, state.review_id);
+    assert!(matches!(state.act(forget.clone()).as_slice(), [Do::Forget]));
+    assert!(state.act(forget).is_empty());
+}
+
+#[test]
+fn writing_inputs_have_visible_names() {
+    let body = html(Writing { shown: Shown::Live, ..Writing::default() });
+    for id in ["/suggestions/model", "action-title", "writing-app"] {
+        assert!(body.contains(&format!("for=\"{id}\"")), "missing label {id}");
+    }
+}
+
+#[test]
+fn writing_shows_the_current_read_state() {
+    for (name, shown, message) in [
+        ("writing-reading", Shown::Reading, "Reading writing help"),
+        ("writing-failed", Shown::Failed("Cannot read writing help".into()), "Cannot read writing help"),
+        ("writing-offline", Shown::NotRunning, "Open Misa to see and change writing help"),
+    ] {
+        let body = html(Writing { shown, ..Writing::default() });
+        assert!(body.contains(message), "{name}");
+        crate::pages::settings::tests::sample(name, &body);
+    }
+}
+
+#[test]
+fn writing_reports_pending_refused_and_saved_edits() {
+    let mut page = Writing { shown: Shown::Live, ..Writing::default() };
+    assert_eq!(page.act(Act::Flip("/enabled".into())).len(), 1);
+    let sent = page.edited.clone();
+    assert_eq!(page.save_state(), SaveState::Saving);
+    crate::pages::settings::tests::sample("writing-saving", &html(page.clone()));
+    let mut refused = page.clone();
+    assert!(refused.done(Done::Saved(sent.clone(), Err("Cannot save writing help".into()))).is_empty());
+    assert_eq!(refused.edited, sent);
+    let body = html(refused);
+    assert!(body.contains("Cannot save writing help"));
+    crate::pages::settings::tests::sample("writing-refused", &body);
+    let reply = serde_json::from_str(&state(&serde_json::to_value(&sent).unwrap())).unwrap();
+    assert!(page.done(Done::Saved(sent.clone(), Ok(reply))).is_empty());
+    assert_eq!(page.saved, sent);
+    let body = html(page);
+    assert!(body.contains("Saved</span>"));
+    crate::pages::settings::tests::sample("writing-saved", &body);
+}

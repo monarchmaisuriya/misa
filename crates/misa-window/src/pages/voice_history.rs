@@ -1,7 +1,8 @@
 //! Private dictations. The recorder owns the index. Only the window sees
 //! the paths a person chooses in the Mac's import and export dialogs.
 use crate::local_api;
-use crate::parts::Group;
+use crate::app::{Section, Shell};
+use crate::parts::{Confirm, Group};
 use crate::sound::{Sound, Speakers};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::Input;
@@ -28,6 +29,32 @@ enum Work {
     Import,
     Export(u64, bool),
     Copy(u64),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Review {
+    serial: u64,
+    pending: Option<Action>,
+}
+
+impl Review {
+    fn ask(&mut self, action: Action) {
+        self.serial += 1;
+        self.pending = Some(action);
+    }
+
+    fn clear(&mut self) {
+        self.serial += 1;
+        self.pending = None;
+    }
+
+    fn filter_changed(&mut self) { self.clear(); }
+
+    fn take(&mut self, serial: u64, action: Action, busy: bool) -> Option<Action> {
+        if busy || self.serial != serial || self.pending != Some(action) { return None; }
+        self.clear();
+        Some(action)
+    }
 }
 
 enum Request {
@@ -116,12 +143,23 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
     let mut transcribing = use_signal(|| None::<u64>);
     let mut query = use_signal(String::new);
     let mut favorites = use_signal(|| false);
-    let mut confirm = use_signal(|| None::<Action>);
+    let mut confirm = use_signal(Review::default);
+    let shell = use_context::<Shell>();
+    let visit = use_memo(move || ((shell.nav)().generation, (shell.get_started)()));
+    use_effect(move || {
+        let _ = visit();
+        confirm.write().clear();
+    });
+    let generation = visit().0;
+    let active = move || {
+        let nav = shell.nav.peek();
+        nav.open == Section::CallsVoice && nav.generation == generation && !*shell.get_started.peek()
+    };
     let mut player = use_signal(Speakers::default);
     let run = use_callback(move |work: Work| {
         if *busy.peek() { return; }
         busy.set(true);
-        confirm.set(None);
+        confirm.write().clear();
         let dir = dir.peek().clone();
         let target = match work {
             Work::Copy(id) | Work::Export(id, _) => history.peek().entries.iter().find(|e| e.id == id).cloned(),
@@ -181,7 +219,22 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
     let current = history.read();
     let enabled = current.enabled;
     let disabled = busy();
-    let pending = match confirm() { Some(Action::Keep(keep)) => keep, _ => current.keep };
+    let review = confirm();
+    let serial = review.serial;
+    let mut ask = move |action| {
+        if active() && !*busy.peek() && confirm.peek().serial == serial {
+            confirm.write().ask(action);
+        }
+    };
+    let cancel = move |_| {
+        if confirm.peek().serial == serial { confirm.write().clear(); }
+    };
+    let mut apply = move |action| {
+        if !active() { return; }
+        let approved = confirm.write().take(serial, action, *busy.peek());
+        if let Some(action) = approved { run.call(Work::Change(action)); }
+    };
+    let pending = match review.pending { Some(Action::Keep(keep)) => keep, _ => current.keep };
     let mut count = use_signal(|| 10usize);
     let found = current.entries.iter().filter(|e| matches(e, &query.read(), favorites())).collect::<Vec<_>>();
     rsx! {
@@ -217,11 +270,11 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
                 if enabled {
                     label { class: "flex flex-wrap items-center gap-2",
                         "Keep dictations"
-                        select { class: "h-8 rounded-md border border-input bg-transparent px-2", disabled,
+                        select { id: "voice-keep", class: "h-8 rounded-md border border-input bg-transparent px-2", disabled,
                             value: "{pending:?}",
                             onchange: move |event| {
                                 if let Some(&(keep, _)) = OPTIONS.iter().find(|(keep, _)| format!("{keep:?}") == event.value()) {
-                                    confirm.set(Some(Action::Keep(keep)));
+                                    ask(Action::Keep(keep));
                                 }
                             },
                             for (keep, label) in OPTIONS {
@@ -231,14 +284,15 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
                     }
                     p { class: "text-muted-foreground", "Cleanup runs when history opens or changes. Favorites and imports stay until deleted. Import up to 30 minutes per file." }
                 }
-                if let Some(Action::Keep(keep)) = confirm() {
-                    div { class: "flex flex-wrap items-center gap-2",
-                        for (option, label) in OPTIONS {
-                            if option == keep { "Apply “{label}”? Items outside this limit will be permanently deleted." }
+                if let Some(Action::Keep(keep)) = review.pending {
+                    for (option, label) in OPTIONS {
+                        if option == keep {
+                            Confirm { key: "{serial}", return_focus: "voice-keep",
+                                question: "Apply “{label}”? Items outside this limit will be permanently deleted.",
+                                yes: "Apply cleanup", destructive: true,
+                                on_cancel: cancel, on_yes: move |_| apply(Action::Keep(keep))
+                            }
                         }
-                        Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| confirm.set(None), "Cancel" }
-                        Button { variant: ButtonVariant::Destructive, size: ButtonSize::Sm,
-                            onclick: move |_| run.call(Work::Change(Action::Keep(keep))), "Apply cleanup" }
                     }
                 }
                 if !status.read().is_empty() {
@@ -251,10 +305,16 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
                     }
                 } else if !current.entries.is_empty() {
                     label { class: "flex flex-col gap-1", "Search transcripts"
-                        Input { value: query(), oninput: move |event: FormEvent| query.set(event.value()) }
+                        Input { value: query(), oninput: move |event: FormEvent| {
+                            confirm.write().filter_changed();
+                            query.set(event.value());
+                        } }
                     }
                     label { class: "flex items-center gap-2",
-                        input { r#type: "checkbox", checked: favorites(), onchange: move |event| favorites.set(event.checked()) }
+                        input { r#type: "checkbox", checked: favorites(), onchange: move |event| {
+                            confirm.write().filter_changed();
+                            favorites.set(event.checked());
+                        } }
                         "Favorites only"
                     }
                     if found.is_empty() { p { "No matches. Change the search or filter." } }
@@ -287,10 +347,10 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
                                 }, "Play" }
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| player.write().stop(), "Stop" }
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled, onclick: move |_| run.call(Work::Copy(id)), "Copy" }
-                                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled,
+                                Button { id: "voice-favorite-{id}", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled,
                                     onclick: move |_| {
                                         if favorite && !entry_imported {
-                                            confirm.set(Some(Action::UnfavoriteAndPrune(id)));
+                                            ask(Action::UnfavoriteAndPrune(id));
                                         } else {
                                             run.call(Work::Change(Action::Favorite(id, !favorite)));
                                         }
@@ -298,23 +358,27 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
                                     if favorite { "Remove favorite" } else { "Favorite" }
                                 }
                                 if enabled {
-                                    Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled,
-                                        onclick: move |_| confirm.set(Some(Action::Retry(id, 0))), "Transcribe again" }
+                                    Button { id: "voice-retry-{id}", variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled,
+                                        onclick: move |_| ask(Action::Retry(id, 0)), "Transcribe again" }
                                 }
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled, onclick: move |_| run.call(Work::Export(id, false)), "Export text" }
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled, onclick: move |_| run.call(Work::Export(id, true)), "Export WAV" }
-                                Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, disabled, onclick: move |_| confirm.set(Some(Action::Delete(id))), "Delete" }
+                                Button { id: "voice-delete-{id}", variant: ButtonVariant::Ghost, size: ButtonSize::Sm, disabled, onclick: move |_| ask(Action::Delete(id)), "Delete" }
                             }
-                            if let Some(action @ (Action::Delete(target) | Action::Retry(target, _) | Action::UnfavoriteAndPrune(target))) = confirm() && target == id {
-                                div { class: "flex flex-wrap items-center gap-2",
-                                    if action == Action::Delete(id) { "Permanently delete this recording and transcript?" }
-                                    else if action == Action::UnfavoriteAndPrune(id) { "Remove favorite? Cleanup will delete this recording if it is outside the limit." }
-                                    else { "Replace this transcript and any saved edit details?" }
-                                    Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| confirm.set(None), "Cancel" }
-                                    Button { variant: ButtonVariant::Destructive, size: ButtonSize::Sm, onclick: move |_| run.call(Work::Change(action)),
-                                        if action == Action::Delete(id) { "Delete recording" }
-                                        else if action == Action::UnfavoriteAndPrune(id) { "Remove favorite" }
-                                        else { "Replace transcript" }
+                            if let Some(action @ (Action::Delete(target) | Action::Retry(target, _) | Action::UnfavoriteAndPrune(target))) = review.pending && target == id {
+                                {
+                                    let (trigger, question, yes) = if action == Action::Delete(id) {
+                                        ("delete", "Permanently delete this recording and transcript?", "Delete recording")
+                                    } else if action == Action::UnfavoriteAndPrune(id) {
+                                        ("favorite", "Remove favorite? Cleanup will delete this recording if it is outside the limit.", "Remove favorite")
+                                    } else {
+                                        ("retry", "Replace this transcript and any saved edit details?", "Replace transcript")
+                                    };
+                                    rsx! {
+                                        Confirm { key: "{serial}", return_focus: "voice-{trigger}-{id}",
+                                            question: "{date} · {entry.seconds} s. {question}", yes: "{yes}",
+                                            destructive: true, on_cancel: cancel, on_yes: move |_| apply(action)
+                                        }
                                     }
                                 }
                             }
@@ -332,6 +396,37 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_changes_expire_voice_reviews() {
+        for action in [Action::Delete(1), Action::Retry(1, 0), Action::UnfavoriteAndPrune(1), Action::Keep(Retention::Five)] {
+            let mut review = Review::default();
+            review.ask(action);
+            let id = review.serial;
+            review.filter_changed();
+            review.filter_changed();
+            assert!(review.pending.is_none(), "filter roundtrip restored {action:?}");
+            assert_eq!(review.take(id, action, false), None);
+        }
+    }
+
+    #[test]
+    fn voice_confirmation_consumes_only_the_current_action_once() {
+        for action in [Action::Delete(1), Action::Retry(1, 0), Action::UnfavoriteAndPrune(1), Action::Keep(Retention::Five)] {
+            let mut review = Review::default();
+            review.ask(action);
+            let old = review.serial;
+            review.clear();
+            assert_eq!(review.take(old, action, false), None, "cancelled action dispatched");
+            review.ask(action);
+            assert_eq!(review.take(old, action, false), None);
+            let id = review.serial;
+            assert_eq!(review.take(id, Action::Delete(2), false), None);
+            assert_eq!(review.take(id, action, true), None);
+            assert_eq!(review.take(id, action, false), Some(action));
+            assert_eq!(review.take(id, action, false), None);
+        }
+    }
 
     #[test]
     fn search_combines_favorites_and_case_insensitive_text() {

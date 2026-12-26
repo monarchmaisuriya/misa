@@ -261,3 +261,37 @@ fn ages_and_names_read_in_words() {
     odd.state = "winding_down".into();
     assert_eq!(state_words(&odd), "Winding down");
 }
+
+#[test]
+fn job_retry_stays_local_to_one_row_until_the_reply() {
+    let mut page = Plugins::default();
+    let plugins = serde_json::from_value(plugins_json()["plugins"].clone()).unwrap();
+    let jobs = serde_json::from_value(jobs_json()["jobs"].clone()).unwrap();
+    page.done(Done::Read(None, Ok(Some((plugins, jobs)))));
+    crate::pages::settings::tests::sample("plugins-live", &html(page.clone()));
+    let retry = Act::Press("job-7-retry".into());
+    let action = Action::Job { id: 7, act: "retry" };
+    assert_eq!(page.act(retry.clone()), vec![Do::Send(action.clone())]);
+    assert!(page.act(retry).is_empty());
+    crate::pages::settings::tests::sample("plugins-busy", &html(page.clone()));
+    page.done(Done::Sent(action, Err("That job already finished.".into())));
+    let body = html(page.clone());
+    assert!(body.contains("That job already finished."));
+    crate::pages::settings::tests::sample("plugins-refused", &body);
+    page.done(Done::Read(None, Ok(None)));
+    assert!(page.act(Act::Press("job-7-retry".into())).is_empty());
+    crate::pages::settings::tests::sample("plugins-offline", &html(page));
+}
+
+#[test]
+fn plugins_shows_the_current_read_state() {
+    for (name, shown, message) in [
+        ("plugins-reading", Shown::Reading, "Reading plugins"),
+        ("plugins-failed", Shown::Failed("Cannot read plugins".into()), "Cannot read plugins"),
+        ("plugins-empty", Shown::Live { plugins: vec![], jobs: vec![] }, "No background jobs yet."),
+    ] {
+        let body = html(Plugins { shown, ..Plugins::default() });
+        assert!(body.contains(message), "{name}");
+        crate::pages::settings::tests::sample(name, &body);
+    }
+}

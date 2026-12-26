@@ -144,11 +144,11 @@ pub fn menu_entries(
             item("Stop", "stop.fill", MenuChoice::Pause)
         },
         MenuEntry::Separator,
-        item("Desktop Assist", "cursorarrow.rays", MenuChoice::Assist),
+        item("Desktop assist", "cursorarrow.rays", MenuChoice::Assist),
         item("Open Chat", "bubble.left", MenuChoice::Open("chat")),
         item("Open Timeline", "clock.arrow.circlepath", MenuChoice::Open("timeline")),
         item("Open Notes", "note.text", MenuChoice::Open("notes")),
-        item("Settings...", "gearshape", MenuChoice::Open("recording")),
+        item("Settings…", "gearshape", MenuChoice::Open("recording")),
         MenuEntry::Separator,
         item("Quit Misa", "power", MenuChoice::Quit),
     ]);
@@ -214,7 +214,7 @@ pub fn apply_menu_choice(
             #[cfg(target_os = "macos")]
             crate::popups::open_popup(data_dir, "assist");
             #[cfg(not(target_os = "macos"))]
-            return Err("Desktop Assist requires macOS.".into());
+            return Err("Desktop assist requires macOS.".into());
         }
         MenuChoice::Pause => controls.set_paused(true),
         MenuChoice::Resume => controls.set_paused(false),
@@ -505,7 +505,7 @@ mod tests {
         let entries = menu_entries(&TrayStatus::Recording, false, None, None, LoginItemState::On);
         assert_eq!(
             titles(&entries),
-            ["Recording", "-", "Stop", "-", "Desktop Assist", "Open Chat", "Open Timeline", "Open Notes", "Settings...", "-", "Quit Misa"]
+            ["Recording", "-", "Stop", "-", "Desktop assist", "Open Chat", "Open Timeline", "Open Notes", "Settings…", "-", "Quit Misa"]
         );
         assert!(entries.iter().all(|e| !matches!(e, MenuEntry::Item { enabled: false, .. } | MenuEntry::Submenu { .. })));
 
@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn each_page_item_opens_its_page() {
         let entries = menu_entries(&TrayStatus::Recording, false, None, None, LoginItemState::On);
-        for (title, page) in [("Open Chat", "chat"), ("Open Timeline", "timeline"), ("Open Notes", "notes"), ("Settings...", "recording")] {
+        for (title, page) in [("Open Chat", "chat"), ("Open Timeline", "timeline"), ("Open Notes", "notes"), ("Settings…", "recording")] {
             let MenuEntry::Item { choice, .. } = find_item(&entries, title) else { panic!() };
             assert_eq!(*choice, MenuChoice::Open(page));
         }

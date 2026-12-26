@@ -2,7 +2,7 @@ use crate::ui::button::{Button, ButtonVariant};
 use dioxus::prelude::*;
 use misa_config::{dictation::DictationPreferences, providers::Service};
 
-const FIELD: &str = "mt-1 block w-full min-w-0 rounded-md border border-input bg-background p-2 text-sm focus-visible:ring-2";
+use crate::parts::FIELD;
 
 #[component]
 pub fn ProviderSettings(mut value: Signal<DictationPreferences>, changed: EventHandler<()>) -> Element {
@@ -80,7 +80,7 @@ pub fn ProviderSettings(mut value: Signal<DictationPreferences>, changed: EventH
             }
             if let Ok(Some(id)) = account {
                 for account_name in [id] {
-                    KeyEditor { key: "{account_name}", account: account_name.clone(), name }
+                    KeyEditor { key: "{account_name}", account: account_name.clone(), name, draft: value }
                 }
             }
         }
@@ -107,6 +107,10 @@ pub fn ProviderSettings(mut value: Signal<DictationPreferences>, changed: EventH
             SavedPrompts { value, changed }
         }
     }
+}
+
+fn remove_prompt(draft: &mut DictationPreferences, label: &str) {
+    draft.rewrite.prompts.remove(label);
 }
 
 #[component]
@@ -139,8 +143,8 @@ fn SavedPrompts(mut value: Signal<DictationPreferences>, changed: EventHandler<(
                     value.write().post_prompt = text.clone();
                     changed.call(());
                 }, "Use prompt" }
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| {
-                    value.write().rewrite.prompts.remove(&label);
+                Button { variant: ButtonVariant::Ghost, aria_label: "Remove prompt {label} from draft", onclick: move |_| {
+                    remove_prompt(&mut value.write(), &label);
                     message.set(None);
                     changed.call(());
                 }, "Remove" }
@@ -253,17 +257,75 @@ fn model_ids(body: &[u8], service: Service) -> Result<Vec<String>, String> {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, PartialEq)]
+struct KeyReview {
+    account: String,
+    provider: &'static str,
+    forget: bool,
+    revision: u64,
+    navigation: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct KeyChanges {
+    revision: u64,
+    pending: Option<KeyReview>,
+}
+
+#[cfg(target_os = "macos")]
+impl KeyChanges {
+    fn invalidate(&mut self) {
+        self.revision += 1;
+        self.pending = None;
+    }
+
+    fn request(&mut self, account: &str, provider: &'static str, forget: bool, navigation: u64) {
+        self.invalidate();
+        self.pending = Some(KeyReview { account: account.into(), provider, forget, revision: self.revision, navigation });
+    }
+
+    fn accept(&mut self, revision: u64, draft: &DictationPreferences, navigation: u64, eligible: bool) -> Option<KeyReview> {
+        if self.revision != revision {
+            return None;
+        }
+        let review = self.pending.take()?;
+        (eligible && review.navigation == navigation && review.provider == draft.provider.service.label()
+            && draft.key_account().ok().flatten().as_deref() == Some(review.account.as_str())).then_some(review)
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[component]
-fn KeyEditor(account: String, name: &'static str) -> Element {
+fn KeyEditor(account: String, name: &'static str, draft: Signal<DictationPreferences>) -> Element {
     let mut key = use_signal(String::new);
     let mut busy = use_signal(|| false);
-    let mut confirm = use_signal(|| false);
+    let mut changes = use_signal(KeyChanges::default);
+    let shell = try_consume_context::<crate::app::Shell>();
+    let navigation = shell.map_or(0, |shell| (shell.nav)().generation);
+    use_effect(move || {
+        if let Some(shell) = shell {
+            let _ = (shell.nav)().generation;
+            let _ = (shell.get_started)();
+            changes.write().invalidate();
+        }
+    });
+    let mut request = move |forget| {
+        if !*busy.peek() && (forget || !key.peek().trim().is_empty()) {
+            changes.write().request(&account, name, forget, navigation);
+        }
+    };
+    let pending = changes.read().pending.clone();
     let mut status = use_signal(|| None::<Result<&'static str, String>>);
-    let mut update = move |forget: bool| {
+    let mut update = move |revision: u64| {
+        let current = shell.map_or(0, |shell| shell.nav.peek().generation);
+        let eligible = !*busy.peek() && !shell.is_some_and(|shell| *shell.get_started.peek());
+        let Some(KeyReview { account, forget, .. }) = changes.write().accept(revision, &draft.peek(), current, eligible) else { return };
+        if !forget && key.peek().trim().is_empty() {
+            return;
+        }
         busy.set(true);
-        confirm.set(false);
         status.set(None);
-        let account = account.clone();
         let entered = std::mem::take(&mut *key.write());
         spawn(async move {
             let saved = tokio::task::spawn_blocking(move || {
@@ -278,25 +340,38 @@ fn KeyEditor(account: String, name: &'static str) -> Element {
             busy.set(false);
         });
     };
-    let mut forget = update.clone();
+    let mut remove = request.clone();
     rsx! {
         label { "{name} API key"
             input { class: FIELD, r#type: "password", autocomplete: "off", value: key(), disabled: busy(),
                 oninput: move |evt| {
                     key.set(evt.value());
                     status.set(None);
-                    confirm.set(false);
+                    changes.write().invalidate();
                 }
             }
         }
+        p { class: "text-muted-foreground", "Saving may replace an existing {name} key in Keychain." }
         div { class: "flex flex-wrap gap-2",
-            Button { variant: ButtonVariant::Outline, disabled: busy() || key.read().trim().is_empty(),
-                onclick: move |_| update(false), "Save key in Keychain" }
-            if confirm() {
-                Button { variant: ButtonVariant::Destructive, onclick: move |_| forget(true), "Remove {name} key" }
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| confirm.set(false), "Cancel" }
-            } else {
-                Button { variant: ButtonVariant::Ghost, disabled: busy(), onclick: move |_| confirm.set(true), "Remove key…" }
+            Button { id: "save-rewrite-key", variant: ButtonVariant::Outline, disabled: busy() || key.read().trim().is_empty(),
+                onclick: move |_| request(false), "Save key in Keychain" }
+            Button { id: "remove-rewrite-key", variant: ButtonVariant::Ghost, disabled: busy(),
+                onclick: move |_| remove(true), "Remove key…" }
+        }
+        for review in pending {
+            crate::parts::Confirm {
+                key: "{review.revision}",
+                question: if review.forget { format!("Remove the {name} key from Keychain? Rewriting may stop working.") }
+                    else { format!("Save the {name} key in Keychain? This may replace the existing key.") },
+                yes: if review.forget { format!("Remove {name} key") } else { format!("Save {name} key") },
+                return_focus: if review.forget { "remove-rewrite-key" } else { "save-rewrite-key" },
+                destructive: true,
+                on_yes: move |_| update(review.revision),
+                on_cancel: move |_| {
+                    if changes.peek().revision == review.revision {
+                        changes.write().invalidate();
+                    }
+                },
             }
         }
         if busy() {
@@ -312,9 +387,23 @@ fn KeyEditor(account: String, name: &'static str) -> Element {
 
 #[cfg(not(target_os = "macos"))]
 #[component]
-fn KeyEditor(account: String, name: &'static str) -> Element {
-    let _ = (account, name);
+fn KeyEditor(account: String, name: &'static str, draft: Signal<DictationPreferences>) -> Element {
+    let _ = (account, name, draft);
     rsx! { p { "External dictation rewriting requires macOS." } }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn key_editor_warns_about_replacement_before_any_key_access() {
+    fn sample() -> Element {
+        let draft = use_signal(DictationPreferences::default);
+        rsx! { KeyEditor { account: "example".to_string(), name: "Groq", draft } }
+    }
+    let mut dom = VirtualDom::new(sample);
+    dom.rebuild_in_place();
+    let page = dioxus_ssr::render(&dom);
+    assert!(page.contains("may replace"), "missing key replacement warning");
+    assert!(!page.contains("example"), "account exposed in key editor");
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -377,4 +466,48 @@ async fn model_discovery_uses_only_a_get_and_refuses_redirects() {
             assert_eq!(models.unwrap(), ["demo"]);
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn key_review_checks_account_operation_revision_and_navigation_once() {
+    let mut draft = DictationPreferences::default();
+    draft.provider.service = Service::Groq;
+    let account = draft.key_account().unwrap().unwrap();
+    let mut changes = KeyChanges::default();
+    for forget in [false, true] {
+        changes.request(&account, "Groq", forget, 1);
+        let id = changes.revision;
+        changes.invalidate();
+        assert!(changes.accept(id, &draft, 1, true).is_none());
+        changes.request("other", "Groq", forget, 1);
+        assert!(changes.accept(changes.revision, &draft, 1, true).is_none());
+        changes.request(&account, "other", forget, 1);
+        assert!(changes.accept(changes.revision, &draft, 1, true).is_none());
+        changes.request(&account, "Groq", forget, 1);
+        assert!(changes.accept(changes.revision, &draft, 2, true).is_none());
+        changes.request(&account, "Groq", forget, 1);
+        assert!(changes.accept(changes.revision, &draft, 1, false).is_none());
+        changes.request(&account, "Groq", !forget, 1);
+        let stale = changes.revision;
+        changes.request(&account, "Groq", forget, 1);
+        assert!(changes.accept(stale, &draft, 1, true).is_none());
+        let id = changes.revision;
+        let operation = changes.accept(id, &draft, 1, true).unwrap();
+        assert_eq!((operation.account, operation.provider, operation.forget), (account.clone(), "Groq", forget));
+        assert!(changes.accept(id, &draft, 1, true).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn removing_a_prompt_only_edits_the_draft() {
+    let mut saved = DictationPreferences::default();
+    saved.rewrite.prompts.insert("First".into(), "Short".into());
+    saved.rewrite.prompts.insert("Second".into(), "Long".into());
+    let mut draft = saved.clone();
+    remove_prompt(&mut draft, "First");
+    assert!(!draft.rewrite.prompts.contains_key("First"));
+    assert_eq!(draft.rewrite.prompts["Second"], "Long");
+    assert_eq!(saved.rewrite.prompts["First"], "Short");
 }

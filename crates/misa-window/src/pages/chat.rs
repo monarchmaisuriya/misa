@@ -170,13 +170,31 @@ pub enum MicJob {
     Stop,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct SendReview {
+    ticket: uuid::Uuid,
+    service: &'static str,
+    runner: String,
+    then: Then,
+    chat: Option<String>,
+    draft: Option<String>,
+    visit: (u64, u32),
+}
+
+impl SendReview {
+    fn matches(&self, ready: Option<&AskState>, composer: &str) -> bool {
+        ready.is_some_and(|r| r.runner == self.runner && r.blocked.is_none())
+            && self.draft.as_deref().is_none_or(|text| text == composer)
+    }
+}
+
 /// Everything the Chat page knows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Talk {
     open: Option<Chat>,
     /// The cloud service the reader said yes to in this window.
     agreed: Option<&'static str>,
-    confirm: Option<(&'static str, Then)>,
+    confirm: Option<SendReview>,
     refused: Option<String>,
     sending: bool,
     listening: Listening,
@@ -229,7 +247,7 @@ impl Talk {
         match saved.state? {
             Ok(state) => {
                 let service = state.as_ref().and_then(|state| state.chat.as_ref()).and_then(|chat| cloud_service(&chat.runner));
-                if self.confirm.is_some_and(|(asked, _)| Some(asked) != service) {
+                if self.confirm.as_ref().is_some_and(|review| Some(review.service) != service) {
                     self.confirm = None;
                 }
                 state
@@ -242,7 +260,7 @@ impl Talk {
     }
 
     /// The runner to send with, or `None` after saying why nothing is sent.
-    fn cleared_runner(&mut self, then: Then, ready: Option<&AskState>) -> Option<String> {
+    fn cleared_runner(&mut self, then: Then, ready: Option<&AskState>, chat: Option<&str>, draft: Option<&str>) -> Option<String> {
         self.confirm = None;
         let Some(ready) = ready else {
             self.refused = Some(STOPPED.into());
@@ -253,7 +271,11 @@ impl Talk {
             return None;
         }
         if let Some(service) = cloud_service(&ready.runner).filter(|&service| self.agreed != Some(service)) {
-            self.confirm = Some((service, then));
+            self.confirm = Some(SendReview {
+                ticket: uuid::Uuid::new_v4(),
+                service, runner: ready.runner.clone(), then, chat: chat.map(str::to_owned),
+                draft: draft.map(str::to_owned), visit: (0, 0),
+            });
             return None;
         }
         self.refused = None;
@@ -267,7 +289,7 @@ impl Talk {
         if text.is_empty() || self.sending {
             return None;
         }
-        let runner = self.cleared_runner(Then::Send, ready)?;
+        let runner = self.cleared_runner(Then::Send, ready, selected, Some(composer))?;
         self.sending = true;
         Some(SendJob { chat: selected.map(str::to_string), text: text.to_string(), runner })
     }
@@ -311,7 +333,7 @@ impl Talk {
         if self.sending {
             return None;
         }
-        let runner = self.cleared_runner(Then::Retry, ready)?;
+        let runner = self.cleared_runner(Then::Retry, ready, Some(&chat), None)?;
         self.sending = true;
         Some(RetryJob { chat, runner })
     }
@@ -327,10 +349,18 @@ impl Talk {
     }
 
     /// The reader's yes to the cloud question: what to go on with.
-    pub fn agree(&mut self) -> Option<Then> {
-        let (service, then) = self.confirm.take()?;
-        self.agreed = Some(service);
-        Some(then)
+    fn agree(&mut self, ticket:uuid::Uuid, ready: Option<&AskState>, text: &str, selected: Option<&str>, visit: (u64, u32)) -> Option<Then> {
+        if self.confirm.as_ref()?.ticket!=ticket { return None; }
+        let review = self.confirm.take()?;
+        if review.visit != visit || review.chat.as_deref() != selected || !review.matches(ready, text) {
+            return None;
+        }
+        self.agreed = Some(review.service);
+        Some(review.then)
+    }
+
+    fn cancel_review(&mut self, ticket:uuid::Uuid) {
+        if self.confirm.as_ref().is_some_and(|r|r.ticket==ticket) { self.cancel(); }
     }
 
     pub fn cancel(&mut self) {
@@ -465,6 +495,7 @@ impl Talk {
             Some(AskState { blocked: Some(reason), .. }) => reason.clone(),
             Some(ready) => goes_to(&ready.runner),
         };
+        let confirm = self.confirm.as_ref().filter(|review| review.matches(ready, composer)).map(|review| review.service);
         let (runners, models) = self.models.as_ref().map(chat_choices).unwrap_or_default();
         ChatLook {
             read_only: None,
@@ -476,9 +507,10 @@ impl Talk {
             pending: self.open.as_ref().and_then(|open| open.pending.clone()),
             can_retry: self.open.as_ref().is_some_and(can_retry),
             runner: ready.map(|ready| runner_label(&ready.runner)),
-            under: (self.confirm.is_none() && self.refused.as_deref() != Some(under.as_str())).then_some(under),
+            under: (confirm.is_none() && self.refused.as_deref() != Some(under.as_str())).then_some(under),
             refused: self.refused.clone(),
-            confirm: self.confirm.map(|(service, _)| service),
+            confirm,
+            review_id: self.confirm.as_ref().map(|r|r.ticket),
             listening: self.listening,
             can_send: !composer.trim().is_empty() && !self.sending,
         }
@@ -552,6 +584,7 @@ pub struct ChatLook {
     pub refused: Option<String>,
     /// The cloud service the reader is asked about.
     pub confirm: Option<&'static str>,
+    review_id: Option<uuid::Uuid>,
     pub listening: Listening,
     pub can_send: bool,
 }
@@ -661,14 +694,14 @@ fn MemoryEditor(id: String, on_close: EventHandler<()>) -> Element {
         div { class:"min-h-0 flex-1 overflow-y-auto",
             div { class:"mx-auto max-w-3xl space-y-4 p-6",
                 if let Some(old) = original() {
-                    h2 { class:"text-lg font-semibold", if old.scope == "goal" { "Goal memory" } else { "Shared memory" } }
+                    h1 { tabindex:"-1", class:"text-2xl font-semibold", if old.scope == "goal" { "Goal memory" } else { "Shared memory" } }
                     p {
                         if old.scope == "goal" { "Only this goal's conversation uses this memory." }
                         else { "All ordinary chats share this memory. Goal conversations use their own memory." }
                         " Future messages include it for the selected model, including cloud services. Clearing it keeps past replies and their saved context."
                     }
                     label { class:"block", "Memory (up to 4,000 characters)"
-                        textarea { class:"mt-2 block w-full rounded-md border border-muted-foreground bg-background p-3 focus:outline-2 focus:outline-solid focus:outline-foreground",
+                        textarea { class:crate::parts::FIELD,
                             rows:6, value:typed(), disabled:busy() || old.objective_status.as_deref().is_some_and(|s| s != "active"),
                             oninput:move |e| typed.set(e.value()) }
                     }
@@ -724,8 +757,8 @@ pub fn ChatView(
     on_stop: EventHandler<()>,
     on_retry: EventHandler<()>,
     on_mic: EventHandler<()>,
-    on_agree: EventHandler<()>,
-    on_cancel: EventHandler<()>,
+    on_agree: EventHandler<uuid::Uuid>,
+    on_cancel: EventHandler<uuid::Uuid>,
 ) -> Element {
     let empty = look.messages.is_empty() && look.pending.is_none();
     let answering = look.pending.is_some();
@@ -733,6 +766,7 @@ pub fn ChatView(
     let hearing = matches!(look.listening, Listening::On | Listening::Stopping);
     rsx! {
         div { class: "flex min-h-0 flex-1 flex-col",
+            h1 { tabindex:"-1", class:"sr-only focus:not-sr-only", "Chat" }
             div { id: SCROLLER, class: "min-h-0 flex-1 overflow-y-auto scrollbar-thin",
                 if empty {
                     div { class: "mx-auto flex min-h-full w-full max-w-3xl items-center justify-center px-4 py-6",
@@ -810,13 +844,14 @@ pub fn ChatView(
                     }
                     if let Some(error) = &look.refused { Failed { "{error}" } }
                 } else {
-                if let Some(service) = look.confirm {
-                    Confirm {
+                for (service,ticket) in look.confirm.zip(look.review_id).into_iter() {
+                    Confirm { key:"{ticket}",
                         question: confirm_text(service),
+                        return_focus: COMPOSER,
                         yes: "Send",
                         yes_name: "Send to {service}",
-                        on_yes: move |_| on_agree.call(()),
-                        on_cancel: move |_| on_cancel.call(()),
+                        on_yes: move |_| on_agree.call(ticket),
+                        on_cancel: move |_| on_cancel.call(ticket),
                     }
                 }
                 if let Some(refused) = &look.refused {
@@ -1100,11 +1135,22 @@ impl Live {
         self.after(after);
     }
 
+    fn visit(self) -> (u64, u32) {
+        (self.shell.nav.peek().generation, *self.shell.new_chat_asked.peek())
+    }
+
+    fn bind_review(mut self) {
+        let visit = self.visit();
+        if let Some(review) = &mut self.talk.write().confirm {
+            review.visit = visit;
+        }
+    }
+
     fn send(mut self) {
         self.speaker.write().stop();
         let (text, selected, ready) = (self.composer.peek().clone(), self.selected(), self.ready.peek().clone());
         let job = self.talk.write().begin_send(&text, selected.as_deref(), ready.as_ref());
-        let Some(job) = job else { return };
+        let Some(job) = job else { return self.bind_review() };
         spawn(async move {
             let data_dir = self.data_dir.peek().clone();
             let done = run_send(&data_dir, job).await;
@@ -1118,7 +1164,7 @@ impl Live {
     fn retry(mut self) {
         let ready = self.ready.peek().clone();
         let job = self.talk.write().begin_retry(ready.as_ref());
-        let Some(job) = job else { return };
+        let Some(job) = job else { return self.bind_review() };
         spawn(async move {
             let data_dir = self.data_dir.peek().clone();
             let done = run_retry(&data_dir, job).await;
@@ -1127,8 +1173,13 @@ impl Live {
         });
     }
 
-    fn agree(mut self) {
-        let then = self.talk.write().agree();
+    fn agree(mut self, ticket:uuid::Uuid) {
+        let selected = self.selected();
+        let visit = self.visit();
+        if self.shell.nav.peek().open != Section::Chat || *self.shell.get_started.peek() {
+            return self.talk.write().cancel_review(ticket);
+        }
+        let then = self.talk.write().agree(ticket,self.ready.peek().as_ref(), &self.composer.peek(), selected.as_deref(), visit);
         match then {
             Some(Then::Send) => self.send(),
             Some(Then::Retry) => self.retry(),
@@ -1330,6 +1381,15 @@ pub fn ChatPage() -> Element {
         let status = linked.as_deref().unwrap_or("unavailable");
         look.read_only = Some(format!("This goal is {status}. Its conversation is read-only."));
     }
+    let nav = (shell.nav)();
+    let stale = talk.read().confirm.as_ref().is_some_and(|review| {
+        nav.open != Section::Chat || (shell.get_started)() || review.visit != live.visit()
+            || review.chat != selected || look.confirm.is_none() || look.read_only.is_some() || editing().is_some()
+    });
+    if stale {
+        live.talk.write().cancel();
+        look.confirm = None;
+    }
     if let Some(id) = selected.clone().filter(|id| editing().as_ref() == Some(id)) {
         return rsx! { MemoryEditor { key:"{id}", id:id.clone(), on_close:move |_| editing.set(None) } };
     }
@@ -1360,8 +1420,8 @@ pub fn ChatPage() -> Element {
             on_stop: move |_| live.stop(),
             on_retry: move |_| live.retry(),
             on_mic: move |_| live.mic(),
-            on_agree: move |_| live.agree(),
-            on_cancel: move |_| live.talk.write().cancel(),
+            on_agree: move |ticket| live.agree(ticket),
+            on_cancel: move |ticket| live.talk.write().cancel_review(ticket),
         }
     }
 }
@@ -1489,10 +1549,10 @@ mod tests {
 
         talk.cancel();
         assert_eq!(talk.look(Some(&claude), "hi").confirm, None);
-        assert_eq!(talk.agree(), None, "a cancelled question can't be agreed to");
+        assert_eq!(talk.agree(look.review_id.unwrap(), Some(&claude), "hi", None, (0, 0)), None, "a cancelled question can't be agreed to");
         assert_eq!(talk.begin_send("hi", None, Some(&claude)), None, "cancel is not a yes");
 
-        assert_eq!(talk.agree(), Some(Then::Send));
+        assert_eq!(talk.agree(talk.confirm.as_ref().unwrap().ticket, Some(&claude), "hi", None, (0, 0)), Some(Then::Send));
         let job = talk.begin_send("hi", None, Some(&claude)).unwrap();
         assert_eq!(job.runner, "claude");
 
@@ -1822,7 +1882,7 @@ mod tests {
         talk.got_chat("c1", Ok(Some(chat(failed_json("c1")))), Some("c1"), false);
         assert_eq!(talk.begin_retry(Some(&ready("claude"))), None);
         assert_eq!(talk.look(Some(&ready("claude")), "").confirm, Some("Anthropic"));
-        assert_eq!(talk.agree(), Some(Then::Retry));
+        assert_eq!(talk.agree(talk.confirm.as_ref().unwrap().ticket, Some(&ready("claude")), "", Some("c1"), (0, 0)), Some(Then::Retry));
         assert_eq!(talk.begin_retry(Some(&ready("claude"))).map(|job| job.runner).as_deref(), Some("claude"));
     }
 
@@ -2127,6 +2187,52 @@ mod tests {
         let html = html(look_of(failed_json("c1"), &ready("ollama")));
         assert!(html.contains("Not answered: The model timed out."), "{html}");
         assert!(html.contains("Ask again"));
+    }
+
+    #[test]
+    fn reopening_the_same_message_needs_a_fresh_approval() {
+        let mut talk=Talk::default();
+        let runner=ready("claude");
+        talk.begin_send("draft",None,Some(&runner));
+        let original=talk.look(Some(&runner),"draft").review_id.unwrap();
+        talk.cancel_review(original);
+        talk.begin_send("draft",None,Some(&runner));
+        let current=talk.look(Some(&runner),"draft").review_id.unwrap();
+        assert_ne!(current,original);
+        talk.cancel_review(original);
+        assert_eq!(talk.agree(original,Some(&runner),"draft",None,(0,0)),None);
+        assert_eq!(talk.look(Some(&runner),"draft").review_id,Some(current));
+        assert_eq!(talk.agree(current,Some(&runner),"draft",None,(0,0)),Some(Then::Send));
+        assert_eq!(talk.agree(current,Some(&runner),"draft",None,(0,0)),None);
+        assert!(talk.begin_send("draft",None,Some(&runner)).is_some());
+        assert!(talk.begin_send("draft",None,Some(&runner)).is_none());
+    }
+
+    #[test]
+    fn editing_the_message_expires_its_send_review() {
+        let mut talk = Talk::default();
+        let runner = ready("claude");
+        assert!(talk.begin_send("draft", Some("a1"), Some(&runner)).is_none());
+        assert!(talk.look(Some(&runner), "draft").confirm.is_some());
+        assert!(talk.look(Some(&runner), "edited").confirm.is_none());
+        for (text, id, visit) in [("edited","a1",(0,0)), ("draft","b2",(0,0)), ("draft","a1",(2,0))] {
+            let mut changed = talk.clone();
+            let ticket=changed.confirm.as_ref().unwrap().ticket;
+            assert_eq!(changed.agree(ticket,Some(&runner), text, Some(id), visit), None);
+            assert_eq!(changed.agree(ticket,Some(&runner), "draft", Some("a1"), (0,0)), None);
+            assert!(changed.begin_send(text, Some(id), Some(&runner)).is_none());
+        }
+    }
+
+    #[test]
+    fn chat_has_a_focus_destination_and_returns_to_the_composer() {
+        let mut talk = Talk::default();
+        let runner = ready("claude");
+        talk.begin_send("draft", None, Some(&runner));
+        let body = html(talk.look(Some(&runner), "draft"));
+        crate::app::shared_sample::preview("chat-review", &body);
+        assert_eq!(body.matches("<h1").count(), 1);
+        assert!(body.contains(&format!("data-misa-review=\"{COMPOSER}\"")));
     }
 
     #[test]

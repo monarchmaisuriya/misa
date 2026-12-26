@@ -1,10 +1,18 @@
 //! Shortcut audio overrides. Keep disconnected choices visible until explicitly changed.
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::switch::Switch;
+#[cfg(not(test))]
 use cpal::traits::{DeviceTrait, HostTrait};
 use dioxus::prelude::*;
 use misa_config::dictation::DictationPreferences;
 
+// Mounting a picker in a test must never enumerate the host's devices.
+#[cfg(test)]
+fn devices(output: bool) -> Result<Vec<String>, String> {
+    Ok(vec![if output { "Synthetic output" } else { "Synthetic input" }.into()])
+}
+
+#[cfg(not(test))]
 fn devices(output: bool) -> Result<Vec<String>, String> {
     let host = cpal::default_host();
     let devices = if output { host.output_devices() } else { host.input_devices() }
@@ -128,7 +136,11 @@ mod tests {
             prefs.routing.volume = 43;
             prefs
         });
-        rsx! { RoutingSettings { value, changed: move |_| {} } }
+        rsx! {
+            div { class: "flex min-w-0 flex-1 flex-col gap-3",
+                RoutingSettings { value, changed: move |_| {} }
+            }
+        }
     }
 
     #[test]
@@ -136,7 +148,9 @@ mod tests {
         let mut dom = VirtualDom::new(editor);
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Synthetic input") && html.contains("Synthetic output"));
         assert!(html.contains("Disconnected synthetic output (unavailable)"));
+        crate::pages::settings::tests::sample("routing-disconnected", &html);
         assert!(html.contains("Recording sound volume · 43%"));
         assert!(html.contains(r#"aria-label="Mute default output while recording""#));
         assert!(html.contains("Microphone with lid closed"));

@@ -140,6 +140,14 @@ impl Draft {
         draft
     }
 
+    fn stale(&self, goal: Option<&Goal>) -> bool {
+        match (&self.target, goal) {
+            (Some((id, revision)), Some(g)) => id != &g.id || *revision != g.revision,
+            (None, None) => self.action != Action::Create,
+            _ => true,
+        }
+    }
+
     fn body(&self) -> anyhow::Result<Value> {
         let mut body = match &self.action {
             Action::Create | Action::Edit => json!({
@@ -219,6 +227,18 @@ impl Goals {
             Ok(None) => Some("Start Misa and refresh to load goals.".into()),
             Err(e) => Some(format!("Couldn't load goals. Refresh to try again. {e}")),
         };
+    }
+
+    fn submit(&mut self) -> Option<Value> {
+        if self.busy { return None; }
+        let draft = self.draft.as_ref()?;
+        if draft.stale(self.current()) { return None; }
+        let body = match draft.body() {
+            Ok(body) => body,
+            Err(e) => { self.error = Some(e.to_string()); return None; }
+        };
+        self.busy = true;
+        Some(body)
     }
 
     fn saved(&mut self, result: anyhow::Result<Goal>) {
@@ -308,12 +328,7 @@ pub fn GoalsPage() -> Element {
                 });
             }
             Act::Submit => {
-                let Some(draft) = goals.peek().draft.clone() else { return };
-                let body = match draft.body() {
-                    Ok(body) => body,
-                    Err(e) => { goals.write().error = Some(e.to_string()); return; }
-                };
-                goals.write().busy = true;
+                let Some(body) = goals.write().submit() else { return };
                 let dir = dir.clone();
                 spawn(async move {
                     let saved = save(&dir,body).await;
@@ -328,7 +343,7 @@ pub fn GoalsPage() -> Element {
     rsx! { GoalsView { state, on, chat_on } }
 }
 
-const FIELD: &str = "mt-1 w-full min-w-0 rounded-md border border-muted-foreground bg-background px-3 py-2 focus:outline-2 focus:outline-solid focus:outline-foreground";
+use crate::parts::FIELD;
 const CHECK: &str = "flex min-h-8 items-center gap-2";
 const GROUP: &str = "flex flex-wrap items-center gap-2";
 
@@ -338,7 +353,7 @@ fn Editor(draft: Draft, on: EventHandler<Act>, stale: bool) -> Element {
     let change = move |set: fn(&mut Draft,String)| move |event: FormEvent| on.call(Act::Change(set,event.value()));
     rsx! {
         div { class: "flex flex-col gap-4",
-            h2 { class: "text-lg font-semibold", "{action.label()}" }
+            h1 { tabindex:"-1", class: "text-2xl font-semibold", "{action.label()}" }
             if matches!(action, Action::Create | Action::Edit | Action::AddTask) {
                 label { if action == Action::AddTask { "Task" } else { "Goal title" }
                     input { class: FIELD, value: draft.text.clone(), oninput: change(|d,v| d.text = v) }
@@ -442,7 +457,7 @@ fn Detail(goal: Goal, on: EventHandler<Act>, chat_on: bool) -> Element {
     };
     rsx! {
         section { class:"space-y-3",
-            h1 { class:"text-2xl font-semibold", "{goal.title}" }
+            h1 { tabindex:"-1", class:"text-2xl font-semibold", "{goal.title}" }
             p { class:"text-muted-foreground", "{progress(&goal)}" }
             p { class:"whitespace-pre-wrap", strong { "Completion criteria  " } "{goal.criteria}" }
             if !goal.constraints.is_empty() {
@@ -523,7 +538,7 @@ fn GoalsView(state: Goals, on: EventHandler<Act>, chat_on: bool) -> Element {
                     } else if goal.is_some() {
                         Button { variant:ButtonVariant::Ghost, size:ButtonSize::Sm, class:"mr-auto", onclick:move |_| on.call(Act::Select(None)), "All goals" }
                     } else {
-                        h1 { class:"mr-auto text-2xl font-semibold", "Goals" }
+                        h1 { tabindex:"-1", class:"mr-auto text-2xl font-semibold", "Goals" }
                         if state.list.is_some() {
                             Button { size:ButtonSize::Sm, onclick:move |_| on.call(Act::Start(Action::Create)), "New goal" }
                         }
@@ -546,7 +561,7 @@ fn GoalsView(state: Goals, on: EventHandler<Act>, chat_on: bool) -> Element {
                     }
                 }
                 if let Some(draft) = state.draft {
-                    Editor { stale:draft.target.as_ref().is_some_and(|(_,r)| goal.as_ref().map(|g| g.revision) != Some(*r)), draft, on }
+                    Editor { stale:draft.stale(goal.as_ref()), draft, on }
                 } else if let Some(goal) = goal {
                     Detail { goal, on, chat_on }
                 } else if let Some(list) = state.list {
@@ -568,6 +583,17 @@ fn GoalsView(state: Goals, on: EventHandler<Act>, chat_on: bool) -> Element {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detail_and_editor_offer_one_focus_destination() {
+        for action in [None, Some(Action::Complete)] {
+            let name = if action.is_some() { "goal-editor" } else { "goal-detail" };
+            let body = page("active", action);
+            crate::app::shared_sample::preview(name, &body);
+            assert_eq!(body.matches("<h1").count(), 1);
+            assert!(body.split_once("<h1").unwrap().1.split_once('>').unwrap().0.contains("tabindex=\"-1\""));
+        }
+    }
+
     use super::*;
     use crate::fake_misa::FakeMisa;
     use std::sync::Arc;
@@ -579,6 +605,29 @@ mod tests {
             "updates":[{"at_ms":1741000000000_i64,"kind":"progress","text":"Built the app","evidence":"Build log"}],
             "followup":{"settings":{"next_review_ms":null,"repeat_minutes":null,"watch_path":null,"alerts":false}}
         })).unwrap()
+    }
+
+    #[test]
+    fn a_stale_save_preserves_the_original_goal_draft() {
+        let mut draft = Draft::new(Action::Followup,Some(&goal()));
+        draft.repeat = "60".into();
+        draft.due = "2030-01-03T10:30".into();
+        let mut state = Goals { selected:Some(goal().id), draft:Some(draft.clone()), ..Default::default() };
+        state.loaded(Ok(Some(List { goals:vec![goal()] })));
+        let work=state.submit().unwrap();
+        assert_eq!(work["revision"],3);
+        assert_eq!(work["id"],goal().id);
+        assert!(state.submit().is_none());
+        state.saved(Err(anyhow::anyhow!("stale revision")));
+        for changed in [Goal { id:"other".into(),..goal() }, Goal { revision:4,..goal() }] {
+            state.selected=Some(changed.id.clone());
+            state.loaded(Ok(Some(List { goals:vec![changed] })));
+            assert!(state.submit().is_none());
+            assert!(!state.busy);
+        }
+        assert_eq!(state.current().unwrap().revision,4);
+        assert_eq!(state.draft,Some(draft));
+        assert_eq!(state.draft.unwrap().body().unwrap()["revision"],3);
     }
 
     #[test]

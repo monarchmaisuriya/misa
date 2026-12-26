@@ -215,7 +215,7 @@ pub fn SidenavInput(
     #[props(optional)] oninput: Option<EventHandler<FormEvent>>,
 ) -> Element {
     let merged_class = tw_merge!(
-        "file:text-foreground placeholder:text-muted-foreground selection:bg-primary selection:text-primary-foreground dark:bg-input/30 border-input flex h-9 w-full min-w-0 rounded-md border bg-transparent px-3 py-1 text-base shadow-xs transition-[color,box-shadow] outline-none file:inline-flex file:h-7 file:border-0 file:bg-transparent file:text-sm file:font-medium disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-2 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive read-only:bg-muted w-full h-8 shadow-none bg-background",
+        "file:text-foreground placeholder:text-muted-foreground selection:bg-primary selection:text-primary-foreground border-input flex h-9 w-full min-w-0 rounded-md border bg-transparent px-3 py-1 text-base shadow-xs transition-[color,box-shadow] outline-none file:inline-flex file:h-7 file:border-0 file:bg-transparent file:text-sm file:font-medium disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm focus-visible:border-ring focus-visible:ring-ring focus-visible:ring-2 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive read-only:bg-muted w-full h-8 shadow-none bg-background",
         class.as_deref().unwrap_or("")
     );
     rsx! {
@@ -500,7 +500,7 @@ pub fn SidenavTrigger(
             "data-name": "SidenavTrigger",
             "aria-label": aria_label,
             title,
-            class: "inline-flex gap-2 justify-center items-center -ml-1 text-sm font-medium whitespace-nowrap rounded-md transition outline-none disabled:opacity-50 disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 aria-invalid:ring-destructive/20 aria-invalid:border-destructive size-7 dark:aria-invalid:ring-destructive/40 dark:hover:bg-accent/50 hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
+            class: "inline-flex gap-2 justify-center items-center -ml-1 text-sm font-medium whitespace-nowrap rounded-md transition outline-none disabled:opacity-50 disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 aria-invalid:ring-destructive/20 aria-invalid:border-destructive size-7 dark:aria-invalid:ring-destructive/40 dark:hover:bg-accent/50 hover:bg-accent hover:text-accent-foreground focus-visible:border-ring focus-visible:ring-ring focus-visible:ring-[3px]",
             onclick: move |_| {
                 if let Some(c) = ctx {
                     c.toggle();
@@ -558,6 +558,7 @@ pub fn SidenavMenuSubButton(
 
 #[component]
 pub fn SidenavMenuAction(
+    #[props(into, optional)] id: Option<String>,
     #[props(optional)] show_on_hover: bool,
     #[props(into, optional)] class: Option<String>,
     #[props(into, optional)] aria_label: Option<String>,
@@ -578,6 +579,7 @@ pub fn SidenavMenuAction(
         button {
             "data-sidenav": "menu-action",
             "data-name": "SidenavMenuAction",
+            id: id.as_deref(),
             class: "{merged_class}",
             "aria-label": aria_label.as_deref(),
             title: aria_label.as_deref(),
