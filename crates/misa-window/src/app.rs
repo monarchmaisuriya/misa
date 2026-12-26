@@ -394,8 +394,12 @@ impl Shell {
                 };
                 match opened {
                     Ok(status) if status.success() => {}
-                    Ok(status) => self.refused.set(Some(format!("Couldn't open Misa: open ended with {status}"))),
-                    Err(error) => self.refused.set(Some(format!("Couldn't open Misa: {error}"))),
+                    failed => {
+                        let why = match failed { Ok(status) => status.to_string(), Err(e) => e.to_string() };
+                        let message = format!("Couldn't open Misa: {why}");
+                        action_failed(message.clone());
+                        self.refused.set(Some(message));
+                    }
                 }
                 return;
             }
@@ -448,6 +452,7 @@ fn use_saved_prefs(data_dir: std::path::PathBuf) -> Signal<WindowPrefs> {
             saved.set(chosen);
             document::eval(&crate::page::show_appearance(&chosen));
             if let Err(error) = chosen.save(&data_dir) {
+                action_failed(format!("Could not save window preferences: {error}"));
                 eprintln!("could not save window.json: {error}");
             }
         }
@@ -455,8 +460,30 @@ fn use_saved_prefs(data_dir: std::path::PathBuf) -> Signal<WindowPrefs> {
     prefs
 }
 
+static FAILURES: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>> = std::sync::OnceLock::new();
+
+pub(crate) fn action_failed(message: String) {
+    if let Some(sender) = FAILURES.get() {
+        if sender.send(message).is_err() { eprintln!("The error window closed"); }
+    }
+}
+
+fn use_action_errors() {
+    use_future(|| async {
+        let (sender, mut errors) = tokio::sync::mpsc::unbounded_channel();
+        if FAILURES.set(sender).is_err() { return; }
+        let popup = document::eval(include_str!("action_errors.js"));
+        while let Some(error) = errors.recv().await {
+            if let Err(e) = popup.send(error) {
+                eprintln!("Could not show the action error: {e}");
+            }
+        }
+    });
+}
+
 /// The main window: the sidebar, and the open page beside it.
 pub fn main_window() -> Element {
+    use_action_errors();
     let start = use_context::<Start>();
     let prefs = use_saved_prefs(start.data_dir.clone());
     let collapsed = use_hook(|| prefs.peek().sidebar_collapsed);
@@ -646,6 +673,7 @@ fn Frame() -> Element {
 
 /// A popup's page.
 pub fn popup_window() -> Element {
+    use_action_errors();
     rsx! { crate::pages::popup::PopupWindow {} }
 }
 

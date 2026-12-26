@@ -523,6 +523,7 @@ pub struct ShortcutsSetting {
 
 #[derive(Debug, Serialize)]
 pub struct VoiceSetting {
+    pub mode: misa_config::DictationMode,
     pub shortcut: String,
     pub spoken_replies: bool,
 }
@@ -627,7 +628,7 @@ impl Settings {
                 quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
                 quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
             },
-            voice: VoiceSetting { shortcut: config.voice.shortcut.name(), spoken_replies: config.voice.spoken_replies },
+            voice: VoiceSetting { mode: config.voice.mode, shortcut: config.voice.shortcut.name(), spoken_replies: config.voice.spoken_replies },
             shortcuts: ShortcutsSetting {
                 selection_popup: config.shortcuts.selection_popup,
                 snippet_picker: config.shortcuts.snippet_picker,
@@ -1016,6 +1017,10 @@ fn config_change(kind: &str, value: &Value) -> Result<ConfigChange, String> {
             let message = || format!("{kind} must be {{\"shortcut\": a key such as \"Control+Option+D\" or \"off\", \"spoken_replies\": true or false}}");
             let shortcut = value.get("shortcut").and_then(Value::as_str).ok_or_else(message)?;
             ConfigChange::Voice(misa_config::Voice {
+                mode: match value.get("mode") {
+                    Some(mode) => serde_json::from_value(mode.clone()).map_err(|_| "voice.mode must be hold, auto or toggle")?,
+                    None => crate::live_settings::current_config().map(|c| c.voice.mode).unwrap_or_default(),
+                },
                 shortcut: misa_config::DictationKey::parse(shortcut).map_err(|e| format!("{kind}.shortcut: {e}"))?,
                 spoken_replies: value.get("spoken_replies").and_then(Value::as_bool).ok_or_else(message)?,
             })
@@ -1117,6 +1122,7 @@ mod tests {
                 json!({"shortcut": "ctrl+option+d", "spoken_replies": true}),
                 ConfigChange::Voice(misa_config::Voice {
                     shortcut: misa_config::DictationKey::parse("Control+Option+D").unwrap(),
+                    mode: misa_config::DictationMode::Hold,
                     spoken_replies: true,
                 }),
             ),

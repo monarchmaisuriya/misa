@@ -312,7 +312,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
         continuous_interval_s: 7,
         call_summary: false,
         notifications: misa_config::Notifications { enabled: true, quiet_start: 21 * 60 + 30, quiet_end: 7 * 60 },
-        voice: misa_config::Voice { shortcut: misa_config::DictationKey::OFF, spoken_replies: true },
+        voice: misa_config::Voice { mode: misa_config::DictationMode::Auto, shortcut: misa_config::DictationKey::OFF, spoken_replies: true },
         shortcuts: misa_config::Shortcuts { selection_popup: false, snippet_picker: true, palette_key: "Option+Command+P".parse().unwrap(), ..Default::default() },
         ..UserConfig::default()
     });
@@ -325,7 +325,7 @@ async fn the_state_carries_the_running_settings_and_the_api_port() {
     assert_eq!(settings["api_port"], PORT, "{settings}");
     assert_eq!(settings["call_summary"], false, "{settings}");
     assert_eq!(settings["notifications"], json!({"enabled": true, "quiet_start": "21:30", "quiet_end": "07:00"}), "{settings}");
-    assert_eq!(settings["voice"], json!({"shortcut": "off", "spoken_replies": true}), "{settings}");
+    assert_eq!(settings["voice"], json!({"mode":"auto","shortcut": "off", "spoken_replies": true}), "{settings}");
     assert_eq!(settings["shortcut_status"]["dictation"], json!({"key": "off", "state": "off", "message": ""}), "{settings}");
     assert_eq!(settings["shortcut_status"]["palette"], json!({"key": "Option+Command+P", "state": "off", "message": ""}), "{settings}");
     assert_eq!(

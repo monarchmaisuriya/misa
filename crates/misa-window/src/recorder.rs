@@ -147,6 +147,8 @@ pub struct ShortcutStatusState {
 /// `[voice]`, with the shortcut's config name, the way `voice` takes it.
 #[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct VoiceState {
+    #[serde(default)]
+    pub mode: misa_config::DictationMode,
     pub shortcut: String,
     pub spoken_replies: bool,
 }
@@ -154,7 +156,7 @@ pub struct VoiceState {
 impl Default for VoiceState {
     fn default() -> Self {
         let defaults = misa_config::Voice::default();
-        VoiceState { shortcut: defaults.shortcut.name().into(), spoken_replies: defaults.spoken_replies }
+        VoiceState { mode: defaults.mode, shortcut: defaults.shortcut.name().into(), spoken_replies: defaults.spoken_replies }
     }
 }
 
@@ -450,7 +452,16 @@ pub async fn change(data_dir: &Path, route: &str, body: serde_json::Value) -> Re
 /// The request runs apart from its caller: a page that closes while its
 /// change is on the way does not cut the change off.
 async fn request(data_dir: &Path, method: reqwest::Method, route: &str, body: Option<serde_json::Value>) -> Result<String> {
-    tokio::spawn(send(data_dir.to_path_buf(), method, route.to_string(), body)).await?
+    let data_dir = data_dir.to_path_buf();
+    let route = route.to_string();
+    tokio::spawn(async move {
+        let action = method != reqwest::Method::GET;
+        let result = send(data_dir, method, route, body).await;
+        if let Err(error) = &result {
+            if action { crate::app::action_failed(error.to_string()); }
+        }
+        result
+    }).await?
 }
 
 async fn send(data_dir: std::path::PathBuf, method: reqwest::Method, route: String, body: Option<serde_json::Value>) -> Result<String> {

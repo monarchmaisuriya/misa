@@ -46,6 +46,26 @@ pub enum TranscriptionEngine {
     Disabled,
 }
 
+// A missing file means either a pending download or a failed one. Keep the
+// claim only while the blocking task is alive, including during unwinding.
+struct Download(Arc<AudioTranscriptionEngine>);
+static DOWNLOADING: std::sync::Mutex<Vec<Arc<AudioTranscriptionEngine>>> = std::sync::Mutex::new(Vec::new());
+
+impl Download {
+    fn begin(model: Arc<AudioTranscriptionEngine>) -> Option<Self> {
+        let mut active = DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(&model) { return None; }
+        active.push(model.clone());
+        Some(Self(model))
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner()).retain(|model| model != &self.0);
+    }
+}
+
 impl TranscriptionEngine {
     /// Factory that only loads the model needed for the configured engine.
     pub async fn new(
@@ -70,10 +90,13 @@ impl TranscriptionEngine {
                             "whisper model is not available locally yet for {:?}; audio transcription disabled until download completes",
                             config
                         );
-                        let config_for_download = config.clone();
+                        let Some(download) = Download::begin(config.clone()) else {
+                            return Ok(Self::Disabled);
+                        };
                         tokio::spawn(async move {
                             match tokio::task::spawn_blocking(move || {
-                                download_whisper_model(config_for_download)
+                                let _claim = download;
+                                download_whisper_model(config)
                             })
                             .await
                             {
@@ -253,6 +276,15 @@ impl TranscriptionSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_can_start_again_only_after_the_first_attempt_ends() {
+        let model = Arc::new(AudioTranscriptionEngine::WhisperTinyQuantized);
+        let first = Download::begin(model.clone()).unwrap();
+        assert!(Download::begin(model.clone()).is_none());
+        drop(first);
+        assert!(Download::begin(model).is_some());
+    }
 
     #[test]
     fn a_language_change_reaches_copies_made_before_it() {

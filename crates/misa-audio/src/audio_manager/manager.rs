@@ -203,13 +203,31 @@ impl TranscriptionSweep {
             }
         }
 
-        let options = self.options.read().await.clone();
-        if options.transcription_mode != TranscriptionMode::Batch {
+        let settings = self.options.read().await;
+        let options = &*settings;
+        if options.transcription_mode != TranscriptionMode::Batch
+            || *options.transcription_engine == AudioTranscriptionEngine::Disabled
+            || !super::reconciliation::has_untranscribed(&self.db).await
+        {
             return;
         }
-        let Some(engine) = self.ready_engine(&options).await else {
+        // Only a new capture retries failed downloads. A periodic sweep must
+        // not repeatedly download an unavailable model.
+        if matches!(*self.engine.read().await, Some(TranscriptionEngine::Disabled))
+            && get_cached_whisper_model_path(&options.transcription_engine).is_none()
+        {
             return;
+        }
+        let engine = match load_engine(&self.engine, options).await {
+            Ok(TranscriptionEngine::Disabled) => return,
+            Ok(engine) => engine,
+            Err(e) => {
+                warn!("reconciliation: the speech model could not be loaded: {}", e);
+                return;
+            }
         };
+        let options = options.clone();
+        drop(settings);
 
         let count = super::reconciliation::reconcile_untranscribed(
             &self.db,
@@ -226,42 +244,36 @@ impl TranscriptionSweep {
         }
     }
 
-    /// The loaded speech model, or None while it is not usable. Returns a copy,
-    /// so a call that starts during a sweep never waits for the engine lock.
-    /// The model is loaded here only when audio is waiting for it.
-    async fn ready_engine(&self, options: &AudioManagerOptions) -> Option<TranscriptionEngine> {
-        let config = &options.transcription_engine;
-        if **config == AudioTranscriptionEngine::Disabled {
-            return None;
-        }
-        if let Some(engine) = self.engine.read().await.clone() {
-            if engine.config() != AudioTranscriptionEngine::Disabled {
-                return Some(engine);
-            }
-            // The model is still downloading: a new attempt would start a second download.
-            get_cached_whisper_model_path(config)?;
-        }
-        if !super::reconciliation::has_untranscribed(&self.db).await {
-            return None;
-        }
+}
 
-        match TranscriptionEngine::new(
-            config.clone(),
-            options.languages.clone(),
-            options.vocabulary.clone(),
-        )
-        .await
+fn check_speech(options: &AudioManagerOptions) -> Result<()> {
+    if *options.transcription_engine == AudioTranscriptionEngine::Disabled {
+        return Err(anyhow!("Speech is disabled. Choose a speech model in Settings."));
+    }
+    if get_cached_whisper_model_path(&options.transcription_engine).is_none() {
+        return Err(anyhow!("Download the speech model in Settings before dictating."));
+    }
+    Ok(())
+}
+
+// All callers hold the options read lock until the shared model is published.
+// Each transcription still creates its own thread-local session.
+async fn load_engine(slot: &RwLock<Option<TranscriptionEngine>>, options: &AudioManagerOptions) -> Result<TranscriptionEngine> {
+    let mut current = slot.write().await;
+    if let Some(engine) = current.as_ref() {
+        if engine.config() != AudioTranscriptionEngine::Disabled
+            || *options.transcription_engine == AudioTranscriptionEngine::Disabled
         {
-            Ok(engine) => {
-                *self.engine.write().await = Some(engine.clone());
-                (engine.config() != AudioTranscriptionEngine::Disabled).then_some(engine)
-            }
-            Err(e) => {
-                warn!("reconciliation: the speech model could not be loaded: {}", e);
-                None
-            }
+            return Ok(engine.clone());
         }
     }
+    let engine = TranscriptionEngine::new(
+        options.transcription_engine.clone(),
+        options.languages.clone(),
+        options.vocabulary.clone(),
+    ).await?;
+    *current = Some(engine.clone());
+    Ok(engine)
 }
 
 /// Counts one clip as being saved until dropped.
@@ -501,7 +513,8 @@ impl AudioManager {
         let mut options = options;
         super::builder::ensure_system_default_device_types(&mut options, &user_disabled).await;
 
-        *self.options.write().await = options;
+        let mut current = self.options.write().await;
+        *current = options;
         *self.engine.write().await = None;
         Ok(())
     }
@@ -967,9 +980,7 @@ impl AudioManager {
             .clone();
         let options = self.options.read().await;
         let output_path = options.output_path.clone();
-        let languages = options.languages.clone();
         let audio_transcription_engine = options.transcription_engine.clone();
-        let vocabulary = options.vocabulary.clone();
         let is_batch_mode = options.transcription_mode == TranscriptionMode::Batch;
         let filter_music = options.filter_music;
         let vad_engine = self.vad_engine.clone();
@@ -979,19 +990,9 @@ impl AudioManager {
         let meeting_audio_tap = self.meeting_audio_tap.clone();
         let db = self.db.clone();
         let saves_in_progress = self.saves_in_progress.clone();
-        let shared_engine = self.engine.clone();
         let on_insert_session = self.on_transcription_insert.clone();
 
-        // Build unified transcription engine — only loads the needed model
-        let engine = TranscriptionEngine::new(
-            audio_transcription_engine.clone(),
-            languages.clone(),
-            vocabulary.clone(),
-        )
-        .await?;
-
-        // Store for reconciliation / retranscribe access
-        *shared_engine.write().await = Some(engine.clone());
+        let engine = load_engine(&self.engine, &options).await?;
 
         // Create a single session and reuse it across all segments.
         // WhisperState is reused (whisper_full_with_state clears KV caches internally).
@@ -1337,6 +1338,20 @@ impl AudioManager {
             .and_then(|e| e.whisper_context())
     }
 
+    pub async fn check_dictation_model(&self) -> Result<()> {
+        let options = self.options.read().await;
+        check_speech(&options)
+    }
+
+    pub async fn dictation_engine(&self) -> Result<TranscriptionEngine> {
+        let options = self.options.read().await;
+        check_speech(&options)?;
+        match load_engine(&self.engine, &options).await? {
+            TranscriptionEngine::Disabled => Err(anyhow!("Speech model unavailable. Check AI models in Settings.")),
+            engine => Ok(engine),
+        }
+    }
+
     /// Returns the current transcription engine instance (for retranscribe endpoint).
     pub async fn transcription_engine_instance(&self) -> Option<TranscriptionEngine> {
         self.engine.read().await.clone()
@@ -1368,52 +1383,17 @@ impl AudioManager {
     pub async fn refresh_model_capabilities(&self) -> bool {
         let options = self.options.read().await;
         let audio_transcription_engine = options.transcription_engine.clone();
-        let languages = options.languages.clone();
-        let vocabulary = options.vocabulary.clone();
-        drop(options);
-
         let mut changed = false;
-
-        // Re-initialize whisper transcription when the model becomes available.
-        let should_try_transcription_refresh =
-            matches!(
-                audio_transcription_engine.as_ref(),
-                AudioTranscriptionEngine::WhisperTiny
-                    | AudioTranscriptionEngine::WhisperTinyQuantized
-                    | AudioTranscriptionEngine::WhisperLargeV3Turbo
-                    | AudioTranscriptionEngine::WhisperLargeV3TurboQuantized
-                    | AudioTranscriptionEngine::WhisperLargeV3
-                    | AudioTranscriptionEngine::WhisperLargeV3Quantized
-            ) && get_cached_whisper_model_path(audio_transcription_engine.as_ref()).is_some();
-
-        if should_try_transcription_refresh {
-            let mut engine = self.engine.write().await;
-            if engine
-                .as_ref()
-                .is_some_and(|e| e.config() == AudioTranscriptionEngine::Disabled)
-            {
-                match TranscriptionEngine::new(
-                    audio_transcription_engine.clone(),
-                    languages.clone(),
-                    vocabulary.clone(),
-                )
-                .await
-                {
-                    Ok(updated_engine) => {
-                        if updated_engine.config() != AudioTranscriptionEngine::Disabled {
-                            *engine = Some(updated_engine);
-                            changed = true;
-                        }
-                    }
-                    Err(e) => {
-                        debug!(
-                            "whisper refresh still unavailable while creating transcription engine: {}",
-                            e
-                        );
-                    }
-                }
+        if *audio_transcription_engine != AudioTranscriptionEngine::Disabled
+            && get_cached_whisper_model_path(&audio_transcription_engine).is_some()
+            && matches!(*self.engine.read().await, Some(TranscriptionEngine::Disabled))
+        {
+            match load_engine(&self.engine, &options).await {
+                Ok(engine) => changed = engine.config() != AudioTranscriptionEngine::Disabled,
+                Err(e) => debug!("whisper refresh still unavailable: {}", e),
             }
         }
+        drop(options);
 
         let segmentation_changed = self.segmentation_manager.refresh_models().await;
         changed = changed || segmentation_changed;
@@ -1856,6 +1836,30 @@ mod tests {
         AudioManager::new(options, Arc::new(db))
             .await
             .expect("audio manager")
+    }
+
+    #[tokio::test]
+    async fn dictation_reports_disabled_speech_before_opening_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        assert!(manager.dictation_engine().await.err().unwrap().to_string().contains("disabled"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires cached large v3 turbo quantized and a 16 kHz mono f32le speech fixture"]
+    async fn dictation_from_cold_start_shares_a_model_without_call_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_without_devices(dir.path()).await;
+        manager.options.write().await.transcription_engine =
+            Arc::new(AudioTranscriptionEngine::WhisperLargeV3TurboQuantized);
+        assert!(manager.transcription_engine_instance().await.is_none());
+        let (a, b) = tokio::join!(manager.dictation_engine(), manager.dictation_engine());
+        let a = a.unwrap();
+        assert!(Arc::ptr_eq(&a.whisper_context().unwrap(), &b.unwrap().whisper_context().unwrap()));
+        let words = std::fs::read(std::env::var("MISA_TEST_SPEECH").unwrap()).unwrap();
+        let samples: Vec<f32> = words.chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
+        let text = a.create_session().unwrap().transcribe(&samples).await.unwrap();
+        assert!(text.to_lowercase().contains("weekly report"), "{text}");
     }
 
     fn microphone_clip(seconds: usize) -> AudioInput {

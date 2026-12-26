@@ -227,10 +227,20 @@ impl Notifications {
     }
 }
 
-/// `[voice]`: the hold-to-talk dictation shortcut and whether chat answers
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationMode {
+    #[default]
+    Hold,
+    Auto,
+    Toggle,
+}
+
+/// `[voice]`: the dictation shortcut and whether chat answers
 /// are read aloud.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Voice {
+    pub mode: DictationMode,
     pub shortcut: DictationKey,
     pub spoken_replies: bool,
 }
@@ -377,10 +387,13 @@ fn parse_voice(value: &toml::Value) -> Result<Voice, String> {
                     .ok_or_else(|| format!("voice.shortcut must be text such as \"{DICTATION_KEY}\", or \"off\""))?;
                 v.shortcut = DictationKey::parse(text).map_err(|e| format!("voice.shortcut: {e}"))?
             }
+            "mode" => {
+                v.mode = value.clone().try_into().map_err(|_| "voice.mode must be hold, auto or toggle")?;
+            }
             "spoken_replies" => {
                 v.spoken_replies = value.as_bool().ok_or("voice.spoken_replies must be true or false")?
             }
-            other => return Err(format!("voice: unknown key `{other}`; allowed: shortcut, spoken_replies")),
+            other => return Err(format!("voice: unknown key `{other}`; allowed: shortcut, spoken_replies, mode")),
         }
     }
     Ok(v)
@@ -948,6 +961,12 @@ fn save_config_change_locked(data_dir: &Path, change: ConfigChange) -> Result<Us
         ConfigChange::Voice(v) => {
             let mut table = toml_edit::Table::new();
             table["shortcut"] = toml_edit::value(v.shortcut.name());
+            // Returning to Hold also restores the format understood by older readers.
+            match v.mode {
+                DictationMode::Hold => {}
+                DictationMode::Auto => table["mode"] = toml_edit::value("auto"),
+                DictationMode::Toggle => table["mode"] = toml_edit::value("toggle"),
+            }
             table["spoken_replies"] = toml_edit::value(v.spoken_replies);
             ("voice", toml_edit::Item::Table(table))
         }
@@ -1415,7 +1434,7 @@ mod tests {
         assert_eq!(v.shortcut.name(), "Control+Option+D");
         assert!(!v.spoken_replies);
         let v = parse_user_config("[voice]\nshortcut = \"off\"\nspoken_replies = true").unwrap().voice;
-        assert_eq!(v, Voice { shortcut: DictationKey::OFF, spoken_replies: true });
+        assert_eq!(v, Voice { mode: DictationMode::Hold, shortcut: DictationKey::OFF, spoken_replies: true });
         assert_eq!(v.shortcut.name(), "off");
         assert_eq!(
             error_for("[voice]\nshortcut = 3"),
@@ -1447,7 +1466,7 @@ mod tests {
     #[test]
     fn the_rest_of_voice_is_checked() {
         assert_eq!(error_for("[voice]\nspoken_replies = 1"), "voice.spoken_replies must be true or false");
-        assert_eq!(error_for("[voice]\nvolume = 3"), "voice: unknown key `volume`; allowed: shortcut, spoken_replies");
+        assert_eq!(error_for("[voice]\nvolume = 3"), "voice: unknown key `volume`; allowed: shortcut, spoken_replies, mode");
         assert_eq!(error_for("voice = 1"), "voice must be a table");
     }
 
@@ -1506,10 +1525,23 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_hold_restores_the_older_voice_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut voice = Voice { mode: DictationMode::Toggle, spoken_replies: true, ..Voice::default() };
+        save_config_change(dir.path(), ConfigChange::Voice(voice)).unwrap();
+        voice.mode = DictationMode::Hold;
+        save_config_change(dir.path(), ConfigChange::Voice(voice)).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(!text.contains("mode ="), "{text}");
+        assert_eq!(parse_user_config(&text).unwrap().voice, voice);
+        assert!(parse_user_config("[voice]\nmode = 'invalid'").is_err());
+    }
+
+    #[test]
     fn saving_voice_replaces_its_table_and_keeps_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE_NAME), "capture_mode = \"continuous\"\n").unwrap();
-        let want = Voice { shortcut: DictationKey::parse("ctrl+shift+space").unwrap(), spoken_replies: true };
+        let want = Voice { mode: DictationMode::Auto, shortcut: DictationKey::parse("ctrl+shift+space").unwrap(), spoken_replies: true };
         let saved = save_config_change(dir.path(), ConfigChange::Voice(want)).unwrap();
         assert_eq!(saved.voice, want);
         assert_eq!(load_user_config(dir.path()).unwrap().voice, want);

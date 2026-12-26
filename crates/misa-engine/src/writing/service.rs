@@ -63,10 +63,11 @@ const PLUGIN_OFF: &str = "Writing help is switched off on the Plugins page";
 enum Msg {
     Key(Signal),
     Shown(u64),
+    Fit { preview: u64, prefix: String },
     /// The start of the answer to request `generation`, in whole words.
     Partial { generation: u64, text: String },
     Reply { generation: u64, text: String },
-    Failed { generation: u64 },
+    Failed { generation: u64, reason: String },
     /// A button on the action bar was pressed.
     Press(String),
     /// Run number `run` of an action on selected text finished in app `pid`.
@@ -294,6 +295,11 @@ impl Session {
                     tap.displayed = displayed;
                     let sender = tx.clone();
                     let ended = typing::run_key_tap(stop, move |event| {
+                        if matches!(event, typing::TapEvent::KeyDown { code: 0x35, repeat: false, .. })
+                            && crate::voice::cancel_shortcut()
+                        {
+                            return typing::Verdict::Swallow;
+                        }
                         let current = snapshot.load();
                         let decision = tap.decide(&current, event);
                         if current.panel == Panel::Showing && matches!(decision.signal, Some(Signal::Typed(_))) {
@@ -431,8 +437,11 @@ impl Session {
                 let displayed = self.displayed.clone();
                 let pending = self.pending_shown.clone();
                 let tx = self.tx.clone();
-                overlay::show_if(view, anchor, look, self.presses.clone(), current, move |visible| {
+                overlay::show_if(view, anchor, look, self.presses.clone(), current, move |visible, fit| {
                     displayed.store(if visible { preview } else { u64::MAX }, Ordering::Relaxed);
+                    if let Some(prefix) = fit {
+                        let _ = tx.send(Msg::Fit { preview, prefix });
+                    }
                     // A stream may draw several times. Only count the first visible preview.
                     if let Some((wait, counted)) = pending {
                         if visible && !counted.swap(true, Ordering::Relaxed) {
@@ -708,9 +717,17 @@ impl Session {
                 match crate::clipboard::copy_selection() {
                     Ok(Some(text)) => crate::selection::hold(text),
                     Ok(None) => {}
-                    Err(e) => tracing::warn!("writing: could not copy the selected text: {e}"),
+                    Err(e) => overlay::failure(format!("Could not copy selected text: {e}")),
                 }
                 crate::popups::open_popup(&self.hub.data_dir, "palette");
+            }
+            Msg::Fit { preview, prefix } => {
+                if self.preview.revision == preview && self.read_edit == self.edits.load(Ordering::Relaxed)
+                    && self.suggester.fit_inline(&prefix)
+                {
+                    self.publish();
+                    self.draw();
+                }
             }
             Msg::Partial { generation, text } => {
                 let effects = self
@@ -727,8 +744,12 @@ impl Session {
                 self.publish();
                 self.draw();
             }
-            Msg::Failed { generation } => {
+            Msg::Failed { generation, reason } => {
+                let requested = self.suggester.explicit() && self.suggester.asking();
                 let effects = self.suggester.step(Input::Failed { generation }, &self.tuning(&settings));
+                if requested && !self.suggester.asking() {
+                    overlay::failure(format!("Suggestion failed: {reason}"));
+                }
                 self.apply(effects, &settings);
                 self.publish();
                 self.draw();
@@ -772,7 +793,7 @@ impl Session {
                     overlay::hide();
                     let text = clean_for_insert(&text, self.allowed.line_breaks);
                     if let Err(e) = self.insert(&text) {
-                        tracing::warn!("writing: {e}");
+                        overlay::failure(format!("Writing action failed: {e}"));
                     }
                 }
                 Effect::Count(Event::Shown { wait_ms }) => self.pending_shown = Some((wait_ms, Arc::default())),
@@ -823,7 +844,7 @@ impl Session {
         let model = settings.suggestions.model.trim().to_string();
         if model.is_empty() {
             self.hub.set_status(true, NO_MODEL);
-            let _ = self.tx.send(Msg::Failed { generation });
+            let _ = self.tx.send(Msg::Failed { generation, reason: NO_MODEL.into() });
             return;
         }
         self.hub.set_status(true, "");
@@ -893,7 +914,7 @@ impl Session {
                 Ok(raw) => Msg::Reply { generation, text: finish(&raw) },
                 Err(fault) => {
                     tracing::debug!("writing: the suggestion model failed: {}", fault.message);
-                    Msg::Failed { generation }
+                    Msg::Failed { generation, reason: fault.message }
                 }
             };
             let _ = tx.send(msg);
@@ -919,7 +940,7 @@ impl Session {
             &Fill { date: &now.format("%Y-%m-%d").to_string(), time: &now.format("%H:%M").to_string(), clipboard: &clipboard },
         );
         if let Err(e) = typing::press_backspace(found.delete_chars) {
-            tracing::warn!("writing: {e}");
+            overlay::failure(format!("Writing action failed: {e}"));
             return true;
         }
         self.hub.count(Event::SnippetExpanded);
@@ -939,7 +960,7 @@ impl Session {
 
     fn insert_snippet(&mut self, text: &str, cursor_from_end: Option<usize>) {
         if let Err(e) = self.insert(text) {
-            tracing::warn!("writing: {e}");
+            overlay::failure(format!("Writing action failed: {e}"));
             return;
         }
         if let Some(moves) = cursor_from_end.filter(|moves| (1..=MOST_CURSOR_MOVES).contains(moves)) {
@@ -995,7 +1016,7 @@ impl Session {
         let done = typing::press_backspace(delete).and_then(|()| self.insert(&text));
         match done {
             Ok(()) => self.hub.count(event),
-            Err(e) => tracing::warn!("writing: {e}"),
+            Err(e) => overlay::failure(format!("Writing action failed: {e}")),
         }
         thread::sleep(AFTER_INSERT);
         self.refresh(false);
@@ -1190,7 +1211,8 @@ impl Session {
         if proofread_is_undo(self.proofread, pid, now) {
             self.proofread = None;
             if let Err(e) = typing::press_key(KEY_Z, Held { command: true, ..Default::default() }) {
-                tracing::warn!("writing: {e}");
+                overlay::failure(format!("Writing action failed: {e}"));
+                return;
             }
             self.notice("Proofread undone");
             return;
@@ -1282,7 +1304,8 @@ impl Session {
                 if same_app {
                     if let Some(remover) = actions::remover() {
                         if let Err(e) = remover() {
-                            tracing::warn!("writing: {e}");
+                            overlay::failure(format!("Writing action failed: {e}"));
+                            return;
                         }
                     }
                 }

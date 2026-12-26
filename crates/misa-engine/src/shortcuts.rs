@@ -339,6 +339,9 @@ mod macos {
             let Registered { manager, hotkeys, synced } = &mut *registered;
             let Some(manager) = manager.as_ref() else { return Some(Status::SetupFailed("no shortcut manager".into())) };
             if let Some(old) = hotkeys[i].take() {
+                if slot == Slot::Dictation {
+                    crate::voice::cancel_shortcut();
+                }
                 IDS[i].store(0, Ordering::SeqCst);
                 if let Err(e) = manager.unregister(old) {
                     warn!("shortcuts: could not release the old shortcut: {e}");

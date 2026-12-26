@@ -579,6 +579,9 @@ impl Timeline {
                 let Some(call) = &self.call else { return };
                 if !self.quiet && !self.sounding && self.stayed.is_zero() && !call.files.is_empty() {
                     self.sounding = self.sound.play(&call.files, self.speed());
+                    if !self.sounding {
+                        crate::app::action_failed("Could not play this call’s audio. Check that the recording is available.".into());
+                    }
                 }
                 if self.sounding {
                     if let Some(position) = self.sound.position() {

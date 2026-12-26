@@ -120,7 +120,7 @@ pub fn Says(children: Element) -> Element {
 #[component]
 pub fn Failed(children: Element) -> Element {
     rsx! {
-        p { role: "alert", class: "flex animate-enter-fade items-start gap-2 text-sm text-destructive",
+        p { role: "alert", "data-misa-error": "true", class: "flex animate-enter-fade items-start gap-2 text-sm text-destructive",
             CircleAlert { class: "mt-0.5 size-4 shrink-0" }
             span { class: "min-w-0 wrap-break-word", {children} }
         }

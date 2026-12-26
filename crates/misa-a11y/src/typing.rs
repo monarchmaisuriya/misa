@@ -667,7 +667,7 @@ pub fn split_at_utf16(text: &str, location: usize, length: usize) -> Option<(&st
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    ask_for_text_tree, front_app_id, press_backspace, press_key, read_focused_field, run_key_tap,
+    ask_for_text_tree, front_app_id, paste_target, press_backspace, press_key, read_focused_field, run_key_tap,
     type_text,
 };
 

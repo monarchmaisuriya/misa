@@ -83,6 +83,8 @@ impl IconState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuChoice {
+    #[cfg(target_os = "macos")]
+    CopyLastDictation,
     Pause,
     Resume,
     Change(ConfigChange),
@@ -148,6 +150,10 @@ pub fn menu_entries(
         MenuEntry::Separator,
         item("Quit Misa", "power", MenuChoice::Quit),
     ]);
+    #[cfg(target_os = "macos")]
+    if crate::voice::has_last() {
+        entries.insert(entries.len() - 2, item("Copy Last Dictation", "doc.on.doc", MenuChoice::CopyLastDictation));
+    }
     entries
 }
 
@@ -200,6 +206,8 @@ pub fn apply_menu_choice(
     controls: &(impl RecorderControls + ?Sized),
 ) -> Result<(), String> {
     match choice {
+        #[cfg(target_os = "macos")]
+        MenuChoice::CopyLastDictation => crate::voice::copy_last().map_err(|e| e.to_string())?,
         MenuChoice::Pause => controls.set_paused(true),
         MenuChoice::Resume => controls.set_paused(false),
         MenuChoice::Change(change) => {

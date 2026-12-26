@@ -61,11 +61,11 @@ define_class!(
                 if choice == MenuChoice::Quit {
                     match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::tray_menu::timeline_app(&exe)) {
                         Ok(app) => crate::window_launch::quit_windows(&app),
-                        Err(e) => tracing::warn!("menu bar: could not locate Misa windows: {e}"),
+                        Err(e) => crate::writing::overlay::failure(format!("Could not locate Misa windows: {e}")),
                     }
                 }
                 if let Err(e) = apply_menu_choice(&self.ivars().data_dir, choice, &LiveRecorder) {
-                    tracing::warn!("menu bar: {}", e);
+                    crate::writing::overlay::failure(format!("Menu action failed: {e}"));
                 }
                 // A new image can have the same name as the old one.
                 *self.ivars().shown_icon.borrow_mut() = None;

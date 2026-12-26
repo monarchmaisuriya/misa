@@ -10,7 +10,6 @@ mod macos {
     use crate::shortcuts::Slot;
     use global_hotkey::HotKeyState;
     use std::path::{Path, PathBuf};
-    use tracing::warn;
 
     /// Registers what the three popup shortcuts do. Call once at startup.
     pub fn start(data_dir: PathBuf) {
@@ -31,7 +30,7 @@ mod macos {
                     match crate::clipboard::copy_selection() {
                         Ok(Some(text)) => crate::selection::hold(text),
                         Ok(None) => {}
-                        Err(e) => warn!("popup: could not copy the selected text: {e}"),
+                        Err(e) => crate::writing::overlay::failure(format!("Could not copy selected text: {e}")),
                     }
                 }
                 open_popup(&data_dir, mode);
@@ -46,7 +45,7 @@ mod macos {
             .and_then(|program| crate::tray_menu::timeline_app(&program))
             .and_then(|app| crate::window_launch::start_popup(&app, data_dir, mode));
         if let Err(e) = opened {
-            warn!("popup: could not open the {mode} popup: {e}");
+            crate::writing::overlay::failure(format!("Could not open {mode}: {e}"));
         }
     }
 

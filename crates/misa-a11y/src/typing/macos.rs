@@ -487,6 +487,32 @@ pub fn read_focused_field(
     Some(field)
 }
 
+/// Compare the focused element and selection without reading its text.
+pub fn paste_target() -> Option<impl Fn() -> bool> {
+    fn target() -> Option<(arc::R<cf::Type>, arc::R<cf::Type>)> {
+        let focused = ax::UiElement::sys_wide().attr_value(ax::attr::focused_ui_element()).ok()?;
+        if focused.get_type_id() != ax::UiElement::type_id() { return None; }
+        // SAFETY: the type id above identifies a UI element.
+        let element: &ax::UiElement = unsafe { std::mem::transmute(&*focused) };
+        let _ = element.set_messaging_timeout_secs(ANSWER_WITHIN_SECS);
+        if text_attr(element, ax::attr::subrole()).as_deref() == Some("AXSecureTextField") {
+            return None;
+        }
+        let role = text_attr(element, ax::attr::role())?;
+        if !matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox")
+            && !element.is_settable(ax::attr::value()).unwrap_or(false)
+        {
+            return None;
+        }
+        let range = element.attr_value(ax::attr::selected_text_range()).ok()
+            .filter(|v| ax_value(v).and_then(|v| v.cf_range()).is_some_and(|r| r.loc >= 0 && r.len >= 0))
+            .or_else(|| selected_marker_range(element))?;
+        Some((focused, range))
+    }
+    let (element, selection) = target()?;
+    Some(move || target().is_some_and(|(now, range)| element.equal(&now) && range.equal(&selection)))
+}
+
 fn focused_field(
     most_chars: usize,
     may_read: &dyn Fn(&str, bool) -> bool,

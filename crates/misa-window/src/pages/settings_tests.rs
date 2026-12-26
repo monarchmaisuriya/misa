@@ -154,7 +154,8 @@ fn each_control_sends_its_kind_and_value() {
         ("notifications:quiet_start:21:00", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"21:00"}})),
         ("notifications:quiet_start:off", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"08:00","quiet_start":"08:00"}})),
         ("notifications:quiet_end:07:00", json!({"kind":"notifications","value":{"enabled":true,"quiet_end":"07:00","quiet_start":"22:00"}})),
-        ("voice:spoken_replies", json!({"kind":"voice","value":{"shortcut":"ctrl+option+space","spoken_replies":true}})),
+        ("voice:Auto", json!({"kind":"voice","value":{"mode":"auto","shortcut":"ctrl+option+space","spoken_replies":false}})),
+        ("voice:spoken_replies", json!({"kind":"voice","value":{"mode":"hold","shortcut":"ctrl+option+space","spoken_replies":true}})),
         ("shortcuts:selection_popup", json!({"kind":"shortcuts","value":shortcuts(json!({"selection_popup":false}))})),
         ("shortcuts:snippet_picker", json!({"kind":"shortcuts","value":shortcuts(json!({"snippet_picker":false}))})),
         ("shortcuts:palette", json!({"kind":"shortcuts","value":shortcuts(json!({"palette":false}))})),
@@ -286,11 +287,12 @@ fn the_dictation_key_is_recorded_or_switched_off_and_keeps_the_spoken_replies_sw
     assert_eq!(settings.act(Act::RecordKey("voice", "Control+Option+Space".into())), None, "the saved key in another spelling");
     assert_eq!(settings.act(Act::RecordKey("voice", "Space".into())), None);
     assert_eq!(settings.refused.get("voice").map(String::as_str), Some(crate::key_recorder::NEEDS_MODIFIER));
-    let voice = |shortcut: &str| Send::Setting { kind: "voice", under: "voice", value: json!({"shortcut": shortcut, "spoken_replies": false}) };
+    let voice = |shortcut: &str| Send::Setting { kind: "voice", under: "voice", value: json!({"mode":"hold","shortcut": shortcut, "spoken_replies": false}) };
     assert_eq!(settings.act(Act::RecordKey("voice", "Control+Option+D".into())), Some(voice("Control+Option+D")));
     assert_eq!(settings.refused.get("voice"), None);
     assert_eq!(settings.act(Act::RecordKey("voice", "off".into())), Some(voice("off")));
     let drawn = html(SettingsPage::App, settings);
+    assert!(drawn.contains("aria-label=\"Try dictation\""));
     assert!(drawn.contains("id=\"key:voice:off\""), "dictation can be switched off");
     assert!(!drawn.contains("id=\"key:palette_key:off\""), "a popup is switched off by its switch");
 }

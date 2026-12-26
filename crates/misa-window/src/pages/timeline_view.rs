@@ -274,7 +274,7 @@ fn Results(results: ResultsShown, on_do: EventHandler<Do>) -> Element {
                     }
                 },
                 ReplyShown::Failed(why) => rsx! {
-                    div { role: "alert", class: "flex items-start gap-2 text-sm text-destructive",
+                    div { role: "alert", "data-misa-error": "true", class: "flex items-start gap-2 text-sm text-destructive",
                         CircleAlert { class: "mt-0.5 size-4 shrink-0" }
                         p { class: "wrap-break-word", "{why}" }
                     }

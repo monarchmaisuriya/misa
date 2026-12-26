@@ -4,7 +4,7 @@
 //! else wrote to it meanwhile.
 
 #[cfg(target_os = "macos")]
-pub use macos::{copy_selection, delete_selection, paste_into_front_app, put_text, read_text};
+pub use macos::{copy_selection, delete_selection, paste_if_focused, paste_into_front_app, put_text, read_text};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -61,6 +61,10 @@ mod macos {
     /// Puts the text on the clipboard, presses Cmd-V in the app in front, then
     /// puts the old clipboard back unless something else wrote to it meanwhile.
     pub fn paste_into_front_app(text: &str) -> Result<()> {
+        paste_if_focused(text, || true)
+    }
+
+    pub fn paste_if_focused(text: &str, same_target: impl Fn() -> bool) -> Result<()> {
         let board = NSPasteboard::generalPasteboard();
         let saved = saved_items(&board);
         board.clearContents();
@@ -72,12 +76,18 @@ mod macos {
         if !cg::event::access::post_preflight() {
             bail!("Misa may not press keys (Accessibility is off); the text is on the clipboard");
         }
-        press_cmd_v()?;
-        thread::sleep(RESTORE_AFTER);
-        if should_restore_clipboard(ours, board.changeCount()) && !saved.is_empty() {
-            restore_items(&board, saved);
+        let sent = if !same_target() {
+            Err(anyhow!("The field or cursor changed. Dictate again in the intended field."))
+        } else if board.changeCount() != ours {
+            Err(anyhow!("The clipboard changed before Misa could paste. Try again."))
+        } else {
+            press_cmd_v()
+        };
+        if sent.is_ok() { thread::sleep(RESTORE_AFTER); }
+        if should_restore_clipboard(ours, board.changeCount()) {
+            if saved.is_empty() { board.clearContents(); } else { restore_items(&board, saved); }
         }
-        Ok(())
+        sent
     }
 
     /// Leaves the text on the clipboard (the Copy and Cut actions).

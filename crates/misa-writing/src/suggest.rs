@@ -133,6 +133,18 @@ impl Suggester {
         }
     }
 
+    /// Only a complete, already checked answer can shrink to a measured line.
+    pub fn fit_inline(&mut self, prefix: &str) -> bool {
+        let Phase::Showing { rest, long: false } = &mut self.phase else { return false };
+        if self.explicit || prefix.trim().is_empty() || repeats_following(prefix, &self.after)
+            || !rest.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(char::is_whitespace))
+        {
+            return false;
+        }
+        rest.truncate(prefix.len());
+        true
+    }
+
     /// True while a model request is out.
     pub fn asking(&self) -> bool {
         matches!(self.phase, Phase::Asked { .. })
@@ -388,6 +400,9 @@ pub fn prompt(context: &PromptContext<'_>) -> String {
     }
     out.push_str("Text so far:\n");
     out.push_str(last_chars(context.before, BEFORE_CHARS));
+    if !context.long && after.trim().is_empty() && !context.after.trim().is_empty() {
+        out.push_str("<cursor>\n\nContinue only this paragraph. Return up to six words that add a relevant detail. Do not answer the text or start a new section.");
+    }
     out
 }
 
@@ -431,6 +446,19 @@ mod tests {
         let effects = s.step(Input::Tick { now_ms: 300 }, &TUNING);
         let [Effect::Ask { generation, .. }] = effects.as_slice() else { panic!("{effects:?}") };
         (s, *generation)
+    }
+
+    #[test]
+    fn tab_before_a_section_inserts_only_the_measured_words() {
+        let (mut s, generation) = before_section();
+        s.step(Input::Reply { generation, text: " and why this matters", now_ms: 400 }, &TUNING);
+        assert!(!s.fit_inline(" and wh"));
+        assert!(!s.fit_inline(" other"));
+        assert!(s.fit_inline(" and why"));
+        assert_eq!(s.showing(), Some(" and why"));
+        let effects = s.step(Input::AcceptAll { now_ms: 500 }, &TUNING);
+        assert!(effects.contains(&Effect::Insert { text: " and why".into() }));
+        assert_eq!(s.showing(), None);
     }
 
     #[test]
@@ -497,6 +525,7 @@ mod tests {
         assert!(got.contains(" later") && !got.contains("Tasks"), "{got}");
         let got = prompt(&PromptContext { after: "\n\n## Tasks", ..context("today") });
         assert!(!got.contains("Text after the cursor"), "{got}");
+        assert!(got.contains("today<cursor>") && got.contains("Continue only this paragraph"), "{got}");
         let draft = prompt(&PromptContext { after: "\n\n## Tasks", long: true, ..context("today") });
         assert!(draft.contains("## Tasks"));
     }

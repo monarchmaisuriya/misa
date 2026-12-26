@@ -319,14 +319,14 @@ pub fn bar_symbol(action_id: &str) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{correction, hide, show, show_if, spelled_right};
+pub use macos::{failure, listening, correction, hide, show, show_if, spelled_right};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
     use super::*;
     pub fn show(_view: View, _anchor: Anchor, _look: Appearance, _presses: std::sync::mpsc::Sender<String>) {}
     pub fn show_if(_view: View, _anchor: Anchor, _look: Appearance, _presses: std::sync::mpsc::Sender<String>,
-        _current: impl FnOnce() -> bool + Send + 'static, _shown: impl FnOnce(bool) + Send + 'static) {}
+        _current: impl FnOnce() -> bool + Send + 'static, _shown: impl FnOnce(bool, Option<String>) + Send + 'static) {}
     pub fn hide() {}
     pub fn correction(_word: String, _wait: std::time::Duration) -> Option<String> {
         None
@@ -407,6 +407,11 @@ mod macos {
             #[unsafe(method(pressed:))]
             fn pressed(&self, sender: &NSControl) {
                 let id = self.ivars().ids.borrow().get(sender.tag() as usize).cloned();
+                match id.as_deref() {
+                    Some("cancel-dictation") => { crate::voice::cancel_shortcut(); return; }
+                    Some("close-error") => { close_error(); return; }
+                    _ => {}
+                }
                 if let (Some(id), Some(presses)) = (id, self.ivars().presses.borrow().as_ref()) {
                     // The service may have stopped; a press then does nothing.
                     let _ = presses.send(id);
@@ -431,6 +436,69 @@ mod macos {
 
     thread_local! {
         static PARTS: RefCell<Option<Parts>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static VOICE: RefCell<Option<Parts>> = const { RefCell::new(None) };
+        static ERRORS: RefCell<(Option<Parts>, std::collections::VecDeque<String>)> = RefCell::default();
+    }
+
+    // The typing panel is cleared on keystrokes. Recording and error notices
+    // must stay visible independently, without taking the editor's focus.
+    fn status_panel(slot: &mut Option<Parts>, message: Option<&str>, error: bool) {
+        let Some(message) = message else {
+            if let Some(parts) = slot { parts.panel.orderOut(None); }
+            return;
+        };
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let Some(screen) = NSScreen::mainScreen(mtm) else { return };
+        let screen = rect_of(screen.visibleFrame());
+        let parts = slot.get_or_insert_with(|| new_parts(mtm));
+        let Some(content) = parts.panel.contentView() else { return };
+        for old in parts.views.drain(..) { old.removeFromSuperview(); }
+        let shape = add_backdrop(parts, &content, Backdrop::Panel(12.0), mtm);
+        let words = NSTextField::wrappingLabelWithString(&NSString::from_str(message), mtm);
+        words.setFont(Some(&NSFont::systemFontOfSize(FONT_SIZE)));
+        words.setTextColor(Some(&NSColor::labelColor()));
+        let limit = (screen.width - 140.0).clamp(120.0, 380.0);
+        words.setPreferredMaxLayoutWidth(limit);
+        let size = words.sizeThatFits(NSSize::new(limit, screen.height / 2.0));
+        let button = if error { ("close-error", "Dismiss") } else { ("cancel-dictation", "Cancel") };
+        let (tx, _) = mpsc::channel();
+        let row = add_bar(parts, &content, &[(button.0.into(), button.1.into())], false, true, false,
+            tx, (size.width + 24.0, 9.0), mtm);
+        let width = size.width + row.0 + 36.0;
+        let height = size.height.max(row.1) + 18.0;
+        words.setFrame(NSRect::new(NSPoint::new(14.0, (height - size.height) / 2.0), size));
+        keep(parts, &content, Retained::into_super(Retained::into_super(words)));
+        if let Some(shape) = shape {
+            shape.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)));
+        }
+        let y = if error { screen.y + screen.height - height - 16.0 } else { screen.y + 24.0 };
+        parts.panel.setFrame_display(NSRect::new(NSPoint::new(screen.x + (screen.width - width) / 2.0, y),
+            NSSize::new(width, height)), true);
+        parts.panel.orderFrontRegardless();
+    }
+
+    pub fn listening(message: Option<&'static str>) {
+        DispatchQueue::main().exec_async(move || VOICE.with(|slot| status_panel(&mut slot.borrow_mut(), message, false)));
+    }
+
+    pub fn failure(message: String) {
+        tracing::warn!("{}", message);
+        DispatchQueue::main().exec_async(move || ERRORS.with(|slot| {
+            let (panel, queue) = &mut *slot.borrow_mut();
+            queue.push_back(message);
+            if queue.len() == 1 { status_panel(panel, queue.front().map(String::as_str), true); }
+        }));
+    }
+
+    fn close_error() {
+        DispatchQueue::main().exec_async(|| ERRORS.with(|slot| {
+            let (panel, queue) = &mut *slot.borrow_mut();
+            queue.pop_front();
+            status_panel(panel, queue.front().map(String::as_str), true);
+        }));
     }
 
     fn new_parts(mtm: MainThreadMarker) -> Parts {
@@ -618,7 +686,7 @@ mod macos {
         Rect { x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height }
     }
 
-    fn show_on_main(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>) -> bool {
+    fn show_on_main(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>, fit: &mut Option<String>) -> bool {
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
         };
@@ -686,6 +754,10 @@ mod macos {
                             let first = (room.right - caret.x).max(0.0);
                             let lines = ghost_lines(text, first, room.right - room.left, room.max_lines, &width_of);
                             let visible = !anchor.occupied || available_row(caret, field, screen, measure(text).height);
+                            // Ask for a new preview. Until it is drawn, no accept key is armed.
+                            if visible && anchor.occupied && !anchor.explicit && !ghost_holds_all(text, &lines) {
+                                *fit = lines.first().cloned();
+                            }
                             (visible && ghost_holds_all(text, &lines)).then_some((caret, room, first, lines))
                         }
                         _ => None,
@@ -825,14 +897,16 @@ mod macos {
     /// Shows `view` at the cursor or beside the field. A button press sends
     /// its action id on `presses`.
     pub fn show(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>) {
-        show_if(view, anchor, look, presses, || true, |_| {});
+        show_if(view, anchor, look, presses, || true, |_, _| {});
     }
 
     pub fn show_if(view: View, anchor: Anchor, look: Appearance, presses: Sender<String>,
-        current: impl FnOnce() -> bool + Send + 'static, shown: impl FnOnce(bool) + Send + 'static) {
+        current: impl FnOnce() -> bool + Send + 'static, shown: impl FnOnce(bool, Option<String>) + Send + 'static) {
         DispatchQueue::main().exec_async(move || {
             if current() {
-                shown(show_on_main(view, anchor, look, presses));
+                let mut fit = None;
+                let visible = show_on_main(view, anchor, look, presses, &mut fit);
+                shown(visible, fit);
             }
         });
     }

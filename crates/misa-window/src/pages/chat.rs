@@ -453,7 +453,7 @@ impl Talk {
                 let typed = composer.trim_end();
                 *composer = if typed.is_empty() { words } else { format!("{typed} {words}") };
             }
-            Ok(None) => {}
+            Ok(None) => self.refused = Some("No speech detected. Check your microphone and try again.".into()),
             Err(error) => self.refused = Some(error.to_string()),
         }
     }
@@ -1547,7 +1547,7 @@ mod tests {
         talk.begin_mic();
         talk.finish_mic_stop(Ok(None), &mut composer);
         assert_eq!(composer, "typed ");
-        assert_eq!(talk.look(None, "").refused, None);
+        assert!(talk.look(None, "").refused.unwrap().contains("No speech detected"));
 
         talk.begin_mic();
         talk.finish_mic_start(Err(anyhow::anyhow!("Misa has no microphone access.")));
@@ -1797,13 +1797,13 @@ mod tests {
     #[tokio::test]
     async fn speaking_replies_is_saved_as_the_voice_setting_settings_shows() {
         let misa = choosing(Value::Null, recorder_state("ollama"), OK);
-        let voice = recorder::VoiceState { shortcut: "right_option".into(), spoken_replies: false };
+        let voice = recorder::VoiceState { mode: misa_config::DictationMode::Toggle, shortcut: "right_option".into(), spoken_replies: false };
 
         let saved = run_speak(&misa.data_dir(), &voice).await;
 
         let sent = misa.all_sent();
         assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("post", "/control/settings"));
-        assert_eq!(sent[0].2, json!({ "kind": "voice", "value": { "shortcut": "right_option", "spoken_replies": true } }));
+        assert_eq!(sent[0].2, json!({ "kind": "voice", "value": { "mode":"toggle", "shortcut": "right_option", "spoken_replies": true } }));
         assert_eq!((sent[1].0.as_str(), sent[1].1.as_str(), sent.len()), ("get", "/control/state", 2));
         assert!(Talk::default().finish_save(saved).is_some(), "Misa's new state is handed to the window");
     }
@@ -1811,7 +1811,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_option_says_why_in_the_menu() {
         let misa = choosing(Value::Null, Value::Null, (400, r#"{"error":"Misa could not save its settings."}"#));
-        let voice = recorder::VoiceState { shortcut: "right_option".into(), spoken_replies: false };
+        let voice = recorder::VoiceState { mode: misa_config::DictationMode::Toggle, shortcut: "right_option".into(), spoken_replies: false };
         let mut talk = Talk::default();
         talk.press_menu(Menu::Options);
 

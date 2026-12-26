@@ -142,6 +142,7 @@ pub enum Control {
     /// One global shortcut: its key, the switch a popup has, and what Misa
     /// says the key is doing. `kind` is `voice` or the key's name in `[shortcuts]`.
     Shortcut { kind: &'static str, key: String, switch: Option<Pick>, status: recorder::ShortcutStatusState },
+    Practice,
     /// The goals field, saved when it is left.
     Goals,
     /// The daily note job's switch, time and instructions.
@@ -540,6 +541,7 @@ impl Settings {
         let trigger = Some(self.typed.snippet_trigger.trim().to_string()).filter(|trigger| !trigger.is_empty());
         self.refused.remove("snippets");
         if let Some(Err(problem)) = trigger.as_deref().map(misa_writing::snippet::valid_trigger) {
+            crate::app::action_failed(problem.clone());
             self.refused.insert("snippets", problem);
             return None;
         }
@@ -564,10 +566,12 @@ impl Settings {
             _ if kind == "voice" && recorded == "off" => recorded.to_string(),
             Ok(key) if key.mods.any_command_modifier() => key.to_string(),
             Ok(_) => {
+                crate::app::action_failed(crate::key_recorder::NEEDS_MODIFIER.into());
                 self.refused.insert(kind, crate::key_recorder::NEEDS_MODIFIER.into());
                 return None;
             }
             Err(problem) => {
+                crate::app::action_failed(problem.clone());
                 self.refused.insert(kind, problem);
                 return None;
             }
@@ -646,7 +650,7 @@ pub fn from_file(config: &UserConfig) -> SettingsState {
             quiet_start: misa_config::format_time_of_day(config.notifications.quiet_start),
             quiet_end: misa_config::format_time_of_day(config.notifications.quiet_end),
         },
-        voice: recorder::VoiceState { shortcut: config.voice.shortcut.name().into(), spoken_replies: config.voice.spoken_replies },
+        voice: recorder::VoiceState { mode: config.voice.mode, shortcut: config.voice.shortcut.name().into(), spoken_replies: config.voice.spoken_replies },
         shortcut_status: recorder::ShortcutStatusesState::default(),
         shortcuts: recorder::ShortcutsState {
             selection_popup: config.shortcuts.selection_popup,
@@ -1087,9 +1091,29 @@ fn shortcut_rows(values: &SettingsState) -> Vec<Row> {
     vec![
         Row {
             label: "Dictation",
-            hint: Some("Hold to talk, release to type the words into the app in front. Needs Accessibility."),
+            hint: Some("Type what you say into the focused field. Requires Accessibility."),
             control: Control::Shortcut { kind: "voice", key: values.voice.shortcut.clone(), switch: None, status: status.dictation.clone() },
             kinds: &["voice"],
+        },
+        Row {
+            label: "Dictation mode",
+            hint: Some("Auto lets you hold to talk or tap to start and tap again to finish. Cancel to discard."),
+            control: Control::Choices([
+                ("Auto", misa_config::DictationMode::Auto),
+                ("Hold", misa_config::DictationMode::Hold),
+                ("Toggle", misa_config::DictationMode::Toggle),
+            ].into_iter().map(|(label, mode)| {
+                let voice = recorder::VoiceState { mode, ..values.voice.clone() };
+                let value = serde_json::to_value(voice).expect("voice settings serialize");
+                pick(format!("voice:{label}"), label, "voice", value, mode == values.voice.mode, true).under("voice:mode")
+            }).collect()),
+            kinds: &["voice:mode"],
+        },
+        Row {
+            label: "Try dictation",
+            hint: Some("Click here and use your shortcut. You can copy the last dictation from the menu bar until Misa quits."),
+            control: Control::Practice,
+            kinds: &[],
         },
         Row {
             label: "Selected text popup",
@@ -1145,7 +1169,7 @@ pub fn picks(control: Control) -> Vec<Pick> {
         Control::List { items, .. } => items.into_iter().filter_map(|(_, remove)| remove).collect(),
         Control::AppRules(rules) => rules.into_iter().flat_map(|rule| rule.switches.into_iter().chain([rule.remove])).collect(),
         Control::Shortcut { switch, .. } => switch.into_iter().collect(),
-        Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit | Control::Words(_) | Control::Link { .. } => vec![],
+        Control::Practice | Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit | Control::Words(_) | Control::Link { .. } => vec![],
     }
 }
 
@@ -1580,7 +1604,7 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                         }
                     }),
                     ShortcutCheck::Broken(why) => Some(rsx! {
-                        p { id: "status:{kind}", role: "status", class: line,
+                        p { id: "status:{kind}", role: "status", "data-misa-error": "true", class: line,
                             icons::TriangleAlert { class: "mt-0.5 size-4 shrink-0 text-destructive" }
                             span { class: "min-w-0 wrap-break-word", "{why}" }
                         }
@@ -1588,6 +1612,9 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                 },
             )
         }
+        Control::Practice => (rsx! {}, Some(rsx! {
+            Textarea { aria_label: "Try dictation", rows: 2, placeholder: "Your words appear here" }
+        })),
         Control::Goals => (rsx! {}, Some(rsx! { Goals { settings: settings.clone(), live, on } })),
         Control::DailyNote => (
             rsx! {
@@ -1660,7 +1687,7 @@ pub fn SettingsView(page: SettingsPage, settings: Settings, appearance: Element,
             }
             for (title , rows) in shown {
                 Group { key: "{title}", title, icon: SettingsPage::group_icon(title),
-                    for row in rows {
+                    for row in rows.into_iter().filter(|row| live || row.control != Control::Practice) {
                         SettingRow { key: "{row.label}", row, settings: settings.clone(), live, on }
                     }
                 }
