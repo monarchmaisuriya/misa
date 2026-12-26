@@ -26,6 +26,7 @@ pub enum Section {
     Timeline,
     Calls,
     Notes,
+    Goals,
     Recording,
     CallsVoice,
     NotesMemory,
@@ -39,8 +40,8 @@ pub enum Section {
 }
 
 impl Section {
-    /// The pages used every day, in sidebar order, which is also Cmd+1 to Cmd+4.
-    pub const DAILY: [Section; 4] = [Section::Chat, Section::Timeline, Section::Calls, Section::Notes];
+    /// The pages used every day, in sidebar order, which is also Cmd+1 to Cmd+5.
+    pub const DAILY: [Section; 5] = [Section::Chat, Section::Timeline, Section::Calls, Section::Notes, Section::Goals];
     /// The pages under Settings, in the order its menu lists them.
     pub const SETTINGS: [Section; 10] = [
         Section::Recording,
@@ -66,6 +67,7 @@ impl Section {
             Section::Timeline => "Timeline",
             Section::Calls => "Calls",
             Section::Notes => "Notes",
+            Section::Goals => "Goals",
             Section::Recording => "Recording",
             Section::CallsVoice => "Calls and voice",
             Section::NotesMemory => "Notes and memory",
@@ -87,6 +89,7 @@ impl Section {
             Section::Timeline => "timeline",
             Section::Calls => "calls",
             Section::Notes => "notes",
+            Section::Goals => "goals",
             Section::Recording => "recording",
             Section::CallsVoice => "calls-and-voice",
             Section::NotesMemory => "notes-and-memory",
@@ -206,7 +209,7 @@ pub enum Shortcut {
 /// The shortcut for `key` pressed with Cmd.
 pub fn shortcut(key: &str) -> Option<Shortcut> {
     match key {
-        "1" | "2" | "3" | "4" => Some(Shortcut::Show(Section::DAILY[key.parse::<usize>().ok()? - 1])),
+        "1" | "2" | "3" | "4" | "5" => Some(Shortcut::Show(Section::DAILY[key.parse::<usize>().ok()? - 1])),
         "," => Some(Shortcut::Settings),
         "k" => Some(Shortcut::Search),
         "\\" => Some(Shortcut::Sidebar),
@@ -218,7 +221,7 @@ pub fn shortcut(key: &str) -> Option<Shortcut> {
 const WATCH_KEYS: &str = r#"
 window.addEventListener("keydown", (event) => {
     if (!event.metaKey || event.ctrlKey || event.altKey) return;
-    if (!["1", "2", "3", "4", ",", "k", "\\"].includes(event.key)) return;
+    if (!["1", "2", "3", "4", "5", ",", "k", "\\"].includes(event.key)) return;
     event.preventDefault();
     dioxus.send(event.key);
 });
@@ -627,6 +630,8 @@ fn Frame() -> Element {
                         Ok(()) => {
                             if chat.peek().as_deref() == Some(id.as_str()) {
                                 chat.set(None);
+                                let mut asked = shell.new_chat_asked;
+                                asked += 1;
                             }
                         }
                         Err(error) => refused.set(Some(format!("Couldn't delete the chat: {error}"))),
@@ -656,6 +661,7 @@ fn Frame() -> Element {
                 if !notes_hidden {
                     div { class: shown(Section::Notes), crate::pages::notes::NotesPage {} }
                 }
+                div { class: shown(Section::Goals), crate::pages::goals::GoalsPage {} }
                 // One holder for the five pages, so typed text stays when moving between them.
                 div { class: if settings_page && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::settings::SettingsPages {} }
                 div { class: if open == Section::Models && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::models::ModelsPage {} }
@@ -727,7 +733,7 @@ mod tests {
 
     #[test]
     fn every_section_is_named_by_its_own_argument() {
-        assert_eq!(Section::all().count(), 14);
+        assert_eq!(Section::all().count(), 15);
         for section in Section::all() {
             assert_eq!(Section::from_argument(section.argument()), Some(section));
             assert_eq!(Section::from_argument(&section.argument().to_uppercase()), Some(section));
@@ -803,11 +809,11 @@ mod tests {
         assert_eq!(shortcut(","), Some(Shortcut::Settings));
         assert_eq!(shortcut("k"), Some(Shortcut::Search));
         assert_eq!(shortcut("\\"), Some(Shortcut::Sidebar));
-        for other in ["0", "5", "w", "q", "K", ""] {
+        for other in ["0", "6", "w", "q", "K", ""] {
             assert_eq!(shortcut(other), None, "{other:?}");
         }
         // The page only tells the window about keys that have a target.
-        for key in ["1", "2", "3", "4", ",", "k", "\\\\"] {
+        for key in ["1", "2", "3", "4", "5", ",", "k", "\\\\"] {
             assert!(WATCH_KEYS.contains(&format!("\"{key}\"")), "{key}");
         }
     }
@@ -846,4 +852,11 @@ mod tests {
         assert!(!running(true, None, &[]).recording());
         assert!(!Reading::NotRunning.recording());
     }
+    #[test]
+    fn goals_open_from_the_fifth_shortcut() {
+        assert_eq!(Section::from_argument("goals").map(Section::name), Some("Goals"));
+        assert_eq!(shortcut("5"), Section::from_argument("goals").map(Shortcut::Show));
+        assert!(WATCH_KEYS.contains("\"5\""));
+    }
+
 }

@@ -56,7 +56,7 @@ Each flagged crate below has no fixed version that Misa can move to. Misa's own 
 | Flagged crate | Pulled in by | In the macOS app? | Why it stays |
 | --- | --- | --- | --- |
 | chrono (RUSTSEC-2026-0543, unmaintained) | uiautomation 0.16.1 in `misa-core` and `misa-screen` | no, Windows only | Misa's own crates use `crates/misa-time` instead, which keeps chrono's stored, JSON and text forms. uiautomation 0.26.0 no longer needs chrono, but moving to it changes Windows-only code that can't be built or tested on macOS. |
-| paste (RUSTSEC-2024-0436, unmaintained) | rav1e, image's AVIF encoder, listed in `Cargo.lock` only | no, no build compiles it | Misa turns image's default features off, and no dependency turns `avif` on, so `cargo tree -i paste --target all --all-features` finds nothing. Cargo still keeps the optional crate's lockfile entry. |
+| paste ([RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436.html), unmaintained) | rav1e through ravif and image | build-time procedural macro | The desktop dependency dioxus-desktop enables the default image formats, including AVIF. Check with `cargo tree --locked --target aarch64-apple-darwin -e features -i image` and `cargo tree --locked --target aarch64-apple-darwin -e normal,build -i paste`. There is no patched paste version. |
 | quick-xml 0.39.4 (RUSTSEC-2026-0194, -0195) | zbus_xml through atspi | no, Linux only | atspi 0.30.0, the newest, keeps the same chain. The faults need crafted XML; atspi parses fixed D-Bus interface files. |
 | zbus_names, zvariant, zvariant_derive (RUSTSEC-2026-0370 to -0372, unmaintained) | zbus 5 through atspi | no, Linux only | atspi 0.30.0, the newest, still needs zbus 5. |
 | tao 0.34.8 (RUSTSEC-2026-0717, unsound) | dioxus-desktop 0.7.10, the window's library | yes, but the faulty code is not: the advisory lists Linux and the BSDs only | The fault is an unchecked X11 display pointer. The fix is in tao 0.37.2, and dioxus-desktop 0.7.10, the newest stable, asks for tao 0.34. Move when Dioxus does. |
@@ -65,7 +65,7 @@ Each flagged crate below has no fixed version that Misa can move to. Misa's own 
 
 The other lines the script prints are `not checked` lines for crates that live in this repository or come from git.
 
-One crate that a dependency asks for is replaced by a small copy in this repository, through `[patch.crates-io]` in `Cargo.toml`: `crates/compat-humantime` (for console-subscriber in the developer build). Misa's own crates use `crates/misa-time` for dates and times in place of chrono. Both keep the old crate's answers for every input; the image crate is built without its AVIF encoder, which removes paste.
+One crate that a dependency asks for is replaced by a small copy in this repository, through `[patch.crates-io]` in `Cargo.toml`: `crates/compat-humantime` (for console-subscriber in the developer build). Misa's own crates use `crates/misa-time` for dates and times in place of chrono. Both keep the old crate's answers for every input.
 
 ## 5. Release build
 
@@ -96,6 +96,8 @@ bash scripts/check-recorder-deps.sh
 It must print `check-recorder-deps: ok`: the recorder does not depend on the window library.
 
 ## 8. Data is encrypted after install
+
+Before replacing a build, follow [Preserve goals and conversations](../README.md#preserve-goals-and-conversations). Database-only backup cannot recover the chats folder. Verify the release with a synthetic keyed profile before touching a real installation. Reopen ordinary and goal chats, confirm private memory stays scoped and check that the previous reader skips reserved goal ids. Do not edit new records with an older build.
 
 Install the build, let Misa start once, and wait until `misa doctor` says "files not yet encrypted: none". Then run:
 

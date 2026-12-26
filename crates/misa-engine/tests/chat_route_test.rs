@@ -261,3 +261,99 @@ async fn the_list_does_not_show_a_turn_whose_job_ended_as_answering() {
     let list = json(send(&router, "GET", "/control/chats", CONTROL_TOKEN, None).await).await;
     assert_eq!(list["chats"][0]["answering"], false);
 }
+
+async fn edit_memory(router: &Router, id: &str, scope: &str, expected: &str, memory: &str, confirmed: bool) -> Response {
+    send(router, "POST", &format!("/control/chats/{id}/memory"), CONTROL_TOKEN,
+        Some(json!({"scope":scope,"expected":expected,"memory":memory,"confirmed":confirmed}))).await
+}
+
+#[tokio::test]
+async fn shared_memory_requires_consent_and_survives_reopening_another_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = router(dir.path()).await;
+    let id = new_chat(&app).await;
+    let other = new_chat(&app).await;
+    let uri = format!("/control/chats/{other}/memory");
+    assert_eq!(edit_memory(&app, &id, "shared", "", "billing", false).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(edit_memory(&app, &id, "goal", "", "billing", true).await.status(), StatusCode::CONFLICT);
+    assert_eq!(edit_memory(&app, &id, "shared", "", &"a".repeat(4001), true).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(edit_memory(&app, &id, "shared", "", "billing", true).await.status(), StatusCode::OK);
+    let (app, _) = router(dir.path()).await;
+    assert!(!send(&app, "GET", &uri, AGENT_TOKEN, None).await.status().is_success());
+    assert_eq!(json(send(&app, "GET", &uri, CONTROL_TOKEN, None).await).await, json!({"scope":"shared","memory":"billing"}));
+    assert_eq!(edit_memory(&app, &other, "shared", "", "stale", true).await.status(), StatusCode::CONFLICT);
+    assert_eq!(say(&app, &id, "test", "claude").await.status(), StatusCode::ACCEPTED);
+    assert_eq!(edit_memory(&app, &id, "shared", "billing", "", true).await.status(), StatusCode::CONFLICT);
+    assert_eq!(edit_memory(&app, &other, "shared", "billing", "", true).await.status(), StatusCode::OK);
+    assert_eq!(json(send(&app, "GET", &uri, CONTROL_TOKEN, None).await).await["memory"], "");
+}
+
+async fn create_goal(app: &Router, title: &str) -> Value {
+    let body = json!({"action":"create","request_id":uuid::Uuid::new_v4().to_string(),"title":title,"criteria":"check","constraints":""});
+    let response = send(app, "POST", "/control/objectives", CONTROL_TOKEN, Some(body)).await;
+    assert!(response.status().is_success(), "goal creation: {}", response.status());
+    json(response).await
+}
+
+#[tokio::test]
+async fn goal_memory_is_private_and_pausing_blocks_edits_sends_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = router(dir.path()).await;
+    let first = create_goal(&app, "Friday").await;
+    let second = create_goal(&app, "Monday").await;
+    let id = first["chat_id"].as_str().unwrap();
+    let other = second["chat_id"].as_str().unwrap();
+    let ordinary = new_chat(&app).await;
+    let uri = format!("/control/chats/{id}");
+    assert_eq!(edit_memory(&app, &ordinary, "shared", "", "ordinary", true).await.status(), StatusCode::OK);
+    assert_eq!(edit_memory(&app, id, "goal", "", "private", true).await.status(), StatusCode::OK);
+    for (chat, memory) in [(id, "private"), (other, ""), (&ordinary, "ordinary")] {
+        let response = send(&app, "GET", &format!("/control/chats/{chat}/memory"), CONTROL_TOKEN, None).await;
+        assert_eq!(json(response).await["memory"], memory);
+    }
+    assert_eq!(send(&app, "DELETE", &uri, CONTROL_TOKEN, None).await.status(), StatusCode::CONFLICT);
+    assert_eq!(say(&app, id, "test", "claude").await.status(), StatusCode::ACCEPTED);
+    assert!(send(&app, "POST", &format!("{uri}/stop"), CONTROL_TOKEN, None).await.status().is_success());
+    let pause = json!({"action":"pause","id":first["id"],"revision":first["revision"]});
+    assert!(send(&app, "POST", "/control/objectives", CONTROL_TOKEN, Some(pause)).await.status().is_success());
+    let retry = send(&app, "POST", &format!("{uri}/retry"), CONTROL_TOKEN, Some(json!({"runner":"claude"}))).await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    assert_eq!(say(&app, id, "again", "claude").await.status(), StatusCode::CONFLICT);
+    assert_eq!(edit_memory(&app, id, "goal", "private", "new", true).await.status(), StatusCode::CONFLICT);
+    let response = send(&app, "GET", &format!("{uri}/memory"), CONTROL_TOKEN, None).await;
+    assert_eq!(json(response).await, json!({"memory":"private","scope":"goal","objective_status":"paused"}));
+
+    let restored = tempfile::tempdir().unwrap();
+    let (app, _) = router(restored.path()).await;
+    let ordinary = new_chat(&app).await;
+    assert_eq!(edit_memory(&app, &ordinary, "shared", "", "unrelated", true).await.status(), StatusCode::OK);
+    std::fs::copy(chat_file(dir.path(), id), chat_file(restored.path(), id)).unwrap();
+    let list = json(send(&app, "GET", "/control/chats", CONTROL_TOKEN, None).await).await;
+    assert_eq!(list["chats"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["objective_status"], "unavailable");
+    assert_eq!(say(&app, id, "test", "claude").await.status(), StatusCode::CONFLICT);
+    assert_eq!(send(&app, "DELETE", &uri, CONTROL_TOKEN, None).await.status(), StatusCode::CONFLICT);
+    assert_eq!(send(&app, "GET", &format!("{uri}/memory"), CONTROL_TOKEN, None).await.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_damaged_goal_store_keeps_ordinary_chats_accessible_without_sharing_memory_with_goals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = router(dir.path()).await;
+    let goal = create_goal(&app, "Friday").await;
+    let id = goal["chat_id"].as_str().unwrap();
+    let ordinary = new_chat(&app).await;
+    let path = dir.path().join("chats/objectives.json");
+    std::fs::write(&path, "broken").unwrap();
+    let response = send(&app, "GET", "/control/chats", CONTROL_TOKEN, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = json(response).await;
+    let chats = list["chats"].as_array().unwrap();
+    assert!(chats.iter().any(|c| c["id"] == ordinary && c["objective_status"].is_null()));
+    let opened = send(&app, "GET", &format!("/control/chats/{ordinary}"), CONTROL_TOKEN, None).await;
+    assert_eq!(json(opened).await["id"], ordinary);
+    assert!(chats.iter().any(|c| c["id"] == id && c["objective_status"] == "unavailable"));
+    assert_eq!(edit_memory(&app, &ordinary, "shared", "", "shared", true).await.status(), StatusCode::OK);
+    assert!(!edit_memory(&app, id, "goal", "", "private", true).await.status().is_success());
+    assert!(!say(&app, id, "question", "claude").await.status().is_success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+}

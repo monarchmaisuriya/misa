@@ -27,6 +27,8 @@ pub mod user_presence;
 pub mod notifications;
 pub mod call_summary;
 pub mod goals;
+pub mod objectives;
+pub mod followup;
 pub mod memory_notes;
 pub mod skill_draft;
 pub mod live_settings;

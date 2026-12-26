@@ -36,6 +36,7 @@ fn SectionIcon(section: Section) -> Element {
         Section::Chat => rsx! { icons::MessageSquare { class } },
         Section::Timeline => rsx! { icons::Clock { class } },
         Section::Calls => rsx! { icons::Phone { class } },
+        Section::Goals => rsx! { icons::ListChecks { class } },
         Section::Notes => rsx! { icons::NotebookPen { class } },
         Section::Recording => rsx! { icons::CircleDot { class } },
         Section::CallsVoice => rsx! { icons::Mic { class } },
@@ -188,18 +189,23 @@ pub fn Sidebar(
                                             },
                                             icons::MessageSquare { class: "size-4 shrink-0" }
                                             span { class: "flex-1 truncate", "{chat.title}" }
+                                            if let Some(status) = &chat.objective_status {
+                                                span { class: "shrink-0 text-xs text-muted-foreground", "Goal · {status}" }
+                                            }
                                             if chat.answering {
                                                 span { class: "shrink-0 text-xs text-muted-foreground", "Answering" }
                                             }
                                         }
-                                        SidenavMenuAction {
-                                            show_on_hover: true,
-                                            aria_label: format!("Delete chat {}", chat.title),
-                                            onclick: {
-                                                let id = chat.id.clone();
-                                                move |_| on_delete_chat.call(id.clone())
-                                            },
-                                            icons::Trash2 { class: "size-4" }
+                                        if chat.objective_status.is_none() {
+                                            SidenavMenuAction {
+                                                show_on_hover: true,
+                                                aria_label: format!("Delete chat {}", chat.title),
+                                                onclick: {
+                                                    let id = chat.id.clone();
+                                                    move |_| on_delete_chat.call(id.clone())
+                                                },
+                                                icons::Trash2 { class: "size-4" }
+                                            }
                                         }
                                     }
                                 }
@@ -262,8 +268,8 @@ mod tests {
             footer_action: Some(FooterAction::Stop),
             chats: Chats::List(ChatList {
                 chats: vec![
-                    ChatSummary { id: "a1".into(), title: "Plan the week".into(), messages: 4, answering: false },
-                    ChatSummary { id: "b2".into(), title: "Budget".into(), messages: 2, answering: true },
+                    ChatSummary { id: "a1".into(), title: "Plan the week".into(), messages: 4, answering: false, objective_status: None },
+                    ChatSummary { id: "b2".into(), title: "Budget".into(), messages: 2, answering: true, objective_status: None },
                 ],
                 unreadable: 0,
             }),
@@ -457,4 +463,16 @@ mod tests {
         assert!(collapsed.contains("aria-label=\"New chat\""));
         assert!(collapsed.contains("aria-label=\"Stop\""));
     }
+    #[test]
+    fn linked_conversations_cannot_be_deleted() {
+        let mut s = state();
+        s.chats = Chats::List(serde_json::from_value(serde_json::json!({
+            "chats":[{"id":"goal-a","title":"Audit","messages":0,"answering":false,"objective_status":"unavailable"}],
+            "unreadable":0
+        })).unwrap());
+        let view = html(s, true);
+        assert!(!view.contains("Delete chat Audit"));
+        assert!(view.contains("unavailable"));
+    }
+
 }

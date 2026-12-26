@@ -446,6 +446,11 @@ pub async fn change(data_dir: &Path, route: &str, body: serde_json::Value) -> Re
     request(data_dir, reqwest::Method::POST, route, Some(body)).await.map(|_| ())
 }
 
+pub(crate) async fn post<T: serde::de::DeserializeOwned>(data_dir: &Path, route: &str, body: serde_json::Value) -> Result<T> {
+    let reply = request(data_dir, reqwest::Method::POST, route, Some(body)).await?;
+    Ok(serde_json::from_str(&reply)?)
+}
+
 /// Sends `method` to `/control/<route>` and returns the reply's body. Misa's
 /// own words come back as the error when it refuses.
 ///
@@ -511,8 +516,16 @@ pub struct ChatMessage {
     pub text: String,
     #[serde(default)]
     pub tools: Vec<ToolUse>,
+    pub recalled: Option<Recalled>,
     /// On a question: why it got no answer.
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Recalled {
+    pub scope: String,
+    pub memory: String,
+    pub goals: String,
 }
 
 /// A tool the model called, with what it looked up.
@@ -538,6 +551,7 @@ pub struct ChatSummary {
     pub title: String,
     pub messages: usize,
     pub answering: bool,
+    pub objective_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

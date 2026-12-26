@@ -100,6 +100,18 @@ impl Plugin<EngineShared> for ControlPlugin {
         cx.route(control_api().with_state(self.state.clone()));
         Ok(())
     }
+
+    fn service(&self, mut cx: RunContext<EngineShared>) -> Option<BoxFuture<Result<()>>> {
+        let dir = self.state.recorder_control.as_ref()?.data_dir.clone();
+        let queue = self.state.job_queue.clone()?;
+        Some(Box::pin(async move {
+            tokio::select! {
+                _ = crate::followup::run(dir, queue) => {}
+                _ = cx.stopped() => {}
+            }
+            Ok(())
+        }))
+    }
 }
 
 /// Writing help in any app and the actions on selected text.

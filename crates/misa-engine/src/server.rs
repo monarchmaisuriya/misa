@@ -165,6 +165,7 @@ pub(crate) fn control_api() -> Router<Arc<AppState>> {
         .route("/control/snippets", get(control::list_snippets).put(control::replace_snippets))
         .route("/control/snippets/paste", post(control::paste_snippet))
         .route("/control/goals", get(control::read_goals).put(control::replace_goals))
+        .route("/control/objectives", get(crate::objectives::read).post(crate::objectives::write))
         .route("/control/daily-note", get(control::read_daily_note).put(control::replace_daily_note))
         .route("/control/plugins", get(control::list_plugins))
         .route("/control/plugins/:id/:action", post(control::switch_plugin))

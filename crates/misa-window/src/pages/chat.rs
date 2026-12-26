@@ -108,7 +108,7 @@ fn goes_to(runner: &str) -> String {
 
 fn confirm_text(service: &str) -> String {
     format!(
-        "This sends raw, unredacted text to {service}, and its model can look up any recorded moment through Misa's tools. Send?"
+        "This sends raw, unredacted text, including memory and goals, to {service}, and its model can look up any recorded moment through Misa's tools. Send?"
     )
 }
 
@@ -467,6 +467,7 @@ impl Talk {
         };
         let (runners, models) = self.models.as_ref().map(chat_choices).unwrap_or_default();
         ChatLook {
+            read_only: None,
             menu: self.menu,
             runners,
             models,
@@ -535,6 +536,7 @@ pub async fn run_speak(data_dir: &Path, voice: &VoiceState) -> Saved {
 /// What `ChatView` draws.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChatLook {
+    pub read_only: Option<String>,
     pub menu: Option<Menu>,
     /// The runner menu's lines; empty until Misa has given the choices.
     pub runners: Vec<Choice>,
@@ -595,6 +597,114 @@ fn FromMisa(children: Element) -> Element {
                 Bot { class: "size-4" }
             }
             div { class: "flex min-w-0 flex-1 flex-col gap-2 pt-0.5", {children} }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, serde::Deserialize)]
+struct Memory {
+    scope: String,
+    memory: String,
+    objective_status: Option<String>,
+}
+
+impl Memory {
+    async fn save(&self, dir: &Path, id: &str, text: &str) -> anyhow::Result<Self> {
+        recorder::post(dir,&format!("chats/{id}/memory"),serde_json::json!({
+            "scope":self.scope,"expected":self.memory,"memory":text,"confirmed":true
+        })).await
+    }
+}
+
+#[component]
+fn MemoryEditor(id: String, on_close: EventHandler<()>) -> Element {
+    let dir = use_context::<Start>().data_dir;
+    let mut original = use_signal(|| None::<Memory>);
+    let mut typed = use_signal(String::new);
+    let mut problem = use_signal(|| None::<String>);
+    let mut busy = use_signal(|| true);
+    let folder = dir.clone();
+    let chat = id.clone();
+    use_future(move || {
+        let folder = folder.clone();
+        let route = format!("chats/{chat}/memory");
+        async move {
+            match recorder::read::<Memory>(&folder,&route).await {
+                Ok(Some(value)) => {
+                    typed.set(value.memory.clone());
+                    original.set(Some(value));
+                }
+                Ok(None) => problem.set(Some("Start Misa and reopen memory.".into())),
+                Err(e) => problem.set(Some(format!("Couldn't load memory. Close and try again. {e}"))),
+            }
+            busy.set(false);
+        }
+    });
+    let save = move |_| {
+        let Some(old) = original() else { return };
+        if busy() { return; }
+        busy.set(true);
+        let (dir,id,text) = (dir.clone(),id.clone(),typed());
+        spawn(async move {
+            match old.save(&dir,&id,&text).await {
+                Ok(saved) => {
+                    typed.set(saved.memory.clone());
+                    original.set(Some(saved));
+                    problem.set(None);
+                }
+                Err(e) => problem.set(Some(format!("Couldn't save memory. Your draft is still here. {e}"))),
+            }
+            busy.set(false);
+        });
+    };
+    rsx! {
+        div { class:"min-h-0 flex-1 overflow-y-auto",
+            div { class:"mx-auto max-w-3xl space-y-4 p-6",
+                if let Some(old) = original() {
+                    h2 { class:"text-lg font-semibold", if old.scope == "goal" { "Goal memory" } else { "Shared memory" } }
+                    p {
+                        if old.scope == "goal" { "Only this goal's conversation uses this memory." }
+                        else { "All ordinary chats share this memory. Goal conversations use their own memory." }
+                        " Future messages include it for the selected model, including cloud services. Clearing it keeps past replies and their saved context."
+                    }
+                    label { class:"block", "Memory (up to 4,000 characters)"
+                        textarea { class:"mt-2 block w-full rounded-md border border-muted-foreground bg-background p-3 focus:outline-2 focus:outline-solid focus:outline-foreground",
+                            rows:6, value:typed(), disabled:busy() || old.objective_status.as_deref().is_some_and(|s| s != "active"),
+                            oninput:move |e| typed.set(e.value()) }
+                    }
+                    if let Some(status) = old.objective_status.as_deref().filter(|s| *s != "active") {
+                        p { "This goal is {status}. Memory is read-only." }
+                    } else if old.memory != typed() {
+                        Button { disabled:busy(), onclick:save,
+                            if old.scope == "goal" { "Save for this goal" } else { "Save for all ordinary chats" }
+                        }
+                    } else {
+                        span { role:"status", "Saved memory" }
+                    }
+                }
+                if busy() { p { role:"status", "Updating memory…" } }
+                if let Some(error) = problem() { p { role:"alert", "{error}" } }
+                Button { variant:ButtonVariant::Outline, disabled:busy(), onclick:move |_| on_close.call(()),
+                    if original().is_some_and(|m| m.memory != typed()) { "Cancel" } else { "Back to chat" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn Recall(recalled: Option<recorder::Recalled>) -> Element {
+    rsx! {
+        details { class:"min-w-0 text-sm [overflow-wrap:anywhere]",
+            summary { class:"min-h-6 cursor-pointer text-muted-foreground focus-visible:outline-2", "Context used" }
+            if let Some(context) = recalled {
+                p { class:"font-medium", if context.scope == "goal" { "Goal memory" } else { "Shared memory" } }
+                p { class:"whitespace-pre-wrap", if context.memory.is_empty() { "None" } else { "{context.memory}" } }
+                p { class:"mt-2 font-medium", "Goals" }
+                p { class:"whitespace-pre-wrap", if context.goals.is_empty() { "None" } else { "{context.goals}" } }
+            } else {
+                p { "Recall unavailable for this reply." }
+            }
         }
     }
 }
@@ -662,6 +772,7 @@ pub fn ChatView(
                                 FromMisa { key: "{said.id}",
                                     Tools { tools: said.tools.clone() }
                                     Markdown { text: said.text.clone() }
+                                    Recall { recalled:said.recalled.clone() }
                                 }
                             }
                         }
@@ -677,7 +788,7 @@ pub fn ChatView(
                                 }
                             }
                         }
-                        if look.can_retry {
+                        if look.can_retry && look.read_only.is_none() {
                             div { class: "flex justify-end",
                                 Button {
                                     variant: ButtonVariant::Outline,
@@ -692,6 +803,13 @@ pub fn ChatView(
                 }
             }
             div { class: "relative mx-auto flex w-full max-w-3xl flex-col gap-2 px-4 pb-4",
+                if let Some(reason) = &look.read_only {
+                    p { role:"status", "{reason}" }
+                    if hearing {
+                        Button { disabled:waiting, onclick:move |_| on_mic.call(()), "Stop listening" }
+                    }
+                    if let Some(error) = &look.refused { Failed { "{error}" } }
+                } else {
                 if let Some(service) = look.confirm {
                     Confirm {
                         question: confirm_text(service),
@@ -861,6 +979,7 @@ pub fn ChatView(
                 if let Some(under) = &look.under {
                     p { class: "px-1 text-center text-xs text-muted-foreground", "{under}" }
                 }
+                }
             }
         }
     }
@@ -890,9 +1009,62 @@ fn step_focus(by: i32) {
 }
 
 /// The page's hold on its own state and on the running Misa.
+/// A new chat has no server id until its first send. Each press of New
+/// chat still needs a distinct draft while the previous send finishes.
+#[derive(Default)]
+struct Drafts {
+    saved: std::collections::HashMap<String, Signal<String>>,
+    new: Option<(u32, Signal<String>)>,
+    listening: Option<Signal<String>>,
+}
+
+impl Drafts {
+    fn for_chat(&mut self, id: Option<&str>, generation: u32) -> Signal<String> {
+        if let Some(id) = id {
+            return *self.saved.entry(id.to_owned()).or_insert_with(|| Signal::new(String::new()));
+        }
+        if let Some((number, draft)) = self.new {
+            if number == generation { return draft; }
+        }
+        let draft = Signal::new(String::new());
+        self.new = Some((generation,draft));
+        draft
+    }
+
+    fn finish(&mut self, talk: &mut Talk, mut origin: Signal<String>, done: anyhow::Result<SendDone>,
+              selected: Option<&str>, generation: u32) -> After {
+        let current = match selected {
+            Some(id) => self.saved.get(id) == Some(&origin),
+            None => self.new == Some((generation,origin)),
+        };
+        if let Ok(done) = &done {
+            if done.job.chat.is_none() && let Some((id,_)) = &done.shown {
+                self.saved.entry(id.clone()).or_insert(origin);
+                if self.new.is_some_and(|(_,draft)| draft == origin) { self.new = None; }
+            }
+        }
+        if current {
+            return talk.finish_send(done, &mut origin.write(), selected);
+        }
+        talk.sending = false;
+        if let Ok(done) = done {
+            if done.sent.is_ok() && origin.peek().trim() == done.job.text {
+                origin.write().clear();
+            }
+        }
+        After { list_changed:true, ..After::default() }
+    }
+
+    fn heard(&mut self, talk: &mut Talk, heard: anyhow::Result<Option<String>>) {
+        let mut origin = self.listening.take().expect("the microphone was started from a chat");
+        talk.finish_mic_stop(heard,&mut origin.write());
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Live {
     talk: Signal<Talk>,
+    drafts: Signal<Drafts>,
     composer: Signal<String>,
     speaker: Signal<MacVoice>,
     data_dir: Signal<std::path::PathBuf>,
@@ -936,11 +1108,9 @@ impl Live {
         spawn(async move {
             let data_dir = self.data_dir.peek().clone();
             let done = run_send(&data_dir, job).await;
-            let (mut text, selected) = (self.composer.peek().clone(), self.selected());
-            let after = self.talk.write().finish_send(done, &mut text, selected.as_deref());
-            if text != *self.composer.peek() {
-                self.composer.set(text);
-            }
+            let selected = self.selected();
+            let after = self.drafts.write().finish(&mut self.talk.write(), self.composer, done,
+                selected.as_deref(), *self.shell.new_chat_asked.peek());
             self.after(after);
         });
     }
@@ -1050,16 +1220,14 @@ impl Live {
             let data_dir = self.data_dir.peek().clone();
             match job {
                 MicJob::Start => {
+                    self.drafts.write().listening = Some(self.composer);
                     let started = recorder::start_voice(&data_dir).await;
+                    if started.is_err() { self.drafts.write().listening = None; }
                     self.talk.write().finish_mic_start(started);
                 }
                 MicJob::Stop => {
                     let heard = recorder::stop_voice(&data_dir).await;
-                    let mut text = self.composer.peek().clone();
-                    self.talk.write().finish_mic_stop(heard, &mut text);
-                    if text != *self.composer.peek() {
-                        self.composer.set(text);
-                    }
+                    self.drafts.write().heard(&mut self.talk.write(), heard);
                 }
             }
         });
@@ -1073,7 +1241,8 @@ pub fn ChatPage() -> Element {
     let start = use_context::<Start>();
     let shell = use_context::<Shell>();
     let talk = use_signal(Talk::default);
-    let composer = use_signal(String::new);
+    let mut drafts = use_signal(Drafts::default);
+    let composer = drafts.write().for_chat((shell.chat)().as_deref(),(shell.new_chat_asked)());
     let speaker = use_signal(MacVoice::default);
     let data_dir = use_signal(|| start.data_dir.clone());
     let ready = use_memo(move || match &*shell.reading.read() {
@@ -1085,7 +1254,7 @@ pub fn ChatPage() -> Element {
         Reading::Running(state) => state.settings.as_ref().is_some_and(|settings| settings.voice.spoken_replies),
         _ => false,
     });
-    let mut live = Live { talk, composer, speaker, data_dir, shell, ready, speak };
+    let mut live = Live { talk, drafts, composer, speaker, data_dir, shell, ready, speak };
 
     // The chat picked in the sidebar is read when it is picked, and again when Misa comes back.
     use_effect(move || {
@@ -1105,7 +1274,7 @@ pub fn ChatPage() -> Element {
         if (shell.new_chat_asked)() > 0 {
             let mut text = String::new();
             live.talk.write().new_chat(&mut text);
-            live.composer.set(text);
+
         }
     });
 
@@ -1148,12 +1317,36 @@ pub fn ChatPage() -> Element {
         ));
     });
 
-    let look = talk.read().look(ready.read().as_ref(), &composer.read());
+    let mut look = talk.read().look(ready.read().as_ref(), &composer.read());
+    let mut editing = use_signal(|| None::<String>);
+    let selected = (shell.chat)();
+    let linked = match &*shell.chats.read() {
+        crate::app::Chats::List(list) => list.chats.iter().find(|c| Some(&c.id) == selected.as_ref())
+            .and_then(|chat| chat.objective_status.clone()),
+        _ => None,
+    };
+    let is_goal = selected.as_deref().is_some_and(|id| id.starts_with("goal-"));
+    if is_goal && linked.as_deref() != Some("active") && look.pending.is_none() {
+        let status = linked.as_deref().unwrap_or("unavailable");
+        look.read_only = Some(format!("This goal is {status}. Its conversation is read-only."));
+    }
+    if let Some(id) = selected.clone().filter(|id| editing().as_ref() == Some(id)) {
+        return rsx! { MemoryEditor { key:"{id}", id:id.clone(), on_close:move |_| editing.set(None) } };
+    }
     let speak = match &*shell.reading.read() {
         Reading::Running(state) => state.settings.as_ref().map(|settings| settings.voice.spoken_replies),
         _ => None,
     };
     rsx! {
+        div { key:"{selected:?}-{(shell.new_chat_asked)()}", class:"mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 px-4 py-1 text-sm text-muted-foreground",
+            if is_goal { "This chat uses only its own goal and memory." }
+            else { "Ordinary chats use shared memory and goals." }
+            if let Some(id) = selected.clone() {
+                Button { size:ButtonSize::Sm, variant:ButtonVariant::Outline,
+                    disabled:look.pending.is_some() || (is_goal && linked.as_deref().is_none_or(|s| s == "unavailable")),
+                    onclick:move |_| editing.set(Some(id.clone())), "Memory" }
+            }
+        }
         ChatView {
             look,
             composer,
@@ -1322,7 +1515,7 @@ mod tests {
         assert_eq!(talk.look(Some(&ready("ollama")), "").under.as_deref(), Some("Chat sends text to Ollama on this Mac."));
         assert_eq!(
             confirm_text("OpenAI"),
-            "This sends raw, unredacted text to OpenAI, and its model can look up any recorded moment through Misa's tools. Send?"
+            "This sends raw, unredacted text, including memory and goals, to OpenAI, and its model can look up any recorded moment through Misa's tools. Send?"
         );
     }
 
@@ -2020,4 +2213,69 @@ mod tests {
         let stopped = html_speaking(talk.look(None, ""), None);
         assert!(button(&stopped, "Speak chat replies").contains(" disabled="), "nothing to switch without Misa");
     }
+    #[test]
+    fn replies_keep_their_original_context_and_mark_legacy_answers() {
+        let mut shown = answered_json("c1", "Hello");
+        shown["messages"][1]["recalled"] = json!({"scope":"goal","memory":"Use ounces","goals":"Weigh ingredients"});
+        let page = html(look_of(shown, &ready("ollama")));
+        assert!(page.contains("Use ounces") && page.contains("Weigh ingredients"));
+        assert!(html(look_of(answered_json("c1","Hello"), &ready("ollama"))).contains("Recall unavailable"));
+        assert!(confirm_text("OpenAI").contains("memory"));
+    }
+
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn memory_changes_require_the_original_scope_and_value() {
+    use serde_json::json;
+    for scope in ["shared","goal"] {
+        let misa = crate::fake_misa::FakeMisa::running(std::sync::Arc::new(move |_,_,_| {
+            (200,json!({"scope":scope,"memory":"new"}).to_string())
+        }));
+        let old: Memory = serde_json::from_value(json!({"scope":scope,"memory":"old"})).unwrap();
+        let saved = old.save(&misa.data_dir(),"a","new").await.unwrap();
+        assert_eq!(saved.memory,"new");
+        assert_eq!(misa.sent(),("post".into(),"/control/chats/a/memory".into(),
+            json!({"scope":scope,"expected":"old","memory":"new","confirmed":true})));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn switching_preserves_drafts_and_routes_late_results_to_the_origin() {
+    fn check() -> Element {
+        let mut drafts = Drafts::default();
+        let mut a = drafts.for_chat(Some("goal-a"),0);
+        a.set("private".into());
+        let mut ordinary = drafts.for_chat(Some("chat"),0);
+        assert!(ordinary().is_empty());
+        ordinary.set("private".into());
+        let b = drafts.for_chat(Some("goal-b"),0);
+        assert!(b().is_empty());
+        let mut talk = Talk::default();
+        let job = talk.begin_send("private",Some("goal-a"),Some(&AskState {runner:"ollama".into(),blocked:None})).unwrap();
+        drafts.finish(&mut talk, a, Ok(SendDone {job,shown:None,sent:Ok(())}),Some("chat"),0);
+        assert_eq!(ordinary(),"private");
+        assert!(a().is_empty());
+        drafts.listening = Some(a);
+        drafts.heard(&mut talk,Ok(Some("dictated".into())));
+        assert_eq!(drafts.for_chat(Some("goal-a"),1)(),"dictated");
+        assert_eq!(ordinary(),"private");
+        assert!(b().is_empty());
+
+        let mut unsaved = drafts.for_chat(None,1);
+        unsaved.set("first".into());
+        let job = talk.begin_send("first",None,Some(&AskState {runner:"ollama".into(),blocked:None})).unwrap();
+        let mut second = drafts.for_chat(None,2);
+        second.set("first".into());
+        let done = SendDone {job,shown:Some(("new".into(),Ok(None))),sent:Ok(())};
+        let after = drafts.finish(&mut talk,unsaved,Ok(done),None,2);
+        assert!(after.select.is_none());
+        assert_eq!(second(),"first");
+        assert_eq!(drafts.for_chat(None,2)(),"first");
+        assert!(drafts.for_chat(Some("new"),2)().is_empty());
+        rsx! {}
+    }
+    VirtualDom::new(check).rebuild_in_place();
 }

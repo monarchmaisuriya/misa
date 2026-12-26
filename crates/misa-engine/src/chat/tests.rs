@@ -16,6 +16,7 @@ fn chat_with_pending(id: &str, message_id: &str, runner: &str) -> Chat {
             text: "Where was the invoice?".to_string(),
             at_ms: 1,
             answers: None,
+            recalled: None,
             tools: Vec::new(),
             error: None,
         }],
@@ -70,7 +71,7 @@ async fn a_turn_that_runs_twice_is_answered_once() {
     save(data.path(), &chat_with_pending(CHAT_ID, QUESTION_ID, "claude"));
     let turn = turn(CHAT_ID, QUESTION_ID, "claude");
     for text in ["first run", "second run"] {
-        finish(data.path(), &turn, Ok(Answer { text: text.to_string(), tools: Vec::new() })).await.unwrap();
+        finish(data.path(), &turn, Ok(Answer { recalled: memory::recall(data.path(), CHAT_ID).unwrap(), text: text.to_string(), tools: Vec::new() })).await.unwrap();
     }
     let chat = load(data.path(), CHAT_ID).unwrap();
     let answers: Vec<&str> = chat.messages.iter().filter(|m| m.role == Role::Assistant).map(|m| m.text.as_str()).collect();
@@ -83,7 +84,7 @@ async fn a_turn_that_runs_twice_is_answered_once() {
 async fn a_finished_turn_for_a_deleted_chat_writes_nothing() {
     let data = tempfile::tempdir().unwrap();
     let turn = turn(CHAT_ID, QUESTION_ID, "claude");
-    finish(data.path(), &turn, Ok(Answer { text: "late".to_string(), tools: Vec::new() })).await.unwrap();
+    finish(data.path(), &turn, Ok(Answer { recalled: memory::recall(data.path(), CHAT_ID).unwrap(), text: "late".to_string(), tools: Vec::new() })).await.unwrap();
     assert!(load(data.path(), CHAT_ID).is_none());
 }
 
@@ -184,6 +185,9 @@ async fn ollama_calls_a_misa_tool_then_answers_with_its_result() {
     let data = tempfile::tempdir().unwrap();
     use_chat_runner(data.path(), "ollama", Some("gemma4:12b"));
     save(data.path(), &chat_with_pending(CHAT_ID, QUESTION_ID, "ollama"));
+    let memory = data.path().join(CHATS_DIR).join("memory.txt");
+    std::fs::write(&memory, "shared context").unwrap();
+    crate::goals::save(data.path(), "shared goal").unwrap();
     let (port, server) = fake_ollama(vec![
         json!({ "message": { "role": "assistant", "content": "",
             "tool_calls": [{ "function": { "name": "search", "arguments": { "query": "invoice" } } }] },
@@ -200,6 +204,15 @@ async fn ollama_calls_a_misa_tool_then_answers_with_its_result() {
 
     assert_eq!(*calls.lock().unwrap(), vec![json!({ "query": "invoice" })]);
     let requests = server.await.unwrap();
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    std::fs::write(&memory, "edited").unwrap();
+    let saved = load(data.path(), CHAT_ID).unwrap();
+    let snapshot = saved.messages.last().unwrap().recalled.as_ref().unwrap();
+    assert_eq!(snapshot.scope, "shared");
+    assert_eq!(snapshot.memory, "shared context");
+    assert_eq!(snapshot.goals, "shared goal");
+    assert!(system.contains(&snapshot.memory) && system.contains(&snapshot.goals));
+    assert_eq!(memory::recall(data.path(), CHAT_ID).unwrap().memory, "edited");
     assert_eq!(requests[0]["model"], "gemma4:12b");
     assert_eq!(requests[0]["tools"][0]["function"]["name"], "search");
     let second = requests[1]["messages"].as_array().unwrap();
@@ -295,6 +308,7 @@ fn the_model_sees_the_latest_messages_without_unanswered_questions() {
         text: "failed question".to_string(),
         at_ms: 0,
         answers: None,
+        recalled: None,
         tools: Vec::new(),
         error: Some(STOPPED.to_string()),
     };
@@ -359,4 +373,72 @@ fn app_instructions_reach_the_chat_prompt() {
     assert!(!plain.contains("When records come from"));
     let with = system_prompt(&["search".to_string()], &[("Slack".to_string(), "Work chat; names are coworkers".to_string())], "");
     assert!(with.contains("When records come from Slack: Work chat; names are coworkers"), "{with}");
+}
+
+#[tokio::test]
+async fn command_runner_saves_only_the_linked_context_and_never_reconstructs_it_on_reopen() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    use_chat_runner(dir, "claude", None);
+    let id = format!("goal-{CHAT_ID}");
+    let chats = dir.join(CHATS_DIR);
+    save(dir, &chat_with_pending(&id, QUESTION_ID, "claude"));
+    let mut goals = json!([{
+        "id":CHAT_ID,"chat_id":id,"request_id":uuid::Uuid::new_v4().to_string(),"revision":1,"title":"Friday","constraints":"local",
+        "criteria":"ready","status":"active","tasks":[],"updates":[]
+    }]);
+    std::fs::write(chats.join("objectives.json"), goals.to_string()).unwrap();
+    crate::goals::save(dir, "outside goals").unwrap();
+    std::fs::write(chats.join("memory.txt"), "outside memory").unwrap();
+    let path = chats.join(format!("memory-{CHAT_ID}.txt"));
+    std::fs::write(&path, "private context").unwrap();
+    let claude = dir.join("fake-claude");
+    let prompt = dir.join("prompt");
+    std::fs::write(&claude, format!("#!/bin/sh\ncat > '{}'\nprintf 'answer'\n", prompt.display())).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = stub_env(dir, RunnerPrograms { claude, ..RunnerPrograms::default() }, Vec::new());
+    let payload = json!({"chat_id":id,"message_id":QUESTION_ID,"runner":"claude"});
+    let (ctx, _stop) = context(1);
+    run_turn(env.clone(), ctx, payload.clone()).await.unwrap();
+    let sent = std::fs::read_to_string(&prompt).unwrap();
+    assert!(!sent.contains("outside"));
+    std::fs::write(&path, "changed").unwrap();
+    goals[0]["title"] = json!("Monday");
+    goals[0]["status"] = json!("paused");
+    std::fs::write(chats.join("objectives.json"), goals.to_string()).unwrap();
+    let chat = load(dir, &id).unwrap();
+    let recalled = chat.messages.last().unwrap().recalled.as_ref().unwrap();
+    assert_eq!(recalled.scope, "goal");
+    assert_eq!(recalled.memory, "private context");
+    assert!(recalled.goals.contains("Friday"));
+    assert!(sent.contains(&recalled.goals) && sent.contains(&recalled.memory));
+    for collection in [goals, json!([])] {
+        std::fs::write(chats.join("objectives.json"), collection.to_string()).unwrap();
+        save(dir, &chat_with_pending(&id, QUESTION_ID, "claude"));
+        std::fs::write(&prompt, "not dispatched").unwrap();
+        let (ctx, _stop) = context(1);
+        assert!(run_turn(env.clone(), ctx, payload.clone()).await.unwrap_err().permanent);
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), "not dispatched");
+    }
+}
+
+#[test]
+fn reserved_chat_ids_require_canonical_uuid_and_exact_stored_identity() {
+    let data = tempfile::tempdir().unwrap();
+    let id = format!("goal-{CHAT_ID}");
+    assert!(valid_id(&id));
+    for invalid in ["goal-abc", "goal-../", &format!("goal-{}", CHAT_ID.to_uppercase()), "objectives"] {
+        assert!(!valid_id(invalid));
+    }
+    save(data.path(), &chat_with_pending(CHAT_ID, QUESTION_ID, "claude"));
+    let dir = data.path().join(CHATS_DIR);
+    std::fs::copy(dir.join(file_name(CHAT_ID)), dir.join(file_name(&id))).unwrap();
+    assert!(read_chat(&dir, &id).is_err());
+    ensure_chat(data.path(), &id, "test").unwrap();
+    assert!(read_chat(&dir, &id).is_err());
+    let broken = format!("goal-{QUESTION_ID}");
+    let path = dir.join(file_name(&broken));
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    ensure_chat(data.path(), &broken, "test").unwrap();
+    assert!(path.is_symlink());
 }

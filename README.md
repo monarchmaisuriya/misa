@@ -98,7 +98,7 @@ After you allow a permission, Misa closes and opens itself again within a few se
 
 The menu bar menu shows what Misa is doing, then Stop or Start, then "Open Chat", "Open Timeline", "Open Notes" and "Settings...", then "Quit Misa". "Quit Misa" also asks the Dock window and popups from this installation to close. Closing a window by itself leaves the recorder running. Each of the four opens Misa's window on that page; the app in the Dock is named Misa. Opened any other way, the window starts on Chat. Every setting is changed in the window, under Settings.
 
-The sidebar lists the four pages you use every day, then Settings, then your saved chats. Cmd+1 to Cmd+4 open the pages, and Cmd+\\ collapses the sidebar to icons:
+The sidebar lists the five pages you use every day, then Settings, then your saved chats. Cmd+1 to Cmd+5 open the pages, and Cmd+\\ collapses the sidebar to icons:
 
 | Page | What it holds |
 | --- | --- |
@@ -106,6 +106,7 @@ The sidebar lists the four pages you use every day, then Settings, then your sav
 | Timeline | One day: every screen and call in a list, the picture or the call's words beside it, and a strip of the whole day below. Play shows the screens one after another and plays the sound of a call. Search and Ask are here |
 | Calls | Past calls, their words, and export to MP4 |
 | Notes | Daily notes, newest first |
+| Goals | Individual goals, tasks, progress, conversations and check-ins |
 
 Everything else is under **Settings** in the sidebar (Cmd+,), which lists the settings pages under it. Everything the menu and the `misa` commands do can be done from these pages:
 
@@ -269,7 +270,7 @@ The binary inside the app is `/Applications/Misa.app/Contents/MacOS/misa`. The e
 | `misa auth token` | Prints the local API token. |
 | `misa db`, `misa backup`, `misa export` | Database repair and cleanup, database backup, and export of a recording to one MP4 file. Run each with `--help` for details. |
 | `misa key recovery-code` | Prints the recovery code for your data key. Write it down: it is the only way back to your data if the key leaves the keychain. |
-| `misa key restore` | Puts a data key back in the keychain from its recovery code. It refuses when the database is missing or not encrypted, and when the code does not open the database. |
+| `misa key restore` | Puts a data key back in the keychain from its recovery code. Misa verifies the code against the encrypted database or, if none exists, a sealed recording file. |
 | `misa db decrypt` | Turns the database and every file back into plain form. It refuses while Misa runs. Misa encrypts them again at its next start, so use it before uninstalling or moving the data elsewhere. |
 
 `misa export`, `misa key recovery-code`, `misa key restore` and `misa db decrypt` first ask for Touch ID or your login password.
@@ -323,7 +324,31 @@ Once a day Misa writes a memory note: the people, projects and decisions from th
 
 ## Goals
 
-Goals are a short text, up to 4,000 characters, that Chat keeps in mind on every turn. Edit them in Settings under Memory and goals. They are saved in `~/.misa/goals.md` (encrypted), and read and replaced through `GET` and `PUT /control/goals`.
+Open **Goals** (Cmd+5) to track a piece of work, such as a Friday launch. Enter a title, what counts as finished and any constraints. Open the goal’s conversation to ask about its tasks and recent progress. Reopening the goal returns to that same chat.
+
+- Add a task for each step. Mark work in progress or blocked, record decisions and add progress updates. To finish a task, enter evidence such as a test report reference.
+- Pause a goal to stop checks and put its conversation in read-only mode. Resume starts from the current document and skips missed checks. Requests already sent to a runner can still finish.
+- Completion is final. Finish at least one task and every remaining task, then confirm the criteria and record a summary and evidence. Misa checks that you provided evidence. It cannot verify the claim itself.
+
+### Check-ins
+
+Set a review time, with an optional repeat interval of 1 to 525600 minutes. You can also select one local document per goal. File checks and goal alerts start off. The recorder checks active goals on startup and about once a minute while running. Changes between checks can go unnoticed if the file returns to the same contents.
+
+Misa compares fingerprints of the selected file and keeps its path and fingerprint. It does not save the file contents or send them to a model. Choose a regular local file up to 2 MiB without symbolic links. Cloud placeholders are unsupported. The first read establishes the starting point. A change can trigger a review even without a schedule.
+
+A check-in summarizes outstanding tasks and blockers locally. Simultaneous triggers and missed intervals produce one review. The goal keeps the latest 100 automatic reviews. Document alerts use the file modification time, capped at detection time. Optional alerts follow Misa’s notification settings, call holds and quiet hours. A superseded alert or one at least 24 hours old is skipped. A crash during delivery can lose a banner. Check the goal for the saved review.
+
+### What Chat remembers
+
+Ordinary chats use your shared goals (up to 4,000 characters under Settings, stored in `~/.misa/goals.md`, accessible through `GET` and `PUT /control/goals`). A goal conversation uses its own goal instead.
+
+Edit saved memory in Chat and confirm the scope before saving. Ordinary chats share this text. Each goal keeps separate memory. Up to 4,000 characters can be saved per scope. When you send a message, the selected runner receives the recalled context, including on cloud runners. Inspect a reply to see which saved memory and goal text it used. Older replies lack that snapshot. Clearing memory changes future replies only. Previous snapshots and quote-backed daily notes stay intact.
+
+### Preserve goals and conversations
+
+A database copy alone omits these files. Keep the recovery code from `misa key recovery-code` somewhere private, separate from your backup. Quit Misa before copying the complete data folder (normally `~/.misa/`) to secure offline storage. Include the entire `chats/` directory and `goals.md` if present. Protect the backup as carefully as the original.
+
+Restore the complete matching copy with Misa stopped. Preserve any newer files separately first. If the login keychain lost its key, run `misa key restore` and enter the matching code at the prompt. Reopen an ordinary chat and a goal conversation to verify recovery. Avoid editing conversations in older releases. They skip goal chats and may discard recall snapshots when rewriting ordinary chats.
 
 ## Configuration
 
@@ -404,7 +429,7 @@ The database, screenshots, audio, notes and saved chats are encrypted with a key
 | `jobs/<name>/job.md` | Notes jobs, one folder each. |
 | `notes/daily/` | Written daily notes. Encrypted; the window shows them. |
 | `notes/calls/` | Call summaries, one per call, named by the call's start time. Encrypted; the window shows them. |
-| `chats/` | Saved chats from the window. Encrypted. |
+| `chats/` | Saved chats, goals, reviews, editable memory and reply snapshots. Encrypted. |
 | `writing.toml` | Writing help settings. |
 | `writing-learned.json`, `writing-stats.json`, `writing-emoji.json` | Learned phrases and names, daily counts, and recently used emoji. Encrypted. |
 | `extensions/<name>/` | Add-ons for actions on selected text. |

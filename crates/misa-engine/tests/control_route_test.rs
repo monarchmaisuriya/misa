@@ -154,6 +154,15 @@ async fn router_with_parts(
     db: Arc<DatabaseManager>,
     runner_programs: RunnerPrograms,
 ) -> Router {
+    server_with_parts(data_dir, controls, db, runner_programs).await.create_router().await
+}
+
+async fn server_with_parts(
+    data_dir: &Path,
+    controls: Arc<FakeControls>,
+    db: Arc<DatabaseManager>,
+    runner_programs: RunnerPrograms,
+) -> SCServer {
     let audio_manager = Arc::new(
         AudioManagerBuilder::new()
             .is_disabled(true)
@@ -169,7 +178,7 @@ async fn router_with_parts(
         controls,
         runner_programs,
     });
-    server.create_router().await
+    server
 }
 
 async fn post(router: &Router, uri: &str, token: &str, body: serde_json::Value) -> Response {
@@ -1078,4 +1087,221 @@ async fn voice_history_and_import_require_the_window_token() {
     assert_eq!(json(list).await["enabled"], false);
     assert_eq!(post(&router, "/control/voice/import/1", CONTROL_TOKEN, json!("audio")).await.status(), StatusCode::BAD_REQUEST);
     assert!(!misa_config::voice_history::folder(dir.path()).exists());
+}
+
+const OBJECTIVES: &str = "/control/objectives";
+
+#[tokio::test]
+async fn objectives_have_their_own_chat_and_serialize_concurrent_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let create = json!({"action":"create","request_id":uuid::Uuid::new_v4().to_string(),"title":"Launch","criteria":"Tests pass","constraints":"Offline"});
+    let saved = post(&router, OBJECTIVES, CONTROL_TOKEN, create.clone()).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let first = json(saved).await;
+    assert_eq!(first["chat_id"], format!("goal-{}", first["id"].as_str().unwrap()));
+    assert_eq!(first["followup"]["settings"]["alerts"], false);
+    assert!(first["followup"]["settings"]["watch_path"].is_null());
+    assert_eq!(post(&router, OBJECTIVES, AGENT_TOKEN, create.clone()).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&router, OBJECTIVES, &local_host(), AGENT_TOKEN).await.status(), StatusCode::UNAUTHORIZED);
+    let mut distinct = create;
+    distinct["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let second = json(post(&router, OBJECTIVES, CONTROL_TOKEN, distinct).await).await;
+    assert_ne!(first["chat_id"], second["chat_id"]);
+    let add = json!({"action":"add_task","id":first["id"],"revision":first["revision"],"title":"Test"});
+    let (a, b) = tokio::join!(post(&router, OBJECTIVES, CONTROL_TOKEN, add.clone()), post(&router, OBJECTIVES, CONTROL_TOKEN, add));
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let reopened = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let result = json(get(&reopened, OBJECTIVES, &local_host(), CONTROL_TOKEN).await).await;
+    let goals = result["goals"].as_array().unwrap();
+    assert_eq!(goals.len(), 2);
+    for goal in goals {
+        assert_eq!(goal["tasks"].as_array().unwrap().len(), usize::from(goal["id"] == first["id"]));
+        let chat = goal["chat_id"].as_str().unwrap();
+        assert!(dir.path().join("chats").join(format!("{chat}.json")).is_file());
+    }
+}
+
+#[tokio::test]
+async fn objectives_require_evidence_and_freeze_after_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let create = json!({"action":"create","request_id":uuid::Uuid::new_v4().to_string(),"title":"Ship","criteria":"All checks pass","constraints":""});
+    let mut goal = json(post(&router, OBJECTIVES, CONTROL_TOKEN, create).await).await;
+    let finish = json!({"action":"complete","confirmed":true,"text":"All checks passed","evidence":"Report 42"});
+    let task = json!({"action":"add_task","title":"Verify"});
+    let attempts = [
+        (finish.clone(), false),
+        (json!({"action":"add_task","title":" "}), false),
+        (task.clone(), true),
+        (finish.clone(), false),
+        (json!({"action":"task","state":"blocked","evidence":""}), true),
+        (json!({"action":"decision","text":"Wait for CI","evidence":""}), true),
+        (json!({"action":"pause"}), true),
+        (task.clone(), false),
+        (finish.clone(), false),
+        (json!({"action":"resume"}), true),
+        (json!({"action":"task","state":"done","evidence":"  "}), false),
+        (json!({"action":"task","state":"done","evidence":"Report 42"}), true),
+        (json!({"action":"progress","text":"Ready","evidence":"Report 42"}), true),
+        (json!({"action":"complete","confirmed":false,"text":"Ready","evidence":"Report 42"}), false),
+        (json!({"action":"complete","confirmed":true,"text":"Ready","evidence":""}), false),
+        (finish, true),
+        (json!({"action":"resume"}), false),
+        (task, false),
+    ];
+    for (mut request, allowed) in attempts {
+        request["revision"] = goal["revision"].clone();
+        request["id"] = goal["id"].clone();
+        if request["action"] == "task" {
+            request["task_id"] = goal["tasks"][0]["id"].clone();
+        }
+        let response = post(&router, OBJECTIVES, CONTROL_TOKEN, request.clone()).await;
+        if allowed {
+            assert_eq!(response.status(), StatusCode::OK, "{request}");
+            goal = json(response).await;
+        } else {
+            assert!(response.status().is_client_error(), "{request}");
+        }
+    }
+    assert_eq!(goal["status"], "completed");
+    assert_eq!(goal["tasks"][0]["evidence"], "Report 42");
+    for kind in ["decision", "progress", "complete"] {
+        assert!(goal["updates"].as_array().unwrap().iter().any(|update| update["kind"] == kind));
+    }
+}
+
+#[tokio::test]
+async fn objectives_repair_partial_creation_but_never_replace_corrupt_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let chats = dir.path().join("chats");
+    let create = json!({"action":"create","request_id":uuid::Uuid::new_v4().to_string(),"title":"Verify","criteria":"Report","constraints":""});
+    let saved = json(post(&router, OBJECTIVES, CONTROL_TOKEN, create.clone()).await).await;
+    let path = chats.join(format!("{}.json", saved["chat_id"].as_str().unwrap()));
+    std::fs::rename(&path, dir.path().join("offline")).unwrap();
+    assert_eq!(get(&router, OBJECTIVES, &local_host(), CONTROL_TOKEN).await.status(), StatusCode::OK);
+    assert!(path.exists());
+    let store = chats.join("objectives.json");
+    std::fs::write(&store, b"damaged").unwrap();
+    assert_eq!(post(&router, OBJECTIVES, CONTROL_TOKEN, create).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(std::fs::read(store).unwrap(), b"damaged");
+}
+
+#[tokio::test]
+async fn objectives_list_twenty_goals_without_requiring_the_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    for i in 1..=20 {
+        let body = json!({"action":"create","request_id":uuid::Uuid::new_v4().to_string(),"title":format!("Launch {i}"),"criteria":"All checks green"});
+        assert_eq!(post(&router, OBJECTIVES, CONTROL_TOKEN, body).await.status(), StatusCode::OK);
+    }
+    let mut times = Vec::new();
+    for _ in 0..100 {
+        let start = std::time::Instant::now();
+        let response = json(get(&router, OBJECTIVES, &local_host(), CONTROL_TOKEN).await).await;
+        assert_eq!(response["goals"].as_array().unwrap().len(), 20);
+        times.push(start.elapsed());
+    }
+    times.sort();
+    eprintln!("20 goals, 100 reads, p99 {:?}", times[98]);
+    assert!(times[98] < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn objectives_keep_pause_available_when_a_chat_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let create = json!({"action":"create","request_id":uuid::Uuid::new_v4().to_string(),"title":"Plan","criteria":"Approved"});
+    let first = json(post(&router, OBJECTIVES, CONTROL_TOKEN, create.clone()).await).await;
+    let mut distinct = create;
+    distinct["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let second = json(post(&router, OBJECTIVES, CONTROL_TOKEN, distinct).await).await;
+    let damaged = dir.path().join("chats").join(format!("{}.json", first["chat_id"].as_str().unwrap()));
+    std::fs::write(&damaged, b"unreadable").unwrap();
+    let response = get(&router, OBJECTIVES, &local_host(), CONTROL_TOKEN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["goals"].as_array().unwrap().len(), 2);
+    for goal in [first, second] {
+        let pause = json!({"action":"pause","id":goal["id"],"revision":goal["revision"]});
+        assert_eq!(post(&router, OBJECTIVES, CONTROL_TOKEN, pause).await.status(), StatusCode::OK);
+    }
+    assert_eq!(std::fs::read(damaged).unwrap(), b"unreadable");
+}
+
+#[tokio::test]
+async fn objectives_review_a_changed_file_and_overdue_schedule_on_recorder_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("launch.txt");
+    std::fs::write(&path, "first version").unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let create = json!({"action":"create","request_id":uuid::Uuid::new_v4().to_string(),"title":"Launch","criteria":"Approved"});
+    let goal = json(post(&router, OBJECTIVES, CONTROL_TOKEN, create).await).await;
+    let configure = json!({
+        "id":goal["id"], "revision":goal["revision"], "action":"followup",
+        "settings":{"watch_path":path,"alerts":false,"next_review_ms":1,"repeat_minutes":null}
+    });
+    assert_eq!(post(&router, OBJECTIVES, CONTROL_TOKEN, configure).await.status(), StatusCode::OK);
+    drop(router);
+    std::fs::write(&path, "second version").unwrap();
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    let mut server = server_with_parts(dir.path(), Arc::new(FakeControls::default()), db.clone(), RunnerPrograms::default()).await;
+    let queue = misa_jobs::queue::Queue::new(db);
+    server.job_queue = Some(queue.clone());
+    let restarted = server.create_router().await;
+    let review = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let result = json(get(&restarted, OBJECTIVES, &local_host(), CONTROL_TOKEN).await).await;
+            if let Some(update) = result["goals"][0]["updates"].as_array().unwrap().first() {
+                break update.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("recorder startup should run the first review");
+    assert_eq!(review["kind"], "review");
+    let evidence = review["evidence"].as_str().unwrap();
+    assert!(evidence.contains("document") && evidence.contains("Scheduled"), "{evidence}");
+    assert!(!review.to_string().contains("second version"));
+    assert!(queue.list(None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn objectives_create_retries_reuse_the_same_goal_after_chat_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    let request = json!({
+        "action":"create","request_id":uuid::Uuid::new_v4().to_string(),
+        "title":"Friday launch","constraints":"Offline","criteria":"Reviewed"
+    });
+    // A directory in place of the chat lock fails after the goal has been saved.
+    let lock = dir.path().join("chats/chats.lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    assert_eq!(post(&router, OBJECTIVES, CONTROL_TOKEN, request.clone()).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let saved = misa_engine::objectives::list(dir.path()).unwrap();
+    assert_eq!(saved.len(), 1);
+    std::fs::rename(lock, dir.path().join("blocked-lock")).unwrap();
+    let restarted = router_with_controls(dir.path(), Arc::new(FakeControls::default())).await;
+    for _ in 0..2 {
+        let result = post(&restarted, OBJECTIVES, CONTROL_TOKEN, request.clone()).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(json(result).await["id"], saved[0].id);
+    }
+    assert!(dir.path().join("chats").join(format!("{}.json", saved[0].chat_id)).exists());
+    let mut changed = request.clone();
+    changed["title"] = json!("Something else");
+    assert_eq!(post(&restarted, OBJECTIVES, CONTROL_TOKEN, changed).await.status(), StatusCode::CONFLICT);
+    let mut another = request;
+    another["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let (a, b) = tokio::join!(
+        post(&restarted, OBJECTIVES, CONTROL_TOKEN, another.clone()),
+        post(&restarted, OBJECTIVES, CONTROL_TOKEN, another),
+    );
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    assert_eq!(json(a).await["id"], json(b).await["id"]);
+    let keyless = json!({"action":"create","title":"Friday launch","criteria":"Reviewed"});
+    assert!(post(&restarted, OBJECTIVES, CONTROL_TOKEN, keyless).await.status().is_client_error());
+    assert_eq!(misa_engine::objectives::list(dir.path()).unwrap().len(), 2);
 }
