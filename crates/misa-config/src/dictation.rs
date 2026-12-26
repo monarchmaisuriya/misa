@@ -11,6 +11,10 @@ pub enum Engine {
     Speech,
     Dictation,
     Parakeet,
+    #[serde(rename = "parakeet-v2")]
+    ParakeetV2,
+    #[serde(rename = "parakeet-v3")]
+    ParakeetV3,
     Nemotron,
     Canary,
     Cohere,
@@ -18,7 +22,7 @@ pub enum Engine {
 
 impl Engine {
     pub fn uses_model_runner(self) -> bool {
-        matches!(self, Self::Parakeet | Self::Nemotron | Self::Canary | Self::Cohere)
+        matches!(self, Self::Parakeet | Self::ParakeetV2 | Self::ParakeetV3 | Self::Nemotron | Self::Canary | Self::Cohere)
     }
 
     pub fn helper_arg(self) -> Option<&'static str> {
@@ -27,6 +31,8 @@ impl Engine {
             Self::Speech => Some("speech"),
             Self::Dictation => Some("dictation"),
             Self::Parakeet => Some("parakeet"),
+            Self::ParakeetV2 => Some("parakeet-v2"),
+            Self::ParakeetV3 => Some("parakeet-v3"),
             Self::Nemotron => Some("nemotron"),
             Self::Canary => Some("canary"),
             Self::Cohere => Some("cohere"),
@@ -109,10 +115,19 @@ impl DictationPreferences {
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        self.save_checked(data_dir, None)
+    }
+
+    pub fn save_checked(&self, data_dir: &Path, original: Option<&Self>) -> Result<(), String> {
         self.validate()?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(data_dir).map_err(|e| format!("Cannot create settings folder: {e}"))?;
         crate::with_lock(data_dir, "dictation.lock", || {
+            if let Some(original) = original {
+                if &Self::load(data_dir)? != original {
+                    return Err("Dictation settings changed in another window. Reopen this page and try again.".into());
+                }
+            }
             crate::write_private_atomically(data_dir, FILE, &json)
         })
     }
@@ -197,6 +212,21 @@ impl DictationPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_selection_survives_reload_and_stale_editors_cannot_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = DictationPreferences::default();
+        for engine in [Engine::Parakeet, Engine::ParakeetV2, Engine::ParakeetV3] {
+            let original = prefs.clone();
+            prefs.engine = engine;
+            prefs.save_checked(dir.path(), Some(&original)).unwrap();
+            assert!(engine.uses_model_runner());
+            assert_eq!(serde_json::to_value(engine).unwrap(), engine.helper_arg().unwrap());
+            assert!(original.save_checked(dir.path(), Some(&original)).is_err());
+            assert_eq!(DictationPreferences::load(dir.path()).unwrap(), prefs);
+        }
+    }
 
     #[test]
     fn defaults_are_local_and_paste_with_no_trailing_space() {

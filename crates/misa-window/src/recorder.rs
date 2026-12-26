@@ -468,7 +468,9 @@ async fn send(data_dir: std::path::PathBuf, method: reqwest::Method, route: Stri
     let data_dir = data_dir.as_path();
     let port = crate::local_api::port(data_dir)?;
     let Some(token) = crate::local_api::token(data_dir, "control-token")? else { anyhow::bail!(NOT_RUNNING) };
-    let mut sending = crate::local_api::client(Duration::from_secs(30))?
+    // Chat can wait up to 90 seconds for local recognition after the mic closes.
+    let timeout = if route == STOP_VOICE { 100 } else { 30 };
+    let mut sending = crate::local_api::client(Duration::from_secs(timeout))?
         .request(method, format!("http://127.0.0.1:{port}/control/{route}"))
         .bearer_auth(token);
     if let Some(body) = body {
@@ -580,13 +582,15 @@ pub async fn start_voice(data_dir: &Path) -> Result<()> {
     request(data_dir, reqwest::Method::POST, "voice/start", None).await.map(|_| ())
 }
 
-/// Stops it; `None` when nothing was said.
+const STOP_VOICE: &str = "voice/stop";
+
+/// Stops the chat mic and returns `None` when nothing was said.
 pub async fn stop_voice(data_dir: &Path) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct Heard {
         text: Option<String>,
     }
-    let body = request(data_dir, reqwest::Method::POST, "voice/stop", None).await?;
+    let body = request(data_dir, reqwest::Method::POST, STOP_VOICE, None).await?;
     Ok(serde_json::from_str::<Heard>(&body)?.text)
 }
 

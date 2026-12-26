@@ -105,7 +105,7 @@ pub fn VoiceSetup(data_dir: PathBuf, revision: u64) -> Element {
     let native = use_memo(use_reactive((&revision,), move |(revision,)| {
         let _ = revision;
         misa_config::dictation::DictationPreferences::load(&data_dir).ok()
-            .and_then(|p| p.engine.helper_arg().map(|_| format!("{}{:?} · {}", if p.engine.uses_model_runner() { "" } else { "Apple " }, p.engine, p.locale)))
+            .and_then(|p| p.engine.helper_arg().and_then(|_| super::dictation::ENGINES.iter().find(|(engine, _)| *engine == p.engine).map(|(_, name)| format!("{name} · {}", p.locale))))
     }));
     let native = native();
     let mut status = use_signal(|| None::<Result<Speech, String>>);

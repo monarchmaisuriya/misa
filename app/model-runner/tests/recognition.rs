@@ -1,12 +1,12 @@
 use std::{fs, process::{Command, Stdio}, io::Write};
 
 #[test]
-#[ignore = "requires four verified local models and synthetic 16 kHz mono f32le weekly report fixture"]
+#[ignore = "requires six verified local models and synthetic 16 kHz mono f32le weekly report fixture"]
 fn short_and_long_recordings_produce_one_complete_result() {
     let speech = fs::read(std::env::var("MISA_TEST_SPEECH").unwrap()).unwrap();
     let silence = vec![0; 16000 * 4];
     let repeated = [speech.as_slice(), silence.as_slice()].concat().repeat(5);
-    for kind in ["parakeet", "nemotron", "canary", "cohere"] {
+    for kind in ["parakeet", "parakeet-v2", "parakeet-v3", "nemotron", "canary", "cohere"] {
         for (audio, count) in [(&speech, 1), (&silence, 0), (&repeated, 5)] {
             let mut child = Command::new(env!("CARGO_BIN_EXE_misa-model"))
                 .args([kind, "en-US", "stream", "16000"])

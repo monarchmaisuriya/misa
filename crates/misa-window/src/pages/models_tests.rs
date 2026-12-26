@@ -349,3 +349,22 @@ fn delete_only_appears_for_a_managed_model_outside_both_selections() {
     assert!(html(models.clone()).contains("Delete parakeet"));
     assert_eq!(sent(models.act(Act::RemoveConfirmed("parakeet".into()))), ("models/remove", json!({"engine":"parakeet","confirmed":true})));
 }
+
+#[test]
+fn ai_models_lists_every_dictation_engine_above_call_models() {
+    fn catalog() -> Element {
+        let folder = use_hook(|| Arc::new(tempfile::tempdir().unwrap()));
+        use_context_provider(|| Start {
+            data_dir: folder.path().to_owned(), section: None, readers: Default::default(),
+        });
+        rsx! { ModelsView { models: live(), on: |_| {} } }
+    }
+    let mut dom = VirtualDom::new(catalog);
+    dom.rebuild_in_place();
+    let page = crate::page::keep_sample(dioxus_ssr::render(&dom));
+    let calls = page.find("Speech to text").unwrap();
+    for (_, label) in crate::pages::dictation::ENGINES {
+        assert!(page[..calls].contains(label), "{label}");
+    }
+    assert!(page.contains("Save dictation model"));
+}

@@ -28,6 +28,18 @@ fn weights(kind: &str) -> Result<Weights> {
             size: 731357568,
             languages: "en",
         },
+        "parakeet-v2" => Weights {
+            url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v2-gguf/resolve/58239cf6d0ecb0af921e7936c1e5e0a8dba91dbb/parakeet-tdt-0.6b-v2-Q8_0.gguf",
+            sha: "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa",
+            size: 729574912,
+            languages: "en",
+        },
+        "parakeet-v3" => Weights {
+            url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            sha: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+            size: 739508576,
+            languages: "bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro sk sl es sv ru uk",
+        },
         "nemotron" => Weights {
             url: "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/6d44e540bc31b0de1dbe174a3cea87f53a7f22fb/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
             sha: "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c",
@@ -100,7 +112,10 @@ fn main() -> Result<()> {
     let path = PathBuf::from(std::env::var_os("HOME").context("Missing home folder")?)
         .join("Library/Application Support/Misa/Models").join(format!("{}.gguf", spec.sha));
     match args[3].as_str() {
-        "status" => println!("{}", json!({"ready": spec.verified(&path)?})),
+        "status" => {
+            spec.language(&args[2])?;
+            println!("{}", json!({"ready": spec.verified(&path)?}));
+        }
         "install" => {
             if !spec.verified(&path)? { spec.install(&path)?; }
             println!("{}", json!({"ready": true}));

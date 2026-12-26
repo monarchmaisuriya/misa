@@ -143,6 +143,7 @@ pub enum Control {
     /// says the key is doing. `kind` is `voice` or the key's name in `[shortcuts]`.
     Shortcut { kind: &'static str, key: String, switch: Option<Pick>, status: recorder::ShortcutStatusState },
     Practice,
+    DictationModel,
     /// The goals field, saved when it is left.
     Goals,
     /// The daily note job's switch, time and instructions.
@@ -978,6 +979,7 @@ pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
         (
             "Voice",
             vec![
+                Row { label: "Dictation model", hint: Some("For Chat and the dictation shortcut. See all models in AI models."), control: Control::DictationModel, kinds: &[] },
                 Row { label: "Speak chat replies", hint: Some("Reads each finished Chat answer aloud."), control: spoken_replies, kinds: &["voice:spoken_replies"] },
             ],
         ),
@@ -1169,7 +1171,7 @@ pub fn picks(control: Control) -> Vec<Pick> {
         Control::List { items, .. } => items.into_iter().filter_map(|(_, remove)| remove).collect(),
         Control::AppRules(rules) => rules.into_iter().flat_map(|rule| rule.switches.into_iter().chain([rule.remove])).collect(),
         Control::Shortcut { switch, .. } => switch.into_iter().collect(),
-        Control::Practice | Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit | Control::Words(_) | Control::Link { .. } => vec![],
+        Control::Practice | Control::DictationModel | Control::Snippets | Control::Goals | Control::DailyNote | Control::Port(_) | Control::Quit | Control::Words(_) | Control::Link { .. } => vec![],
     }
 }
 
@@ -1612,6 +1614,11 @@ fn SettingRow(row: Row, settings: Settings, live: bool, on: EventHandler<Act>) -
                 },
             )
         }
+        Control::DictationModel => (rsx! {}, Some(rsx! {
+            if let Some(start) = try_consume_context::<Start>() {
+                crate::pages::dictation::ModelPicker { data_dir: start.data_dir, expanded: false }
+            }
+        })),
         Control::Practice => (rsx! {}, Some(rsx! {
             if let Some(start) = try_consume_context::<Start>() {
                 crate::pages::dictation::DictationSettings { data_dir: start.data_dir.clone() }

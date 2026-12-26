@@ -364,7 +364,7 @@ fn model_hint(engine: &str) -> &'static str {
         "whisper-tiny" | "whisper-tiny-quantized" => "Multilingual · Favors speed",
         "whisper-large" | "whisper-large-quantized" => "Multilingual · Favors accuracy",
         "whisper-large-v3-turbo" | "whisper-large-v3-turbo-quantized" => "Multilingual · Balances speed and accuracy",
-        "disabled" => "Turn off speech recognition for calls and dictation",
+        "disabled" => "Turn off speech recognition for calls and Whisper dictation",
         _ => "Language coverage unknown",
     }
 }
@@ -381,7 +381,7 @@ fn SpeechCatalog(models: Models, on: EventHandler<Act>) -> Element {
         Group { title: "Speech", icon: IconType::AudioLines,
             Row {
                 label: "Speech to text",
-                hint: "Choose a model for the next start. Quantized models use less space.",
+                hint: "For calls and Whisper dictation. Restart Misa after changing this model.",
                 below: rsx! {
                     if let Some(speech) = status {
                         Says { "Now using {speech.active} · {speech.languages()}" }
@@ -494,8 +494,19 @@ pub fn ModelsView(models: Models, on: EventHandler<Act>) -> Element {
         Shown::Failed(error) => return rsx! { Page { title: "AI models", Failed { "{error}" } } },
         Shown::Live(live) => live,
     };
+    // The shell keeps Models mounted while other settings can change dictation.
+    let visible = try_consume_context::<Shell>().is_none_or(|shell| (shell.nav)().open == Section::Models);
     rsx! {
         Page { title: "AI models", action: rsx! { SaveStatus { state: models.sends.state() } },
+            if let Some(start) = try_consume_context::<Start>().filter(|_| visible) {
+                Group { title: "Dictation", icon: IconType::AudioLines,
+                    Row {
+                        label: "Chat and dictation shortcut",
+                        hint: "Select a model, download it if needed, then save. Audio stays on this Mac.",
+                        below: rsx! { super::dictation::ModelPicker { data_dir: start.data_dir, expanded: true } },
+                    }
+                }
+            }
             SpeechCatalog { models: models.clone(), on }
             Group { title: "Agent jobs", icon: IconType::Bot,
                 for job in JOBS {

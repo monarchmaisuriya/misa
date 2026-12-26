@@ -88,6 +88,7 @@ struct Active {
     caller: Caller,
     started: Instant,
     recording: Box<dyn Recording>,
+    prefs: DictationPreferences,
 }
 
 /// One clip at a time, shared by the shortcut and the chat mic.
@@ -95,6 +96,7 @@ pub struct Dictation {
     mic: Box<dyn Microphone>,
     speech: Box<dyn Speech>,
     active: Mutex<Option<Active>>,
+    data_dir: Option<std::path::PathBuf>,
 }
 
 impl Dictation {
@@ -103,6 +105,7 @@ impl Dictation {
             mic,
             speech,
             active: Mutex::new(None),
+            data_dir: None,
         }
     }
 
@@ -111,7 +114,11 @@ impl Dictation {
     }
 
     fn start_at(&self, caller: Caller, now: Instant) -> Result<()> {
-        self.begin(caller, now, &DictationPreferences::default())
+        let prefs = match (caller, &self.data_dir) {
+            (Caller::Chat, Some(dir)) => DictationPreferences::load(dir).map_err(anyhow::Error::msg)?,
+            _ => DictationPreferences::default(),
+        };
+        self.begin(caller, now, &prefs)
     }
 
     fn begin(&self, caller: Caller, now: Instant, prefs: &DictationPreferences) -> Result<()> {
@@ -134,6 +141,7 @@ impl Dictation {
         *active = Some(Active {
             caller,
             started: now,
+            prefs: prefs.clone(),
             recording,
         });
         Ok(())
@@ -150,17 +158,28 @@ impl Dictation {
     /// Stops the caller's clip and returns its text. `None` means there was
     /// nothing to stop, the clip was too short, or nothing was said.
     pub fn stop(&self, caller: Caller) -> Result<Option<String>> {
-        let Some(samples) = self.finish_samples(caller)? else { return Ok(None) };
-        let text = self.speech.transcribe(&samples, &DictationPreferences::default(), None)?;
+        let Some((clip, prefs)) = self.finish_clip(caller)? else { return Ok(None) };
+        let Some(samples) = speech_samples(&clip)? else { return Ok(None) };
+        let text = self.recognize(&samples, &prefs, &|| true, Duration::from_secs(90))?;
         let text = text.trim();
         Ok((!text.is_empty()).then(|| text.to_string()))
     }
 
-    fn finish_samples(&self, caller: Caller) -> Result<Option<Vec<f32>>> {
-        self.finish_clip(caller)?.as_ref().map(speech_samples).transpose().map(Option::flatten)
+    fn recognize(&self, samples: &[f32], prefs: &DictationPreferences, active: &dyn Fn() -> bool, timeout: Duration) -> Result<String> {
+        #[cfg(target_os = "macos")]
+        if prefs.engine.helper_arg().is_some() {
+            let mut stream = stream::Stream::start(prefs, SPEECH_RATE)?;
+            stream.push(samples)?;
+            return stream.finish(active, timeout, &mut String::new());
+        }
+        #[cfg(not(target_os = "macos"))]
+        if prefs.engine.helper_arg().is_some() {
+            anyhow::bail!("The selected dictation engine requires macOS.");
+        }
+        self.speech.transcribe(samples, prefs, None)
     }
 
-    fn finish_clip(&self, caller: Caller) -> Result<Option<Clip>> {
+    fn finish_clip(&self, caller: Caller) -> Result<Option<(Clip, DictationPreferences)>> {
         let current = {
             let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
             match active.as_ref() {
@@ -171,7 +190,7 @@ impl Dictation {
         let Some(current) = current else {
             return Ok(None);
         };
-        current.recording.finish().map(Some)
+        Ok(Some((current.recording.finish()?, current.prefs)))
     }
 
     pub fn is_listening(&self) -> bool {
@@ -232,13 +251,7 @@ mod macos {
     pub fn transcribe_file(samples: Vec<f32>, active: &dyn Fn() -> bool) -> Result<String> {
         let prefs = preferences()?;
         let service = super::service().context("Start Misa to transcribe files.")?;
-        let text = if prefs.engine.helper_arg().is_some() {
-            let mut stream = Stream::start(&prefs, super::SPEECH_RATE)?;
-            stream.push(&samples)?;
-            stream.finish(active, std::time::Duration::from_secs(600), &mut String::new())?
-        } else {
-            service.speech.transcribe(&samples, &prefs, None)?
-        };
+        let text = service.recognize(&samples, &prefs, active, std::time::Duration::from_secs(600))?;
         let text = prefs.process_text(&text);
         if text.is_empty() { bail!("No speech detected in the file."); }
         Ok(text)
@@ -255,11 +268,13 @@ mod macos {
     /// Starts dictation once per process: the recorder shared by the shortcut
     /// and the chat mic, and the thread that answers shortcut presses.
     pub fn start_service(audio_manager: Arc<AudioManager>, runtime: tokio::runtime::Handle, data_dir: PathBuf) {
-        if DATA_DIR.set(data_dir).is_err() { return; }
-        let dictation = Arc::new(Dictation::new(
+        if DATA_DIR.set(data_dir.clone()).is_err() { return; }
+        let mut dictation = Dictation::new(
             Box::new(DefaultMicrophone),
             Box::new(MisaSpeech { audio_manager, runtime }),
-        ));
+        );
+        dictation.data_dir = Some(data_dir);
+        let dictation = Arc::new(dictation);
         if !super::install(dictation.clone()) {
             return;
         }
@@ -363,7 +378,7 @@ mod macos {
         if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
         let mut interruption = outcome.err();
         let clip = match tail {
-            Ok(Some(clip)) => clip,
+            Ok(Some((clip, _))) => clip,
             other => {
                 let (rate, samples) = input.context("Microphone stopped.")?;
                 interruption.get_or_insert_with(|| other.err().unwrap_or_else(|| anyhow!("Microphone stopped.")));
@@ -1077,6 +1092,32 @@ mod tests {
         let (d, _, _) = dictation(1.0, "   ");
         d.start(Caller::Chat).unwrap();
         assert_eq!(d.stop(Caller::Chat).unwrap(), None);
+    }
+
+    #[test]
+    fn chat_uses_the_engine_selected_at_start_even_after_a_settings_change() {
+        let (mut d, _, _) = dictation(1.0, "hello");
+        let dir = tempfile::tempdir().unwrap();
+        d.data_dir = Some(dir.path().to_owned());
+        let mut prefs = DictationPreferences::default();
+        prefs.engine = misa_config::dictation::Engine::ParakeetV3;
+        prefs.save(dir.path()).unwrap();
+        d.start(Caller::Chat).unwrap();
+        prefs.engine = misa_config::dictation::Engine::Whisper;
+        prefs.save(dir.path()).unwrap();
+        let (_, captured) = d.finish_clip(Caller::Chat).unwrap().unwrap();
+        assert_ne!(prefs.engine, captured.engine);
+        assert_eq!(captured.engine.helper_arg(), Some("parakeet-v3"));
+    }
+
+    #[test]
+    fn chat_refuses_invalid_model_settings_before_opening_the_microphone() {
+        let (mut d, opened, _) = dictation(1.0, "hello");
+        let dir = tempfile::tempdir().unwrap();
+        d.data_dir = Some(dir.path().to_owned());
+        std::fs::write(dir.path().join("dictation.json"), r#"{"engine":"unrecognized"}"#).unwrap();
+        assert!(d.start(Caller::Chat).is_err());
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub fn DictationSettings(data_dir: PathBuf) -> Element {
                 r#type: "button",
                 aria_expanded: open(),
                 onclick: move |_| open.toggle(),
-                if open() { "Hide dictation settings" } else { "Microphone, feedback and text settings" }
+                if open() { "Hide dictation settings" } else { "Speech model, microphone and text settings" }
             }
             if open() {
                 Editor { data_dir, saved: move |_| updated += 1 }
@@ -79,6 +79,19 @@ mod tests {
         }
         assert!(!html.contains("voice-translate"));
         assert!(!html.contains("API key"));
+    }
+
+    #[test]
+    fn model_catalog_displays_every_choice_without_opening_a_dropdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dom = VirtualDom::new_with_props(ModelPicker, ModelPickerProps {
+            data_dir: dir.path().to_owned(), expanded: true,
+        });
+        dom.rebuild_in_place();
+        let page = crate::page::keep_sample(dioxus_ssr::render(&dom));
+        assert_eq!(page.matches(r#"type="radio""#).count(), ENGINES.len());
+        for (_, label) in ENGINES { assert!(page.contains(label), "{label}"); }
+        assert!(page.contains("Save dictation model"));
     }
 
     #[test]
@@ -171,6 +184,7 @@ fn Editor(data_dir: PathBuf, saved: Option<EventHandler<()>>) -> Element {
     let mut words = use_signal(|| initial.custom_words.join("\n"));
     let mut rules = use_signal(|| initial.replacements.iter()
         .map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join("\n"));
+    let original = use_signal(|| initial.clone());
     let mut draft = use_signal(|| initial);
     let mut result = use_signal(|| None::<Result<(), String>>);
     let current = draft();
@@ -178,19 +192,33 @@ fn Editor(data_dir: PathBuf, saved: Option<EventHandler<()>>) -> Element {
     let channels = list.channels(current.microphone.as_deref());
     let name = current.microphone.as_deref().unwrap_or_default();
     let bad_channel = current.channel.is_some_and(|n| n >= channels.unwrap_or_default());
+    let mut saving = use_signal(|| false);
     let apply = move |_| {
-        let mut prefs = draft();
+        if saving() { return; }
+        saving.set(true);
+        result.set(None);
+        let snapshot = (draft(), words(), rules());
+        let mut prefs = snapshot.0.clone();
         prefs.custom_words = words.read().lines().map(str::trim)
             .filter(|line| !line.is_empty()).map(String::from).collect();
         prefs.post_model = prefs.post_model.trim().to_owned();
-        let save = parse_rules(&rules.read()).and_then(|parsed| {
-            prefs.replacements = parsed;
-            prefs.save(&data_dir)
+        let parsed = parse_rules(&rules.read());
+        let dir = data_dir.clone();
+        spawn(async move {
+            let save = match parsed {
+                Ok(rules) => {
+                    prefs.replacements = rules;
+                    save_model(dir, prefs, original).await
+                }
+                Err(e) => Err(e),
+            };
+            if save.is_ok() {
+                if let Some(callback) = saved { callback.call(()); }
+            }
+            saving.set(false);
+            if let Err(error) = &save { crate::app::action_failed(error.clone()); }
+            if snapshot == (draft(), words(), rules()) { result.set(Some(save)); }
         });
-        if save.is_ok() {
-            if let Some(callback) = saved { callback.call(()); }
-        }
-        result.set(Some(save));
     };
     rsx! {
         div {
@@ -328,7 +356,7 @@ fn Editor(data_dir: PathBuf, saved: Option<EventHandler<()>>) -> Element {
                 }
             }
             div { class: "flex flex-wrap items-center gap-3",
-                Button { onclick: apply, disabled: bad_channel, "Save dictation settings" }
+                Button { onclick: apply, disabled: bad_channel || saving(), "Save dictation settings" }
                 if bad_channel {
                     p { role: "alert", "Choose an available input channel before saving." }
                 } else if let Some(saved) = result() {
@@ -342,35 +370,103 @@ fn Editor(data_dir: PathBuf, saved: Option<EventHandler<()>>) -> Element {
     }
 }
 
+pub(super) const ENGINES: &[(Engine, &str)] = &[
+    (Engine::Whisper, "Whisper"),
+    (Engine::Parakeet, "Parakeet Unified · English"),
+    (Engine::ParakeetV2, "Parakeet TDT v2 · English"),
+    (Engine::ParakeetV3, "Parakeet TDT v3 · 25 languages"),
+    (Engine::Nemotron, "Nemotron Streaming"),
+    (Engine::Canary, "Canary Flash"),
+    (Engine::Cohere, "Cohere Transcribe 2 Nano"),
+    (Engine::Speech, "Apple Speech · Continuous"),
+    (Engine::Dictation, "Apple Dictation · Continuous"),
+];
+
+async fn save_model(dir: PathBuf, prefs: DictationPreferences, mut original: Signal<DictationPreferences>) -> Result<(), String> {
+    let baseline = original();
+    if let Some(kind) = prefs.engine.helper_arg().filter(|_| prefs.engine.uses_model_runner()) {
+        if !super::local_models::model_action(kind, &prefs.locale, false).await? {
+            return Err("Download the selected model before saving.".into());
+        }
+    }
+    prefs.save_checked(&dir, Some(&baseline))?;
+    original.set(prefs);
+    Ok(())
+}
+
 #[component]
-fn EngineSettings(mut value: Signal<DictationPreferences>) -> Element {
+pub fn ModelPicker(data_dir: PathBuf, expanded: bool) -> Element {
+    let loaded = use_hook(|| DictationPreferences::load(&data_dir));
+    let initial = match loaded {
+        Ok(prefs) => prefs,
+        Err(error) => return rsx! { p { role: "alert", "{error}" } },
+    };
+    let original = use_signal(|| initial.clone());
+    let draft = use_signal(|| initial);
+    let mut result = use_signal(|| None::<Result<(), String>>);
+    let mut busy = use_signal(|| false);
+    rsx! {
+        div { class: "flex min-w-0 flex-col gap-3 text-sm",
+            oninput: move |_| result.set(None),
+            onchange: move |_| result.set(None),
+            EngineSettings { value: draft, expanded }
+            div { class: "flex flex-wrap items-center gap-3",
+                Button { disabled: busy() || draft() == original(), onclick: move |_| {
+                    if busy() { return; }
+                    let dir = data_dir.clone();
+                    let prefs = draft();
+                    result.set(None);
+                    busy.set(true);
+                    spawn(async move {
+                        let outcome = save_model(dir, prefs.clone(), original).await;
+                        if let Err(e) = &outcome { crate::app::action_failed(e.clone()); }
+                        if prefs == draft() { result.set(Some(outcome)); }
+                        busy.set(false);
+                    });
+                }, if busy() { "Checking model…" } else { "Save dictation model" } }
+                match result() {
+                    Some(Ok(())) => rsx! { p { role: "status", "Saved for the next dictation." } },
+                    Some(Err(e)) => rsx! { p { role: "alert", "{e}" } },
+                    None => rsx! {},
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn EngineSettings(mut value: Signal<DictationPreferences>, #[props(default)] expanded: bool) -> Element {
     let engine = value.read().engine;
     let locale = value.read().locale.clone();
+    let mut choose = move |selected: Engine| {
+        let mut prefs = value.write();
+        prefs.engine = selected;
+        if selected != Engine::Whisper { prefs.translate = false; }
+    };
     rsx! {
         div { class: "flex min-w-0 flex-col gap-2",
-            label { "Speech engine"
-                select { class: FIELD, onchange: move |evt| {
-                    let mut prefs = value.write();
-                    prefs.engine = match evt.value().as_str() {
-                        "parakeet" => Engine::Parakeet,
-                        "nemotron" => Engine::Nemotron,
-                        "canary" => Engine::Canary,
-                        "cohere" => Engine::Cohere,
-                        "speech" => Engine::Speech,
-                        "dictation" => Engine::Dictation,
-                        _ => Engine::Whisper,
-                    };
-                    if prefs.engine != Engine::Whisper {
-                        prefs.translate = false;
+            if expanded {
+                fieldset { class: "grid min-w-0 grid-cols-1 gap-1 sm:grid-cols-2",
+                    legend { class: "mb-2 font-medium", "Speech engine" }
+                    for &(item, name) in ENGINES {
+                        label { class: "flex min-w-0 cursor-pointer items-center gap-2 rounded-md p-2 hover:bg-accent",
+                            input { r#type: "radio", name: "dictation-engine", checked: engine == item,
+                                onchange: move |_| choose(item) }
+                            span { class: "min-w-0 wrap-break-word", "{name}" }
+                        }
                     }
-                },
-                    option { value: "whisper", selected: engine == Engine::Whisper, "Whisper" }
-                    option { value: "speech", selected: engine == Engine::Speech, "Apple Speech · Continuous" }
-                    option { value: "dictation", selected: engine == Engine::Dictation, "Apple Dictation · Continuous" }
-                    option { value: "parakeet", selected: engine == Engine::Parakeet, "Parakeet Unified · English" }
-                    option { value: "nemotron", selected: engine == Engine::Nemotron, "Nemotron Streaming" }
-                    option { value: "canary", selected: engine == Engine::Canary, "Canary Flash" }
-                    option { value: "cohere", selected: engine == Engine::Cohere, "Cohere Transcribe 2 Nano" }
+                }
+            } else {
+                label { "Speech engine"
+                    select { class: FIELD, onchange: move |evt| {
+                        if let Some((item, _)) = ENGINES.iter().find(|(e, _)| e.helper_arg().unwrap_or("whisper") == evt.value()) {
+                            choose(*item);
+                        }
+                    },
+                        for &(item, name) in ENGINES {
+                            option { value: item.helper_arg().unwrap_or("whisper"), selected: item == engine, "{name}" }
+                        }
+                    }
                 }
             }
             if let Some(kind) = engine.helper_arg() {
@@ -384,7 +480,7 @@ fn EngineSettings(mut value: Signal<DictationPreferences>) -> Element {
                 p { class: "text-muted-foreground", "Use a language code such as en-US, en-GB or hi-IN. Availability varies by engine." }
                 if engine.uses_model_runner() {
                     for tag in [kind] {
-                        super::local_models::LocalModels { key: "{tag}", kind: tag }
+                        super::local_models::LocalModels { key: "{tag}", kind: tag, locale: locale.clone() }
                     }
                 } else {
                     for tag in [locale.clone()] { LanguagePack { key: "{kind}-{tag}", kind, locale: tag.clone() } }

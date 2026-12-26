@@ -703,7 +703,7 @@ mod tests {
         let mut dom = VirtualDom::new(Sample);
         dom.rebuild_in_place();
         let html = crate::page::keep_sample(dioxus_ssr::render(&dom));
-        for label in ["Try dictation", "Check again", "Microphone, feedback and text settings", "Dictation history"] {
+        for label in ["Try dictation", "Check again", "Speech model, microphone and text settings", "Dictation history"] {
             assert!(html.contains(label), "missing {label}");
         }
     }
