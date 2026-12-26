@@ -260,7 +260,15 @@ pub enum TranscriptionSession {
 impl TranscriptionSession {
     /// Per-utterance options never change the meeting recorder's shared model.
     pub fn dictate(&mut self, audio: &[f32], translate: bool, words: &[String], cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<String> {
-        use crate::transcription::whisper::batch::{recognize, join_timed};
+        self.dictate_with_detection(audio, translate, words, cancelled, None)
+    }
+
+    pub fn dictate_with_detection(&mut self, audio: &[f32], translate: bool, words: &[String], cancelled: Option<&std::sync::atomic::AtomicBool>, detection: Option<bool>) -> Result<String> {
+        use crate::transcription::whisper::batch::{recognize, join_timed, dictation_has_speech};
+        if !dictation_has_speech(audio, detection)? {
+            tracing::info!("Dictation input was silent or did not contain enough voiced frames");
+            return Ok(String::new());
+        }
         let Self::Whisper { state, languages, vocabulary, .. } = self else {
             anyhow::bail!("Choose a speech model before dictating.");
         };

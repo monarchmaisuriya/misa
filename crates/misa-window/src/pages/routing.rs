@@ -59,6 +59,28 @@ pub fn RoutingSettings(mut value: Signal<DictationPreferences>, changed: EventHa
     let current = value.read();
     let routing = &current.routing;
     rsx! {
+        div { class: "flex items-center justify-between gap-3",
+            label { r#for: "voice-reuse", "Keep microphone open for 30 seconds" }
+            Switch { id: "voice-reuse", aria_label: "Keep microphone open for 30 seconds", checked: routing.reuse_mic,
+                onclick: move |_| {
+                    value.write().routing.reuse_mic ^= true;
+                    changed.call(());
+                }
+            }
+        }
+        p { class: "text-muted-foreground", "Starts the next dictation faster. Misa discards idle audio. The microphone indicator stays on and Bluetooth sound quality may drop." }
+        div { class: "flex items-center justify-between gap-3",
+            label { r#for: "voice-airpods", "AirPods mode" }
+            Switch { id: "voice-airpods", aria_label: "AirPods mode", checked: routing.airpods,
+                onclick: move |_| {
+                    value.write().routing.airpods ^= true;
+                    changed.call(());
+                }
+            }
+        }
+        if routing.airpods {
+            p { class: "text-muted-foreground", "When you use a Bluetooth microphone, Misa plays silence on the paired headset during dictation. This can interrupt audio on your phone." }
+        }
         if current.sounds {
             DevicePicker {
                 output: true,
@@ -118,5 +140,8 @@ mod tests {
         assert!(html.contains("Recording sound volume · 43%"));
         assert!(html.contains(r#"aria-label="Mute default output while recording""#));
         assert!(html.contains("Microphone with lid closed"));
+        assert!(html.contains(r#"aria-label="Keep microphone open for 30 seconds""#));
+        assert!(html.contains(r#"aria-label="AirPods mode""#));
+        assert!(html.contains("Misa discards idle audio"));
     }
 }

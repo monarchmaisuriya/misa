@@ -8,11 +8,13 @@ pub struct Routing {
     pub output: Option<String>,
     pub volume: u8,
     pub mute: bool,
+    pub reuse_mic: bool,
+    pub airpods: bool,
 }
 
 impl Default for Routing {
     fn default() -> Self {
-        Self { closed_lid_input: None, output: None, volume: 50, mute: false }
+        Self { closed_lid_input: None, output: None, volume: 50, mute: false, reuse_mic: false, airpods: false }
     }
 }
 
@@ -34,4 +36,12 @@ impl Routing {
 fn feedback_volume_is_a_percentage() {
     assert!(Routing { volume: 101, ..Default::default() }.validate().is_err());
     assert!(Routing { volume: 100, ..Default::default() }.validate().is_ok());
+}
+
+#[test]
+fn existing_profiles_keep_the_microphone_and_headset_off_between_uses() {
+    let old: Routing = serde_json::from_str(r#"{"volume":37}"#).unwrap();
+    assert!(!old.reuse_mic && !old.airpods);
+    let enabled = Routing { reuse_mic: true, airpods: true, ..old };
+    assert_eq!(serde_json::from_str::<Routing>(&serde_json::to_string(&enabled).unwrap()).unwrap(), enabled);
 }

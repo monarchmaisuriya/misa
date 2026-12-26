@@ -4,20 +4,6 @@ use misa_config::{dictation::DictationPreferences, providers::Service};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
 
-fn endpoint(service: Service) -> Result<&'static str> {
-    Ok(match service {
-        Service::Apple => bail!("Apple Intelligence has no external endpoint"),
-        Service::Ollama => "http://127.0.0.1:11434/api/chat",
-        Service::OpenAI => "https://api.openai.com/v1/chat/completions",
-        Service::Groq => "https://api.groq.com/openai/v1/chat/completions",
-        Service::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
-        Service::Cerebras => "https://api.cerebras.ai/v1/chat/completions",
-        Service::Zai => "https://api.z.ai/api/paas/v4/chat/completions",
-        Service::Bedrock => "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions",
-        Service::Anthropic => "https://api.anthropic.com/v1/messages",
-    })
-}
-
 fn client() -> Result<Client> {
     Ok(Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30)).build()?)
@@ -41,7 +27,9 @@ async fn send(request: RequestBuilder) -> Result<Value> {
 fn external(request: RequestBuilder, prefs: &DictationPreferences, text: &str, key: &str) -> Result<RequestBuilder> {
     let service = prefs.provider.service;
     ensure!(!matches!(service, Service::Ollama | Service::Apple), "Expected an external service");
-    prefs.provider.validate().map_err(anyhow::Error::msg)?;
+    prefs.validate_provider().map_err(anyhow::Error::msg)?;
+    let keyed = prefs.key_account().map_err(anyhow::Error::msg)?.is_some();
+    ensure!(keyed == !key.is_empty(), "Check this provider’s API key setting");
     let mut credential = reqwest::header::HeaderValue::from_str(&if service == Service::Anthropic {
         key.to_owned()
     } else {
@@ -54,8 +42,8 @@ fn external(request: RequestBuilder, prefs: &DictationPreferences, text: &str, k
             .json(&json!({"model":prefs.post_model,"max_tokens":4096,
                 "system":prefs.post_prompt,"messages":[user]}))
     } else {
-        request.header(reqwest::header::AUTHORIZATION, credential)
-            .json(&json!({"model":prefs.post_model,
+        let request = if keyed { request.header(reqwest::header::AUTHORIZATION, credential) } else { request };
+        request.json(&json!({"model":prefs.post_model,
                 "messages":[{"role":"system","content":prefs.post_prompt}, user]}))
     })
 }
@@ -89,12 +77,14 @@ fn output(service: Service, reply: &Value) -> Result<String> {
 fn confirm_sharing(prefs: &DictationPreferences, dir: &std::path::Path) -> Result<()> {
     let saved = DictationPreferences::load(dir).map_err(anyhow::Error::msg)?;
     ensure!(saved.provider == prefs.provider && saved.post_model == prefs.post_model
+        && saved.rewrite.shortcut == prefs.rewrite.shortcut
+        && saved.rewrite.base == prefs.rewrite.base && saved.rewrite.use_key == prefs.rewrite.use_key
         && saved.post_prompt == prefs.post_prompt, "Rewriting settings changed. Nothing was sent");
     Ok(())
 }
 
 pub fn rewrite(prefs: &DictationPreferences, text: &str, active: impl Fn() -> bool, dir: &std::path::Path) -> Result<String> {
-    prefs.provider.validate().map_err(anyhow::Error::msg)?;
+    prefs.validate_provider().map_err(anyhow::Error::msg)?;
     if !active() { bail!("Cancelled"); }
     let service = prefs.provider.service;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
@@ -120,7 +110,7 @@ pub fn rewrite(prefs: &DictationPreferences, text: &str, active: impl Fn() -> bo
             return Ok(edited.to_owned());
         }
         let client = client()?;
-        let request = client.post(endpoint(service)?);
+        let request = client.post(prefs.endpoint(false).map_err(anyhow::Error::msg)?);
         let model = &prefs.post_model;
         let request = if service == Service::Ollama {
             let info = send(client.post("http://127.0.0.1:11434/api/show").json(&json!({"model":model}))).await?;
@@ -132,7 +122,10 @@ pub fn rewrite(prefs: &DictationPreferences, text: &str, active: impl Fn() -> bo
                 "messages":[{"role":"system","content":prefs.post_prompt},{"role":"user","content":text}]
             }))
         } else {
-            let key = misa_secrets::dictation_keys::load(service.label()).map_err(anyhow::Error::msg)?;
+            let key = match prefs.key_account().map_err(anyhow::Error::msg)? {
+                Some(account) => misa_secrets::dictation_keys::load(&account).map_err(anyhow::Error::msg)?,
+                None => String::new(),
+            };
             // Permission can change during recording or while Keychain waits for approval.
             confirm_sharing(prefs, dir)?;
             external(request, prefs, text, &key)?
@@ -172,7 +165,11 @@ mod tests {
         original.save(dir.path()).unwrap();
         confirm_sharing(&original, dir.path()).unwrap();
         let mut draft = DictationPreferences::load(dir.path()).unwrap();
+        draft.set_rewrite_shortcut("Option+Shift+Space");
+        draft.save(dir.path()).unwrap();
+        assert!(confirm_sharing(&original, dir.path()).is_err());
         draft.select_provider(Service::Ollama);
+        draft.rewrite.shortcut.clear();
         draft.save(dir.path()).unwrap();
         let disabled = DictationPreferences::load(dir.path()).unwrap();
         assert!(disabled.post_model.is_empty());
@@ -184,6 +181,23 @@ mod tests {
     fn cancellation_stops_before_keychain_or_request() {
         let result = rewrite(&preferences(Service::Groq), "Synthetic", || false, tempfile::tempdir().unwrap().path());
         assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    }
+
+    #[tokio::test]
+    async fn custom_no_key_sends_no_authorization_and_a_changed_server_blocks_submissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = preferences(Service::Custom);
+        prefs.rewrite.base = "http://127.0.0.1:4321/v1".into();
+        prefs.allow_provider().unwrap();
+        prefs.save(dir.path()).unwrap();
+        let req = external(client().unwrap().post(prefs.endpoint(false).unwrap()), &prefs, "Test", "").unwrap().build().unwrap();
+        assert!(!req.headers().contains_key("Authorization"));
+        assert_eq!(req.url().path(), "/v1/chat/completions");
+        let mut next = prefs.clone();
+        next.rewrite.base = "https://example.org/v1".into();
+        next.allow_provider().unwrap();
+        next.save(dir.path()).unwrap();
+        assert!(confirm_sharing(&prefs, dir.path()).is_err());
     }
 
     #[tokio::test]
@@ -218,7 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_uses_messages_and_returns_text_blocks_only() {
-        let req = external(client().unwrap().post(endpoint(Service::Anthropic).unwrap()),
+        let req = external(client().unwrap().post(preferences(Service::Anthropic).endpoint(false).unwrap()),
             &preferences(Service::Anthropic), "Helo.", "dummy").unwrap().build().unwrap();
         assert_eq!(req.headers()["x-api-key"], "dummy");
         assert!(req.headers()["x-api-key"].is_sensitive());

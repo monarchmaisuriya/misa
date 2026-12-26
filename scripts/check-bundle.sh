@@ -35,6 +35,10 @@ codesign --verify --deep --strict "$app" 2>/dev/null
 result $? "bundle signature verifies"
 test -x "$app/Contents/MacOS/misa-speech" && codesign --verify --strict "$app/Contents/MacOS/misa-speech" 2>/dev/null
 result $? "the on-device speech helper is executable and signed"
+test -x "$app/Contents/MacOS/misa-model" && codesign --verify --strict "$app/Contents/MacOS/misa-model" 2>/dev/null
+result $? "the local model helper is executable and signed"
+test -s "$app/Contents/Resources/MODEL_LICENSES.md"
+result $? "the model helper includes its licence notices"
 
 window="$app/Contents/Helpers/Misa.app"
 name=$(plutil -extract CFBundleExecutable raw "$window/Contents/Info.plist" 2>/dev/null)

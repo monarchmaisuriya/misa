@@ -26,7 +26,15 @@ pub struct History {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Rewrite {
+    pub original: String,
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<Rewrite>,
     pub id: u64,
     pub timestamp: i64,
     pub text: String,
@@ -84,7 +92,14 @@ mod tests {
     use super::*;
 
     fn recording(id: u64) -> Entry {
-        Entry { id, timestamp: 0, text: "a".into(), favorite: false, imported: false, seconds: 1 }
+        Entry { rewrite: None, id, timestamp: 0, text: "a".into(), favorite: false, imported: false, seconds: 1 }
+    }
+
+    #[test]
+    fn legacy_transcripts_load_without_an_edit() {
+        let old = r#"{"id":3,"timestamp":12,"text":"word","favorite":false,"imported":false,"seconds":1}"#;
+        let entry: Entry = serde_json::from_str(old).unwrap();
+        assert!(entry.rewrite.is_none());
     }
 
     #[test]

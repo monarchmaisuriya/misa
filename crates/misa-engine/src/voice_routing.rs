@@ -271,3 +271,47 @@ mod tests {
         assert_eq!(tone(48000, 740.0, 0), vec![0.0; 3000]);
     }
 }
+
+// A headset may still be playing another device's audio. Request its playback
+// route for the active dictation only, without changing the system default.
+pub(crate) fn hold_headset(input_name: &str) -> Result<Option<cpal::Stream>> {
+    let devices = ca::System::devices().map_err(|e| anyhow::anyhow!("Cannot inspect Bluetooth audio ({e:?})."))?;
+    let bluetooth = |device: &ca::Device| matches!(device.transport_type(),
+        Ok(ca::DeviceTransportType::BLUETOOTH | ca::DeviceTransportType::BLUETOOTH_LE));
+    let mut inputs = devices.iter().filter(|d| bluetooth(d)
+        && d.name().is_ok_and(|name| name.to_string() == input_name)
+        && d.input_stream_cfg().is_ok_and(|config| config.number_buffers() > 0));
+    let Some(input) = inputs.next() else { return Ok(None) };
+    ensure!(inputs.next().is_none(), "Multiple Bluetooth microphones have this name. Rename one in System Settings.");
+    let related = input.prop_vec::<ca::Device>(&ca::PropSelector::DEVICE_RELATED_DEVICES.global_addr());
+    let uid = input.uid().ok().map(|s| s.to_string());
+    let mut outputs = devices.iter().filter(|d| bluetooth(d)
+        && d.output_stream_cfg().is_ok_and(|config| config.number_buffers() > 0)
+        && (*d == input || related.as_ref().is_ok_and(|devices| devices.contains(d))
+            || paired_uids(uid.as_deref(), d.uid().ok().map(|s| s.to_string()).as_deref())));
+    let output = outputs.next().context("Reconnect the Bluetooth headset or turn off AirPods mode.")?;
+    ensure!(outputs.next().is_none(), "Cannot identify a single paired Bluetooth output. Turn off AirPods mode.");
+    let name = output.name().map_err(|e| anyhow::anyhow!("Cannot identify the headset output ({e:?})."))?.to_string();
+    let mut matching = cpal::default_host().output_devices()?.filter(|d| d.name().is_ok_and(|n| n == name));
+    let speaker = matching.next().context("Bluetooth output disconnected. Reconnect the headset.")?;
+    ensure!(matching.next().is_none(), "Multiple outputs have the headset name. Rename one in System Settings.");
+    let config = speaker.default_output_config()?.config();
+    let stream = speaker.build_output_stream(&config, |data: &mut [f32], _| data.fill(0.0),
+        |e| failure(format!("Could not keep the headset connected: {e}")), None)?;
+    stream.play()?;
+    Ok(Some(stream))
+}
+
+fn paired_uids(input: Option<&str>, output: Option<&str>) -> bool {
+    let Some(id) = input.and_then(|s| s.strip_suffix(":input")) else { return false };
+    !id.is_empty() && output.and_then(|s| s.strip_suffix(":output")) == Some(id)
+}
+
+#[test]
+fn headset_hold_requires_the_same_device_and_direction() {
+    assert!(paired_uids(Some("abc:input"), Some("abc:output")));
+    assert!(!paired_uids(Some("abc:input"), Some("abd:output")));
+    assert!(!paired_uids(Some("abc:input"), Some("abc:input")));
+    assert!(!paired_uids(Some(":input"), Some(":output")));
+    assert!(!paired_uids(None, None));
+}

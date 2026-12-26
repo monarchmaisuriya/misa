@@ -10,14 +10,26 @@ pub enum Engine {
     Whisper,
     Speech,
     Dictation,
+    Parakeet,
+    Nemotron,
+    Canary,
+    Cohere,
 }
 
 impl Engine {
+    pub fn uses_model_runner(self) -> bool {
+        matches!(self, Self::Parakeet | Self::Nemotron | Self::Canary | Self::Cohere)
+    }
+
     pub fn helper_arg(self) -> Option<&'static str> {
         match self {
             Self::Whisper => None,
             Self::Speech => Some("speech"),
             Self::Dictation => Some("dictation"),
+            Self::Parakeet => Some("parakeet"),
+            Self::Nemotron => Some("nemotron"),
+            Self::Canary => Some("canary"),
+            Self::Cohere => Some("cohere"),
         }
     }
 }
@@ -34,9 +46,11 @@ pub enum Overlay {
 #[serde(default, deny_unknown_fields)]
 pub struct DictationPreferences {
     pub engine: Engine,
+    pub speech_detection: Option<bool>,
     pub locale: String,
     pub routing: crate::routing::Routing,
     pub provider: crate::providers::Provider,
+    pub rewrite: crate::providers::Rewrite,
     pub microphone: Option<String>,
     /// Zero based. None mixes all available input channels.
     pub channel: Option<usize>,
@@ -58,9 +72,11 @@ impl Default for DictationPreferences {
     fn default() -> Self {
         Self {
             engine: Engine::Whisper,
+            speech_detection: None,
             locale: "en-US".into(),
             routing: Default::default(),
             provider: Default::default(),
+            rewrite: Default::default(),
             microphone: None,
             channel: None,
             overlay: Overlay::Bottom,
@@ -103,7 +119,8 @@ impl DictationPreferences {
 
     fn validate(&self) -> Result<(), String> {
         self.routing.validate()?;
-        self.provider.validate()?;
+        self.validate_provider()?;
+        self.rewrite_key()?;
         if self.engine != Engine::Whisper {
             if self.translate { return Err("Select Whisper for translation.".into()); }
             if self.locale.len() > 48 || self.locale.split('-').any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric())) {

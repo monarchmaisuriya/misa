@@ -54,6 +54,9 @@ mod tests {
         let html = crate::page::keep_sample(dioxus_ssr::render(&dom));
         assert!(html.contains("Apple Speech") && html.contains("Apple Dictation"));
         assert!(html.contains("Rewrite with"));
+        for label in ["Speech detection", "Parakeet", "Nemotron", "Canary", "Cohere"] {
+            assert!(html.contains(label), "{label}");
+        }
         assert!(html.contains("Disconnected synthetic input (unavailable)"));
         assert!(html.contains("Choose an available input channel before saving."));
         assert!(!html.contains("Toggle switch"));
@@ -349,6 +352,10 @@ fn EngineSettings(mut value: Signal<DictationPreferences>) -> Element {
                 select { class: FIELD, onchange: move |evt| {
                     let mut prefs = value.write();
                     prefs.engine = match evt.value().as_str() {
+                        "parakeet" => Engine::Parakeet,
+                        "nemotron" => Engine::Nemotron,
+                        "canary" => Engine::Canary,
+                        "cohere" => Engine::Cohere,
                         "speech" => Engine::Speech,
                         "dictation" => Engine::Dictation,
                         _ => Engine::Whisper,
@@ -360,16 +367,39 @@ fn EngineSettings(mut value: Signal<DictationPreferences>) -> Element {
                     option { value: "whisper", selected: engine == Engine::Whisper, "Whisper" }
                     option { value: "speech", selected: engine == Engine::Speech, "Apple Speech · Continuous" }
                     option { value: "dictation", selected: engine == Engine::Dictation, "Apple Dictation · Continuous" }
+                    option { value: "parakeet", selected: engine == Engine::Parakeet, "Parakeet Unified · English" }
+                    option { value: "nemotron", selected: engine == Engine::Nemotron, "Nemotron Streaming" }
+                    option { value: "canary", selected: engine == Engine::Canary, "Canary Flash" }
+                    option { value: "cohere", selected: engine == Engine::Cohere, "Cohere Transcribe 2 Nano" }
                 }
             }
             if let Some(kind) = engine.helper_arg() {
-                p { class: "text-muted-foreground", "On-device streaming on macOS 26 or later. English translation requires Whisper." }
+                if !engine.uses_model_runner() {
+                    p { class: "text-muted-foreground", "On-device streaming on macOS 26 or later. English translation requires Whisper." }
+                }
                 label { "Spoken language"
                     input { class: FIELD, value: "{locale}", placeholder: "en-US", maxlength: 48,
                         oninput: move |evt| value.write().locale = evt.value().trim().to_owned() }
                 }
                 p { class: "text-muted-foreground", "Use a language code such as en-US, en-GB or hi-IN. Availability varies by engine." }
-                for tag in [locale.clone()] { LanguagePack { key: "{kind}-{tag}", kind, locale: tag.clone() } }
+                if engine.uses_model_runner() {
+                    for tag in [kind] {
+                        super::local_models::LocalModels { key: "{tag}", kind: tag }
+                    }
+                } else {
+                    for tag in [locale.clone()] { LanguagePack { key: "{kind}-{tag}", kind, locale: tag.clone() } }
+                }
+            }
+            label { "Speech detection"
+                select { class: FIELD, onchange: move |event| value.write().speech_detection = match event.value().as_str() {
+                    "on" => Some(true), "off" => Some(false), _ => None,
+                },
+                    option { value: "auto", selected: value.read().speech_detection.is_none(), "Automatic" }
+                    option { value: "on", selected: value.read().speech_detection == Some(true), "Check every recording" }
+                    option { value: "off", selected: value.read().speech_detection == Some(false), "Off · Let the model decide" }
+                }
+            }
+            p { class: "text-muted-foreground", "Automatic checks quiet speech in Whisper. Other engines use their own detection. Dictation finishes automatically at 30 minutes."
             }
         }
     }

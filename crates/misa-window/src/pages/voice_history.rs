@@ -101,7 +101,9 @@ fn write_export(dir: &Path, entry: &Entry, audio: bool, target: &Path) -> Result
 }
 
 fn matches(entry: &Entry, query: &str, favorites: bool) -> bool {
-    (!favorites || entry.favorite) && entry.text.to_lowercase().contains(&query.trim().to_lowercase())
+    let term = query.trim().to_lowercase();
+    (!favorites || entry.favorite) && (entry.text.to_lowercase().contains(&term)
+        || entry.rewrite.as_ref().is_some_and(|edit| edit.original.to_lowercase().contains(&term)))
 }
 
 #[component]
@@ -183,7 +185,7 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
     let mut count = use_signal(|| 10usize);
     let found = current.entries.iter().filter(|e| matches(e, &query.read(), favorites())).collect::<Vec<_>>();
     rsx! {
-        Group { title: "Dictation history", about: "Save shortcut recordings and transcripts on this Mac. Turning this off keeps existing items.",
+        Group { title: "Dictation history", about: "Save audio, original text, edits and rewriting instructions on this Mac. Turning this off keeps existing items.",
             div { class: "flex flex-col gap-3 p-3 text-sm",
                 div { class: "flex flex-wrap items-center gap-2",
                     if loaded() {
@@ -269,6 +271,13 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
                         div { key: "{id}", class: "flex min-w-0 flex-col gap-2 p-3 text-sm",
                             p { class: "text-muted-foreground", "{date} · {entry.seconds} s" if entry.imported { " · Imported" } }
                             p { class: "wrap-break-word", "{entry.text}" }
+                            if let Some(edit) = &entry.rewrite {
+                                details { class: "min-w-0",
+                                    summary { class: "cursor-pointer font-medium", "Original and instructions" }
+                                    p { class: "mt-2 whitespace-pre-wrap wrap-break-word", "{edit.original}" }
+                                    p { class: "mt-2 text-muted-foreground whitespace-pre-wrap wrap-break-word", "Instructions · {edit.prompt}" }
+                                }
+                            }
                             div { class: "flex flex-wrap items-center gap-2",
                                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, disabled, onclick: move |_| {
                                     if !recording(&dir.read(), id).is_ok_and(|path| player.write().play(&[path], 1.)) {
@@ -300,7 +309,7 @@ pub fn VoiceHistory(data_dir: PathBuf) -> Element {
                                 div { class: "flex flex-wrap items-center gap-2",
                                     if action == Action::Delete(id) { "Permanently delete this recording and transcript?" }
                                     else if action == Action::UnfavoriteAndPrune(id) { "Remove favorite? Cleanup will delete this recording if it is outside the limit." }
-                                    else { "Replace this transcript with a new one?" }
+                                    else { "Replace this transcript and any saved edit details?" }
                                     Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| confirm.set(None), "Cancel" }
                                     Button { variant: ButtonVariant::Destructive, size: ButtonSize::Sm, onclick: move |_| run.call(Work::Change(action)),
                                         if action == Action::Delete(id) { "Delete recording" }
@@ -326,7 +335,7 @@ mod tests {
 
     #[test]
     fn search_combines_favorites_and_case_insensitive_text() {
-        let entry = Entry { id: 1, timestamp: 0, text: "Über time".into(), favorite: false, imported: true, seconds: 1 };
+        let entry = Entry { rewrite: None, id: 1, timestamp: 0, text: "Über time".into(), favorite: false, imported: true, seconds: 1 };
         assert!(matches(&entry, " ÜBER ", false));
         assert!(!matches(&entry, "über", true));
         assert!(!matches(&entry, "nothing", false));
@@ -338,7 +347,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("private");
         std::fs::create_dir_all(misa_config::voice_history::folder(&root)).unwrap();
-        let entry = Entry { id: 2, timestamp: 0, text: "word".into(), favorite: false, imported: false, seconds: 1 };
+        let entry = Entry { rewrite: None, id: 2, timestamp: 0, text: "word".into(), favorite: false, imported: false, seconds: 1 };
         misa_db::sealed::write_data_file(&audio_path(&root, 2), b"sound").unwrap();
         let target = temp.path().join("sound.wav");
         write_export(&root, &entry, true, &target).unwrap();

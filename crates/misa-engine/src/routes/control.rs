@@ -1284,6 +1284,7 @@ mod tests {
                 Slot::Selection => Status::Registered,
                 Slot::Snippets => Status::Off,
                 Slot::Palette => Status::Taken("HotKey already registered".into()),
+                Slot::Rewrite => unreachable!("rewriting uses per-dictation preferences"),
             }
         });
         assert_eq!(

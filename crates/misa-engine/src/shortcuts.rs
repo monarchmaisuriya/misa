@@ -15,10 +15,11 @@ pub enum Slot {
     Selection,
     Snippets,
     Palette,
+    Rewrite,
 }
 
 impl Slot {
-    pub const ALL: [Slot; 4] = [Slot::Dictation, Slot::Selection, Slot::Snippets, Slot::Palette];
+    pub const ALL: [Slot; 5] = [Slot::Dictation, Slot::Selection, Slot::Snippets, Slot::Palette, Slot::Rewrite];
 
     fn index(self) -> usize {
         match self {
@@ -26,6 +27,7 @@ impl Slot {
             Slot::Selection => 1,
             Slot::Snippets => 2,
             Slot::Palette => 3,
+            Slot::Rewrite => 4,
         }
     }
 
@@ -35,13 +37,14 @@ impl Slot {
             Slot::Selection => "selected-text popup",
             Slot::Snippets => "snippet picker",
             Slot::Palette => "action palette",
+            Slot::Rewrite => "dictate and rewrite",
         }
     }
 }
 
 /// The slot a pressed shortcut's id belongs to. `ids` holds each slot's
 /// registered id, 0 for none, so 0 never matches.
-pub fn slot_for(id: u32, ids: [u32; 4]) -> Option<Slot> {
+pub fn slot_for(id: u32, ids: [u32; Slot::ALL.len()]) -> Option<Slot> {
     if id == 0 {
         return None;
     }
@@ -71,8 +74,8 @@ pub enum Status {
 }
 
 /// Each slot's last synced key and what came of it.
-static STATUS: Mutex<[(Option<KeyCombo>, Status); 4]> =
-    Mutex::new([(None, Status::Off), (None, Status::Off), (None, Status::Off), (None, Status::Off)]);
+static STATUS: Mutex<[(Option<KeyCombo>, Status); Slot::ALL.len()]> =
+    Mutex::new([const { (None, Status::Off) }; Slot::ALL.len()]);
 
 /// What `slot`'s shortcut is doing with `key`: `Off` until `sync` has run
 /// for that key. Any thread may ask.
@@ -184,8 +187,8 @@ mod macos {
     use super::{hotkey_text, slot_for, system_owner, Slot, Status, SystemShortcut, STATUS};
 
     /// Each slot's registered shortcut id; 0 when none is registered.
-    static IDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-    static WORKERS: Mutex<[Option<mpsc::Sender<HotKeyState>>; 4]> = Mutex::new([None, None, None, None]);
+    static IDS: [AtomicU32; Slot::ALL.len()] = [const { AtomicU32::new(0) }; Slot::ALL.len()];
+    static WORKERS: Mutex<[Option<mpsc::Sender<HotKeyState>>; Slot::ALL.len()]> = Mutex::new([const { None }; Slot::ALL.len()]);
     static DISPATCH: Once = Once::new();
 
     /// Runs `handler` on its own thread, named `thread_name`, for every press
@@ -212,7 +215,7 @@ mod macos {
     fn dispatch() {
         let events = GlobalHotKeyEvent::receiver();
         while let Ok(event) = events.recv() {
-            let ids = [0, 1, 2, 3].map(|i| IDS[i].load(Ordering::SeqCst));
+            let ids = Slot::ALL.map(|slot| IDS[slot.index()].load(Ordering::SeqCst));
             let Some(slot) = slot_for(event.id(), ids) else { continue };
             let workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(worker) = &workers[slot.index()] {
@@ -274,7 +277,7 @@ mod macos {
     type Asked = (Option<KeyCombo>, Result<HotKey, Status>);
 
     /// The other slot that already holds `new`'s keys.
-    pub(super) fn slot_holding(hotkeys: &[Option<HotKey>; 4], slot: Slot, new: HotKey) -> Option<Slot> {
+    pub(super) fn slot_holding(hotkeys: &[Option<HotKey>; Slot::ALL.len()], slot: Slot, new: HotKey) -> Option<Slot> {
         Slot::ALL.into_iter().find(|other| *other != slot && hotkeys[other.index()].is_some_and(|held| held.id() == new.id()))
     }
 
@@ -283,13 +286,13 @@ mod macos {
         /// The key each slot was last synced to and what was asked for it.
         /// `None` also after macOS refused the shortcut, so the next sync
         /// asks again: the app or slot that held the key may have let go.
-        synced: [Option<Asked>; 4],
-        hotkeys: [Option<HotKey>; 4],
+        synced: [Option<Asked>; Slot::ALL.len()],
+        hotkeys: [Option<HotKey>; Slot::ALL.len()],
     }
 
     thread_local! {
         static REGISTERED: RefCell<Registered> = const {
-            RefCell::new(Registered { manager: None, synced: [None, None, None, None], hotkeys: [None, None, None, None] })
+            RefCell::new(Registered { manager: None, synced: [const { None }; Slot::ALL.len()], hotkeys: [const { None }; Slot::ALL.len()] })
         };
     }
 
@@ -309,6 +312,18 @@ mod macos {
             all[slot.index()] = new;
         }
         let key = key.map(|key| key.to_string()).unwrap_or_default();
+        if slot == Slot::Rewrite {
+            let issue = match &status {
+                Status::Registered | Status::Off => None,
+                Status::Taken(_) => Some("another app already uses this shortcut".into()),
+                Status::TakenByMisa(other) => Some(format!("already used by Misa’s {other}")),
+                Status::OwnedBySystem(owner) => Some(format!("already used by macOS ({owner})")),
+                Status::Invalid(reason) | Status::SetupFailed(reason) => Some(reason.clone()),
+            };
+            if let Some(issue) = issue {
+                crate::writing::overlay::failure(format!("Cannot register {key} for rewriting: {issue}. Choose another shortcut."));
+            }
+        }
         match status {
             Status::Off => info!("{what}: shortcut off"),
             Status::Registered => info!("{what}: shortcut {key}"),
@@ -339,7 +354,7 @@ mod macos {
             let Registered { manager, hotkeys, synced } = &mut *registered;
             let Some(manager) = manager.as_ref() else { return Some(Status::SetupFailed("no shortcut manager".into())) };
             if let Some(old) = hotkeys[i].take() {
-                if slot == Slot::Dictation {
+                if matches!(slot, Slot::Dictation | Slot::Rewrite) {
                     crate::voice::cancel_shortcut();
                 }
                 IDS[i].store(0, Ordering::SeqCst);
@@ -413,7 +428,7 @@ mod macos {
         #[test]
         fn a_key_another_slot_holds_names_that_slot_and_a_slots_own_key_does_not() {
             let held = wanted(Some(key("Control+Option+D")), &[]).unwrap();
-            let hotkeys = [Some(held), None, None, None];
+            let hotkeys = [Some(held), None, None, None, None];
             assert_eq!(slot_holding(&hotkeys, Slot::Selection, held), Some(Slot::Dictation));
             assert_eq!(slot_holding(&hotkeys, Slot::Dictation, held), None);
             let free = wanted(Some(key("Control+Option+S")), &[]).unwrap();
@@ -488,18 +503,19 @@ mod tests {
 
     #[test]
     fn a_press_goes_to_the_slot_whose_id_it_carries() {
-        let ids = [11, 22, 33, 44];
+        let ids = [11, 22, 33, 44, 55];
         assert_eq!(slot_for(11, ids), Some(Slot::Dictation));
         assert_eq!(slot_for(22, ids), Some(Slot::Selection));
         assert_eq!(slot_for(33, ids), Some(Slot::Snippets));
         assert_eq!(slot_for(44, ids), Some(Slot::Palette));
-        assert_eq!(slot_for(55, ids), None);
+        assert_eq!(slot_for(55, ids), Some(Slot::Rewrite));
+        assert_eq!(slot_for(66, ids), None);
     }
 
     #[test]
     fn an_unregistered_slot_never_takes_a_press() {
-        assert_eq!(slot_for(0, [0, 22, 0, 0]), None);
-        assert_eq!(slot_for(5, [0, 0, 0, 0]), None);
+        assert_eq!(slot_for(0, [0, 22, 0, 0, 0]), None);
+        assert_eq!(slot_for(5, [0; Slot::ALL.len()]), None);
     }
 
     fn key(text: &str) -> KeyCombo {

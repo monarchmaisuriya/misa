@@ -21,6 +21,7 @@ pub const LONGEST_CLIP: Duration = Duration::from_secs(120);
 pub const SPEECH_RATE: u32 = 16_000;
 /// A clip still open this long after it started lost its release (the key-up
 /// never arrived), so a new press replaces it instead of failing.
+const SHORTCUT_LIMIT: Duration = Duration::from_secs((misa_config::voice_history::MAX_SAMPLES / 16_000) as u64);
 const ABANDONED_AFTER: Duration = Duration::from_secs(125);
 
 static SERVICE: OnceLock<Arc<Dictation>> = OnceLock::new();
@@ -64,10 +65,11 @@ pub struct Clip {
 
 pub trait Microphone: Send + Sync {
     /// Starts recording. Fails when there is no microphone or it cannot open.
-    fn open(&self, prefs: &DictationPreferences) -> Result<Box<dyn Recording>>;
+    fn open(&self, prefs: &DictationPreferences, duration: Duration) -> Result<Box<dyn Recording>>;
 }
 
 pub trait Recording: Send {
+    fn check(&self) -> Result<()> { Ok(()) }
     fn waveform(&self) -> [f32; 12] { [0.0; 12] }
     fn recent(&self) -> Option<Clip> { None }
     fn live_input(&self) -> Option<(u32, Arc<Mutex<Vec<f32>>>)> { None }
@@ -115,7 +117,8 @@ impl Dictation {
     fn begin(&self, caller: Caller, now: Instant, prefs: &DictationPreferences) -> Result<()> {
         let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(current) = active.as_ref() {
-            if now.saturating_duration_since(current.started) < ABANDONED_AFTER {
+            let expires = if current.caller == Caller::Shortcut { SHORTCUT_LIMIT + Duration::from_secs(5) } else { ABANDONED_AFTER };
+            if now.saturating_duration_since(current.started) < expires {
                 return Err(AlreadyListening.into());
             }
             if let Some(old) = active.take() {
@@ -126,7 +129,7 @@ impl Dictation {
             }
         }
         if prefs.engine.helper_arg().is_none() { self.speech.check_model()?; }
-        let recording = self.mic.open(prefs)?;
+        let recording = self.mic.open(prefs, if caller == Caller::Shortcut { SHORTCUT_LIMIT } else { LONGEST_CLIP })?;
         if prefs.engine.helper_arg().is_none() { self.speech.prepare(); }
         *active = Some(Active {
             caller,
@@ -202,10 +205,13 @@ pub use macos::{transcribe_file, cancel_shortcut, copy_last, has_last, start_ser
 
 #[cfg(target_os = "macos")]
 mod stream;
+#[cfg(target_os = "macos")]
+mod segments;
 
 #[cfg(target_os = "macos")]
 mod macos {
     use super::stream::Stream;
+    use super::{segments, SHORTCUT_LIMIT};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -229,7 +235,7 @@ mod macos {
         let text = if prefs.engine.helper_arg().is_some() {
             let mut stream = Stream::start(&prefs, super::SPEECH_RATE)?;
             stream.push(&samples)?;
-            stream.finish(active, std::time::Duration::from_secs(600))?
+            stream.finish(active, std::time::Duration::from_secs(600), &mut String::new())?
         } else {
             service.speech.transcribe(&samples, &prefs, None)?
         };
@@ -244,7 +250,7 @@ mod macos {
 
     use crate::shortcuts::Slot;
 
-    use super::{Caller, Clip, Dictation, Microphone, Recording, Speech, LONGEST_CLIP};
+    use super::{Caller, Clip, Dictation, Microphone, Recording, Speech};
 
     /// Starts dictation once per process: the recorder shared by the shortcut
     /// and the chat mic, and the thread that answers shortcut presses.
@@ -263,13 +269,16 @@ mod macos {
             return;
         }
         let _ = EVENTS.set(tx.clone());
-        crate::shortcuts::on(Slot::Dictation, "misa-dictation-shortcut", move |state| {
-            let _ = tx.send(Event::Key(state, Instant::now()));
-        });
+        for (slot, name) in [(Slot::Dictation, "misa-dictation-shortcut"), (Slot::Rewrite, "misa-rewrite-shortcut")] {
+            let tx = tx.clone();
+            crate::shortcuts::on(slot, name, move |state| {
+                let _ = tx.send(Event::Key(slot, state, Instant::now()));
+            });
+        }
     }
 
     enum Event {
-        Key(HotKeyState, Instant),
+        Key(Slot, HotKeyState, Instant),
         Cancel(u64),
     }
 
@@ -299,14 +308,14 @@ mod macos {
         let mut id = 0;
         let mut finished = None;
         while let Ok(event) = events.recv() {
-            let Event::Key(HotKeyState::Pressed, start) = event else { continue };
+            let Event::Key(slot, HotKeyState::Pressed, start) = event else { continue };
             if finished.is_some_and(|end| start <= end) {
                 failure("Still finishing the previous dictation. Press the shortcut again.".into());
                 continue;
             }
             id += 1;
             ACTIVE.store(id, Ordering::Release);
-            let result = record(dictation, &events, start, id);
+            let result = record(dictation, &events, start, id, slot);
             ACTIVE.store(0, Ordering::Release);
             listening(None);
             if let Err(e) = result {
@@ -316,12 +325,14 @@ mod macos {
         }
     }
 
-    fn record(dictation: &Dictation, events: &mpsc::Receiver<Event>, start: Instant, id: u64) -> Result<()> {
+    fn record(dictation: &Dictation, events: &mpsc::Receiver<Event>, start: Instant, id: u64, slot: Slot) -> Result<()> {
         let voice = crate::live_settings::current_config().context("Misa is still starting. Try again.")?.voice;
         if voice.shortcut == DictationKey::OFF { return Ok(()); }
         let mode = voice.mode;
         let mut prefs = preferences()?;
-        crate::voice_routing::apply_closed_lid_input(&mut prefs)?;
+        if !prefs.should_rewrite(slot == Slot::Rewrite).map_err(anyhow::Error::msg)? {
+            prefs.post_model.clear();
+        }
         let dir = DATA_DIR.get().context("Dictation is starting.")?;
         let consent = match crate::voice_history::recording_consent(dir) {
             Ok(stamp) => stamp,
@@ -338,32 +349,71 @@ mod macos {
         dictation.begin(Caller::Shortcut, start, &prefs)?;
         crate::writing::overlay::voice_status("Listening…", prefs.overlay);
         let mut preview = Preview::default();
-        match wait_for_finish(dictation, events, start, id, mode, &prefs, &mut preview) {
-            Ok(true) => {}
-            Ok(false) => return dictation.cancel(Caller::Shortcut),
-            Err(e) => {
-                dictation.cancel(Caller::Shortcut)?;
-                return Err(e);
-            }
+        let outcome = wait_for_finish(dictation, events, start, id, mode, slot, &prefs, &mut preview);
+        if matches!(outcome, Ok(false)) || ACTIVE.load(Ordering::Acquire) != id {
+            return dictation.cancel(Caller::Shortcut);
         }
-        if ACTIVE.load(Ordering::Acquire) != id { return dictation.cancel(Caller::Shortcut); }
         crate::writing::overlay::voice_status("Transcribing…", prefs.overlay);
-        let clip = dictation.finish_clip(Caller::Shortcut)?.context("Microphone stopped.")?;
+        let tail = dictation.finish_clip(Caller::Shortcut);
         if let Err(error) = feedback.finish() { failure(error.to_string()); }
         let mut stream = preview.stream.take();
-        if let Some((session, _)) = &mut stream { session.push(&clip.samples)?; }
-        let samples = super::speech_samples(&clip)?
-            .context("Recording too short. Speak for at least 0.3 seconds.")?;
+        let mut parts = std::mem::take(&mut preview.parts);
+        let input = preview.input.take();
         drop(preview);
         if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
-        let result = if let Some((session, _)) = stream {
-            session.finish(|| ACTIVE.load(Ordering::Acquire) == id, std::time::Duration::from_secs(30))
-        } else {
-            dictation.speech.transcribe(&samples, &prefs, None)
+        let mut interruption = outcome.err();
+        let clip = match tail {
+            Ok(Some(clip)) => clip,
+            other => {
+                let (rate, samples) = input.context("Microphone stopped.")?;
+                interruption.get_or_insert_with(|| other.err().unwrap_or_else(|| anyhow!("Microphone stopped.")));
+                let samples = std::mem::take(&mut *samples.lock().unwrap_or_else(|p| p.into_inner()));
+                Clip { rate, samples, channels: 1 }
+            }
         };
+        let result = (|| -> Result<()> {
+            parts.collect(true)?;
+            let samples = segments::convert(clip.samples.clone(), clip.rate)?;
+            let offset = parts.audio.len();
+            parts.audio.extend(samples);
+            parts.audio.truncate(misa_config::voice_history::MAX_SAMPLES);
+            if parts.audio.len() < 4800 { bail!("Recording too short. Speak for at least 0.3 seconds."); }
+            if let Some(session) = &mut stream {
+                if let Err(error) = session.push(&clip.samples) {
+                    interruption.get_or_insert(error);
+                }
+            }
+            if let Some(session) = stream {
+                if prefs.speech_detection == Some(true)
+                    && !misa_audio::transcription::whisper::batch::dictation_has_speech(&parts.audio, Some(true))? {
+                    parts.text.clear();
+                    bail!("Speech detection found no voice. Check the selected input or change speech detection.");
+                }
+                parts.text = session.finish(|| ACTIVE.load(Ordering::Acquire) == id, std::time::Duration::from_secs(90), &mut parts.text)?;
+            } else if parts.audio.len() > offset {
+                let tail = dictation.speech.transcribe(&parts.audio[offset..], &prefs, None)?;
+                parts.append(&tail);
+            }
+            Ok(())
+        })();
         if ACTIVE.load(Ordering::Acquire) != id { return Ok(()); }
-        let mut text = prefs.process_text(&result?);
-        if text.is_empty() { bail!("No speech detected. Check your microphone and try again."); }
+        if let Err(e) = result { interruption = Some(e); }
+        let samples = std::mem::take(&mut parts.audio);
+        let mut text = prefs.process_text(&parts.text);
+        if let Some(error) = interruption {
+            if text.is_empty() { return Err(error); }
+            if commit_if_active(&ACTIVE, id, finish_listening) {
+                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
+                save_result(dir, consent, text, samples, None);
+                bail!("{error} Recover the partial transcript with Copy Last Dictation.");
+            }
+            return Ok(());
+        }
+        if text.is_empty() {
+            if samples.iter().all(|v| *v == 0.) { bail!("The microphone returned silence. Check the selected input."); }
+            bail!("No words recognized. Check the spoken language, microphone and speech detection.");
+        }
+        let mut rewrite = None;
         if !prefs.post_model.is_empty() {
             crate::writing::overlay::voice_status("Editing…", prefs.overlay);
             let edited = crate::voice_providers::rewrite(&prefs, &text, || ACTIVE.load(Ordering::Acquire) == id, dir);
@@ -371,11 +421,15 @@ mod macos {
             match edited {
                 Ok(mut clean) => {
                     if prefs.trailing_space { clean.push(' '); }
+                    rewrite = consent.map(|_| misa_config::voice_history::Rewrite {
+                        original: text.clone(), prompt: prefs.post_prompt.clone(),
+                    });
                     text = clean;
                 }
                 Err(error) => {
                     if commit_if_active(&ACTIVE, id, finish_listening) {
-                        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+                        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
+                        save_result(dir, consent, text, samples, None);
                         bail!("Editing failed: {error}. Recover the original with Copy Last Dictation.");
                     }
                     return Ok(());
@@ -385,19 +439,22 @@ mod macos {
         let same_target = target.as_ref().is_none_or(|check| check());
         if !commit_if_active(&ACTIVE, id, finish_listening) { return Ok(()); }
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
-        if let Some(generation) = consent {
-            let saved = text.clone();
-            if let Err(error) = thread::Builder::new().name("misa-voice-history".into()).spawn(move || {
-                if let Err(error) = crate::voice_history::remember(dir, &saved, &samples, generation) {
-                    failure(format!("Could not save dictation: {error}"));
-                }
-            }) { failure(format!("Could not start saving dictation: {error}")); }
-        }
+        save_result(dir, consent, text.clone(), samples, rewrite);
         let Some(target) = target else { return crate::clipboard::put_text(&text) };
         if !same_target {
             bail!("The field or cursor changed. Choose Copy Last Dictation in the Misa menu.");
         }
         crate::clipboard::paste_if_focused(&text, target)
+    }
+
+    fn save_result(dir: &'static PathBuf, consent: Option<u64>, saved: String, samples: Vec<f32>, rewrite: Option<misa_config::voice_history::Rewrite>) {
+        if let Some(generation) = consent {
+            if let Err(error) = thread::Builder::new().name("misa-voice-history".into()).spawn(move || {
+                if let Err(error) = crate::voice_history::remember_result(dir, &saved, &samples, generation, rewrite) {
+                    failure(format!("Could not save dictation: {error}"));
+                }
+            }) { failure(format!("Could not start saving dictation: {error}")); }
+        }
     }
 
     fn commit_if_active(active: &AtomicU64, id: u64, hide: impl FnOnce()) -> bool {
@@ -417,7 +474,9 @@ mod macos {
 
     #[derive(Default)]
     struct Preview {
-        stream: Option<(Stream, Arc<Mutex<Vec<f32>>>)>,
+        stream: Option<Stream>,
+        input: Option<(u32, Arc<Mutex<Vec<f32>>>)>,
+        parts: segments::Segments,
         stop: Arc<std::sync::atomic::AtomicBool>,
         job: Option<thread::JoinHandle<Result<String>>>,
     }
@@ -437,37 +496,53 @@ mod macos {
         crate::writing::overlay::voice_status(&format!("Listening · {text}"), overlay);
     }
 
-    fn wait_for_finish(dictation: &Dictation, events: &mpsc::Receiver<Event>, start: Instant, id: u64, mode: DictationMode, prefs: &DictationPreferences, preview: &mut Preview) -> Result<bool> {
+    fn wait_for_finish(dictation: &Dictation, events: &mpsc::Receiver<Event>, start: Instant, id: u64, mode: DictationMode, slot: Slot, prefs: &DictationPreferences, preview: &mut Preview) -> Result<bool> {
+        preview.input = dictation.active.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().and_then(|clip| clip.recording.live_input());
         if prefs.engine.helper_arg().is_some() {
-            let (rate, input) = dictation.active.lock().unwrap_or_else(|e| e.into_inner())
-                .as_ref().and_then(|clip| clip.recording.live_input()).context("No live microphone input.")?;
-            preview.stream = Some((Stream::start(prefs, rate)?, input));
+            let (rate, _) = preview.input.as_ref().context("No live microphone input.")?;
+            preview.stream = Some(Stream::start(prefs, *rate)?);
         }
         let mut locked = false;
         let mut next = Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            let remaining = LONGEST_CLIP.saturating_sub(start.elapsed());
-            if remaining.is_zero() { bail!("Recording reached two minutes. Try a shorter dictation."); }
+            let remaining = SHORTCUT_LIMIT.saturating_sub(start.elapsed());
+            if remaining.is_zero() { return Ok(true); }
             match events.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
                 Ok(Event::Cancel(n)) if n == id => return Ok(false),
-                Ok(Event::Key(HotKeyState::Released, end)) if !locked => {
+                Ok(Event::Key(key, HotKeyState::Released, end)) if key == slot && !locked => {
                     if !locks_on_release(mode, end.saturating_duration_since(start), prefs.hold_ms) { return Ok(true); }
                     locked = true;
                     crate::writing::overlay::voice_status("Listening · Press again to finish", prefs.overlay);
                 }
-                Ok(Event::Key(HotKeyState::Pressed, _)) if locked => return Ok(true),
+                Ok(Event::Key(key, HotKeyState::Pressed, _)) if key == slot && locked => return Ok(true),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some((stream, input)) = &mut preview.stream {
-                        let draft = stream.partial()?;
-                        {
-                            let samples = input.lock().unwrap_or_else(|e| e.into_inner());
+                    if ACTIVE.load(Ordering::Acquire) != id { return Ok(false); }
+                    {
+                        let active = dictation.active.lock().unwrap_or_else(|e| e.into_inner());
+                        active.as_ref().context("Microphone stopped.")?.recording.check()?;
+                    }
+                    preview.parts.collect(false)?;
+                    if let Some((rate, input)) = &preview.input {
+                        let mut samples = input.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(stream) = &mut preview.stream {
                             stream.push(&samples)?;
                         }
-                        if ACTIVE.load(Ordering::Acquire) != id { return Ok(false); }
-                        if prefs.overlay != Overlay::Hidden {
-                            if let Some(text) = draft.filter(|s| prefs.live && !s.trim().is_empty()) {
-                                show_draft(&text, prefs.overlay);
-                            }
+                        if let Some(end) = segments::boundary(&samples, *rate as usize) {
+                            preview.parts.ready()?;
+                            let chunk = samples[..end].to_vec();
+                            if let Some(stream) = &mut preview.stream { stream.drain(&mut samples, end)?; }
+                            else { samples.drain(..end); }
+                            drop(samples);
+                            let audio = segments::convert(chunk, *rate)?;
+                            if preview.stream.is_none() { preview.parts.queue(audio, prefs)?; }
+                            else { preview.parts.audio.extend(audio); }
+                        }
+                    }
+                    if let Some(stream) = &mut preview.stream {
+                        if let Some(draft) = stream.partial()?.filter(|s| !s.trim().is_empty()) {
+                            if prefs.overlay != Overlay::Hidden && prefs.live { show_draft(&draft, prefs.overlay); }
+                            preview.parts.text = draft;
                         }
                     }
                     if prefs.overlay == Overlay::Hidden { continue; }
@@ -497,7 +572,7 @@ mod macos {
                             }
                             Err(error) => {
                                 failure(format!("Live preview unavailable: {error}. Recording continues."));
-                                next = start + LONGEST_CLIP;
+                                next = start + SHORTCUT_LIMIT;
                             }
                             _ => {}
                         }
@@ -510,17 +585,28 @@ mod macos {
     }
 
     #[test]
-    fn timeout_and_cancellation_do_not_authorize_transcription() {
+    fn releasing_the_ordinary_shortcut_does_not_end_a_rewrite() {
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let (dictation, _, _) = super::tests::dictation(1.0, "test");
+        tx.send(Event::Key(Slot::Dictation, HotKeyState::Released, now)).unwrap();
+        tx.send(Event::Cancel(1)).unwrap();
+        assert!(!wait_for_finish(&dictation, &rx, now, 1, DictationMode::Hold, Slot::Rewrite,
+            &DictationPreferences::default(), &mut Preview::default()).unwrap());
+    }
+
+    #[test]
+    fn safety_stop_finishes_the_recording_but_cancellation_discards_it() {
         let (tx, rx) = mpsc::channel();
         let now = Instant::now();
         let (dictation, _, _) = super::tests::dictation(1.0, "test");
         let prefs = DictationPreferences::default();
-        assert!(wait_for_finish(&dictation, &rx, now - LONGEST_CLIP, 1, DictationMode::Toggle, &prefs, &mut Preview::default()).is_err());
+        assert!(wait_for_finish(&dictation, &rx, now - SHORTCUT_LIMIT, 1, DictationMode::Toggle, Slot::Dictation, &prefs, &mut Preview::default()).unwrap());
         tx.send(Event::Cancel(1)).unwrap();
-        assert!(!wait_for_finish(&dictation, &rx, now, 1, DictationMode::Hold, &prefs, &mut Preview::default()).unwrap());
+        assert!(!wait_for_finish(&dictation, &rx, now, 1, DictationMode::Hold, Slot::Dictation, &prefs, &mut Preview::default()).unwrap());
         tx.send(Event::Cancel(1)).unwrap();
-        tx.send(Event::Key(HotKeyState::Released, now)).unwrap();
-        assert!(wait_for_finish(&dictation, &rx, now, 2, DictationMode::Hold, &prefs, &mut Preview::default()).unwrap());
+        tx.send(Event::Key(Slot::Dictation, HotKeyState::Released, now)).unwrap();
+        assert!(wait_for_finish(&dictation, &rx, now, 2, DictationMode::Hold, Slot::Dictation, &prefs, &mut Preview::default()).unwrap());
     }
 
     fn locks_on_release(mode: DictationMode, held: std::time::Duration, hold_ms: u64) -> bool {
@@ -534,66 +620,201 @@ mod macos {
         assert!(!locks_on_release(DictationMode::Auto, short, 200));
         assert!(!locks_on_release(DictationMode::Auto, super::SHORTEST_CLIP, 300));
         assert!(!locks_on_release(DictationMode::Hold, short, 300));
-        assert!(locks_on_release(DictationMode::Toggle, LONGEST_CLIP, 300));
+        assert!(locks_on_release(DictationMode::Toggle, SHORTCUT_LIMIT, 300));
     }
 
     /// Registers the configured shortcut. Call on the main thread; it only
     /// re-registers when the setting changes.
     pub fn sync_shortcut(shortcut: DictationKey) {
         crate::shortcuts::sync(Slot::Dictation, shortcut.0);
+        let rewrite = if shortcut == DictationKey::OFF {
+            None
+        } else {
+            preferences().ok().and_then(|p| p.rewrite_key().ok().flatten())
+        };
+        crate::shortcuts::sync(Slot::Rewrite, rewrite);
     }
 
     /// The Mac's default input device.
     struct DefaultMicrophone;
 
+    type Samples = Arc<Mutex<Vec<f32>>>;
+    type Sink = Arc<Mutex<Option<Samples>>>;
+    type Fault = Arc<Mutex<Option<String>>>;
+
     struct MicRecording {
         stop: mpsc::Sender<()>,
-        thread: thread::JoinHandle<()>,
-        error: mpsc::Receiver<String>,
-        samples: Arc<Mutex<Vec<f32>>>,
+        stopped: mpsc::Receiver<()>,
+        error: Fault,
+        samples: Samples,
         rate: u32,
     }
 
+    struct OpenInput {
+        prefs: DictationPreferences,
+        duration: std::time::Duration,
+        ready: mpsc::SyncSender<Result<MicRecording>>,
+    }
+
+    // The stream never leaves its owner thread. Each dictation receives a new
+    // buffer. No audio from the idle interval is copied into a buffer.
+    struct Input {
+        _stream: cpal::Stream,
+        device: cpal::Device,
+        channel: Option<usize>,
+        rate: u32,
+        sink: Sink,
+        error: Fault,
+    }
+
     impl Microphone for DefaultMicrophone {
-        fn open(&self, prefs: &DictationPreferences) -> Result<Box<dyn Recording>> {
-            let prefs = prefs.clone();
-            let samples = Arc::new(Mutex::new(Vec::new()));
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32>>(1);
-            let (stop_tx, stop_rx) = mpsc::channel::<()>();
-            let heard = samples.clone();
-            let (errors, error) = mpsc::sync_channel(1);
-            // cpal streams cannot move between threads, so one thread owns the
-            // stream from start to stop.
-            let thread = thread::Builder::new()
-                .name("misa-dictation-mic".into())
-                .spawn(move || {
-                    let stream = match open_stream(heard, errors, prefs) {
-                        Ok((stream, rate)) => {
-                            let _ = ready_tx.send(Ok(rate));
-                            stream
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                            return;
-                        }
-                    };
-                    // Ends on stop, or on its own at the longest clip.
-                    let _ = stop_rx.recv_timeout(LONGEST_CLIP);
-                    drop(stream);
-                })
-                .context("could not start the microphone thread")?;
-            match ready_rx.recv() {
-                Ok(Ok(rate)) => Ok(Box::new(MicRecording {
-                    stop: stop_tx,
-                    thread,
-                    samples,
-                    error,
-                    rate,
-                })),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(anyhow!("the microphone thread ended before it started")),
-            }
+        fn open(&self, prefs: &DictationPreferences, duration: std::time::Duration) -> Result<Box<dyn Recording>> {
+            static OWNER: std::sync::OnceLock<Result<mpsc::Sender<OpenInput>, std::io::Error>> = std::sync::OnceLock::new();
+            let requests = OWNER.get_or_init(|| {
+                let (tx, rx) = mpsc::channel();
+                thread::Builder::new().name("misa-dictation-mic".into()).spawn(move || microphone_worker(rx))?;
+                Ok(tx)
+            }).as_ref().map_err(|e| anyhow!("Cannot start the microphone: {e}"))?;
+            let (ready, result) = mpsc::sync_channel(1);
+            requests.send(OpenInput { prefs: prefs.clone(), duration, ready })
+                .map_err(|_| anyhow!("The microphone worker stopped. Restart Misa."))?;
+            Ok(Box::new(result.recv().context("Microphone setup stopped.")??))
         }
+    }
+
+    fn reuse_allowed(previous: &DictationPreferences, next: &DictationPreferences) -> bool {
+        previous.routing.reuse_mic && next.routing.reuse_mic
+            && previous.microphone == next.microphone && previous.channel == next.channel
+            && previous.routing.closed_lid_input == next.routing.closed_lid_input
+            && previous.routing.airpods == next.routing.airpods
+    }
+
+    fn microphone_worker(requests: mpsc::Receiver<OpenInput>) {
+        use std::time::Duration;
+        let mut warm: Option<(Input, DictationPreferences, Instant)> = None;
+        loop {
+            let job = if let Some((input, previous, until)) = &warm {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || input.error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    warm = None;
+                    continue;
+                }
+                match requests.recv_timeout(remaining.min(Duration::from_millis(500))) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // A saved privacy change must close an idle mic even
+                        // when no further shortcut is ever pressed.
+                        if !preferences().is_ok_and(|p| reuse_allowed(previous, &p)) {
+                            warm = None;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let Ok(job) = requests.recv() else { return };
+                job
+            };
+            let prepared = (|| -> Result<_> {
+                // Keep the saved route unchanged for idle opt-out checks.
+                // Resolve the actual microphone again on every recording.
+                let mut route = job.prefs.clone();
+                crate::voice_routing::apply_closed_lid_input(&mut route)?;
+                let device = input_device(&route)?;
+                let held = if job.prefs.routing.airpods {
+                    crate::voice_routing::hold_headset(&device.name()?)?
+                } else { None };
+                let old = warm.take().filter(|(input, previous, until)| {
+                    Instant::now() < *until && reuse_allowed(previous, &job.prefs)
+                        && input.channel == route.channel
+                        && input.error.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                        && matches!((input.device.as_inner(), device.as_inner()),
+                            (cpal::platform::DeviceInner::CoreAudio(a), cpal::platform::DeviceInner::CoreAudio(b)) if a == b)
+                });
+                let input = match old {
+                    Some((input, _, _)) => input,
+                    None => open_stream(device, route.channel)?,
+                };
+                Ok((input, held))
+            })();
+            let (input, headset) = match prepared {
+                Ok(v) => v,
+                Err(error) => {
+                    warm = None;
+                    let _ = job.ready.send(Err(error));
+                    continue;
+                }
+            };
+            let (stop, ending) = mpsc::channel();
+            let (done, stopped) = mpsc::channel();
+            let samples = Arc::new(Mutex::new(Vec::new()));
+            *input.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(samples.clone());
+            let recording = MicRecording { stop, stopped, samples, rate: input.rate, error: input.error.clone() };
+            if job.ready.send(Ok(recording)).is_err() { continue; }
+            let ended = ending.recv_timeout(job.duration).is_ok();
+            input.sink.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(headset);
+            if ended && job.prefs.routing.reuse_mic {
+                warm = Some((input, job.prefs, Instant::now() + Duration::from_secs(30)));
+            } else {
+                drop(input);
+            }
+            let _ = done.send(());
+        }
+    }
+
+    fn deliver(sink: &Sink, data: impl FnOnce() -> Vec<f32>, channels: u16, channel: Option<usize>) {
+        let active = sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buffer) = active.as_ref() { keep(buffer, data(), channels, channel); }
+    }
+
+    #[test]
+    fn idle_callbacks_cannot_copy_audio_or_replay_the_last_clip() {
+        let first = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(Mutex::new(Some(first.clone())));
+        deliver(&sink, || vec![0.2], 1, None);
+        sink.lock().unwrap().take();
+        deliver(&sink, || panic!("idle audio copied"), 1, None);
+        let second = Arc::new(Mutex::new(Vec::new()));
+        *sink.lock().unwrap() = Some(second.clone());
+        deliver(&sink, || vec![0.5], 1, None);
+        assert_eq!(*first.lock().unwrap(), vec![0.2]);
+        assert_eq!(*second.lock().unwrap(), vec![0.5]);
+    }
+
+    #[test]
+    fn microphone_fault_survives_checks_and_keeps_the_tail_for_recovery() {
+        let (stop, ending) = mpsc::channel();
+        let (done, stopped) = mpsc::channel();
+        let recording = Box::new(MicRecording {
+            stop, stopped, rate: 16000,
+            samples: Arc::new(Mutex::new(vec![0.25])),
+            error: Arc::new(Mutex::new(Some("disconnected".into()))),
+        });
+        let (_, tail) = recording.live_input().unwrap();
+        assert!(recording.check().is_err());
+        done.send(()).unwrap();
+        assert!(recording.finish().is_err());
+        ending.try_recv().unwrap();
+        assert_eq!(*tail.lock().unwrap(), vec![0.25]);
+    }
+
+    #[test]
+    fn reuse_stops_on_opt_out_or_input_changes() {
+        let mut old = DictationPreferences::default();
+        assert!(!reuse_allowed(&old, &old));
+        old.routing.reuse_mic = true;
+        assert!(reuse_allowed(&old, &old));
+        assert!(!reuse_allowed(&old, &DictationPreferences::default()));
+        let mut new = old.clone();
+        new.channel = Some(1);
+        assert!(!reuse_allowed(&old, &new));
+        new = old.clone();
+        new.microphone = Some("different".into());
+        assert!(!reuse_allowed(&old, &new));
+        new = old.clone();
+        new.routing.airpods = true;
+        assert!(!reuse_allowed(&old, &new));
     }
 
     #[test]
@@ -638,14 +859,17 @@ mod macos {
             waveform(&self.samples.lock().unwrap_or_else(|p| p.into_inner()), self.rate)
         }
 
+        fn check(&self) -> Result<()> {
+            if let Some(error) = self.error.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                bail!("Microphone stopped: {error}");
+            }
+            Ok(())
+        }
+
         fn finish(self: Box<Self>) -> Result<Clip> {
-            // The thread may already have stopped at the longest clip; then
-            // there is no one to tell, which is fine.
             let _ = self.stop.send(());
-            self.thread
-                .join()
-                .map_err(|_| anyhow!("the microphone thread stopped with a crash"))?;
-            if let Ok(error) = self.error.try_recv() { bail!("Microphone stopped: {error}"); }
+            self.stopped.recv().context("The microphone worker stopped unexpectedly.")?;
+            self.check()?;
             let samples = std::mem::take(&mut *self.samples.lock().unwrap_or_else(|p| p.into_inner()));
             Ok(Clip {
                 samples,
@@ -668,30 +892,36 @@ mod macos {
         assert!(unique_input(0..2).is_err());
     }
 
-    fn open_stream(heard: Arc<Mutex<Vec<f32>>>, errors: mpsc::SyncSender<String>, prefs: DictationPreferences) -> Result<(cpal::Stream, u32)> {
+    fn input_device(prefs: &DictationPreferences) -> Result<cpal::Device> {
         let host = cpal::default_host();
-        let device = match prefs.microphone {
-            Some(name) => unique_input(host.input_devices()?.filter(|d| d.name().ok().as_ref() == Some(&name)))?,
-            None => host.default_input_device().context("No microphone is connected.")?,
-        };
+        match &prefs.microphone {
+            Some(name) => unique_input(host.input_devices()?.filter(|d| d.name().ok().as_ref() == Some(name))),
+            None => host.default_input_device().context("No microphone is connected."),
+        }
+    }
+
+    fn open_stream(device: cpal::Device, channel: Option<usize>) -> Result<Input> {
+        let sink = Arc::new(Mutex::new(None));
+        let heard = sink.clone();
+        let error = Arc::new(Mutex::new(None));
+        let errors = error.clone();
         let supported = device.default_input_config().context("the microphone has no usable format")?;
         let rate = supported.sample_rate().0;
         let channels = supported.channels();
-        let channel = prefs.channel;
         if channel.is_some_and(|n| n >= channels as usize) { bail!("Select a channel available on this microphone."); }
         let config = supported.config();
-        let on_error = move |e: cpal::StreamError| { let _ = errors.try_send(e.to_string()); };
+        let on_error = move |e: cpal::StreamError| { *errors.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string()); };
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &config,
-                move |data: &[f32], _: &_| keep(&heard, data.to_vec(), channels, channel),
+                move |data: &[f32], _: &_| deliver(&heard, || data.to_vec(), channels, channel),
                 on_error,
                 None,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_input_stream(
                 &config,
-                move |data: &[i16], _: &_| keep(&heard, data.iter().map(|&s| s as f32 / 32768.0).collect(), channels, channel),
+                move |data: &[i16], _: &_| deliver(&heard, || data.iter().map(|&s| s as f32 / 32768.0).collect(), channels, channel),
                 on_error,
                 None,
                 None,
@@ -699,7 +929,7 @@ mod macos {
             cpal::SampleFormat::I32 => device.build_input_stream(
                 &config,
                 move |data: &[i32], _: &_| {
-                    keep(&heard, data.iter().map(|&s| (s as f64 / 2147483648.0) as f32).collect(), channels, channel)
+                    deliver(&heard, || data.iter().map(|&s| (s as f64 / 2147483648.0) as f32).collect(), channels, channel)
                 },
                 on_error,
                 None,
@@ -709,7 +939,7 @@ mod macos {
         }
         .context("could not open the microphone")?;
         stream.play().context("could not start the microphone")?;
-        Ok((stream, rate))
+        Ok(Input { _stream: stream, device, channel, rate, sink, error })
     }
 
     fn keep(heard: &Mutex<Vec<f32>>, samples: Vec<f32>, channels: u16, channel: Option<usize>) {
@@ -747,7 +977,7 @@ mod macos {
             self.runtime.block_on(async {
                 let engine = self.audio_manager.dictation_engine().await?;
                 let mut session = engine.create_session()?;
-                session.dictate(samples, prefs.translate, &prefs.custom_words, cancelled)
+                session.dictate_with_detection(samples, prefs.translate, &prefs.custom_words, cancelled, prefs.speech_detection)
             })
         }
     }
@@ -770,7 +1000,7 @@ mod tests {
     }
 
     impl Microphone for FakeMic {
-        fn open(&self, _prefs: &DictationPreferences) -> Result<Box<dyn Recording>> {
+        fn open(&self, _prefs: &DictationPreferences, _duration: std::time::Duration) -> Result<Box<dyn Recording>> {
             if self.fail {
                 return Err(anyhow!("no microphone is connected"));
             }
@@ -887,7 +1117,8 @@ mod tests {
         let then = Instant::now();
         d.start_at(Caller::Shortcut, then).unwrap();
         assert!(d.start_at(Caller::Shortcut, then + Duration::from_secs(60)).is_err());
-        d.start_at(Caller::Shortcut, then + ABANDONED_AFTER).unwrap();
+        assert!(d.start_at(Caller::Chat, then + ABANDONED_AFTER).is_err());
+        d.start_at(Caller::Shortcut, then + SHORTCUT_LIMIT + Duration::from_secs(5)).unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), 2);
     }
 

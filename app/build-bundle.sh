@@ -75,6 +75,14 @@ if [ "$adhoc" -eq 1 ]; then
 else
   sign_as="$identity"
 fi
+# Keep the native inference libraries in a separate executable. The main
+# process links another ggml implementation for Whisper.
+model_target="${MISA_MODEL_TARGET_DIR:-$root/target/model-runner}"
+cargo build --locked --release --manifest-path "$here/model-runner/Cargo.toml" --target-dir "$model_target"
+model="$app/Contents/MacOS/misa-model"
+cp "$model_target/release/misa-model" "$model"
+cp "$here/model-runner/THIRD_PARTY_LICENSES.md" "$app/Contents/Resources/MODEL_LICENSES.md"
+codesign --force --sign "$sign_as" --options runtime "$model"
 # Both the window and the recorder use the same signed, on-device recognizer.
 speech="$app/Contents/MacOS/misa-speech"
 MACOSX_DEPLOYMENT_TARGET=13.0 xcrun swiftc -parse-as-library -O "$here/speech.swift" -o "$speech"

@@ -2,7 +2,7 @@
 use crate::server::{json_error, AppState};
 use anyhow::{ensure, Context, Result};
 use axum::{body::Bytes, extract::State, http::StatusCode, response::{IntoResponse, Response}, Json};
-use misa_config::voice_history::{audio_path, folder, Action, Entry, History, MAX_SAMPLES};
+use misa_config::voice_history::{audio_path, folder, Action, Entry, History, Rewrite, MAX_SAMPLES};
 use misa_db::sealed;
 use std::{fs, io::ErrorKind, path::Path, sync::{Arc, Mutex}};
 
@@ -109,7 +109,7 @@ fn wav(pcm: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn add(dir: &Path, history: &mut History, text: String, pcm: &[u8], imported: bool) -> Result<()> {
+fn add(dir: &Path, history: &mut History, text: String, pcm: &[u8], imported: bool, rewrite: Option<Rewrite>) -> Result<()> {
     ensure!(history.enabled, "Enable dictation history to import audio.");
     ensure!(!text.trim().is_empty(), "No speech found. Try another recording.");
     ensure!(!pcm.is_empty() && pcm.len() % 2 == 0 && pcm.len() <= MAX_SAMPLES * 2, "Choose up to 30 minutes of audio.");
@@ -118,7 +118,7 @@ fn add(dir: &Path, history: &mut History, text: String, pcm: &[u8], imported: bo
     ensure!(!regular(&path)? && !history.entries.iter().any(|e| e.id == id), "Duplicate recording identifier.");
     sealed::write_data_file(&path, &wav(pcm))?;
     history.entries.insert(0, Entry {
-        id, text, imported, favorite: false,
+        id, text, imported, rewrite, favorite: false,
         timestamp: misa_time::Utc::now().timestamp(),
         seconds: pcm.len().div_ceil(32000),
     });
@@ -135,12 +135,17 @@ pub fn recording_consent(data_dir: &Path) -> Result<Option<u64>> {
     Ok(history.enabled.then_some(history.generation))
 }
 
-pub fn remember(data_dir: &Path, text: &str, samples: &[f32], generation: u64) -> Result<()> {
+#[cfg(test)]
+fn remember(data_dir: &Path, text: &str, samples: &[f32], generation: u64) -> Result<()> {
+    remember_result(data_dir, text, samples, generation, None)
+}
+
+pub fn remember_result(data_dir: &Path, text: &str, samples: &[f32], generation: u64, rewrite: Option<Rewrite>) -> Result<()> {
     let _guard = WRITER.lock().map_err(|_| anyhow::anyhow!("Dictation storage stopped."))?;
     let mut history = load(data_dir)?;
     if history.enabled && history.generation == generation {
         let pcm: Vec<_> = samples.iter().flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes()).collect();
-        add(data_dir, &mut history, text.to_string(), &pcm, false)?;
+        add(data_dir, &mut history, text.to_string(), &pcm, false, rewrite)?;
     }
     Ok(())
 }
@@ -179,10 +184,12 @@ fn transcription(dir: &Path, job: u64, retry: Option<u64>, pcm: &[u8],
     let text = result?;
     ensure!(!text.trim().is_empty(), "No speech found. Try another recording.");
     if let Some(id) = retry {
-        history.entries.iter_mut().find(|e| e.id == id).context("Recording no longer available.")?.text = text;
+        let entry = history.entries.iter_mut().find(|e| e.id == id).context("Recording no longer available.")?;
+        entry.text = text;
+        entry.rewrite = None;
         save(dir, &mut history)?;
     } else {
-        add(dir, &mut history, text, pcm, true)?;
+        add(dir, &mut history, text, pcm, true, None)?;
     }
     Ok(history)
 }
@@ -258,6 +265,20 @@ pub(crate) async fn import(State(state): State<Arc<AppState>>, axum::extract::Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_are_retained_only_in_the_consented_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let edit = Rewrite { original: "raw words".into(), prompt: "correct spelling".into() };
+        remember_result(dir, "Edited.", &[0.2], 0, Some(edit.clone())).unwrap();
+        assert!(!folder(dir).exists());
+        let generation = act(dir, Action::Enable(true)).unwrap().generation;
+        remember_result(dir, "Edited.", &[0.2], generation, Some(edit.clone())).unwrap();
+        let history = load(dir).unwrap();
+        assert_eq!(history.entries[0].text, "Edited.");
+        assert_eq!(history.entries[0].rewrite, Some(edit));
+    }
 
     #[test]
     fn no_history_by_default() {
@@ -372,11 +393,15 @@ mod tests {
         let imported = transcription(dir, next, None, &[1, 0], |_, _| Ok("keep".into())).unwrap();
         assert_eq!(imported.entries[0].text, "keep");
         assert!(imported.entries[0].imported);
+        let mut edited = load(dir).unwrap();
+        edited.entries[0].rewrite = Some(Rewrite { original: "raw".into(), prompt: "edit".into() });
+        save(dir, &mut edited).unwrap();
         let retry = reserve(dir).unwrap();
         let id = imported.entries[0].id;
         let revised = transcription(dir, retry, Some(id), &[], |_, _| Ok("revised".into())).unwrap();
         assert_eq!(revised.entries[0].text, "revised");
         assert_eq!(revised.entries.len(), 1);
+        assert!(revised.entries[0].rewrite.is_none());
         let disabled = reserve(dir).unwrap();
         assert!(transcription(dir, disabled, Some(id), &[], |_, running| {
             act(dir, Action::Enable(false))?;

@@ -22,7 +22,7 @@ struct OneSecondClip;
 struct SaysHello;
 
 impl Microphone for OneSecondMic {
-    fn open(&self, _: &misa_config::dictation::DictationPreferences) -> anyhow::Result<Box<dyn Recording>> {
+    fn open(&self, _: &misa_config::dictation::DictationPreferences, _: std::time::Duration) -> anyhow::Result<Box<dyn Recording>> {
         Ok(Box::new(OneSecondClip))
     }
 }

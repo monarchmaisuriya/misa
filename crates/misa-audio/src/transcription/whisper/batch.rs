@@ -76,7 +76,36 @@ pub async fn process_with_whisper_timed(
     whisper_state: &mut WhisperState,
     vocabulary: &[VocabularyEntry],
 ) -> Result<Vec<TimedText>> {
+    // Call recording keeps its existing energy policy. User-triggered
+    // dictation checks for quiet speech separately before decoding.
+    if loudest_second_rms(audio) < MIN_RMS_ENERGY {
+        return Ok(Vec::new());
+    }
     recognize(audio, pieces, languages, whisper_state, vocabulary, false, None)
+}
+
+/// None checks quiet audio, true checks all audio, false skips detection.
+/// Exact silence is never useful input, even when detection is disabled.
+pub fn dictation_has_speech(audio: &[f32], detection: Option<bool>) -> Result<bool> {
+    use webrtc_vad::{SampleRate, Vad, VadMode};
+    let energy = loudest_second_rms(audio);
+    if energy == 0.0 { return Ok(false); }
+    if detection == Some(false) || (detection.is_none() && energy >= MIN_RMS_ENERGY) {
+        return Ok(true);
+    }
+    let mut vad = Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, VadMode::Quality);
+    let mut voiced = 0;
+    for frame in audio.chunks_exact(320) {
+        let mut pcm = [0i16; 320];
+        for (out, sample) in pcm.iter_mut().zip(frame) {
+            *out = (*sample * 32767.0) as i16;
+        }
+        if vad.is_voice_segment(&pcm).map_err(|_| anyhow::anyhow!("Cannot inspect the speech frame."))? {
+            voiced += 1;
+            if voiced >= 5 { return Ok(true); }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn recognize(
@@ -89,18 +118,6 @@ pub(crate) fn recognize(
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<TimedText>> {
     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) { anyhow::bail!("Transcription cancelled"); }
-    // Pre-check: if audio energy is too low, skip transcription entirely.
-    // Whisper hallucinates on silence/near-silence (e.g. "Thank you.", "So, let's go.")
-    // and its internal no_speech_prob is unreliable (reports 0.0 on pure silence).
-    let rms = loudest_second_rms(audio);
-    if rms < MIN_RMS_ENERGY {
-        debug!(
-            "loudest second has RMS {:.6}, below threshold {:.6}, skipping whisper",
-            rms, MIN_RMS_ENERGY
-        );
-        return Ok(Vec::new());
-    }
-
     let mut parts = Vec::new();
     for (language, range) in language_runs(audio, pieces, &languages, |part| language_probabilities(part, whisper_state))? {
         let offset = range.start as f64 / SAMPLES_PER_SECOND as f64;
@@ -289,6 +306,15 @@ fn transcribe_in_language(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detection_controls_do_not_send_silence_to_the_decoder() {
+        for choice in [None, Some(false), Some(true)] {
+            assert!(!dictation_has_speech(&[0.; 16000], choice).unwrap());
+        }
+        assert!(dictation_has_speech(&[0.00001; 16000], Some(false)).unwrap());
+        assert!(!dictation_has_speech(&[0.00001; 16000], None).unwrap());
+    }
 
     #[test]
     fn detect_only_distinct_language_ranges() {
