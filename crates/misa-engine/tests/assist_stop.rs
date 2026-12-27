@@ -5,8 +5,8 @@ fn main() {
     use std::sync::atomic::{AtomicUsize,Ordering};
     static TICKS:AtomicUsize=AtomicUsize::new(0);
     use objc2::{MainThreadOnly,define_class,msg_send,sel,runtime::AnyObject};
-    use objc2_app_kit::{NSApplication,NSApplicationActivationPolicy};
-    use objc2_foundation::{MainThreadMarker,NSObject,NSRunLoop,NSTimer,NSDate};
+    use objc2_app_kit::{NSApplication,NSApplicationActivationPolicy,NSWindowOcclusionState,NSEventMask};
+    use objc2_foundation::{MainThreadMarker,NSObject,NSTimer,NSDate,NSDefaultRunLoopMode};
     use std::time::{Duration,Instant};
 
     if std::env::var("MISA_ASSIST_FIXTURE").as_deref()!=Ok("1") { return; }
@@ -41,7 +41,15 @@ fn main() {
         NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
             assist::TICK_SECONDS,&target,sel!(tick:),None,true)
     };
-    let pump=||NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.002));
+    let pump=|| {
+        let until=NSDate::dateWithTimeIntervalSinceNow(0.002);
+        // SAFETY: Foundation provides the process-lifetime default run-loop mode.
+        let mode=unsafe {NSDefaultRunLoopMode};
+        if let Some(event)=app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any,Some(&until),mode,true) {
+            app.sendEvent(&event);
+        }
+        app.updateWindows();
+    };
     let mut max_revoke=Duration::ZERO;
     let mut max_clear=Duration::ZERO;
     for _ in 0..10 {
@@ -60,6 +68,11 @@ fn main() {
             app.updateWindows();
             println!("Visible Stop at tick {}, panel {:?}",TICKS.load(Ordering::Relaxed),bar.frame().size);
             bar.displayIfNeeded();
+            while !bar.occlusionState().contains(NSWindowOcclusionState::Visible) {
+                assert!(prepare.elapsed()<Duration::from_secs(3),"Stop panel did not become unoccluded before admission");
+                assert!(!app.isActive() && !bar.isKeyWindow(),"fixture activated while awaiting visibility");
+                pump();
+            }
             assert!(bar.isOnActiveSpace() && !bar.isKeyWindow());
             assert_eq!(bar.frame().size,objc2_foundation::NSSize::new(329.,55.));
             let start=Instant::now();
