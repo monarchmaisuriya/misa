@@ -26,25 +26,48 @@ generate() {
     --workspace --frozen --fail \
     --output-file "$1" \
     "$repo/scripts/about.hbs"
+  perl -pi -e 's/\r\n/\n/g' "$1"
 }
 
 splice() {
   local section="$1" begins ends
   begins=$(grep -cxF "$begin" "$target" || true)
   ends=$(grep -cxF "$end" "$target" || true)
-  if [ "$begins" = 0 ] && [ "$ends" = 0 ]; then
-    { printf '\n%s\n\n' "$begin"; cat "$section"; printf '\n%s\n' "$end"; } >> "$target"
-    return
-  fi
-  if [ "$begins" != 1 ] || [ "$ends" != 1 ]; then
+  if ! { [ "$begins" = 0 ] && [ "$ends" = 0 ]; } &&
+     ! { [ "$begins" = 1 ] && [ "$ends" = 1 ]; }; then
     echo "error: $target must hold exactly one BEGIN and one END marker line" >&2
     exit 1
   fi
-  awk -v begin="$begin" -v end="$end" -v section="$section" '
-    $0 == begin { print; print ""; while ((getline line < section) > 0) print line; print ""; skip = 1; next }
-    $0 == end   { skip = 0 }
-    !skip       { print }
-  ' "$target" > "$target.new"
+  perl -e '
+    use strict;
+    use warnings;
+    my ($target, $section, $begin, $end, $begins) = @ARGV;
+    -f $section or die "error: licence section must be a regular file\n";
+    local $/;
+    open my $input, "<:raw", $target or die "$target: $!\n";
+    $! = 0;
+    my $text = <$input>;
+    die "$target: $!\n" if $!;
+    close $input or die "$target: $!\n";
+    open my $content, "<:raw", $section or die "$section: $!\n";
+    $! = 0;
+    my $generated = <$content>;
+    die "$section: $!\n" if $!;
+    $generated = "" unless defined $generated;
+    close $content or die "$section: $!\n";
+    my ($prefix, $suffix);
+    if ($begins == 0) {
+      $prefix = $text . "\n" . $begin . "\n";
+      $suffix = $end . "\n";
+    } else {
+      $text =~ /\A(.*?^\Q$begin\E\n).*?(^\Q$end\E(?:\n|\z).*)\z/ms
+        or die "error: generated licence markers must be in order\n";
+      ($prefix, $suffix) = ($1, $2);
+    }
+    binmode STDOUT;
+    print $prefix, "\n", $generated, "\n", $suffix or die "write: $!\n";
+    close STDOUT or die "close: $!\n";
+  ' "$target" "$section" "$begin" "$end" "$begins" > "$target.new"
   mv "$target.new" "$target"
 }
 
