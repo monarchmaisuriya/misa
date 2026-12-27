@@ -359,10 +359,12 @@ mod macos {
     /// Cards, notices and labels share one corner radius.
     const RADIUS: f64 = 6.0;
     const BAR_RADIUS: f64 = 10.0;
-    const RESULT_RADIUS: f64 = 12.0;
+    const RESULT_RADIUS: f64 = 8.0;
     const RESULT_WIDTH: f64 = 440.0;
-    const RESULT_PAD: f64 = 14.0;
-    const RESULT_GAP: f64 = 10.0;
+    const RESULT_PAD: f64 = 12.0;
+    const RESULT_GAP: f64 = 12.0;
+    const RESULT_ACTION_HEIGHT: f64 = 28.0;
+    const RESULT_LABEL_SIZE: f64 = 11.0;
     const RESULT_LINES: isize = 14;
     const PAD_X: f64 = 8.0;
     const PAD_Y: f64 = 5.0;
@@ -871,10 +873,10 @@ mod macos {
                     (Backdrop::Panel(BAR_RADIUS), Some(Rect { x, y, width: size.0, height: size.1 }))
                 }
                 View::Result { title, body, quiet, buttons } => {
-                    // Built from the bottom up: buttons, the text, the title.
+                    // The result owns its action hierarchy; the selection toolbar stays compact.
                     let shape = add_backdrop(parts, &content, Backdrop::Panel(RESULT_RADIUS), mtm);
-                    let inner = RESULT_WIDTH - RESULT_PAD * 2.0;
-                    let row = add_bar(parts, &content, buttons, look.bar_icons, true, false, presses.clone(), (RESULT_PAD, RESULT_PAD), mtm);
+                    let width = RESULT_WIDTH.min(screen.width - RESULT_PAD * 2.0);
+                    let inner = width - RESULT_PAD * 2.0;
                     let words = NSTextField::wrappingLabelWithString(&NSString::from_str(body), mtm);
                     words.setSelectable(false);
                     words.setFont(Some(&NSFont::systemFontOfSize(FONT_SIZE)));
@@ -883,15 +885,61 @@ mod macos {
                     words.setMaximumNumberOfLines(RESULT_LINES);
                     words.setPreferredMaxLayoutWidth(inner);
                     let words_height = words.sizeThatFits(NSSize::new(inner, 600.0)).height;
-                    let words_y = RESULT_PAD + row.1 + RESULT_GAP;
+                    let has_actions = buttons.iter().any(|(id, _)| id != "bar:close");
+                    let words_y = RESULT_PAD + if has_actions { RESULT_ACTION_HEIGHT + RESULT_GAP } else { 0.0 };
                     words.setFrame(NSRect::new(NSPoint::new(RESULT_PAD, words_y), NSSize::new(inner, words_height)));
                     keep(parts, &content, Retained::into_super(Retained::into_super(words)));
-                    let head = label(title, &NSFont::boldSystemFontOfSize(FONT_SIZE - 2.0), &NSColor::secondaryLabelColor(), mtm);
-                    head.sizeToFit();
+                    let head = label(title, &NSFont::systemFontOfSize(RESULT_LABEL_SIZE), &NSColor::secondaryLabelColor(), mtm);
                     let head_y = words_y + words_height + RESULT_GAP;
-                    head.setFrameOrigin(NSPoint::new(RESULT_PAD, head_y));
-                    let size = (RESULT_WIDTH, head_y + head.frame().size.height + RESULT_PAD);
+                    head.setFrame(NSRect::new(NSPoint::new(RESULT_PAD, head_y + 6.0), NSSize::new(inner - RESULT_ACTION_HEIGHT, 16.0)));
+                    let size = (width, head_y + RESULT_ACTION_HEIGHT + RESULT_PAD);
                     keep(parts, &content, Retained::into_super(Retained::into_super(head)));
+                    *parts.target.ivars().ids.borrow_mut() = buttons.iter().map(|(id, _)| id.clone()).collect();
+                    *parts.target.ivars().presses.borrow_mut() = Some(presses.clone());
+                    let mut left = RESULT_PAD;
+                    for (index, (id, original_title)) in buttons.iter().enumerate() {
+                        let (caption, hint) = match id.as_str() {
+                            "result:retry" => ("Retry", Some("⌘R")),
+                            "result:copy" => ("Copy", Some("⌘C")),
+                            "result:replace" => ("Replace", Some("↩")),
+                            "bar:close" => ("Close", None),
+                            _ => (original_title.as_str(), None),
+                        };
+                        let primary = id == "result:replace";
+                        let closes = id == "bar:close";
+                        let button = unsafe {
+                            NSButton::buttonWithTitle_target_action(&NSString::from_str(caption), Some(&parts.target), Some(sel!(pressed:)), mtm)
+                        };
+                        button.setTag(index as isize);
+                        button.setFont(Some(&NSFont::systemFontOfSize(RESULT_LABEL_SIZE + 1.0)));
+                        button.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+                        button.setBordered(primary);
+                        button.setToolTip(Some(&NSString::from_str(original_title)));
+                        if closes {
+                            if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str("xmark"), Some(&NSString::from_str("Close"))) {
+                                button.setImage(Some(&image));
+                                button.setImagePosition(NSCellImagePosition::ImageOnly);
+                                button.setTitle(&NSString::from_str(""));
+                            }
+                        }
+                        button.sizeToFit();
+                        let button_width = if closes { RESULT_ACTION_HEIGHT } else { (button.frame().size.width + 12.0).max(48.0) };
+                        let hint_width = if hint.is_some() { 24.0 } else { 0.0 };
+                        let x = if closes { width - RESULT_PAD - button_width }
+                            else if primary { width - RESULT_PAD - button_width - hint_width }
+                            else { left };
+                        let y = if closes { head_y } else { RESULT_PAD };
+                        button.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(button_width, RESULT_ACTION_HEIGHT)));
+                        if let Some(hint) = hint {
+                            let key = label(hint, &NSFont::systemFontOfSize(RESULT_LABEL_SIZE), &NSColor::secondaryLabelColor(), mtm);
+                            key.setFrame(NSRect::new(NSPoint::new(x + button_width, y + 6.0), NSSize::new(hint_width, 16.0)));
+                            keep(parts, &content, Retained::into_super(Retained::into_super(button)));
+                            keep(parts, &content, Retained::into_super(Retained::into_super(key)));
+                        } else {
+                            keep(parts, &content, Retained::into_super(Retained::into_super(button)));
+                        }
+                        if !primary && !closes { left += button_width + hint_width + 8.0; }
+                    }
                     if let Some(shape) = shape {
                         shape.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(size.0, size.1)));
                     }

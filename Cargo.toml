@@ -6,7 +6,7 @@ exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.7.13"
+version = "0.7.14"
 authors = ["misa contributors"]
 description = ""
 repository = "https://github.com/monarchmaisuriya/misa"

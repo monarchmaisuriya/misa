@@ -25,12 +25,16 @@ const SUMMARY_DELAY_MS: i64 = 30_000;
 /// Calls that ended this long ago or less get a summary at start if they
 /// have none, which covers a summary lost while Misa was quit.
 const OWED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-/// The longest transcript sent to the runner, in characters.
-const MAX_TRANSCRIPT_CHARS: usize = misa_jobs::scheduler::MAX_RECORD_CHARS;
-
-const INSTRUCTIONS: &str = "Summarize this call in Markdown. Start with a short summary paragraph, then a \
-`## Action items` list with who does what (write \"none\" if there are none), then `## Decisions` if any were \
-made. Use only what the transcript says.";
+const INSTRUCTIONS: &str = "Write detailed call notes in Markdown, with detail proportional to the conversation. \
+Start with a short summary of the purpose and outcome. Use `## Discussion` grouped by topic: preserve \
+concrete context, alternatives, constraints, technical details, numbers and stated reasons. \
+Use `## Decisions` for actual agreements, distinguishing proposals and later reversals. \
+Use `## Action items` for explicit commitments: action, owner, deadline and dependencies when stated. \
+Mark missing owners or deadlines as unspecified; never invent them or assign an unknown speaker to the user. \
+Use `## Open questions and blockers` for unresolved issues and the context needed to resume them. \
+Cite transcript timestamps for important decisions and commitments. Preserve uncertainty, disagreements \
+and corrections. Omit filler and repeated wording, not distinct facts. Use only transcript evidence; \
+call metadata is context, not proof that someone attended or spoke. Write \"none recorded\" where appropriate.";
 
 /// The file a call's summary goes in: `notes/calls/<local start>-<id>.md`.
 /// A start time that does not parse uses the id alone, so the name stays
@@ -43,25 +47,19 @@ pub fn summary_path(data_dir: &Path, meeting: &MeetingRecord) -> PathBuf {
     data_dir.join("notes").join("calls").join(name)
 }
 
-/// The runner's prompt, or `None` when nobody spoke. Starts with `Call:`,
-/// so an agent CLI never reads it as a flag.
-pub fn build_call_prompt(
+/// Complete call evidence and instructions, or `None` when nobody spoke.
+pub fn build_call_note(
     meeting: &MeetingRecord,
     segments: &[MeetingTranscriptSegment],
     app_instructions: &[(String, String)],
-) -> Option<String> {
+) -> Option<misa_jobs::note::NoteInput> {
     let lines: Vec<String> = segments
         .iter()
         .filter(|s| !s.transcript.trim().is_empty())
-        .map(|s| format!("{}: {}", s.speaker_name.as_deref().unwrap_or("Speaker"), s.transcript.trim()))
+        .map(|s| format!("[{}] {}: {}", s.captured_at, s.speaker_name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or("Unknown speaker"), s.transcript.trim()))
         .collect();
     if lines.is_empty() {
         return None;
-    }
-    let mut transcript = lines.join("\n");
-    if transcript.chars().count() > MAX_TRANSCRIPT_CHARS {
-        transcript = transcript.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-        transcript.push_str(&format!("\n[transcript cut at {MAX_TRANSCRIPT_CHARS} characters]"));
     }
     let rules: String = app_instructions
         .iter()
@@ -69,10 +67,11 @@ pub fn build_call_prompt(
         .map(|(_, instructions)| format!("\nFor {} calls: {instructions}\n", meeting.meeting_app))
         .collect();
     let ended = meeting.meeting_end.as_deref().unwrap_or("unknown");
-    Some(format!(
-        "Call: {} from {} to {}\n\n{INSTRUCTIONS}\n{rules}\n<transcript>\n{transcript}\n</transcript>\n",
-        meeting.meeting_app, meeting.meeting_start, ended
-    ))
+    Some(misa_jobs::note::NoteInput {
+        context: format!("Call: {} from {} to {}\nTitle: {}", meeting.meeting_app, meeting.meeting_start, ended, meeting.title.as_deref().unwrap_or("not recorded")),
+        instructions: format!("{INSTRUCTIONS}\n{rules}"),
+        records: lines.join("\n"),
+    })
 }
 
 /// The ended calls in `meetings` that are no older than the owed window
@@ -204,7 +203,7 @@ async fn summarize(state: &AppState, data_dir: Option<&Path>, payload: Value) ->
         .list_meeting_transcript_segments(id)
         .await
         .map_err(|e| JobError::retry(format!("reading call {id}'s transcript: {e}")))?;
-    let Some(prompt) = build_call_prompt(&meeting, &segments, &config.app_instructions()) else {
+    let Some(input) = build_call_note(&meeting, &segments, &config.app_instructions()) else {
         return skipped("nobody spoke in this call");
     };
     if let Some(reason) = blocked {
@@ -212,10 +211,10 @@ async fn summarize(state: &AppState, data_dir: Option<&Path>, payload: Value) ->
     }
     let work_dir = data_dir.join("jobs").join(CALL_SUMMARY_KIND).join("work");
     std::fs::create_dir_all(&work_dir).map_err(|e| JobError::retry(format!("creating {}: {e}", work_dir.display())))?;
-    let reply = misa_jobs::runner::run_runner(
+    let reply = misa_jobs::note::generate(
+        &input,
         runner,
         model.as_deref(),
-        &prompt,
         &misa_jobs::RunnerPrograms::default(),
         &work_dir,
         misa_jobs::RUNNER_TIMEOUT,
@@ -289,9 +288,10 @@ mod tests {
         let meeting = call(7, "2026-12-24T10:00:00.000Z", Some("2026-12-24T10:30:00.000Z"));
         let lines = [line(Some("Asha"), "ship friday"), line(None, "  "), line(None, "ok")];
         let rules = vec![("zoom".to_string(), "name owners".to_string()), ("Slack".to_string(), "skip".to_string())];
-        let prompt = build_call_prompt(&meeting, &lines, &rules).unwrap();
-        assert!(prompt.starts_with("Call: Zoom"), "{prompt}");
-        assert!(prompt.contains("Asha: ship friday\nSpeaker: ok\n</transcript>"), "{prompt}");
+        let note = build_call_note(&meeting, &lines, &rules).unwrap();
+        let prompt = note.prompt();
+        assert!(note.context.starts_with("Call: Zoom"), "{prompt}");
+        assert_eq!(note.records, "[2026-12-24T10:00:00.000Z] Asha: ship friday\n[2026-12-24T10:00:00.000Z] Unknown speaker: ok");
         assert!(prompt.contains("For Zoom calls: name owners"), "{prompt}");
         assert!(!prompt.contains("skip"), "{prompt}");
         assert!(prompt.contains("## Action items"), "{prompt}");
@@ -300,16 +300,19 @@ mod tests {
     #[test]
     fn a_call_where_nobody_spoke_gives_no_prompt() {
         let meeting = call(7, "2026-12-24T10:00:00.000Z", Some("2026-12-24T10:30:00.000Z"));
-        assert!(build_call_prompt(&meeting, &[], &[]).is_none());
-        assert!(build_call_prompt(&meeting, &[line(None, " \n ")], &[]).is_none());
+        assert!(build_call_note(&meeting, &[], &[]).is_none());
+        assert!(build_call_note(&meeting, &[line(None, " \n ")], &[]).is_none());
     }
 
     #[test]
-    fn a_very_long_transcript_is_cut() {
-        let meeting = call(7, "2026-12-24T10:00:00.000Z", Some("2026-12-24T10:30:00.000Z"));
-        let prompt = build_call_prompt(&meeting, &[line(None, &"x".repeat(MAX_TRANSCRIPT_CHARS + 10))], &[]).unwrap();
-        assert!(prompt.contains(&format!("[transcript cut at {MAX_TRANSCRIPT_CHARS} characters]")));
-        assert!(prompt.chars().count() < MAX_TRANSCRIPT_CHARS + 1000);
+    fn a_long_call_preserves_its_title_and_final_reversal() {
+        let mut meeting = call(7, "2026-12-24T10:00:00.000Z", Some("2026-12-24T10:30:00.000Z"));
+        meeting.title = Some("Release review".into());
+        let transcript = format!("{}\nThe release is postponed pending validation.", "earlier discussion ".repeat(15_000));
+        let note = build_call_note(&meeting, &[line(None, &transcript)], &[]).unwrap();
+        assert!(note.context.contains("Title: Release review"));
+        assert!(note.records.ends_with("The release is postponed pending validation."));
+        assert!(note.records.contains(&transcript));
     }
 
     #[test]

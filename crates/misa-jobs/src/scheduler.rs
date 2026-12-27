@@ -243,7 +243,6 @@ pub async fn run_job(
         return Ok(None);
     }
     let app_instructions = misa_config::load_user_config(&settings.data_dir).map_err(RunnerFault::setup)?.app_instructions();
-    let prompt = build_prompt(day, &job.prompt, &text, &app_instructions);
 
     let work_dir = settings.jobs_dir().join(&job.name).join("work");
     std::fs::create_dir_all(&work_dir)
@@ -251,15 +250,18 @@ pub async fn run_job(
     let models = misa_config::load_models_config(&settings.data_dir).map_err(RunnerFault::setup)?;
     let file = misa_config::JobFileModel { runner: job.runner, model: job.model.as_deref() };
     let (runner, model) = misa_config::runner_and_model(misa_config::ModelJob::Notes, &models, settings.config_runner(), file);
-    let reply = run_runner(
-        runner,
-        model.as_deref(),
-        &prompt,
-        &settings.programs,
-        &work_dir,
-        settings.timeout,
-    )
-    .await?;
+    let reply = if job.name == "daily-note" {
+        let instructions = format!("{}\n\n{}", job.prompt, crate::job_file::DAILY_NOTE_QUALITY);
+        let note = note_input(day, &instructions, &text, &app_instructions);
+        crate::note::generate(&note, runner, model.as_deref(), &settings.programs, &work_dir, settings.timeout).await?
+    } else {
+        // Custom scheduled jobs retain their existing single-request contract.
+        let limited = text.chars().take(MAX_RECORD_CHARS).collect::<String>();
+        let prompt = if text.chars().count() > MAX_RECORD_CHARS {
+            build_prompt(day, &job.prompt, &format!("{limited}\n[records cut at {MAX_RECORD_CHARS} characters]"), &app_instructions)
+        } else { build_prompt(day, &job.prompt, &text, &app_instructions) };
+        run_runner(runner, model.as_deref(), &prompt, &settings.programs, &work_dir, settings.timeout).await?
+    };
 
     let note = note_path(settings, job, day);
     std::fs::create_dir_all(note.parent().expect("note has a folder"))
@@ -270,10 +272,7 @@ pub async fn run_job(
 
 /// Starts with `Date:`, so an agent CLI never reads the prompt as a flag.
 fn build_prompt(day: NaiveDate, job_prompt: &str, records: &str, app_instructions: &[(String, String)]) -> String {
-    let records = if records.chars().count() > MAX_RECORD_CHARS {
-        let kept: String = records.chars().take(MAX_RECORD_CHARS).collect();
-        format!("{kept}\n[records cut at {MAX_RECORD_CHARS} characters]")
-    } else if records.trim().is_empty() {
+    let records = if records.trim().is_empty() {
         "(nothing was recorded)".to_string()
     } else {
         records.to_string()
@@ -287,6 +286,15 @@ fn build_prompt(day: NaiveDate, job_prompt: &str, records: &str, app_instruction
         "Date: {}\n\n{job_prompt}\n{rules}\n<records>\n{records}\n</records>\n",
         day.format("%Y-%m-%d")
     )
+}
+
+fn note_input(day: NaiveDate, instructions: &str, records: &str, app_instructions: &[(String, String)]) -> crate::note::NoteInput {
+    let rules = app_instructions.iter().map(|(app, rule)| format!("When records come from {app}: {rule}\n")).collect::<String>();
+    crate::note::NoteInput {
+        context: format!("Date: {}. Record times are local observations, not proof of time spent.", day.format("%Y-%m-%d")),
+        instructions: format!("{instructions}\n{rules}"),
+        records: if records.trim().is_empty() { "(nothing was recorded)".into() } else { records.into() },
+    }
 }
 
 /// The one-line notice for runners that send text off this Mac.
@@ -827,7 +835,8 @@ mod tests {
         assert_eq!(*records.0.lock().unwrap(), vec![NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()]);
 
         let prompt = std::fs::read_to_string(bin.path().join("stdin")).unwrap();
-        assert!(prompt.starts_with("Date: 2026-12-21\n\nWrite my daily note"), "{prompt}");
+        assert!(prompt.contains("Date: 2026-12-21.") && prompt.contains("Write my daily note"), "{prompt}");
+        assert!(prompt.contains(crate::job_file::DAILY_NOTE_QUALITY), "existing default jobs must receive quality instructions");
         assert!(prompt.contains("<records>\n2026-12-21 09:15:00  Terminal - deploy.sh"), "{prompt}");
         assert_eq!(recorded_argv(bin.path())[0], "-p");
 
@@ -1133,7 +1142,7 @@ mod tests {
         assert_eq!(written, vec![notes.join("2026-12-20.md"), notes.join("2026-12-21.md")]);
         assert_eq!(*records.0.lock().unwrap(), vec![date("2026-12-20"), date("2026-12-21")]);
         let prompt = std::fs::read_to_string(bin.path().join("stdin")).unwrap();
-        assert!(prompt.starts_with("Date: 2026-12-21\n"), "{prompt}");
+        assert!(prompt.contains("Date: 2026-12-21."), "{prompt}");
         let leftovers: Vec<_> = std::fs::read_dir(&notes)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -1402,11 +1411,52 @@ mod tests {
     }
 
     #[test]
-    fn long_records_are_cut_and_empty_records_are_named() {
+    fn daily_quality_respects_custom_instructions_without_changing_the_job_file() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let job_text = "---\nschedule: 18:00\nenabled: true\noutput: daily\n---\nWrite in French with project headings.\n";
+        let job = crate::parse_job_file("daily-note", job_text).unwrap();
+        let instructions = format!("{}\n\n{}", job.prompt, crate::job_file::DAILY_NOTE_QUALITY);
+        let input = note_input(day, &instructions, "observed source", &[("Editor".into(), "Keep file names".into())]);
+        assert!(input.instructions.contains("Write in French with project headings."));
+        assert!(input.instructions.contains("Keep file names"));
+        assert_eq!(job.prompt, "Write in French with project headings.");
+    }
+
+    #[test]
+    fn a_failed_long_daily_note_does_not_write_partial_results() {
+        struct LongRecords;
+        impl RecordSource for LongRecords {
+            fn day_records(&self, _: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>> {
+                Box::pin(async { Ok(format!("{}\nfinal decision", "source line\n".repeat(3_000))) })
+            }
+        }
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let script = crate::runner::tests::write_script(bin.path(), "fail-second-section", &format!(
+            "#!/bin/sh\ncat > /dev/null\nif [ -f '{}/first' ]; then echo 'section failed' >&2; exit 3; fi\nprintf done > '{}/first'\nprintf 'first evidence'\n",
+            bin.path().display(), bin.path().display()
+        ));
+        let settings = settings(data.path(), NotesRunner::Claude, all_fake(&script));
+        let job = crate::parse_job_file("daily-note", crate::DAILY_NOTE_JOB).unwrap();
+        let error = block_on(run_job(&job, &settings, &LongRecords, date("2026-12-21"), false)).unwrap_err();
+        assert!(error.message.contains("note section 2 of 2"), "{error}");
+        assert!(!data.path().join("notes/daily/2026-12-21.md").exists());
+    }
+
+    #[test]
+    fn daily_note_source_keeps_the_end_of_a_long_day() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let records = format!("{}\n18:00 release cancelled after final validation", "morning context\n".repeat(15_000));
+        let input = note_input(day, "Write detailed notes", &records, &[]);
+        assert!(input.records.contains("18:00 release cancelled after final validation"), "late-day evidence must reach note generation");
+    }
+
+    #[test]
+    fn full_records_reach_preparation_and_empty_records_are_named() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let long = "x".repeat(MAX_RECORD_CHARS + 10);
         let prompt = build_prompt(day, "p", &long, &[]);
-        assert!(prompt.contains(&format!("[records cut at {MAX_RECORD_CHARS} characters]")));
+        assert!(prompt.contains(&long));
         assert!(prompt.chars().count() < MAX_RECORD_CHARS + 200);
         assert!(build_prompt(day, "p", " \n", &[]).contains("(nothing was recorded)"));
     }

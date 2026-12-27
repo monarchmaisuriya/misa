@@ -235,6 +235,25 @@ async fn timeline_lists_moments_in_the_range_newest_first() {
 }
 
 #[tokio::test]
+async fn daily_records_keep_changed_screen_details_and_suppress_unchanged_repeats() {
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    db.insert_video_chunk("notes.mp4", "display-1").await.unwrap();
+    let detailed = format!("{}\nValidation failed; postpone release until Monday.", "context ".repeat(30));
+    let first = db.insert_frame("display-1", Some(at("2026-12-20T09:00:00Z")), None, Some("Editor"), Some("Release"), true, Some(0)).await.unwrap();
+    db.insert_ocr_text(first, &detailed, "[]", Arc::new(OcrEngine::Tesseract.into())).await.unwrap();
+    let repeated = db.insert_frame("display-1", Some(at("2026-12-20T09:00:10Z")), None, Some("Editor"), Some("Release"), true, Some(1)).await.unwrap();
+    db.insert_ocr_text(repeated, &detailed, "[]", Arc::new(OcrEngine::Tesseract.into())).await.unwrap();
+    let changed = db.insert_frame("display-1", Some(at("2026-12-20T09:00:20Z")), None, Some("Editor"), Some("Release"), true, Some(2)).await.unwrap();
+    db.insert_ocr_text(changed, "Owner confirmed: review Monday, not Friday.", "[]", Arc::new(OcrEngine::Tesseract.into())).await.unwrap();
+    let dir = data_dir_with_token(TOKEN);
+    let records = misa_engine::daily_records::DailyRecords(client_for(dir.path(), router_for(db).await));
+    let text = records.text_between(at("2026-12-20T09:00:00Z"), at("2026-12-20T09:01:00Z")).await.unwrap();
+    assert_eq!(text.matches("Validation failed; postpone release until Monday.").count(), 1, "full screen detail must survive exactly once: {text}");
+    assert!(text.contains("Owner confirmed: review Monday, not Friday."), "changed content inside five minutes must survive: {text}");
+    assert_eq!(text.matches("Editor - Release").count(), 2);
+}
+
+#[tokio::test]
 async fn daily_records_list_the_local_day_oldest_first() {
     let dir = data_dir_with_token(TOKEN);
     let records = misa_engine::daily_records::DailyRecords(fixture_client(dir.path()).await);
@@ -423,10 +442,9 @@ async fn daily_records_keep_every_spoken_word_in_a_busy_hour() {
         .unwrap();
 
     assert!(text.contains(&speech), "the call was cut or left out: {text}");
-    // Moments run from 09:05:00 to 09:54:55, so each window shows 10 times,
-    // and the first one comes right after the call.
+    // Every frame changes its text, so all distinct observations survive.
     for app in ["Editor", "Browser"] {
-        assert_eq!(text.matches(&format!("{app} - main")).count(), 10, "{text}");
+        assert_eq!(text.matches(&format!("{app} - main")).count(), 300, "{text}");
     }
     let place = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle} in {text}"));
     assert!(place("release is on Friday") < place("text 0\n"), "{text}");

@@ -1,7 +1,7 @@
 //! A day's records for note jobs, read through the local API like
 //! `misa timeline`.
 
-use crate::cli::search::{one_line, snippet};
+use crate::cli::search::one_line;
 use crate::local_api_client::{LocalApiClient, MomentFilter, MomentKind, MAX_RESULT_LIMIT};
 use crate::routes::content::ContentItem;
 use misa_time::{DateTime, Duration, Local, NaiveDate, Utc};
@@ -15,9 +15,8 @@ const SAME_WINDOW_MINUTES: i64 = 5;
 pub struct DailyRecords(pub LocalApiClient);
 
 impl DailyRecords {
-    /// The local day, oldest first. Calls are kept word for word. A screen
-    /// moment is a short preview, and each window is listed at most once every
-    /// `SAME_WINDOW_MINUTES`, so a busy screen leaves room for the whole day.
+    /// The local day, oldest first. Keep full text; only unchanged screen
+    /// content is suppressed within `SAME_WINDOW_MINUTES`.
     pub async fn text_for_day(&self, day: NaiveDate) -> anyhow::Result<String> {
         let hours = (0..24).filter_map(|hour| {
             let start = day.and_hms_opt(hour, 0, 0).expect("valid hour");
@@ -36,7 +35,7 @@ impl DailyRecords {
     /// for more than the API returns at once.
     async fn text_for_slices(&self, slices: Vec<(DateTime<Utc>, DateTime<Utc>)>) -> anyhow::Result<String> {
         let mut lines: Vec<(DateTime<Utc>, String)> = Vec::new();
-        let mut last_listed: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let mut last_listed: HashMap<(String, String), (DateTime<Utc>, String)> = HashMap::new();
         for (since, until) in slices {
             for item in self.moments(MomentKind::Audio, since, until).await? {
                 if let ContentItem::Audio(c) = item {
@@ -46,13 +45,14 @@ impl DailyRecords {
             }
             for item in self.moments(MomentKind::Screen, since, until).await? {
                 if let ContentItem::OCR(c) = item {
-                    let window = format!("{} - {}", c.app_name, c.window_name);
-                    let listed = last_listed.get(&window);
-                    if listed.is_some_and(|at| c.timestamp - *at < Duration::minutes(SAME_WINDOW_MINUTES)) {
+                    let key = (c.app_name.clone(), c.window_name.clone());
+                    let text = one_line(&c.text);
+                    let listed = last_listed.get(&key);
+                    if listed.is_some_and(|(at, previous)| previous == &text && c.timestamp - *at < Duration::minutes(SAME_WINDOW_MINUTES)) {
                         continue;
                     }
-                    lines.push((c.timestamp, format!("{window}\n    {}\n", snippet(&c.text, None))));
-                    last_listed.insert(window, c.timestamp);
+                    lines.push((c.timestamp, format!("{} - {}\n    {text}\n", c.app_name, c.window_name)));
+                    last_listed.insert(key, (c.timestamp, text));
                 }
             }
         }

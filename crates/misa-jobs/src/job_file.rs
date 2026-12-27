@@ -22,6 +22,19 @@ pub struct JobFile {
     pub prompt: String,
 }
 
+/// Applied at runtime so existing job files benefit without being rewritten.
+pub const DAILY_NOTE_QUALITY: &str = "Write a useful, detailed daily record, not a generic activity list. \
+Respect the requested structure and scope; within it, group evidence by project or topic. \
+For each substantive topic explain the objective, concrete work and artifacts, observed results, \
+decisions with stated reasons, blockers and the next supported step. Preserve exact names, numbers, \
+paths and useful references when present. Cite source times for important outcomes. \
+Distinguish attempted, completed, deferred and unresolved work. A page being visible is not proof \
+that its work was done; first/last observations are not hours spent. \
+For calls, preserve context, decisions, explicit commitments, owners and deadlines when stated. \
+Do not assign an unnamed speaker's commitments to the user. Retain disagreements and later corrections. \
+Explain open threads with enough context to resume them. Mark missing owners, dates and outcomes as unknown. \
+Use detail proportional to the available evidence, without padding or repeating facts between sections.";
+
 /// The job written on first start: the daily note at 18:00.
 pub const DAILY_NOTE_JOB: &str = "---
 schedule: \"18:00\"

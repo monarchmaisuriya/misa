@@ -7,6 +7,7 @@
 //! Nothing starts when `[notes] runner` is `none`.
 
 pub mod job_file;
+pub mod note;
 pub mod queue;
 pub mod runner;
 pub mod scheduler;

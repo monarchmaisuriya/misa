@@ -327,6 +327,12 @@ Misa logs every search, timeline and note read an agent makes, kept 30 days in `
 
 Misa can write a daily note from what it saw that day. This is **off by default**.
 
+Daily notes group work by topic, with concrete results, decisions, blockers and next steps supported by the records. Call notes preserve discussion details, decisions, explicit commitments and unresolved questions, with transcript timestamps. Unknown owners or deadlines stay unspecified; seeing a page is not proof that its work was completed.
+
+Short inputs use one model request. Long days and calls are read in sections, then combined into a final note, using the same configured runner and model. This can take more time and incur more provider usage. Every supplied section is processed; this does not guarantee that a model retains every fact correctly. A failed section, non-shrinking intermediate result, request limit or whole-note timeout fails the job instead of saving an incomplete note. The limits are 24,000 source characters per section, 128 requests and the existing ten-minute deadline for the whole note. Existing retry rules still apply, and a retry repeats the work. Intermediate evidence is not saved as extra notes; the selected runner's existing temporary prompt and reply-file behavior still applies.
+
+Daily source preparation keeps full text and changed screen content, rather than short search previews. Unchanged content in the same window is suppressed for up to five minutes. Quality instructions apply when the built-in daily job runs, so existing custom job files and saved notes are preserved. Other custom scheduled jobs retain their single-request behavior.
+
 - Turn it on in the window: Settings, AI models, then pick a program on the "Notes, call summaries and memory" row (or Settings, Notes and memory, "Notes written by"). The same choice in `~/.misa/config.toml`:
 
   ```toml
