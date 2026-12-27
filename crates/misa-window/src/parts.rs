@@ -43,8 +43,10 @@ pub fn now_ms() -> i64 {
 /// right, then the body in one reading column that scrolls.
 #[component]
 pub fn Page(title: String, about: Option<String>, action: Option<Element>, children: Element) -> Element {
+    let label = title.clone();
     rsx! {
-        div { class: "min-h-0 min-w-0 flex-1 overflow-y-auto scrollbar-thin [overflow-wrap:anywhere]",
+        div { tabindex: "0", role: "region", "aria-label": label, style: "outline-offset: -2px",
+            class: "min-h-0 min-w-0 flex-1 overflow-y-auto scrollbar-thin [overflow-wrap:anywhere]",
             // Keyed by the title, so a page that takes another's place enters like any other.
             for title in [title] {
                 div { key: "{title}", class: "mx-auto flex w-full max-w-3xl animate-enter-rise flex-col gap-page px-[min(1.5rem,5%)] py-page",
@@ -359,6 +361,21 @@ mod tests {
         assert!(html.contains("Check all"));
         assert!(html.contains("Remove the Misa skill from Codex?") && html.contains("aria-label=\"Remove from Codex\""));
         assert!(html.contains("Cancel</button>"));
+    }
+
+    #[test]
+    fn a_read_only_page_keeps_its_scroll_region_keyboard_accessible() {
+        #[component]
+        fn ReadOnly() -> Element {
+            rsx! { Page { title: "App", button { disabled: true, "Unavailable" } } }
+        }
+        let mut dom = VirtualDom::new(ReadOnly);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        let opening_tag = html.split('>').next().unwrap();
+        assert!(opening_tag.contains("tabindex=\"0\""), "the page scroller must be a tab stop even with no enabled controls: {opening_tag}");
+        assert!(opening_tag.contains("role=\"region\"") && opening_tag.contains("aria-label=\"App\""), "the scroll region must have the page name: {opening_tag}");
+        assert!(opening_tag.contains("outline-offset: -2px"), "the focus outline must stay inside the clipped scroller: {opening_tag}");
     }
 
     #[test]
