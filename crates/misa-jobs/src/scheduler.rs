@@ -57,9 +57,27 @@ impl Clock for SystemClock {
     }
 }
 
-/// The day's records as text, oldest first.
+/// A day's records as text, oldest first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DayText {
+    pub text: String,
+    /// What a reader of the note must know when the day did not fit.
+    pub left_out: Option<String>,
+}
+
+impl DayText {
+    /// `note` with the words about what was left out at its end.
+    pub fn say_what_was_left_out(&self, note: String) -> String {
+        match &self.left_out {
+            Some(said) => format!("{}\n\n_{said}_\n", note.trim_end()),
+            None => note,
+        }
+    }
+}
+
 pub trait RecordSource: Send + Sync {
-    fn day_records(&self, day: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>>;
+    /// The day in at most `most` characters, taken from across all of it.
+    fn day_records(&self, day: NaiveDate, most: usize) -> BoxFuture<'_, anyhow::Result<DayText>>;
 }
 
 /// Returns `[notes] runner` as it is now, so a runner chosen while misa runs
@@ -72,6 +90,8 @@ pub struct JobSettings {
     /// `[notes] runner`: used by jobs that name no runner.
     pub current_runner: CurrentRunner,
     pub programs: RunnerPrograms,
+    /// For a whole daily note. Other jobs send one request, which gets
+    /// `RUNNER_TIMEOUT` at most.
     pub timeout: Duration,
 }
 
@@ -235,11 +255,13 @@ pub async fn run_job(
     if runner == NotesRunner::None {
         return Err(RunnerFault::setup("no notes runner: choose one in Settings, Notes and memory"));
     }
-    let text = records
-        .day_records(day)
+    let daily = job.name == "daily-note";
+    let most = if daily { crate::note::MAX_SOURCE_CHARS } else { MAX_RECORD_CHARS };
+    let records = records
+        .day_records(day, most)
         .await
         .map_err(|e| format!("reading the day's records: {e}"))?;
-    if skip_if_empty && text.trim().is_empty() {
+    if skip_if_empty && records.text.trim().is_empty() {
         return Ok(None);
     }
     let app_instructions = misa_config::load_user_config(&settings.data_dir).map_err(RunnerFault::setup)?.app_instructions();
@@ -250,24 +272,29 @@ pub async fn run_job(
     let models = misa_config::load_models_config(&settings.data_dir).map_err(RunnerFault::setup)?;
     let file = misa_config::JobFileModel { runner: job.runner, model: job.model.as_deref() };
     let (runner, model) = misa_config::runner_and_model(misa_config::ModelJob::Notes, &models, settings.config_runner(), file);
-    let reply = if job.name == "daily-note" {
+    let reply = if daily {
         let instructions = format!("{}\n\n{}", job.prompt, crate::job_file::DAILY_NOTE_QUALITY);
-        let note = note_input(day, &instructions, &text, &app_instructions);
+        let note = note_input(day, &instructions, &records.text, &app_instructions);
         crate::note::generate(&note, runner, model.as_deref(), &settings.programs, &work_dir, settings.timeout).await?
     } else {
         // Custom scheduled jobs retain their existing single-request contract.
-        let limited = text.chars().take(MAX_RECORD_CHARS).collect::<String>();
-        let prompt = if text.chars().count() > MAX_RECORD_CHARS {
-            build_prompt(day, &job.prompt, &format!("{limited}\n[records cut at {MAX_RECORD_CHARS} characters]"), &app_instructions)
-        } else { build_prompt(day, &job.prompt, &text, &app_instructions) };
-        run_runner(runner, model.as_deref(), &prompt, &settings.programs, &work_dir, settings.timeout).await?
+        let prompt = build_prompt(day, &job.prompt, &records.text, &app_instructions);
+        let timeout = one_request_timeout(settings.timeout);
+        run_runner(runner, model.as_deref(), &prompt, &settings.programs, &work_dir, timeout).await?
     };
+    let reply = records.say_what_was_left_out(reply);
 
     let note = note_path(settings, job, day);
     std::fs::create_dir_all(note.parent().expect("note has a folder"))
         .map_err(|e| format!("creating the notes folder: {e}"))?;
     misa_db::sealed::write_data_file(&note, reply.as_bytes()).map_err(|e| format!("writing {}: {e}", note.display()))?;
     Ok(Some(note))
+}
+
+/// A job other than the daily note sends one request, so it gets no more time
+/// than any other single request.
+fn one_request_timeout(whole_note: Duration) -> Duration {
+    whole_note.min(crate::RUNNER_TIMEOUT)
 }
 
 /// Starts with `Date:`, so an agent CLI never reads the prompt as a flag.
@@ -677,10 +704,10 @@ mod tests {
     struct FixtureRecords(Mutex<Vec<NaiveDate>>);
 
     impl RecordSource for FixtureRecords {
-        fn day_records(&self, day: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>> {
+        fn day_records(&self, day: NaiveDate, _most: usize) -> BoxFuture<'_, anyhow::Result<DayText>> {
             self.0.lock().unwrap().push(day);
             Box::pin(async {
-                Ok("2026-12-21 09:15:00  Terminal - deploy.sh\n    deploy failed: exit code 1\n".to_string())
+                Ok(DayText { text: "2026-12-21 09:15:00  Terminal - deploy.sh\n    deploy failed: exit code 1\n".into(), left_out: None })
             })
         }
     }
@@ -744,8 +771,8 @@ mod tests {
     struct EmptyRecords;
 
     impl RecordSource for EmptyRecords {
-        fn day_records(&self, _day: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>> {
-            Box::pin(async { Ok(String::new()) })
+        fn day_records(&self, _day: NaiveDate, _most: usize) -> BoxFuture<'_, anyhow::Result<DayText>> {
+            Box::pin(async { Ok(DayText::default()) })
         }
     }
 
@@ -1426,8 +1453,8 @@ mod tests {
     fn a_failed_long_daily_note_does_not_write_partial_results() {
         struct LongRecords;
         impl RecordSource for LongRecords {
-            fn day_records(&self, _: NaiveDate) -> BoxFuture<'_, anyhow::Result<String>> {
-                Box::pin(async { Ok(format!("{}\nfinal decision", "source line\n".repeat(3_000))) })
+            fn day_records(&self, _: NaiveDate, _most: usize) -> BoxFuture<'_, anyhow::Result<DayText>> {
+                Box::pin(async { Ok(DayText { text: format!("{}\nfinal decision", "source line\n".repeat(3_000)), left_out: None }) })
             }
         }
         let data = tempfile::tempdir().unwrap();
@@ -1441,6 +1468,35 @@ mod tests {
         let error = block_on(run_job(&job, &settings, &LongRecords, date("2026-12-21"), false)).unwrap_err();
         assert!(error.message.contains("note section 2 of 2"), "{error}");
         assert!(!data.path().join("notes/daily/2026-12-21.md").exists());
+    }
+
+    #[test]
+    fn a_note_from_part_of_a_day_says_so_and_asks_for_what_its_time_allows() {
+        struct LongDay(Mutex<Vec<usize>>);
+        impl RecordSource for LongDay {
+            fn day_records(&self, _: NaiveDate, most: usize) -> BoxFuture<'_, anyhow::Result<DayText>> {
+                self.0.lock().unwrap().push(most);
+                Box::pin(async { Ok(DayText { text: "worked".into(), left_out: Some("About 30% was read.".into()) }) })
+            }
+        }
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let script = crate::runner::tests::write_script(bin.path(), "note", "#!/bin/sh\ncat > /dev/null\nprintf 'The note.'\n");
+        let settings = settings(data.path(), NotesRunner::Claude, all_fake(&script));
+        let records = LongDay(Mutex::default());
+        for name in ["daily-note", "standup"] {
+            let job = crate::parse_job_file(name, crate::DAILY_NOTE_JOB).unwrap();
+            let note = block_on(run_job(&job, &settings, &records, date("2026-12-21"), false)).unwrap().unwrap();
+            assert_eq!(misa_db::sealed::read_data_text(&note).unwrap(), "The note.\n\n_About 30% was read._\n", "{name}");
+            std::fs::remove_file(note).unwrap();
+        }
+        assert_eq!(*records.0.lock().unwrap(), [crate::note::MAX_SOURCE_CHARS, MAX_RECORD_CHARS]);
+    }
+
+    #[test]
+    fn a_custom_job_keeps_the_time_of_one_request() {
+        assert_eq!(one_request_timeout(crate::note::NOTE_TIMEOUT), crate::RUNNER_TIMEOUT);
+        assert_eq!(one_request_timeout(Duration::from_secs(5)), Duration::from_secs(5));
     }
 
     #[test]

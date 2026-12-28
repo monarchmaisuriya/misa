@@ -1370,7 +1370,7 @@ async fn run(matches: clap::ArgMatches) -> anyhow::Result<()> {
             data_dir: local_data_dir.clone(),
             current_runner: Arc::new(misa_engine::live_settings::current_notes_runner),
             programs: misa_jobs::RunnerPrograms::default(),
-            timeout: misa_jobs::RUNNER_TIMEOUT,
+            timeout: misa_jobs::note::NOTE_TIMEOUT,
         },
         Arc::new(records),
         Arc::new(misa_engine::live_settings::record_job_outcome),

@@ -247,10 +247,28 @@ async fn daily_records_keep_changed_screen_details_and_suppress_unchanged_repeat
     db.insert_ocr_text(changed, "Owner confirmed: review Monday, not Friday.", "[]", Arc::new(OcrEngine::Tesseract.into())).await.unwrap();
     let dir = data_dir_with_token(TOKEN);
     let records = misa_engine::daily_records::DailyRecords(client_for(dir.path(), router_for(db).await));
-    let text = records.text_between(at("2026-12-20T09:00:00Z"), at("2026-12-20T09:01:00Z")).await.unwrap();
+    let text = records.text_between(at("2026-12-20T09:00:00Z"), at("2026-12-20T09:01:00Z"), 200_000).await.unwrap().text;
     assert_eq!(text.matches("Validation failed; postpone release until Monday.").count(), 1, "full screen detail must survive exactly once: {text}");
     assert!(text.contains("Owner confirmed: review Monday, not Friday."), "changed content inside five minutes must survive: {text}");
     assert_eq!(text.matches("Editor - Release").count(), 2);
+}
+
+#[tokio::test]
+async fn a_window_with_nothing_new_is_named_again_after_five_minutes() {
+    let db = Arc::new(DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap());
+    db.insert_video_chunk("notes.mp4", "display-1").await.unwrap();
+    for (index, time) in ["09:00:00", "09:01:00", "09:40:00", "09:41:00"].into_iter().enumerate() {
+        let at = at(&format!("2026-12-20T{time}Z"));
+        let frame = db.insert_frame("display-1", Some(at), None, Some("Editor"), Some("Release"), true, Some(index as i64)).await.unwrap();
+        db.insert_ocr_text(frame, "Release plan", "[]", Arc::new(OcrEngine::Tesseract.into())).await.unwrap();
+    }
+    let dir = data_dir_with_token(TOKEN);
+    let records = misa_engine::daily_records::DailyRecords(client_for(dir.path(), router_for(db).await));
+    let text = records.text_between(at("2026-12-20T09:00:00Z"), at("2026-12-20T10:00:00Z"), 200_000).await.unwrap().text;
+    assert_eq!(text.matches("Editor - Release").count(), 2, "{text}");
+    assert_eq!(text.matches("Release plan").count(), 1, "{text}");
+    let last = at("2026-12-20T09:40:00Z").with_timezone(&Local).format("%H:%M:%S").to_string();
+    assert!(text.contains(&last), "the last use is not in the record: {text}");
 }
 
 #[tokio::test]
@@ -258,7 +276,7 @@ async fn daily_records_list_the_local_day_oldest_first() {
     let dir = data_dir_with_token(TOKEN);
     let records = misa_engine::daily_records::DailyRecords(fixture_client(dir.path()).await);
     let day = at("2026-12-20T09:15:00Z").with_timezone(&Local).date_naive();
-    let text = records.text_for_day(day).await.unwrap();
+    let text = records.text_for_day(day, 200_000).await.unwrap().text;
 
     let line_of = |rfc3339: &str| {
         let moment = at(rfc3339).with_timezone(&Local);
@@ -273,7 +291,7 @@ async fn daily_records_list_the_local_day_oldest_first() {
     if line_of("2026-12-20T11:00:00Z").is_some() {
         assert!(text.contains("the deploy failed again in staging"), "{text}");
     }
-    let next_day = records.text_for_day(day.succ_opt().unwrap()).await.unwrap();
+    let next_day = records.text_for_day(day.succ_opt().unwrap(), 200_000).await.unwrap().text;
     assert!(!next_day.contains("Terminal"), "{next_day}");
 }
 
@@ -437,9 +455,10 @@ async fn daily_records_keep_every_spoken_word_in_a_busy_hour() {
     let dir = data_dir_with_token(TOKEN);
     let records = misa_engine::daily_records::DailyRecords(client_for(dir.path(), router_for(db).await));
     let text = records
-        .text_for_day(start.with_timezone(&Local).date_naive())
+        .text_for_day(start.with_timezone(&Local).date_naive(), 200_000)
         .await
-        .unwrap();
+        .unwrap()
+        .text;
 
     assert!(text.contains(&speech), "the call was cut or left out: {text}");
     // Every frame changes its text, so all distinct observations survive.

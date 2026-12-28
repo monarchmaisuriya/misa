@@ -605,13 +605,13 @@ mod tests {
     struct FirstDayFails(misa_time::NaiveDate);
 
     impl misa_jobs::RecordSource for FirstDayFails {
-        fn day_records(&self, day: misa_time::NaiveDate) -> futures::future::BoxFuture<'_, anyhow::Result<String>> {
+        fn day_records(&self, day: misa_time::NaiveDate, _most: usize) -> futures::future::BoxFuture<'_, anyhow::Result<misa_jobs::DayText>> {
             let fail = day == self.0;
             Box::pin(async move {
                 if fail {
                     anyhow::bail!("Misa did not answer in 10 s")
                 }
-                Ok("09:15  Terminal - deploy failed".to_string())
+                Ok(misa_jobs::DayText { text: "09:15  Terminal - deploy failed".into(), left_out: None })
             })
         }
     }

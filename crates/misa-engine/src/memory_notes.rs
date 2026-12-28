@@ -228,11 +228,6 @@ fn skipped(reason: &str) -> Result<Option<Value>, JobError> {
     Ok(Some(json!({ "written": false, "reason": reason })))
 }
 
-/// The longest start of `text` that fits in `most` characters.
-fn start_of(text: &str, most: usize) -> &str {
-    text.char_indices().nth(most).map_or(text, |(at, _)| &text[..at])
-}
-
 async fn remember(
     data_dir: Option<&Path>,
     records: Option<Arc<dyn RecordSource>>,
@@ -260,8 +255,9 @@ async fn remember(
     if note.exists() {
         return skipped("this day already has a memory note");
     }
-    let text = records.day_records(day).await.map_err(|e| JobError::retry(format!("reading {day}'s records: {e:#}")))?;
-    let text = start_of(&text, misa_jobs::scheduler::MAX_RECORD_CHARS);
+    let most = misa_jobs::scheduler::MAX_RECORD_CHARS;
+    let records = records.day_records(day, most).await.map_err(|e| JobError::retry(format!("reading {day}'s records: {e:#}")))?;
+    let text = records.text.as_str();
     let Some(prompt) = build_memory_prompt(day, text) else {
         return skipped("nothing was recorded that day");
     };
@@ -284,7 +280,8 @@ async fn remember(
     let (kept, dropped) = check_items(items, text);
     std::fs::create_dir_all(note.parent().expect("a memory note has a folder"))
         .map_err(|e| JobError::retry(format!("creating the memory folder: {e}")))?;
-    misa_db::sealed::write_data_file(&note, render_memory_note(day, &kept, dropped).as_bytes())
+    let written = records.say_what_was_left_out(render_memory_note(day, &kept, dropped));
+    misa_db::sealed::write_data_file(&note, written.as_bytes())
         .map_err(|e| JobError::retry(format!("writing {}: {e}", note.display())))?;
     Ok(Some(json!({ "written": true, "kept": kept.len(), "dropped": dropped, "runner": runner.name() })))
 }
@@ -377,11 +374,5 @@ screen - Linear - Billing revamp\n    Billing revamp is in review\n";
         assert!(note.ends_with("2 items were left out because the quote was not found in the records.\n"));
         let empty = render_memory_note(day(), &[], 0);
         assert!(empty.contains("Nothing to remember from this day.") && !empty.contains("left out"));
-    }
-
-    #[test]
-    fn a_cut_never_splits_a_character() {
-        assert_eq!(start_of("aé b", 2), "aé");
-        assert_eq!(start_of("ab", 5), "ab");
     }
 }

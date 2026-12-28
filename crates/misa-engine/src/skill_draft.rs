@@ -70,11 +70,7 @@ pub fn build_skill_prompt(name: &str, records: &str) -> Option<String> {
     if records.is_empty() {
         return None;
     }
-    let mut text: String = records.chars().take(MAX_RECORDS_CHARS).collect();
-    if records.chars().count() > MAX_RECORDS_CHARS {
-        text.push_str(&format!("\n[records cut at {MAX_RECORDS_CHARS} characters]"));
-    }
-    Some(format!("Task: {name}\n\n{INSTRUCTIONS}\n\n<records>\n{text}\n</records>\n"))
+    Some(format!("Task: {name}\n\n{INSTRUCTIONS}\n\n<records>\n{records}\n</records>\n"))
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -232,9 +228,10 @@ async fn write_draft(state: &AppState, data_dir: &Path, port: u16, payload: Valu
         .map_err(|e| JobError::retry(format!("reaching the local API: {e:#}")))?
         .named(crate::agent_reads::MISA_SKILL_DRAFT);
     let records = crate::daily_records::DailyRecords(api)
-        .text_between(at(from_ms)?, at(to_ms)?)
+        .text_between(at(from_ms)?, at(to_ms)?, MAX_RECORDS_CHARS)
         .await
         .map_err(|e| JobError::retry(format!("reading the records: {e:#}")))?;
+    let records = records.say_what_was_left_out(records.text.clone());
     let Some(prompt) = build_skill_prompt(&name, &records) else {
         return Err(JobError::permanent("nothing was recorded in that range"));
     };
@@ -304,13 +301,6 @@ mod tests {
     fn nothing_recorded_gives_no_prompt() {
         assert!(build_skill_prompt("a", "").is_none());
         assert!(build_skill_prompt("a", " \n ").is_none());
-    }
-
-    #[test]
-    fn very_long_records_are_cut() {
-        let prompt = build_skill_prompt("a", &"x".repeat(MAX_RECORDS_CHARS + 10)).unwrap();
-        assert!(prompt.contains(&format!("[records cut at {MAX_RECORDS_CHARS} characters]")));
-        assert!(prompt.chars().count() < MAX_RECORDS_CHARS + 1000);
     }
 
     #[test]

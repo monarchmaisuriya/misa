@@ -121,7 +121,8 @@ The commands it runs:
 | `ollama` | `POST http://127.0.0.1:11434/api/generate` with `stream: false` | Local only; needs a model, chosen in Settings, AI models |
 
 Each runner starts in an empty folder, `<data dir>/jobs/<name>/work`, with an
-argument list and no shell, and is stopped after 10 minutes. A failed run logs
+argument list and no shell, and is stopped after 10 minutes (30 for a whole
+daily note). A failed run logs
 `job_failed name=<job> reason=<why>` and is tried again at most 3 times in
 all, 30 minutes apart. A run that fails on a setting (no runner, no model,
 a runner program that is not installed) is tried once that day; fix the
