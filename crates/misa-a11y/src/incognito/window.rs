@@ -29,7 +29,7 @@ const BROWSER_WORDS: &[&str] = &[
     "zen",
 ];
 
-pub(super) fn is_browser(app_name: &str) -> bool {
+pub(crate) fn is_browser(app_name: &str) -> bool {
     app_name
         .to_lowercase()
         .split_whitespace()

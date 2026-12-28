@@ -546,7 +546,7 @@ It covers the crates built into the macOS binary (target `aarch64-apple-darwin`)
 
 Licence counts:
 
-- MIT License (MIT): 518 crates
+- MIT License (MIT): 519 crates
 - Apache License 2.0 (Apache-2.0): 45 crates
 - Unicode License v3 (Unicode-3.0): 20 crates
 - Mozilla Public License 2.0 (MPL-2.0): 16 crates
@@ -3375,6 +3375,7 @@ Used by:
 - cfg-if 1.0.4
 - id-arena 2.3.0
 - longest-increasing-subsequence 0.1.0
+- socket2 0.5.10
 - socket2 0.6.3
 
 ```text

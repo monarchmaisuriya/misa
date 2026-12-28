@@ -705,7 +705,7 @@ fn PaletteView(popup: Palette, on: EventHandler<Act>) -> Element {
                 Actions::Reading => rsx! { Says { "Reading the actions" } },
                 Actions::NotRunning => rsx! { Failed { {STOPPED} } },
                 Actions::Failed(error) => rsx! { Failed { "Could not read the actions: {error}" } },
-                Actions::List(list) if list.is_empty() => rsx! { Says { "Every action is switched off. Switch some on in Misa's Settings, under Writing." } },
+                Actions::List(list) if list.is_empty() => rsx! { Says { "Every action is switched off. Switch some on in Misa's Settings, under Selected text." } },
                 Actions::List(_) => match &popup.held {
                     Held::Text(_) => rsx! {},
                     Held::Failed(error) => rsx! { Failed { "Could not read the selected text: {error}" } },

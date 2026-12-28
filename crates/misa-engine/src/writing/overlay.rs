@@ -6,7 +6,7 @@
 //! AppKit runs on the main thread only, so every call here hands its work
 //! to the main queue. That queue is served only while the menu bar runs.
 
-use misa_a11y::typing::ScreenRect;
+use misa_a11y::typing::{ScreenRect, TextStyle};
 use misa_writing::settings::{Appearance, SuggestionStyle};
 
 /// A rectangle in AppKit's screen space: points, origin at the bottom-left
@@ -23,8 +23,8 @@ pub struct Rect {
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     /// A suggestion. `accept_key` is the name of the key that takes it,
-    /// drawn after the text; `None` draws no key.
-    Suggestion { text: String, accept_key: Option<String> },
+    /// drawn after the text; `None` draws no key. `style` is the field's own.
+    Suggestion { text: String, accept_key: Option<String>, style: TextStyle },
     /// A card or a notice.
     Text { text: String },
     /// A toolbar of buttons as (id, title). A press sends the id to the
@@ -34,6 +34,18 @@ pub enum View {
     /// the text, and buttons as (id, title). `quiet` text is a status or a
     /// fault, not a result.
     Result { title: String, body: String, quiet: bool, buttons: Vec<(String, String)> },
+}
+
+/// How a field takes more text than its line has room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldShape {
+    /// The text goes on in the next line.
+    #[default]
+    Wraps,
+    /// The field holds one line, however tall it is drawn.
+    OneLine,
+    /// The field gets wider with its text.
+    Grows,
 }
 
 /// Where the focused field and its cursor are, measured from the top-left
@@ -52,6 +64,7 @@ pub struct Anchor {
     pub occupied: bool,
     pub same_line: bool,
     pub explicit: bool,
+    pub shape: FieldShape,
 }
 
 /// How a suggestion is drawn.
@@ -173,30 +186,34 @@ pub fn ghost_mode(style: SuggestionStyle, text: &str, anchor: &Anchor) -> GhostM
     }
 }
 
+/// How much taller a label is than the line of the same text in an app: 19
+/// points against 18 for the system font at 16.
+const LABEL_OVER_LINE: f64 = 1.15;
+
 // With later paragraphs, wrapping would cover the next row. Only use
 // a measured row in the visible part of the field.
 fn available_row(caret: Rect, field: Option<Rect>, screen: Rect, height: f64) -> bool {
     let inside = |r: Rect| holds(&r, &caret) && caret.y + caret.height <= r.y + r.height;
-    height <= caret.height && inside(screen) && field.is_some_and(inside)
+    height <= caret.height * LABEL_OVER_LINE && inside(screen) && field.is_some_and(inside)
 }
 
+/// A label beside the text is drawn only for a person who chose that look or
+/// pressed the key for a suggestion.
 fn allow_label(style: SuggestionStyle, anchor: &Anchor) -> bool {
-    if style == SuggestionStyle::Label || anchor.explicit || !anchor.occupied {
-        return true;
-    }
-    // A short field can show a label close to the cursor without covering
-    // same-line text. Don't detach an automatic preview below a document.
-    anchor.same_line && caret_is_exact(anchor)
-        && anchor.frame.zip(anchor.caret).is_some_and(|(field, caret)| field.height <= caret.height * 2.0)
+    style == SuggestionStyle::Label || anchor.explicit
 }
 
-/// The suggestion's text size in points: `fixed` when it is set, and else
-/// a share of the cursor's height, which is the app's line height.
-pub fn ghost_font_size(caret_height: f64, fixed: u32) -> f64 {
+/// The suggestion's text size in points: `fixed` when it is set, else the
+/// field's own size, else a share of the cursor's height, which is the app's
+/// line height. A zoomed page can report a size it does not draw, so the
+/// field's size counts only when it suits the cursor.
+pub fn ghost_font_size(caret_height: f64, fixed: u32, reported: Option<f64>) -> f64 {
     if fixed != 0 {
         return f64::from(fixed);
     }
-    (caret_height * 0.78).clamp(9.0, 40.0)
+    reported
+        .filter(|size| *size > 0.0 && (1.0..=1.7).contains(&(caret_height / size)))
+        .unwrap_or((caret_height * 0.78).clamp(9.0, 40.0))
 }
 
 /// The frame of inline suggestion text of `size`: it starts at the cursor,
@@ -223,16 +240,16 @@ const FIELD_INSET: f64 = 8.0;
 const MAX_GHOST_LINES: usize = 4;
 
 /// A suggestion stays inside its field: it ends short of the field's right
-/// edge and wraps to the field's left edge. A field one line tall gets one
-/// line, and no line goes below the screen. With no field it is one line to
-/// the screen's edge.
-pub fn ghost_room(caret: Rect, field: Option<Rect>, screen: Rect) -> GhostRoom {
+/// edge and wraps to the field's left edge. A one-line field gets one line,
+/// and so does a field that grows, up to the screen's edge. No line goes
+/// below the screen. With no field it is one line to the screen's edge.
+pub fn ghost_room(caret: Rect, field: Option<Rect>, screen: Rect, shape: FieldShape) -> GhostRoom {
     let screen_right = screen.x + screen.width;
-    let Some(field) = field else {
+    let Some(field) = field.filter(|_| shape != FieldShape::Grows) else {
         return GhostRoom { left: caret.x, right: screen_right, max_lines: 1 };
     };
     let line = caret.height.max(1.0);
-    let by_field = if field.height < line * 1.8 { 1 } else { MAX_GHOST_LINES };
+    let by_field = if shape == FieldShape::OneLine || field.height < line * 1.8 { 1 } else { MAX_GHOST_LINES };
     let by_screen = ((caret.y - screen.y) / line).floor().max(0.0) as usize + 1;
     GhostRoom {
         left: (field.x + FIELD_INSET).min(caret.x),
@@ -243,19 +260,19 @@ pub fn ghost_room(caret: Rect, field: Option<Rect>, screen: Rect) -> GhostRoom {
 
 /// Splits a suggestion into lines of whole words: the first line has
 /// `first` points of room and later ones `full`. A first word with no room
-/// starts on the next line, leaving the first empty. Words past `max_lines`
-/// are left out. Empty when no word fits.
+/// starts on the next line, leaving the first empty. The text ends at the
+/// first word that has no room on the last line, or is wider than a line.
+/// Empty when no word fits.
 pub fn ghost_lines(text: &str, first: f64, full: f64, max_lines: usize, width_of: &dyn Fn(&str) -> f64) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_inclusive(char::is_whitespace) {
         let room = if lines.len() == 1 { first } else { full };
         let line = &lines[lines.len() - 1];
         let longer = format!("{line}{word}");
-        // A word wider than a whole line still goes on its own line.
-        if width_of(longer.trim_end()) <= room || (lines.len() > 1 && line.is_empty()) {
+        if width_of(longer.trim_end()) <= room {
             let last = lines.len() - 1;
             lines[last] = longer;
-        } else if lines.len() == max_lines {
+        } else if lines.len() == max_lines || width_of(word.trim_end()) > full {
             break;
         } else {
             lines.push(word.to_string());
@@ -268,10 +285,16 @@ pub fn ghost_lines(text: &str, first: f64, full: f64, max_lines: usize, width_of
     lines
 }
 
-/// Whether `lines` hold every word of `text`. The accept keys type the
-/// whole suggestion, so one drawn in part is drawn another way.
-pub fn ghost_holds_all(text: &str, lines: &[String]) -> bool {
-    text.split_whitespace().eq(lines.iter().flat_map(|line| line.split_whitespace()))
+/// The start of `text` whose words are the ones in `lines`. The accept keys
+/// type the whole suggestion, so one drawn in part is cut to this first.
+pub fn drawn_part<'a>(text: &'a str, lines: &[String]) -> &'a str {
+    let mut end = 0;
+    for _ in lines.iter().flat_map(|line| line.split_whitespace()) {
+        let rest = &text[end..];
+        let word = rest.len() - rest.trim_start().len();
+        end += word + rest[word..].find(char::is_whitespace).unwrap_or(rest.len() - word);
+    }
+    &text[..end]
 }
 
 /// How long the fade-in runs, in seconds. 0 means none.
@@ -617,13 +640,13 @@ mod macos {
         content: &NSView,
         text: &str,
         accept_key: Option<&str>,
-        font_size: f64,
+        font: &NSFont,
         colour: &NSColor,
         at: (f64, f64),
         inline: bool,
         mtm: MainThreadMarker,
     ) -> (f64, f64) {
-        let words = label(text, &NSFont::systemFontOfSize(font_size), colour, mtm);
+        let words = label(text, font, colour, mtm);
         let (text_size, lead) = if inline {
             words.setMaximumNumberOfLines(1);
             words.sizeToFit();
@@ -637,7 +660,7 @@ mod macos {
         let mut height = text_size.height;
 
         let key = accept_key.map(|name| {
-            let key = label(name, &NSFont::systemFontOfSize((font_size * 0.72).max(8.0)), colour, mtm);
+            let key = label(name, &NSFont::systemFontOfSize((font.pointSize() * 0.72).max(8.0)), colour, mtm);
             key.sizeToFit();
             key
         });
@@ -723,6 +746,15 @@ mod macos {
         (x - GAP - at.0, tallest)
     }
 
+    /// The named font at `size`, or the system font when this Mac has none by
+    /// that name. The system font's own name starts with a full stop, and
+    /// asking for it by name gives another font.
+    fn font_named(name: Option<&str>, size: f64) -> Retained<NSFont> {
+        name.filter(|name| !name.starts_with('.'))
+            .and_then(|name| NSFont::fontWithName_size(&NSString::from_str(name), size))
+            .unwrap_or_else(|| NSFont::systemFontOfSize(size))
+    }
+
     fn rect_of(frame: NSRect) -> Rect {
         Rect { x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height }
     }
@@ -760,8 +792,9 @@ mod macos {
             let Some(content) = parts.panel.contentView() else {
                 return false;
             };
-            let ghost_colour = NSColor::labelColor().colorWithAlphaComponent(look.opacity);
-            let ghost_size = ghost_font_size(caret.map_or(FONT_SIZE / 0.78, |caret| caret.height), look.text_size);
+            // False while only the start of a suggestion is drawn: its keys
+            // would type words that are not on screen.
+            let mut whole = true;
 
             // Draws `inner` on a backdrop with `pad` around it and returns
             // the size of the whole.
@@ -775,31 +808,43 @@ mod macos {
                 size
             };
             let (backdrop, frame) = match &view {
-                View::Suggestion { text, accept_key } => {
+                View::Suggestion { text, accept_key, style } => {
+                    let label_colour = NSColor::labelColor().colorWithAlphaComponent(look.opacity);
+                    let ink = style.colour.filter(|[.., alpha]| *alpha > 0.0);
+                    let ghost_colour = ink.map_or_else(
+                        || label_colour.clone(),
+                        |[red, green, blue, alpha]| NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, alpha * look.opacity),
+                    );
+                    // Light text means a dark field, whatever this Mac's own look is.
+                    let fill_colour = match ink {
+                        Some([red, green, blue, _]) if red + green + blue > 1.5 => NSColor::blackColor(),
+                        Some(_) => NSColor::whiteColor(),
+                        None => NSColor::textBackgroundColor(),
+                    };
+                    let ghost_size = ghost_font_size(caret.map_or(FONT_SIZE / 0.78, |caret| caret.height), look.text_size, style.size);
                     let field = anchor.frame.map(|rect| to_appkit(rect, display_height));
-                    let font = NSFont::systemFontOfSize(ghost_size);
+                    let font = font_named(style.font.as_deref(), ghost_size);
                     let measure = |text: &str| {
                         let words = label(text, &font, &ghost_colour, mtm);
                         words.sizeToFit();
                         words.frame().size
                     };
                     let width_of = |text: &str| if text.is_empty() { 0.0 } else { measure(text).width - TEXT_INSET * 2.0 };
-                    // Inline only when every word fits in the field: the
-                    // accept keys type all of it, seen or not.
                     let inline = match (ghost_mode(look.style, text, &anchor), caret) {
                         (GhostMode::Inline, Some(caret)) => {
-                            let mut room = ghost_room(caret, field, screen);
+                            let mut room = ghost_room(caret, field, screen, anchor.shape);
                             if anchor.occupied {
                                 room.max_lines = 1;
                             }
                             let first = (room.right - caret.x).max(0.0);
                             let lines = ghost_lines(text, first, room.right - room.left, room.max_lines, &width_of);
                             let visible = !anchor.occupied || available_row(caret, field, screen, measure(text).height);
-                            // Ask for a new preview. Until it is drawn, no accept key is armed.
-                            if visible && anchor.occupied && !anchor.explicit && !ghost_holds_all(text, &lines) {
-                                *fit = lines.first().cloned();
+                            let part = drawn_part(text, &lines);
+                            whole = part.len() == text.trim_end().len();
+                            if visible && !whole && !anchor.explicit && !part.is_empty() {
+                                *fit = Some(part.to_string());
                             }
-                            (visible && ghost_holds_all(text, &lines)).then_some((caret, room, first, lines))
+                            (visible && (whole || fit.is_some())).then_some((caret, room, first, lines))
                         }
                         _ => None,
                     };
@@ -814,7 +859,7 @@ mod macos {
                             // The key follows text that leaves room for it.
                             let key_width = accept_key.as_deref().map_or(0.0, |key| width_of(key) + KEY_GAP + KEY_PAD_X * 2.0);
                             let key = accept_key.as_deref().filter(|_| width_of(line) + key_width <= first);
-                            let size = add_text(parts, &content, line, key, ghost_size, &ghost_colour, (0.0, 0.0), true, mtm);
+                            let size = add_text(parts, &content, line, key, &font, &ghost_colour, (0.0, 0.0), true, mtm);
                             (Backdrop::Clear, inline_frame(caret, size, within))
                         } else {
                             // One row per line, each as tall as the app's
@@ -828,7 +873,7 @@ mod macos {
                                 let x = if index == 0 { caret.x - room.left } else { 0.0 };
                                 let y = row * (lines.len() - 1 - index) as f64;
                                 if bottom + y < field_bottom {
-                                    let fill = rounded_box(0.0, &NSColor::textBackgroundColor(), None, mtm);
+                                    let fill = rounded_box(0.0, &fill_colour, None, mtm);
                                     fill.setFrame(NSRect::new(
                                         NSPoint::new(0.0, y),
                                         NSSize::new(width_of(line) + TEXT_INSET * 2.0, row),
@@ -836,7 +881,7 @@ mod macos {
                                     keep(parts, &content, Retained::into_super(fill));
                                 }
                                 let at = (x, y + (row - text_height) / 2.0);
-                                add_text(parts, &content, line, None, ghost_size, &ghost_colour, at, true, mtm);
+                                add_text(parts, &content, line, None, &font, &ghost_colour, at, true, mtm);
                             }
                             let frame = Rect { x: room.left, y: bottom, width: room.right - room.left, height: row * lines.len() as f64 };
                             (Backdrop::Clear, Some(frame))
@@ -844,6 +889,7 @@ mod macos {
                     }
                     None if !allow_label(look.style, &anchor) => (Backdrop::Clear, None),
                     None => {
+                        whole = true;
                         // Under a guessed cursor the label is a plain box
                         // with no key drawn: it is not at the text.
                         let exact = caret_is_exact(&anchor);
@@ -851,7 +897,7 @@ mod macos {
                         let backdrop = Backdrop::Label(if exact { RADIUS } else { 0.0 });
                         let pad = (LABEL_PAD_X, LABEL_PAD_Y);
                         let size = padded(parts, backdrop, pad, &mut |parts| {
-                            add_text(parts, &content, text, key, ghost_size, &ghost_colour, pad, false, mtm)
+                            add_text(parts, &content, text, key, &font, &label_colour, pad, false, mtm)
                         });
                         let at = if anchor.occupied { field.or(beside) } else { beside };
                         (backdrop, suggestion_label(at, size, screen))
@@ -860,7 +906,7 @@ mod macos {
                 }
                 View::Text { text } => {
                     let size = padded(parts, Backdrop::Panel(RADIUS), (PAD_X, PAD_Y), &mut |parts| {
-                        add_text(parts, &content, text, None, FONT_SIZE, &NSColor::labelColor(), (PAD_X, PAD_Y), false, mtm)
+                        add_text(parts, &content, text, None, &NSFont::systemFontOfSize(FONT_SIZE), &NSColor::labelColor(), (PAD_X, PAD_Y), false, mtm)
                     });
                     let (x, y) = place(beside, size, screen);
                     (Backdrop::Panel(RADIUS), Some(Rect { x, y, width: size.0, height: size.1 }))
@@ -964,7 +1010,7 @@ mod macos {
             // on every key must not make it blink.
             let fade = fade_seconds(look.fade_ms, NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion());
             if parts.panel.isVisible() {
-                return true;
+                return whole;
             }
             if fade > 0.0 {
                 parts.panel.setAlphaValue(0.0);
@@ -977,7 +1023,7 @@ mod macos {
                 parts.panel.setAlphaValue(1.0);
                 parts.panel.orderFrontRegardless();
             }
-            parts.panel.isVisible()
+            whole && parts.panel.isVisible()
         })
     }
 
@@ -1094,10 +1140,18 @@ mod tests {
 
     #[test]
     fn suggestion_text_is_sized_from_the_cursor_height_unless_a_size_is_set() {
-        assert!((ghost_font_size(20.0, 0) - 15.6).abs() < 1e-9);
-        assert_eq!(ghost_font_size(4.0, 0), 9.0, "never smaller than 9");
-        assert_eq!(ghost_font_size(300.0, 0), 40.0, "never larger than 40");
-        assert_eq!(ghost_font_size(20.0, 14), 14.0);
+        assert!((ghost_font_size(20.0, 0, None) - 15.6).abs() < 1e-9);
+        assert_eq!(ghost_font_size(4.0, 0, None), 9.0, "never smaller than 9");
+        assert_eq!(ghost_font_size(300.0, 0, None), 40.0, "never larger than 40");
+        assert_eq!(ghost_font_size(20.0, 14, Some(16.0)), 14.0);
+    }
+
+    #[test]
+    fn suggestion_text_has_the_fields_own_size_unless_the_page_is_zoomed() {
+        assert_eq!(ghost_font_size(30.0, 0, Some(26.0)), 26.0);
+        assert_eq!(ghost_font_size(60.0, 0, Some(26.0)), 40.0, "drawn at twice the size it reports");
+        assert_eq!(ghost_font_size(10.0, 0, Some(26.0)), 9.0, "drawn smaller than it reports");
+        assert_eq!(ghost_font_size(20.0, 0, Some(0.0)), ghost_font_size(20.0, 0, None));
     }
 
     #[test]
@@ -1122,26 +1176,56 @@ mod tests {
         assert_eq!(ghost_lines("one two three four", 70.0, 70.0, 2, &ten_a_letter), ["one two", "three"]);
         assert_eq!(ghost_lines("one two", 35.0, 200.0, 1, &ten_a_letter), ["one"]);
         assert!(ghost_lines("adjusting", 30.0, 200.0, 1, &ten_a_letter).is_empty());
-        // A word wider than the field still shows, on a line of its own.
-        assert_eq!(ghost_lines("a incomprehensibilities", 50.0, 100.0, 4, &ten_a_letter), ["a", "incomprehensibilities"]);
+        // A word wider than the field would be cut, so it ends the text.
+        assert_eq!(ghost_lines("a incomprehensibilities b", 50.0, 100.0, 4, &ten_a_letter), ["a"]);
+        assert!(ghost_lines("incomprehensibilities", 50.0, 100.0, 4, &ten_a_letter).is_empty());
     }
 
     #[test]
     fn a_suggestion_has_the_room_of_its_field() {
         let field = Rect { x: 100.0, y: 300.0, width: 400.0, height: 80.0 };
         let caret = Rect { x: 350.0, y: 340.0, width: 1.0, height: 18.0 };
-        assert_eq!(ghost_room(caret, Some(field), SCREEN), GhostRoom { left: 108.0, right: 492.0, max_lines: 4 });
+        assert_eq!(ghost_room(caret, Some(field), SCREEN, FieldShape::Wraps), GhostRoom { left: 108.0, right: 492.0, max_lines: 4 });
         // A field one line tall never wraps.
         let one_line = Rect { height: 24.0, ..field };
-        assert_eq!(ghost_room(caret, Some(one_line), SCREEN).max_lines, 1);
+        assert_eq!(ghost_room(caret, Some(one_line), SCREEN, FieldShape::Wraps).max_lines, 1);
         // No line goes below the screen.
         let low = Rect { y: 20.0, ..caret };
-        assert_eq!(ghost_room(low, Some(field), SCREEN).max_lines, 2);
+        assert_eq!(ghost_room(low, Some(field), SCREEN, FieldShape::Wraps).max_lines, 2);
         // A field wider than the screen ends at the screen.
         let wide = Rect { width: 2000.0, ..field };
-        assert_eq!(ghost_room(caret, Some(wide), SCREEN).right, 1000.0);
+        assert_eq!(ghost_room(caret, Some(wide), SCREEN, FieldShape::Wraps).right, 1000.0);
         // With no field it is one line from the cursor to the screen's edge.
-        assert_eq!(ghost_room(caret, None, SCREEN), GhostRoom { left: 350.0, right: 1000.0, max_lines: 1 });
+        assert_eq!(ghost_room(caret, None, SCREEN, FieldShape::Wraps), GhostRoom { left: 350.0, right: 1000.0, max_lines: 1 });
+    }
+
+    #[test]
+    fn text_in_the_fields_own_size_fits_its_row() {
+        let field = Rect { x: 100.0, y: 300.0, width: 400.0, height: 200.0 };
+        let caret = Rect { x: 170.0, y: 400.0, width: 0.0, height: 18.0 };
+        // A 16 point label is 19 points tall, on a line of 18.
+        assert!(available_row(caret, Some(field), SCREEN, 19.0));
+        assert!(!available_row(caret, Some(field), SCREEN, 24.0));
+    }
+
+    #[test]
+    fn a_one_line_field_gets_one_line_at_any_height() {
+        for height in [24.0, 29.0, 36.0, 90.0] {
+            let field = Rect { x: 100.0, y: 300.0, width: 170.0, height };
+            let caret = Rect { x: 170.0, y: 300.0 + (height - 16.0) / 2.0, width: 0.0, height: 16.0 };
+            let room = ghost_room(caret, Some(field), SCREEN, FieldShape::OneLine);
+            assert_eq!(room.max_lines, 1, "{height}");
+            let lines = ghost_lines(" and user interaction", room.right - caret.x, 154.0, room.max_lines, &ten_a_letter);
+            assert_eq!(lines, [" and user"], "{height}");
+        }
+    }
+
+    #[test]
+    fn a_field_that_grows_with_its_text_leaves_room_past_its_edge() {
+        let field = Rect { x: 100.0, y: 300.0, width: 90.0, height: 80.0 };
+        let caret = Rect { x: 190.0, y: 320.0, width: 0.0, height: 30.0 };
+        let room = ghost_room(caret, Some(field), SCREEN, FieldShape::Grows);
+        assert_eq!(room, GhostRoom { left: 190.0, right: 1000.0, max_lines: 1 });
     }
 
     #[test]
@@ -1195,14 +1279,14 @@ mod tests {
     }
 
     #[test]
-    fn an_automatic_continuation_never_moves_below_a_later_paragraph() {
+    fn a_label_is_drawn_only_when_chosen_or_asked_for() {
         use SuggestionStyle::{Inline, Label};
-        let a = Anchor { occupied: true, ..anchor(true, false, true) };
-        assert!(!allow_label(Inline, &a));
-        assert!(!allow_label(Inline, &Anchor { estimated: true, ..a }));
-        assert!(!allow_label(Inline, &Anchor { same_line: true, ..a }));
-        assert!(allow_label(Label, &a));
-        assert!(allow_label(Inline, &Anchor { explicit: true, ..a }));
+        let plain = anchor(true, false, true);
+        for a in [plain, Anchor { occupied: true, ..plain }, Anchor { estimated: true, ..plain }, Anchor { same_line: true, ..plain }] {
+            assert!(!allow_label(Inline, &a), "{a:?}");
+            assert!(allow_label(Label, &a), "{a:?}");
+            assert!(allow_label(Inline, &Anchor { explicit: true, ..a }), "{a:?}");
+        }
     }
 
     #[test]
@@ -1245,14 +1329,14 @@ mod tests {
     }
 
     #[test]
-    fn a_suggestion_cut_short_by_its_field_is_not_drawn_inline() {
-        let ten_a_letter = |text: &str| text.chars().count() as f64 * 10.0;
-        let held = |text: &str, first, full, max| ghost_holds_all(text, &ghost_lines(text, first, full, max, &ten_a_letter));
-        assert!(held(" by adjusting the padding", 130.0, 200.0, 4));
-        assert!(held("adjusting it", 30.0, 200.0, 4), "wrapped to the next line");
-        assert!(!held("one two three four", 70.0, 70.0, 2), "words past the last line");
-        assert!(!held("one two", 35.0, 200.0, 1), "a one-line field with room for one word");
-        assert!(!held("adjusting", 30.0, 200.0, 1), "no word fits");
+    fn a_suggestion_too_long_for_its_field_is_cut_after_a_whole_word() {
+        let part = |text: &'static str, first, full, max| drawn_part(text, &ghost_lines(text, first, full, max, &ten_a_letter));
+        assert_eq!(part(" by adjusting the padding", 130.0, 200.0, 4), " by adjusting the padding");
+        assert_eq!(part("adjusting it", 30.0, 200.0, 4), "adjusting it", "wrapped to the next line");
+        assert_eq!(part("one two three four", 70.0, 70.0, 2), "one two three");
+        assert_eq!(part("one  two", 35.0, 200.0, 1), "one");
+        assert_eq!(part("adjusting", 30.0, 200.0, 1), "", "no word fits");
+        assert_eq!(part("caf\u{e9} noir", 45.0, 45.0, 1), "caf\u{e9}");
     }
 
     #[test]

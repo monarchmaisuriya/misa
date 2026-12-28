@@ -31,7 +31,12 @@ pub enum Section {
     CallsVoice,
     NotesMemory,
     App,
+    /// Suggestions, the first of the writing help pages.
     Writing,
+    WritingAids,
+    WritingSelection,
+    WritingKeys,
+    WritingApps,
     Models,
     Agents,
     Plugins,
@@ -45,25 +50,22 @@ pub enum Section {
 impl Section {
     /// The pages used every day, in sidebar order, which is also Cmd+1 to Cmd+5.
     pub const DAILY: [Section; 5] = [Section::Chat, Section::Timeline, Section::Calls, Section::Notes, Section::Goals];
-    /// The pages under Settings, in the order its menu lists them.
-    pub const SETTINGS: [Section; 13] = [
-        Section::Recording,
-        Section::CallsVoice,
-        Section::NotesMemory,
-        Section::App,
-        Section::Writing,
-        Section::Models,
-        Section::Agents,
-        Section::Plugins,
-        Section::Health,
-        Section::AssistHistory,
-        Section::AssistSettings,
-        Section::AssistOnboarding,
-        Section::About,
+    /// The pages under Settings, grouped, in the order its sidebar lists them.
+    pub const SETTINGS: [(&'static str, &'static [Section]); 5] = [
+        ("General", &[Section::App, Section::Recording, Section::CallsVoice, Section::NotesMemory]),
+        ("Writing", &[Section::Writing, Section::WritingAids, Section::WritingSelection, Section::WritingKeys, Section::WritingApps]),
+        ("AI", &[Section::Models, Section::Agents]),
+        ("Assist", &[Section::AssistSettings, Section::AssistHistory, Section::AssistOnboarding]),
+        ("System", &[Section::Plugins, Section::Health, Section::About]),
     ];
 
+    /// Every page under Settings, in sidebar order.
+    pub fn settings() -> impl Iterator<Item = Section> {
+        Section::SETTINGS.into_iter().flat_map(|(_, pages)| pages.iter().copied())
+    }
+
     pub fn all() -> impl Iterator<Item = Section> {
-        Section::DAILY.into_iter().chain(Section::SETTINGS)
+        Section::DAILY.into_iter().chain(Section::settings())
     }
 
     /// The name people see.
@@ -80,7 +82,11 @@ impl Section {
             Section::App => "App",
             Section::Models => "AI models",
             Section::Agents => "Agents",
-            Section::Writing => "Writing",
+            Section::Writing => "Suggestions",
+            Section::WritingAids => "Typing aids",
+            Section::WritingSelection => "Selected text",
+            Section::WritingKeys => "Writing keys",
+            Section::WritingApps => "Writing apps",
             Section::Plugins => "Plugins and jobs",
             Section::Health => "Maintenance",
             Section::AssistHistory => "Assist history",
@@ -106,6 +112,10 @@ impl Section {
             Section::Models => "models",
             Section::Agents => "agents",
             Section::Writing => "writing",
+            Section::WritingAids => "typing-aids",
+            Section::WritingSelection => "selected-text",
+            Section::WritingKeys => "writing-keys",
+            Section::WritingApps => "writing-apps",
             Section::Plugins => "plugins",
             Section::Health => "maintenance",
             Section::AssistHistory => "assist-history",
@@ -129,6 +139,14 @@ impl Section {
     /// True for the pages listed under Settings.
     pub fn is_settings(self) -> bool {
         !Section::DAILY.contains(&self)
+    }
+
+    /// True for the pages that share the writing help settings.
+    pub fn is_writing(self) -> bool {
+        matches!(
+            self,
+            Section::Writing | Section::WritingAids | Section::WritingSelection | Section::WritingKeys | Section::WritingApps
+        )
     }
 
     /// The plugin that provides the section. While it is off, the sidebar
@@ -170,11 +188,12 @@ pub fn hidden(section: Section, plugins_off: &[String]) -> bool {
     section.plugin().is_some_and(|plugin| plugins_off.iter().any(|off| off == plugin))
 }
 
-/// Which page is open, and which settings page was open last.
+/// Which page is open, and which daily and settings pages were open last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Nav {
     pub open: Section,
     pub last_settings: Section,
+    pub last_daily: Section,
     /// Distinguishes returning to a page from staying on it during review.
     pub generation: u64,
 }
@@ -183,7 +202,12 @@ impl Nav {
     /// The window opens on the page it was asked for, or on Chat.
     pub fn starting(asked: Option<Section>) -> Self {
         let open = asked.unwrap_or(Section::Chat);
-        Nav { open, generation: 0, last_settings: if open.is_settings() { open } else { Section::Recording } }
+        Nav {
+            open,
+            generation: 0,
+            last_settings: if open.is_settings() { open } else { Section::Recording },
+            last_daily: if open.is_settings() { Section::Chat } else { open },
+        }
     }
 
     /// Opens `section` unless its plugin is off. True when it opened.
@@ -197,6 +221,8 @@ impl Nav {
         }
         if section.is_settings() {
             self.last_settings = section;
+        } else {
+            self.last_daily = section;
         }
         true
     }
@@ -204,6 +230,11 @@ impl Nav {
     /// The settings page that Cmd+, and the Settings row open.
     pub fn settings_page(&self, plugins_off: &[String]) -> Section {
         if hidden(self.last_settings, plugins_off) { Section::Recording } else { self.last_settings }
+    }
+
+    /// The daily page that Back in the settings sidebar opens.
+    pub fn daily_page(&self, plugins_off: &[String]) -> Section {
+        if hidden(self.last_daily, plugins_off) { Section::Timeline } else { self.last_daily }
     }
 
     /// Leaves a page whose plugin was just turned off: a settings page for
@@ -336,8 +367,6 @@ pub struct Shell {
     pub reading: Signal<Reading>,
     /// Why the last Start, Stop or Open Misa did not happen.
     pub refused: Signal<Option<String>>,
-    /// True while the sidebar lists the settings pages.
-    pub settings_menu: Signal<bool>,
     /// True while Get started covers the open page.
     pub get_started: Signal<bool>,
     /// The open chat; `None` is a chat not yet sent.
@@ -358,7 +387,6 @@ impl Shell {
             nav: Signal::new(nav),
             reading: Signal::new(Reading::Unknown),
             refused: Signal::new(None),
-            settings_menu: Signal::new(nav.open.is_settings()),
             get_started: Signal::new(!start.data_dir.join("setup-done").exists()),
             chat: Signal::new(None),
             chats: Signal::new(Chats::Reading),
@@ -375,15 +403,18 @@ impl Shell {
         if nav.show(section, &off) {
             self.nav.set(nav);
             self.get_started.set(false);
-            if section.is_settings() {
-                self.settings_menu.set(true);
-            }
         }
     }
 
     /// The Settings row and Cmd+,: opens the settings page opened last.
     pub fn show_settings(self) {
         let page = self.nav.peek().settings_page(self.reading.peek().plugins_off());
+        self.show(page);
+    }
+
+    /// Back in the settings sidebar: opens the daily page opened last.
+    fn leave_settings(self) {
+        let page = self.nav.peek().daily_page(self.reading.peek().plugins_off());
         self.show(page);
     }
 
@@ -515,6 +546,24 @@ pub fn main_window() -> Element {
     }
 }
 
+/// The words the settings search looks through: each setting's page and label.
+/// Without an answer from Misa its own settings are not known, only the rest.
+fn settings_words(reading: &Reading, prefs: WindowPrefs) -> Vec<(Section, String)> {
+    let mut words = crate::pages::writing::search_words();
+    let others = [
+        (Section::Models, "Speech to text"),
+        (Section::Models, "Search by meaning"),
+        (Section::Models, "Chat and dictation shortcut"),
+        (Section::Agents, "API token"),
+    ];
+    words.extend(others.map(|(section, label)| (section, label.to_string())));
+    words.extend(crate::pages::appearance::settings(prefs).into_iter().map(|setting| (Section::App, setting.label.to_string())));
+    if let Reading::Running(RecorderState { settings: Some(values), .. }) = reading {
+        words.extend(crate::pages::settings::search_words(values));
+    }
+    words
+}
+
 /// Everything inside the sidebar's wrapper, which owns whether the sidebar is open.
 #[component]
 fn Frame() -> Element {
@@ -595,7 +644,7 @@ fn Frame() -> Element {
     let refused = shell.refused.read().clone();
     let state = SidebarState {
         nav: (shell.nav)(),
-        settings_menu: (shell.settings_menu)(),
+        settings_words: settings_words(&reading, *prefs.read()),
         plugins_off: reading.plugins_off().to_vec(),
         recording: reading.recording(),
         footer_text: footer_text(&reading, &refused),
@@ -617,20 +666,8 @@ fn Frame() -> Element {
         Sidebar {
             state,
             on_show: move |section| shell.show(section),
-            on_settings: move |_| {
-                let mut menu = shell.settings_menu;
-                if menu() && !(sidenav.open)() {
-                    // Collapsed to icons, the list of pages can't be seen: open the sidebar instead.
-                    let mut open = sidenav.open;
-                    open.set(true);
-                } else if menu() {
-                    menu.set(false);
-                } else {
-                    let mut open = sidenav.open;
-                    open.set(true);
-                    shell.show_settings();
-                }
-            },
+            on_settings: move |_| shell.show_settings(),
+            on_back: move |_| shell.leave_settings(),
             on_new_chat: move |_| {
                 let (mut chat, mut asked) = (shell.chat, shell.new_chat_asked);
                 chat.set(None);
@@ -697,7 +734,7 @@ fn Frame() -> Element {
                 div { class: if open == Section::Models && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::models::ModelsPage {} }
                 div { class: if open == Section::Agents && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::agents::AgentsPage {} }
                 div { class: if open == Section::Plugins && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::plugins::PluginsPage {} }
-                div { class: if open == Section::Writing && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::writing::WritingPage {} }
+                div { class: if open.is_writing() && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::writing::WritingPage {} }
                 div { class: if open == Section::Health && !setup { "flex min-h-0 flex-1 flex-col" } else { "hidden" }, crate::pages::health::HealthPage {} }
                 if setup {
                     div { class: "flex min-h-0 flex-1 flex-col", crate::pages::get_started::GetStartedPage {} }
@@ -782,13 +819,13 @@ mod tests {
 
     #[test]
     fn every_section_is_named_by_its_own_argument() {
-        assert_eq!(Section::all().count(), 18);
+        assert_eq!(Section::all().count(), 22);
         for section in Section::all() {
             assert_eq!(Section::from_argument(section.argument()), Some(section));
             assert_eq!(Section::from_argument(&section.argument().to_uppercase()), Some(section));
             assert!(section.argument().bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-'));
             assert!((1..=32).contains(&section.argument().len()));
-            assert_eq!(section.is_settings(), Section::SETTINGS.contains(&section));
+            assert_eq!(section.is_settings(), Section::settings().any(|page| page == section));
         }
     }
 
@@ -801,11 +838,11 @@ mod tests {
 
     #[test]
     fn the_window_opens_on_the_named_page_or_chat() {
-        assert_eq!(Nav::starting(None), Nav { open: Section::Chat, generation: 0, last_settings: Section::Recording });
+        assert_eq!(Nav::starting(None), Nav { open: Section::Chat, generation: 0, last_settings: Section::Recording, last_daily: Section::Chat });
         assert_eq!(Nav::starting(Some(Section::Notes)).open, Section::Notes);
         assert_eq!(
             Nav::starting(Some(Section::Agents)),
-            Nav { open: Section::Agents, generation: 0, last_settings: Section::Agents }
+            Nav { open: Section::Agents, generation: 0, last_settings: Section::Agents, last_daily: Section::Chat }
         );
     }
 
@@ -847,6 +884,40 @@ mod tests {
         nav.show(Section::Timeline, &[]);
         assert_eq!(nav.settings_page(&[]), Section::Models);
         assert_eq!(nav.settings_page(&off(&["models"])), Section::Recording);
+    }
+
+    #[test]
+    fn leaving_settings_returns_to_the_daily_page_opened_last() {
+        let mut nav = Nav::starting(None);
+        nav.show(Section::Notes, &[]);
+        nav.show(Section::Models, &[]);
+        nav.show(Section::WritingKeys, &[]);
+        assert_eq!(nav.daily_page(&[]), Section::Notes);
+        assert_eq!(nav.daily_page(&off(&["notes"])), Section::Timeline);
+        assert_eq!(Nav::starting(Some(Section::Agents)).daily_page(&[]), Section::Chat);
+    }
+
+    #[test]
+    fn every_daily_shortcut_leaves_the_settings_view() {
+        for page in Section::settings() {
+            for key in ["1", "2", "3", "4", "5"] {
+                let mut nav = Nav::starting(Some(page));
+                let Some(Shortcut::Show(section)) = shortcut(key) else { panic!("{key}") };
+                assert!(nav.show(section, &[]) && !nav.open.is_settings(), "{page:?} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_search_knows_each_pages_own_words() {
+        let values: recorder::SettingsState = serde_json::from_value(crate::pages::settings::tests::settings_json(3131)).unwrap();
+        let mut reading = running(false, None, &[]);
+        if let Reading::Running(state) = &mut reading { state.settings = Some(values); }
+        let words = settings_words(&reading, WindowPrefs::default());
+        for (section, label) in [(Section::App, "Theme"), (Section::Recording, "Capture mode"), (Section::Writing, "Suggestion strength"), (Section::WritingKeys, "Suggest now")] {
+            assert!(words.contains(&(section, label.to_string())), "{label}");
+        }
+        assert!(!settings_words(&Reading::NotRunning, WindowPrefs::default()).iter().any(|(_, label)| label == "Capture mode"));
     }
 
     #[test]

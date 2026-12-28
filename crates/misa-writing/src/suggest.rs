@@ -13,6 +13,8 @@ pub struct Tuning {
     pub draft_max_words: usize,
     pub in_middle_of_line: bool,
     pub min_chars: usize,
+    /// Ask after a pause. False means only when a key asks.
+    pub automatic: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,12 +69,22 @@ pub struct Suggester {
     before: String,
     after: String,
     explicit: bool,
+    /// A pause in this text was not waited for, only because `automatic` was off.
+    held: bool,
 }
 
 impl Default for Suggester {
     fn default() -> Self {
-        Self { phase: Phase::Idle, generation: 0, explicit: false, before: String::new(), after: String::new() }
+        Self { phase: Phase::Idle, generation: 0, explicit: false, held: false, before: String::new(), after: String::new() }
     }
+}
+
+/// True once the text holds more than the word being typed, so a name or an
+/// address alone sets nothing off. Scripts written without spaces count from
+/// their first letter.
+fn past_first_word(before: &str) -> bool {
+    let unspaced = |c: char| matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}' | '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}');
+    before.trim_start().contains(|c: char| c.is_whitespace() || unspaced(c))
 }
 
 fn word_count(text: &str) -> u64 {
@@ -133,8 +145,10 @@ impl Suggester {
         }
     }
 
-    /// Only a complete, already checked answer can shrink to a measured line.
+    /// Cuts the suggestion to `prefix`, the words there is room to draw. The
+    /// rest of an answer still arriving is dropped with it: it has no room.
     pub fn fit_inline(&mut self, prefix: &str) -> bool {
+        self.keep_partial();
         let Phase::Showing { rest, long: false } = &mut self.phase else { return false };
         if self.explicit || prefix.trim().is_empty() || repeats_following(prefix, &self.after)
             || !rest.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(char::is_whitespace))
@@ -262,6 +276,7 @@ impl Suggester {
 
     fn ask(&mut self, long: bool, explicit: bool, now_ms: u64, effects: &mut Vec<Effect>) {
         self.explicit = explicit;
+        self.held = false;
         self.generation += 1;
         self.phase = Phase::Asked { long, asked_ms: now_ms, partial: String::new() };
         effects.push(Effect::Ask {
@@ -273,9 +288,11 @@ impl Suggester {
     }
 
     fn wait(&mut self, now_ms: u64, tuning: &Tuning) {
-        let enough = self.before.trim().chars().count() >= tuning.min_chars;
+        let enough = self.before.trim().chars().count() >= tuning.min_chars && past_first_word(&self.before);
         let line_end = current_line(&self.after).trim().is_empty();
-        self.phase = if enough && (line_end || tuning.in_middle_of_line) {
+        let wanted = enough && (line_end || tuning.in_middle_of_line);
+        self.held = wanted && !tuning.automatic;
+        self.phase = if wanted && tuning.automatic {
             Phase::Waiting { due_ms: now_ms.saturating_add(tuning.delay_ms) }
         } else {
             Phase::Idle
@@ -284,6 +301,10 @@ impl Suggester {
 
     fn text(&mut self, before: &str, after: &str, now_ms: u64, tuning: &Tuning, effects: &mut Vec<Effect>) {
         if before == self.before && after == self.after {
+            // An app can say where the cursor is a moment after the last key.
+            if self.held && tuning.automatic && matches!(self.phase, Phase::Idle) {
+                self.wait(now_ms, tuning);
+            }
             return;
         }
         self.keep_partial();
@@ -416,6 +437,7 @@ mod tests {
         draft_max_words: 50,
         in_middle_of_line: false,
         min_chars: 3,
+        automatic: true,
     };
 
     fn text<'a>(before: &'a str, now_ms: u64) -> Input<'a> {
@@ -442,10 +464,51 @@ mod tests {
 
     fn before_section() -> (Suggester, u64) {
         let mut s = Suggester::default();
-        s.step(Input::Text { before: "today", after: "\r\n\r\n## What I worked on\n- Tasks", now_ms: 0 }, &TUNING);
+        s.step(Input::Text { before: "until today", after: "\r\n\r\n## What I worked on\n- Tasks", now_ms: 0 }, &TUNING);
         let effects = s.step(Input::Tick { now_ms: 300 }, &TUNING);
         let [Effect::Ask { generation, .. }] = effects.as_slice() else { panic!("{effects:?}") };
         (s, *generation)
+    }
+
+    #[test]
+    fn a_single_word_gets_no_suggestion_until_it_is_asked_for() {
+        for word in ["Misa", "name@example.com", "  Misa"] {
+            let mut s = Suggester::default();
+            s.step(text(word, 0), &TUNING);
+            assert_eq!(s.step(Input::Tick { now_ms: 300 }, &TUNING), [], "{word}");
+            let asked = s.step(Input::SuggestNow { now_ms: 400 }, &TUNING);
+            assert!(matches!(asked.as_slice(), [Effect::Ask { .. }]), "{word}: {asked:?}");
+        }
+        for start in ["Misa ", "Hey\n", "今日は"] {
+            let mut s = Suggester::default();
+            s.step(text(start, 0), &TUNING);
+            assert!(matches!(s.step(Input::Tick { now_ms: 300 }, &TUNING).as_slice(), [Effect::Ask { .. }]), "{start}");
+        }
+    }
+
+    #[test]
+    fn a_pause_that_was_held_back_starts_once_the_cursor_is_placed() {
+        let held = Tuning { automatic: false, ..TUNING };
+        let mut s = Suggester::default();
+        s.step(text("We meet ", 0), &held);
+        s.step(text("We meet ", 100), &TUNING);
+        assert!(matches!(s.step(Input::Tick { now_ms: 400 }, &TUNING).as_slice(), [Effect::Ask { .. }]));
+        // Asked for and dismissed, the same text starts nothing by itself.
+        let mut s = Suggester::default();
+        s.step(text("We meet ", 0), &held);
+        s.step(Input::SuggestNow { now_ms: 10 }, &held);
+        s.step(Input::Dismiss, &held);
+        s.step(text("We meet ", 100), &TUNING);
+        assert_eq!(s.step(Input::Tick { now_ms: 900 }, &TUNING), []);
+    }
+
+    #[test]
+    fn a_field_without_automatic_suggestions_still_answers_the_key() {
+        let manual = Tuning { automatic: false, ..TUNING };
+        let mut s = Suggester::default();
+        s.step(text("page view for the ", 0), &manual);
+        assert_eq!(s.step(Input::Tick { now_ms: 300 }, &manual), []);
+        assert!(matches!(s.step(Input::SuggestNow { now_ms: 400 }, &manual).as_slice(), [Effect::Ask { .. }]));
     }
 
     #[test]
@@ -459,6 +522,19 @@ mod tests {
         let effects = s.step(Input::AcceptAll { now_ms: 500 }, &TUNING);
         assert!(effects.contains(&Effect::Insert { text: " and why".into() }));
         assert_eq!(s.showing(), None);
+    }
+
+    #[test]
+    fn words_still_arriving_are_cut_to_the_ones_that_fit() {
+        let mut s = Suggester::default();
+        let generation = asked(&mut s, "Page view for the ");
+        s.step(Input::Partial { generation, text: "control page details", now_ms: 350 }, &TUNING);
+        assert!(s.fit_inline("control page"));
+        assert_eq!(s.showing(), Some("control page"));
+        assert!(!s.asking());
+        assert_eq!(s.step(Input::Reply { generation, text: "control page details in full", now_ms: 400 }, &TUNING), []);
+        let effects = s.step(Input::AcceptAll { now_ms: 500 }, &TUNING);
+        assert!(effects.contains(&Effect::Insert { text: "control page".into() }), "{effects:?}");
     }
 
     #[test]
@@ -617,8 +693,8 @@ mod tests {
     #[test]
     fn each_key_restarts_the_wait() {
         let mut s = Suggester::default();
-        s.step(text("Hel", 0), &TUNING);
-        s.step(text("Hell", 200), &TUNING);
+        s.step(text("Say hel", 0), &TUNING);
+        s.step(text("Say hell", 200), &TUNING);
         assert_eq!(s.step(Input::Tick { now_ms: 400 }, &TUNING), []);
         assert_eq!(s.step(Input::Tick { now_ms: 500 }, &TUNING).len(), 1);
     }
@@ -628,9 +704,9 @@ mod tests {
         let mut s = Suggester::default();
         s.step(text(" Hi ", 0), &TUNING);
         assert_eq!(s.step(Input::Tick { now_ms: 10_000 }, &TUNING), []);
-        s.step(Input::Text { before: "Hello", after: " world", now_ms: 0 }, &TUNING);
+        s.step(Input::Text { before: "Hello all", after: " world", now_ms: 0 }, &TUNING);
         assert_eq!(s.step(Input::Tick { now_ms: 10_000 }, &TUNING), []);
-        s.step(Input::Text { before: "Hello", after: "  \nnext line", now_ms: 0 }, &TUNING);
+        s.step(Input::Text { before: "Hello all", after: "  \nnext line", now_ms: 0 }, &TUNING);
         assert_eq!(s.step(Input::Tick { now_ms: 10_000 }, &TUNING).len(), 1);
     }
 
@@ -638,7 +714,7 @@ mod tests {
     fn text_after_the_cursor_is_allowed_when_the_setting_says_so() {
         let tuning = Tuning { in_middle_of_line: true, ..TUNING };
         let mut s = Suggester::default();
-        s.step(Input::Text { before: "Hello", after: " world", now_ms: 0 }, &tuning);
+        s.step(Input::Text { before: "Hello all", after: " world", now_ms: 0 }, &tuning);
         let asked = s.step(Input::Tick { now_ms: 300 }, &tuning);
         assert!(matches!(asked.as_slice(), [Effect::Ask { after, .. }] if after == " world"));
     }
@@ -665,9 +741,9 @@ mod tests {
     #[test]
     fn a_reply_to_an_older_request_is_dropped() {
         let mut s = Suggester::default();
-        s.step(text("Hello", 0), &TUNING);
+        s.step(text("Hello all", 0), &TUNING);
         s.step(Input::Tick { now_ms: 300 }, &TUNING);
-        s.step(text("Hello w", 310), &TUNING);
+        s.step(text("Hello all w", 310), &TUNING);
         assert_eq!(s.step(Input::Reply { generation: 2, text: " there", now_ms: 320 }, &TUNING), []);
         assert_eq!(s.showing(), None);
         let asked = s.step(Input::Tick { now_ms: 610 }, &TUNING);

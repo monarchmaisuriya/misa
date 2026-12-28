@@ -131,7 +131,7 @@ pub(crate) async fn ask_model(hub: &Hub, tools: &Tools, instruction: &str, text:
 async fn open_search(hub: &Hub, tools: &Tools, text: &str) -> Result<(), Fault> {
     let url = extension::fill_url(&hub.settings().actions.search_url, text.trim());
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(Fault::Refused("the search address in Settings, Writing must start with https:// or http://".into()));
+        return Err(Fault::Refused("the search address in Settings, Selected text must start with https:// or http://".into()));
     }
     let status = tokio::process::Command::new(&tools.programs.open)
         .arg(url)

@@ -1004,6 +1004,18 @@ fn icon_row(label: &'static str, state: &'static str, kind: &'static str, curren
     Row { label, hint: None, control: Control::Icon { picks, own_image, state, kind }, kinds }
 }
 
+/// Each setting's page and label, for the settings search.
+pub fn search_words(values: &SettingsState) -> Vec<(Section, String)> {
+    let pages = Section::settings().filter_map(|section| Some((section, SettingsPage::of(section)?)));
+    let groups = layout(values);
+    pages
+        .flat_map(|(section, page)| {
+            let own = groups.iter().filter(move |(title, _)| page.groups().contains(title));
+            own.flat_map(move |(_, rows)| rows.iter().map(move |row| (section, row.label.to_string())))
+        })
+        .collect()
+}
+
 /// Every setting, grouped, in the order shown.
 pub fn layout(values: &SettingsState) -> Vec<(&'static str, Vec<Row>)> {
     let choices_of = |kind: &'static str, current: &str, options: Vec<(String, String)>| {

@@ -20,14 +20,14 @@ use misa_jobs::runner::{ollama_complete, CompletionLimits};
 use misa_jobs::RunnerPrograms;
 use misa_writing::clean::{clean_for_insert, clean_suggestion, spaced};
 use misa_writing::rules::{self, Allowed, FieldFacts, Pauses};
-use misa_writing::settings::{Appearance, Insert, WritingSettings};
+use misa_writing::settings::{Appearance, Insert, SuggestionStyle, WritingSettings};
 use misa_writing::snippet::{self, Expanded, Fill};
 use misa_writing::stats::Event;
 use misa_writing::suggest::{self, Effect, Input, PromptContext, Suggester, Tuning};
 use misa_writing::{emoji, typo};
 
 use super::actions::{self, Fault, Outcome, Tools};
-use super::overlay::{self, Anchor, View};
+use super::overlay::{self, Anchor, FieldShape, View};
 use super::tap::{Panel, Signal, Snapshot, Tap};
 use super::{now_ms, Hub};
 
@@ -57,7 +57,7 @@ const KEY_Z: u16 = 0x06;
 const KEY_LEFT: u16 = 0x7B;
 const MOST_CURSOR_MOVES: usize = 400;
 const LEARNED_LINES: usize = 8;
-const NO_MODEL: &str = "Choose a suggestion model in Writing settings";
+const NO_MODEL: &str = "Choose a suggestion model in Settings, Suggestions";
 const PLUGIN_OFF: &str = "Writing help is switched off on the Plugins page";
 
 enum Msg {
@@ -211,6 +211,8 @@ struct Session {
     request: Option<tokio::task::AbortHandle>,
     pauses: Pauses,
     field: Option<FocusedField>,
+    /// The field was seen getting wider with its text.
+    grows: bool,
     allowed: Allowed,
     card: Option<Card>,
     /// Words whose fix was turned down, and fixes Misa typed itself.
@@ -264,6 +266,7 @@ impl Session {
             request: None,
             pauses: Pauses::default(),
             field: None,
+            grows: false,
             allowed: Allowed::default(),
             card: None,
             settled_words: HashSet::new(),
@@ -354,13 +357,20 @@ impl Session {
             delay_ms: if self.allowed.slower { s.delay_ms.saturating_mul(2) } else { s.delay_ms },
             max_words: s.max_words,
             draft_max_words: s.draft_max_words,
-            in_middle_of_line: s.in_middle_of_line,
+            // With text after the cursor only a label has room.
+            in_middle_of_line: s.in_middle_of_line && settings.appearance.style == SuggestionStyle::Label,
             min_chars: s.min_chars,
+            automatic: self.allowed.automatic && drawable(settings.appearance.style, &self.anchor()),
         }
     }
 
     fn anchor(&self) -> Anchor {
-        Anchor { explicit: self.suggester.explicit(), ..self.field.as_ref().map(anchor_of).unwrap_or_default() }
+        let mut anchor = self.field.as_ref().map(anchor_of).unwrap_or_default();
+        anchor.explicit = self.suggester.explicit();
+        if self.grows {
+            anchor.shape = FieldShape::Grows;
+        }
+        anchor
     }
 
     fn show(&self, view: View) {
@@ -377,7 +387,10 @@ impl Session {
         let view = match (&self.card, self.suggester.showing()) {
             (Some(Card::Typo { word, fix, .. }), _) => Some(View::Text { text: format!("{word} \u{2192} {fix}") }),
             (Some(Card::Emoji { glyph, .. }), _) => Some(View::Text { text: glyph.clone() }),
-            (None, Some(rest)) => Some(suggestion_view(rest, &settings)),
+            (None, Some(rest)) => {
+                let style = self.field.as_ref().map(|field| field.style.clone()).unwrap_or_default();
+                Some(suggestion_view(rest, style, &settings))
+            }
             (None, None) => None,
         };
         let showing = watching && view.is_some() && self.notice_until == 0 && self.floating == Floating::None;
@@ -474,11 +487,15 @@ impl Session {
         if moved {
             self.leave_field(&settings, now);
         }
+        self.grows = match (&self.field, &field) {
+            (Some(old), Some(new)) => grew(old, new) || (self.grows && still_grows(old, new)),
+            _ => false,
+        };
         let on_battery = self.on_battery.load(Ordering::Relaxed);
         self.allowed = match &field {
             Some(f) => {
                 let paused = self.hub.paused_until_ms() != 0 || self.pauses.is_paused(&f.app_id, now);
-                let facts = FieldFacts { app_id: &f.app_id, secure: f.secure, private_window: f.private_window };
+                let facts = facts_of(f);
                 rules::allowed(&settings, facts, paused, on_battery)
             }
             // No field could be read, so nothing is watched; a person may
@@ -486,12 +503,12 @@ impl Session {
             // app in front is excluded or unknown.
             None => {
                 let front = typing::front_app_id();
-                let facts = FieldFacts { app_id: &front, secure: false, private_window: false };
+                let facts = FieldFacts { app_id: &front, secure: false, private_window: false, lookup: false };
                 Allowed { actions: rules::allowed(&settings, facts, false, on_battery).actions, ..Default::default() }
             }
         };
         if let Some(f) = &field {
-            let facts = FieldFacts { app_id: &f.app_id, secure: f.secure, private_window: f.private_window };
+            let facts = facts_of(f);
             if self.allowed.watch && rules::may_ask_for_text_tree(&settings, facts) {
                 typing::ask_for_text_tree(f.pid, self.allowed.compatibility);
             }
@@ -722,12 +739,14 @@ impl Session {
                 crate::popups::open_popup(&self.hub.data_dir, "palette");
             }
             Msg::Fit { preview, prefix } => {
-                if self.preview.revision == preview && self.read_edit == self.edits.load(Ordering::Relaxed)
-                    && self.suggester.fit_inline(&prefix)
-                {
-                    self.publish();
-                    self.draw();
+                if self.preview.revision != preview || self.read_edit != self.edits.load(Ordering::Relaxed) {
+                    return;
                 }
+                let input = if self.suggester.fit_inline(&prefix) { None } else { Some(Input::Dismiss) };
+                let effects = input.map(|input| self.suggester.step(input, &self.tuning(&settings))).unwrap_or_default();
+                self.apply(effects, &settings);
+                self.publish();
+                self.draw();
             }
             Msg::Partial { generation, text } => {
                 let effects = self
@@ -871,6 +890,7 @@ impl Session {
         let limits = CompletionLimits {
             max_tokens: max_tokens(max_words),
             stop: if long { Vec::new() } else { vec!["\n".to_string()] },
+            temperature: 0.0,
             timeout: Duration::from_millis(settings.suggestions.timeout_ms),
             keep_loaded: Some(KEEP_MODEL_LOADED),
         };
@@ -1344,6 +1364,39 @@ fn current_draw(edits: Arc<AtomicU64>, read: u64) -> impl FnOnce() -> bool + Sen
     move || edits.load(Ordering::Relaxed) == read
 }
 
+/// Whether a suggestion nobody asked for could be drawn beside this cursor.
+fn drawable(style: SuggestionStyle, anchor: &Anchor) -> bool {
+    style == SuggestionStyle::Label || overlay::ghost_mode(style, "", anchor) == overlay::GhostMode::Inline
+}
+
+/// True when more text made the field wider. The new box must hold the old
+/// one on the same row, so moving to another field does not count. Apps can
+/// replace the element as it grows, so its identity says nothing.
+fn grew(old: &FocusedField, new: &FocusedField) -> bool {
+    let more_text = new.before.len() > old.before.len() && new.before.starts_with(&old.before);
+    let wider = old.frame.zip(new.frame).is_some_and(|(old, new)| {
+        let holds = new.x <= old.x + 1.0 && new.x + new.width >= old.x + old.width - 1.0;
+        holds && new.width > old.width + 1.0 && (new.y - old.y).abs() < 1.0
+    });
+    more_text && wider
+}
+
+/// A growing field stops counting as one when more text makes it taller, or
+/// leaves it as wide as it was. A space at the end may not widen it.
+fn still_grows(old: &FocusedField, new: &FocusedField) -> bool {
+    let more_text = new.before.trim_end().len() > old.before.trim_end().len();
+    old.frame.zip(new.frame).is_some_and(|(old, new)| {
+        let same_place = (new.x - old.x).abs() < 1.0 && (new.y - old.y).abs() < 1.0;
+        same_place && new.height < old.height + 1.0 && (!more_text || new.width > old.width)
+    })
+}
+
+/// What the rules need to know about a field.
+fn facts_of(field: &FocusedField) -> FieldFacts<'_> {
+    let lookup = matches!(field.purpose, typing::Purpose::Search | typing::Purpose::Address);
+    FieldFacts { app_id: &field.app_id, secure: field.secure, private_window: field.private_window, lookup }
+}
+
 fn anchor_of(field: &FocusedField) -> Anchor {
     Anchor {
         caret: field.caret,
@@ -1353,6 +1406,7 @@ fn anchor_of(field: &FocusedField) -> Anchor {
         occupied: !field.after.trim().is_empty(),
         same_line: !suggest::current_line(&field.after).trim().is_empty(),
         explicit: false,
+        shape: if typing::is_one_line(&field.role) { FieldShape::OneLine } else { FieldShape::Wraps },
         empty: field.before.is_empty() && field.after.is_empty(),
     }
 }
@@ -1483,9 +1537,9 @@ fn result_view(card: &ResultCard) -> View {
 
 /// A suggestion as the panel draws it, with the accept key's name after it
 /// when the hint is switched on.
-fn suggestion_view(rest: &str, settings: &WritingSettings) -> View {
+fn suggestion_view(rest: &str, style: typing::TextStyle, settings: &WritingSettings) -> View {
     let accept_key = settings.appearance.accept_hint.then(|| settings.keys.accept_word.to_string());
-    View::Suggestion { text: rest.to_string(), accept_key }
+    View::Suggestion { text: rest.to_string(), accept_key, style }
 }
 
 /// The text as it may go into the field: unchanged where line breaks are
@@ -1624,6 +1678,7 @@ mod tests {
             app_id: "com.example.notes".into(),
             app_name: "Notes".into(),
             role: "AXTextArea".into(),
+            purpose: typing::Purpose::Prose,
             secure: false,
             private_window: false,
             readable: true,
@@ -1635,6 +1690,7 @@ mod tests {
             caret_step: "",
             selection_rect: None,
             frame: None,
+            style: typing::TextStyle::default(),
         }
     }
 
@@ -1660,12 +1716,12 @@ mod tests {
     #[test]
     fn an_unchanged_refresh_preserves_a_queued_accept_but_a_new_reply_revokes_it() {
         let mut preview = Preview::default();
-        let first = (1, suggestion_view(" and", &settings()), Anchor::default(), Appearance::default());
+        let first = (1, suggestion_view(" and", Default::default(), &settings()), Anchor::default(), Appearance::default());
         preview.update(Some(first.clone()));
         let queued = preview.revision;
         preview.update(Some(first));
         assert_eq!(preview.revision, queued);
-        preview.update(Some((1, suggestion_view(" and why", &settings()), Anchor::default(), Appearance::default())));
+        preview.update(Some((1, suggestion_view(" and why", Default::default(), &settings()), Anchor::default(), Appearance::default())));
         assert_ne!(preview.revision, queued);
     }
 
@@ -1677,6 +1733,61 @@ mod tests {
         f.after = "\r\n\r\n## What I worked on".into();
         let style = misa_writing::settings::SuggestionStyle::Inline;
         assert_eq!(overlay::ghost_mode(style, " and why", &anchor_of(&f)), overlay::GhostMode::Inline);
+    }
+
+    #[test]
+    fn a_field_grows_only_when_more_text_made_it_wider() {
+        let framed = |before: &str, y: f64, width: f64| FocusedField {
+            frame: Some(typing::ScreenRect { x: 90.0, y, width, height: 30.0 }),
+            ..field(1, before)
+        };
+        let old = framed("Check", 174.0, 70.0);
+        assert!(grew(&old, &framed("Check that", 174.0, 130.0)));
+        assert!(grew(&framed("", 174.0, 20.0), &old));
+        assert!(!grew(&old, &framed("Check that", 174.0, 70.0)), "a fixed width");
+        assert!(!grew(&old, &framed("Check", 174.0, 130.0)), "a resized window");
+        assert!(!grew(&framed("", 174.0, 20.0), &framed("Hello", 422.0, 806.0)), "another field");
+        assert!(!grew(&old, &field(1, "Check that")), "no frame");
+        let beside = FocusedField { frame: Some(typing::ScreenRect { x: 400.0, y: 174.0, width: 300.0, height: 30.0 }), ..field(1, "Hello") };
+        assert!(!grew(&framed("", 174.0, 20.0), &beside), "a wider field on the same row");
+        let centred = FocusedField { frame: Some(typing::ScreenRect { x: 60.0, y: 174.0, width: 130.0, height: 30.0 }), ..field(1, "Check that") };
+        assert!(grew(&old, &centred), "centred text grows to both sides");
+        // It counts as growing until more text no longer widens it.
+        assert!(still_grows(&old, &framed("Che", 174.0, 40.0)), "text taken out");
+        assert!(still_grows(&old, &framed("Check ", 174.0, 70.0)), "a space the box does not show");
+        assert!(!still_grows(&old, &framed("Check that", 174.0, 70.0)), "at its widest");
+        assert!(!still_grows(&old, &framed("Hello", 422.0, 806.0)), "another field");
+        let taller = FocusedField { frame: Some(typing::ScreenRect { x: 90.0, y: 174.0, width: 70.0, height: 60.0 }), ..field(1, "Check") };
+        assert!(!still_grows(&old, &taller), "it wraps now");
+    }
+
+    #[test]
+    fn nothing_is_asked_for_by_itself_where_nothing_could_be_drawn() {
+        let shown = anchor_of(&FocusedField { caret: Some(typing::ScreenRect { x: 1.0, y: 1.0, width: 0.0, height: 16.0 }), ..field(1, "a") });
+        let guessed = Anchor { estimated: true, ..shown };
+        assert!(drawable(SuggestionStyle::Inline, &shown));
+        assert!(!drawable(SuggestionStyle::Inline, &guessed));
+        assert!(drawable(SuggestionStyle::Label, &guessed));
+        assert!(drawable(SuggestionStyle::Inline, &Anchor { empty: true, ..guessed }));
+        assert!(!drawable(SuggestionStyle::Inline, &Anchor { same_line: true, ..shown }));
+    }
+
+    #[test]
+    fn a_text_field_is_one_line_and_a_text_area_wraps() {
+        assert_eq!(anchor_of(&field(1, "a")).shape, FieldShape::Wraps);
+        assert_eq!(anchor_of(&FocusedField { role: "AXTextField".into(), ..field(1, "a") }).shape, FieldShape::OneLine);
+    }
+
+    #[test]
+    fn a_search_field_is_a_lookup_and_a_writing_field_is_not() {
+        for (purpose, lookup) in [
+            (typing::Purpose::Search, true),
+            (typing::Purpose::Address, true),
+            (typing::Purpose::Prose, false),
+            (typing::Purpose::Unknown, false),
+        ] {
+            assert_eq!(facts_of(&FocusedField { purpose, ..field(1, "a") }).lookup, lookup, "{purpose:?}");
+        }
     }
 
     #[test]
@@ -1694,11 +1805,11 @@ mod tests {
     fn a_suggestion_names_the_accept_key_only_while_the_hint_is_on() {
         let mut s = settings();
         assert_eq!(
-            suggestion_view("world", &s),
-            View::Suggestion { text: "world".into(), accept_key: Some("Tab".into()) }
+            suggestion_view("world", Default::default(), &s),
+            View::Suggestion { text: "world".into(), accept_key: Some("Tab".into()), style: Default::default() }
         );
         s.appearance.accept_hint = false;
-        assert_eq!(suggestion_view("world", &s), View::Suggestion { text: "world".into(), accept_key: None });
+        assert_eq!(suggestion_view("world", Default::default(), &s), View::Suggestion { text: "world".into(), accept_key: None, style: Default::default() });
     }
 
     #[test]

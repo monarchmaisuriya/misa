@@ -568,6 +568,8 @@ pub struct CompletionLimits {
     pub max_tokens: u32,
     /// Ollama's `stop`: generation ends before any of these.
     pub stop: Vec<String>,
+    /// Ollama's `temperature`. At 0 the same prompt gives the same reply.
+    pub temperature: f32,
     /// The whole request is dropped after this long.
     pub timeout: Duration,
     /// Ollama's `keep_alive`: how long the model stays in memory after this
@@ -598,7 +600,7 @@ pub async fn ollama_complete(
         .timeout(limits.timeout)
         .build()
         .map_err(|e| format!("building the HTTP client: {e}"))?;
-    let mut options = serde_json::json!({ "num_predict": limits.max_tokens });
+    let mut options = serde_json::json!({ "num_predict": limits.max_tokens, "temperature": limits.temperature });
     if !limits.stop.is_empty() {
         options["stop"] = serde_json::json!(limits.stop);
     }
@@ -1253,6 +1255,7 @@ pub(crate) mod tests {
         let limits = CompletionLimits {
             max_tokens: 24,
             stop: vec!["\n".to_string()],
+            temperature: 0.0,
             timeout: Duration::from_secs(5),
             keep_loaded: None,
         };
@@ -1267,7 +1270,7 @@ pub(crate) mod tests {
                 "prompt": "Hello",
                 "stream": true,
                 "think": false,
-                "options": { "num_predict": 24, "stop": ["\n"] }
+                "options": { "num_predict": 24, "temperature": 0.0, "stop": ["\n"] }
             })
         );
     }
@@ -1284,6 +1287,7 @@ pub(crate) mod tests {
         let limits = CompletionLimits {
             max_tokens: 8,
             stop: Vec::new(),
+            temperature: 0.0,
             timeout: Duration::from_secs(5),
             keep_loaded: Some(Duration::from_secs(1_800)),
         };
@@ -1306,18 +1310,18 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let limits =
-            CompletionLimits { max_tokens: 8, stop: Vec::new(), timeout: Duration::from_millis(200), keep_loaded: None };
+            CompletionLimits { max_tokens: 8, stop: Vec::new(), temperature: 0.0, timeout: Duration::from_millis(200), keep_loaded: None };
         let fault = ollama_complete(port, "llama3.2", "Hello", &limits, &mut |_| {}).await.unwrap_err();
         assert!(!fault.setup && fault.message.contains("did not answer within 200 ms"), "{}", fault.message);
         drop(listener);
 
         let (port, _server) = fake_ollama_status("404 Not Found", serde_json::json!({ "error": "model not found" })).await;
         let limits =
-            CompletionLimits { max_tokens: 8, stop: Vec::new(), timeout: Duration::from_secs(5), keep_loaded: None };
+            CompletionLimits { max_tokens: 8, stop: Vec::new(), temperature: 0.0, timeout: Duration::from_secs(5), keep_loaded: None };
         let fault = ollama_complete(port, "nope", "Hello", &limits, &mut |_| {}).await.unwrap_err();
         assert!(fault.setup && fault.message.contains("no model named nope"), "{}", fault.message);
 
-        let zero = CompletionLimits { max_tokens: 0, stop: Vec::new(), timeout: Duration::from_secs(5), keep_loaded: None };
+        let zero = CompletionLimits { max_tokens: 0, stop: Vec::new(), temperature: 0.0, timeout: Duration::from_secs(5), keep_loaded: None };
         assert!(ollama_complete(port, "m", "Hello", &zero, &mut |_| {}).await.unwrap_err().message.contains("max_tokens"));
     }
 

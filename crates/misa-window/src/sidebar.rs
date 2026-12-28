@@ -1,5 +1,6 @@
-//! The window's one sidebar: the pages, the saved chats, the settings pages,
-//! and Misa's recording state with its Start or Stop button.
+//! The window's one sidebar. On a daily page it lists the daily pages and the
+//! saved chats; on a settings page, the settings pages with Back and a search.
+//! Both end with Misa's recording state and its Start or Stop button.
 
 use crate::app::{hidden, Chats, FooterAction, Nav, Section};
 use crate::recorder::ChatSummary;
@@ -8,6 +9,7 @@ use crate::ui::sidenav::{
     SidenavGroupLabel, SidenavHeader, SidenavMenu, SidenavMenuAction, SidenavMenuButton, SidenavMenuItem,
     SidenavMenuSub, SidenavMenuSubButton, SidenavMenuSubItem, SidenavTrigger,
 };
+use crate::ui::input::Input;
 use dioxus::prelude::*;
 
 const NEW_CHAT: &str = "New chat";
@@ -16,8 +18,8 @@ const NEW_CHAT: &str = "New chat";
 #[derive(Clone, Debug, PartialEq)]
 pub struct SidebarState {
     pub nav: Nav,
-    /// True while the settings pages are listed under Settings.
-    pub settings_menu: bool,
+    /// Each setting's page and label, for the settings search.
+    pub settings_words: Vec<(Section, String)>,
     pub plugins_off: Vec<String>,
     pub recording: bool,
     pub footer_text: String,
@@ -67,6 +69,10 @@ fn SectionIcon(section: Section) -> Element {
         Section::Models => rsx! { icons::Cpu { class } },
         Section::Agents => rsx! { icons::Bot { class } },
         Section::Writing => rsx! { icons::PenLine { class } },
+        Section::WritingAids => rsx! { icons::SpellCheck { class } },
+        Section::WritingSelection => rsx! { icons::TextSelect { class } },
+        Section::WritingKeys => rsx! { icons::Keyboard { class } },
+        Section::WritingApps => rsx! { icons::AppWindow { class } },
         Section::Plugins => rsx! { icons::Puzzle { class } },
         Section::Health => rsx! { icons::Wrench { class } },
         Section::AssistHistory => rsx! { icons::Clock { class } },
@@ -96,11 +102,141 @@ fn unreadable_note(count: usize) -> Option<String> {
     }
 }
 
+/// The settings pages a search finds, each with the settings on it that match.
+/// Every typed word must be in the page's name or in the setting's label.
+fn search(typed: &str, pages: &[Section], words: &[(Section, String)]) -> Vec<(Section, Vec<String>)> {
+    let typed = typed.to_lowercase();
+    let holds = |text: &str| {
+        let text = text.to_lowercase();
+        typed.split_whitespace().all(|word| text.contains(word))
+    };
+    pages
+        .iter()
+        .filter_map(|page| {
+            let settings: Vec<String> =
+                words.iter().filter(|(on, label)| on == page && holds(label)).map(|(_, label)| label.clone()).collect();
+            (holds(page.name()) || !settings.is_empty()).then_some((*page, settings))
+        })
+        .collect()
+}
+
+const SHOW_OPEN_PAGE: &str =
+    r#"document.querySelector('[data-name="SidenavContent"] [aria-current="page"]')?.scrollIntoView({ block: "nearest" });"#;
+
+/// The sidebar on a settings page. Back and the search stay in place while
+/// the list scrolls.
+#[component]
+fn SettingsList(
+    open: Section,
+    plugins_off: Vec<String>,
+    words: Vec<(Section, String)>,
+    on_show: EventHandler<Section>,
+    on_back: EventHandler<()>,
+) -> Element {
+    let mut typed = use_signal(String::new);
+    // The list can be longer than the window, and the open page far down it.
+    use_effect(|| {
+        document::eval(SHOW_OPEN_PAGE);
+    });
+    let shown = |section: &Section| !hidden(*section, &plugins_off);
+    let pages: Vec<Section> = Section::settings().filter(shown).collect();
+    let query = typed().trim().to_string();
+    let found = (!query.is_empty()).then(|| search(&query, &pages, &words));
+    rsx! {
+        SidenavGroup { class: "shrink-0",
+            SidenavGroupContent {
+                SidenavMenu {
+                    SidenavMenuItem {
+                        SidenavMenuButton { title: "Back", onclick: move |_| on_back.call(()),
+                            icons::ArrowLeft { class: "size-4 shrink-0" }
+                            span { class: "truncate", "Back" }
+                        }
+                    }
+                }
+                div {
+                    class: "pt-2 group-data-[collapsible=Icon]:hidden",
+                    onkeydown: move |event: KeyboardEvent| {
+                        if event.key() == Key::Escape {
+                            if typed.peek().is_empty() { on_back.call(()) } else { typed.set(String::new()) }
+                        }
+                    },
+                    label { r#for: "settings-search", class: "sr-only", "Search settings" }
+                    Input {
+                        id: "settings-search",
+                        class: "h-8",
+                        placeholder: "Search settings",
+                        value: typed(),
+                        oninput: move |event: FormEvent| typed.set(event.value()),
+                    }
+                }
+            }
+        }
+        SidenavContent {
+            if let Some(found) = found {
+                SidenavGroup {
+                    SidenavGroupContent {
+                        if found.is_empty() {
+                            p { role: "status", class: "px-2 py-1 text-xs text-muted-foreground [overflow-wrap:anywhere]", "No settings match “{query}”." }
+                        }
+                        SidenavMenu {
+                            for (section, settings) in found {
+                                SidenavMenuItem { key: "{section.argument()}",
+                                    PageButton { section, open, on_show }
+                                    if !settings.is_empty() {
+                                        SidenavMenuSub {
+                                            for label in settings {
+                                                SidenavMenuSubItem { key: "{label}",
+                                                    SidenavMenuSubButton { onclick: move |_| on_show.call(section),
+                                                        span { class: "truncate", title: "{label}", "{label}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (title, sections) in Section::SETTINGS {
+                    SidenavGroup { key: "{title}",
+                        SidenavGroupLabel { "{title}" }
+                        SidenavGroupContent {
+                            SidenavMenu {
+                                for section in sections.iter().copied().filter(shown) {
+                                    SidenavMenuItem { key: "{section.argument()}",
+                                        PageButton { section, open, on_show }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PageButton(section: Section, open: Section, on_show: EventHandler<Section>) -> Element {
+    rsx! {
+        SidenavMenuButton {
+            title: section.name(),
+            aria_current: if open == section { "page" } else { "false" },
+            onclick: move |_| on_show.call(section),
+            SectionIcon { section }
+            span { class: "truncate", "{section.name()}" }
+        }
+    }
+}
+
 #[component]
 pub fn Sidebar(
     state: SidebarState,
     on_show: EventHandler<Section>,
     on_settings: EventHandler<()>,
+    on_back: EventHandler<()>,
     on_new_chat: EventHandler<()>,
     on_open_chat: EventHandler<String>,
     on_delete_chat: EventHandler<ChatRemoval>,
@@ -112,7 +248,7 @@ pub fn Sidebar(
     let chat_on = !hidden(Section::Chat, &state.plugins_off);
     let on_chat_page = state.nav.open == Section::Chat;
     let daily = Section::DAILY.into_iter().filter(|section| !hidden(*section, &state.plugins_off));
-    let settings = Section::SETTINGS.into_iter().filter(|section| !hidden(*section, &state.plugins_off));
+    let in_settings = state.nav.open.is_settings();
     let (chat_rows, unreadable): (Vec<ChatSummary>, usize) = match &state.chats {
         Chats::List(list) => (list.chats.clone(), list.unreadable),
         _ => (Vec::new(), 0),
@@ -162,123 +298,112 @@ pub fn Sidebar(
                     }
                 }
             }
-            SidenavContent {
-                SidenavGroup {
-                    SidenavGroupContent {
-                        SidenavMenu {
-                            for section in daily {
-                                SidenavMenuItem { key: "{section.argument()}",
-                                    SidenavMenuButton {
-                                        title: format!("{}  ⌘{}", section.name(), key(section)),
-                                        aria_current: if state.nav.open == section { "page" } else { "false" },
-                                        onclick: move |_| on_show.call(section),
-                                        SectionIcon { section }
-                                        span { class: "truncate", "{section.name()}" }
-                                    }
-                                }
-                            }
-                            SidenavMenuItem {
-                                SidenavMenuButton {
-                                    title: "Settings  ⌘,",
-                                    aria_current: if state.nav.open.is_settings() && !(open && state.settings_menu) { "page" } else { "false" },
-                                    onclick: move |_| on_settings.call(()),
-                                    icons::Settings { class: "size-4 shrink-0" }
-                                    span { class: "flex-1 truncate", "Settings" }
-                                    icons::ChevronRight {
-                                        class: if state.settings_menu { "size-4 shrink-0 rotate-90 transition-transform" } else { "size-4 shrink-0 transition-transform" },
-                                    }
-                                }
-                                // Collapsed to icons there is no room for the list.
-                                if state.settings_menu && open {
-                                    SidenavMenuSub {
-                                        for section in settings {
-                                            SidenavMenuSubItem { key: "{section.argument()}",
-                                                SidenavMenuSubButton {
-                                                    aria_current: if state.nav.open == section { "page" } else { "false" },
-                                                    onclick: move |_| on_show.call(section),
-                                                    SectionIcon { section }
-                                                    span { class: "truncate", "{section.name()}" }
-                                                }
-                                            }
+            if in_settings {
+                SettingsList {
+                    open: state.nav.open,
+                    plugins_off: state.plugins_off.clone(),
+                    words: state.settings_words.clone(),
+                    on_show,
+                    on_back,
+                }
+            } else {
+                SidenavContent {
+                    SidenavGroup {
+                        SidenavGroupContent {
+                            SidenavMenu {
+                                for section in daily {
+                                    SidenavMenuItem { key: "{section.argument()}",
+                                        SidenavMenuButton {
+                                            title: format!("{}  ⌘{}", section.name(), key(section)),
+                                            aria_current: if state.nav.open == section { "page" } else { "false" },
+                                            onclick: move |_| on_show.call(section),
+                                            SectionIcon { section }
+                                            span { class: "truncate", "{section.name()}" }
                                         }
+                                    }
+                                }
+                                SidenavMenuItem {
+                                    SidenavMenuButton { title: "Settings  ⌘,", onclick: move |_| on_settings.call(()),
+                                        icons::Settings { class: "size-4 shrink-0" }
+                                        span { class: "truncate", "Settings" }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                if chat_on && !matches!(state.chats, Chats::NotRunning) {
-                    SidenavGroup { class: "group-data-[collapsible=Icon]:hidden",
-                        SidenavGroupLabel { "Chats" }
-                        if deleting {
-                            p { role: "status", class: "px-2 text-sm", "Deleting chat…" }
-                        }
-                        for request in review.into_iter() {
-                            div { key: "{request.ticket}", class: "min-w-0 text-sm [overflow-wrap:anywhere]",
-                                crate::parts::Confirm {
-                                    question: "Delete “{request.chat.title}” and its messages? This cannot be undone.",
-                                    return_focus: "delete-chat-{request.chat.id}",
-                                    yes: "Delete chat", yes_name: "Confirm deletion of {request.chat.title}",
-                                    destructive: true,
-                                    on_cancel: {
-                                        let ticket=request.ticket;
-                                        move |_| {
-                                            if pending.peek().as_ref().is_some_and(|r|r.ticket==ticket) { pending.set(None); }
-                                        }
-                                    },
-                                    on_yes: move |_| {
-                                        if pending.peek().as_ref() == Some(&request) {
-                                            pending.set(None);
-                                            on_delete_chat.call(request.clone());
+                    if chat_on && !matches!(state.chats, Chats::NotRunning) {
+                        SidenavGroup { class: "group-data-[collapsible=Icon]:hidden",
+                            SidenavGroupLabel { "Chats" }
+                            if deleting {
+                                p { role: "status", class: "px-2 text-sm", "Deleting chat…" }
+                            }
+                            for request in review.into_iter() {
+                                div { key: "{request.ticket}", class: "min-w-0 text-sm [overflow-wrap:anywhere]",
+                                    crate::parts::Confirm {
+                                        question: "Delete “{request.chat.title}” and its messages? This cannot be undone.",
+                                        return_focus: "delete-chat-{request.chat.id}",
+                                        yes: "Delete chat", yes_name: "Confirm deletion of {request.chat.title}",
+                                        destructive: true,
+                                        on_cancel: {
+                                            let ticket=request.ticket;
+                                            move |_| {
+                                                if pending.peek().as_ref().is_some_and(|r|r.ticket==ticket) { pending.set(None); }
+                                            }
+                                        },
+                                        on_yes: move |_| {
+                                            if pending.peek().as_ref() == Some(&request) {
+                                                pending.set(None);
+                                                on_delete_chat.call(request.clone());
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        SidenavGroupContent {
-                            if let Some(note) = note {
-                                p { class: "px-2 py-1 text-xs text-muted-foreground", "{note}" }
-                            }
-                            SidenavMenu {
-                                for chat in chat_rows {
-                                    SidenavMenuItem { key: "{chat.id}",
-                                        SidenavMenuButton {
-                                            class: "pr-8",
-                                            title: chat.title.clone(),
-                                            aria_current: if on_chat_page && state.open_chat.as_deref() == Some(chat.id.as_str()) { "page" } else { "false" },
-                                            onclick: {
-                                                let id = chat.id.clone();
-                                                move |_| on_open_chat.call(id.clone())
-                                            },
-                                            icons::MessageSquare { class: "size-4 shrink-0" }
-                                            span { class: "flex-1 truncate", "{chat.title}" }
-                                            if let Some(status) = &chat.objective_status {
-                                                span { class: "shrink-0 text-xs text-muted-foreground", "Goal · {status}" }
-                                            }
-                                            if chat.answering {
-                                                span { class: "shrink-0 text-xs text-muted-foreground", "Answering" }
-                                            }
-                                        }
-                                        if !deleting && chat.objective_status.is_none() && !chat.id.starts_with("goal-") {
-                                            SidenavMenuAction {
-                                                id: "delete-chat-{chat.id}",
-                                                show_on_hover: true,
-                                                aria_label: format!("Delete chat {}", chat.title),
+                            SidenavGroupContent {
+                                if let Some(note) = note {
+                                    p { class: "px-2 py-1 text-xs text-muted-foreground", "{note}" }
+                                }
+                                SidenavMenu {
+                                    for chat in chat_rows {
+                                        SidenavMenuItem { key: "{chat.id}",
+                                            SidenavMenuButton {
+                                                class: "pr-8",
+                                                title: chat.title.clone(),
+                                                aria_current: if on_chat_page && state.open_chat.as_deref() == Some(chat.id.as_str()) { "page" } else { "false" },
                                                 onclick: {
-                                                    let selected=state.open_chat.clone();
-                                                    let chat=chat.clone();
-                                                    move |_| pending.set(Some(ChatRemoval {
-                                                        ticket:uuid::Uuid::new_v4(),chat:chat.clone(),nav,new_chat_asked,selected:selected.clone()
-                                                    }))
+                                                    let id = chat.id.clone();
+                                                    move |_| on_open_chat.call(id.clone())
                                                 },
-                                                icons::Trash2 { class: "size-4" }
+                                                icons::MessageSquare { class: "size-4 shrink-0" }
+                                                span { class: "flex-1 truncate", "{chat.title}" }
+                                                if let Some(status) = &chat.objective_status {
+                                                    span { class: "shrink-0 text-xs text-muted-foreground", "Goal · {status}" }
+                                                }
+                                                if chat.answering {
+                                                    span { class: "shrink-0 text-xs text-muted-foreground", "Answering" }
+                                                }
+                                            }
+                                            if !deleting && chat.objective_status.is_none() && !chat.id.starts_with("goal-") {
+                                                SidenavMenuAction {
+                                                    id: "delete-chat-{chat.id}",
+                                                    show_on_hover: true,
+                                                    aria_label: format!("Delete chat {}", chat.title),
+                                                    onclick: {
+                                                        let selected=state.open_chat.clone();
+                                                        let chat=chat.clone();
+                                                        move |_| pending.set(Some(ChatRemoval {
+                                                            ticket:uuid::Uuid::new_v4(),chat:chat.clone(),nav,new_chat_asked,selected:selected.clone()
+                                                        }))
+                                                    },
+                                                    icons::Trash2 { class: "size-4" }
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            if let Some(note) = unreadable_note(unreadable) {
-                                p { class: "px-2 py-1 text-xs text-muted-foreground", "{note}" }
+                                if let Some(note) = unreadable_note(unreadable) {
+                                    p { class: "px-2 py-1 text-xs text-muted-foreground", "{note}" }
+                                }
                             }
                         }
                     }
@@ -333,7 +458,7 @@ mod tests {
                 SidenavWrapper { default_open: true,
                     Sidebar {
                         state: state(),
-                        on_show: |_| {}, on_settings: |_| {}, on_open_chat: |_| {},
+                        on_show: |_| {}, on_settings: |_| {}, on_back: |_| {}, on_open_chat: |_| {},
                         on_new_chat: |_| {}, on_footer: |_| {},
                         on_delete_chat: move |request: ChatRemoval| removed.borrow_mut().push(request.chat.id)
                     }
@@ -388,7 +513,10 @@ mod tests {
     fn state() -> SidebarState {
         SidebarState {
             nav: Nav::starting(None),
-            settings_menu: false,
+            settings_words: vec![
+                (Section::Writing, "Suggestion strength".into()),
+                (Section::WritingAids, "Offer typo fixes".into()),
+            ],
             plugins_off: Vec::new(),
             recording: true,
             footer_text: "Recording".into(),
@@ -418,6 +546,7 @@ mod tests {
                     state: props.state,
                     on_show: |_| {},
                     on_settings: |_| {},
+                    on_back: |_| {},
                     on_new_chat: |_| {},
                     on_open_chat: |_| {},
                     on_delete_chat: |_| {},
@@ -542,47 +671,98 @@ mod tests {
 
     #[test]
     fn a_page_whose_plugin_is_off_has_no_row() {
-        let off = |plugins: &[&str]| SidebarState {
-            nav: Nav::starting(Some(Section::Timeline)),
-            settings_menu: true,
-            plugins_off: plugins.iter().map(|plugin| plugin.to_string()).collect(),
-            ..state()
+        let off = |open: Section, plugins: &[&str]| {
+            let plugins_off = plugins.iter().map(|plugin| plugin.to_string()).collect();
+            html(SidebarState { nav: Nav::starting(Some(open)), plugins_off, ..state() }, true)
         };
-        let chat_off = html(off(&["chat"]), true);
+        let chat_off = off(Section::Timeline, &["chat"]);
         assert!(!chat_off.contains(">Chat</span>"));
         assert!(!chat_off.contains(">Chats<"));
         assert!(!chat_off.contains("aria-label=\"New chat\""));
         assert!(!chat_off.contains("Delete chat"));
         assert!(chat_off.contains(">Notes</span>"));
-        assert!(!html(off(&["notes"]), true).contains(">Notes</span>"));
-        let models_off = html(off(&["models"]), true);
+        assert!(!off(Section::Timeline, &["notes"]).contains(">Notes</span>"));
+        let models_off = off(Section::App, &["models"]);
         assert!(!models_off.contains(">AI models</span>"));
         assert!(models_off.contains(">Agents</span>"));
-        assert!(html(off(&[]), true).contains(">AI models</span>"));
+        assert!(off(Section::App, &[]).contains(">AI models</span>"));
     }
 
     #[test]
-    fn settings_lists_its_pages_only_while_opened() {
-        // The footer says something no settings page is called.
-        let state = || SidebarState { footer_text: "In a call".into(), ..state() };
-        let closed = html(SidebarState { nav: Nav::starting(Some(Section::Agents)), ..state() }, true);
-        for section in Section::SETTINGS {
-            assert!(!closed.contains(&format!(">{}</span>", section.name())), "{section:?}");
+    fn the_open_page_alone_decides_which_list_the_sidebar_shows() {
+        for section in Section::all() {
+            let shown = html(SidebarState { nav: Nav::starting(Some(section)), ..state() }, true);
+            let settings = section.is_settings();
+            assert_eq!(shown.contains("id=\"settings-search\""), settings, "{section:?}");
+            assert_eq!(shown.contains(">Back</span>"), settings, "{section:?}");
+            assert_eq!(shown.contains(">Timeline</span>"), !settings, "{section:?}");
+            assert_eq!(shown.contains(">Chats<"), !settings, "{section:?}");
+            assert_eq!(current(&shown).first().map(String::as_str), Some(section.name()), "{section:?}");
         }
-        // Closed, the Settings row itself is the open page.
-        assert_eq!(current(&closed), ["Settings"]);
+        let listed = html(SidebarState { nav: Nav::starting(Some(Section::Agents)), footer_text: "In a call".into(), ..state() }, true);
+        let at: Vec<usize> = Section::settings().map(|page| listed.find(&format!(">{}</span>", page.name())).unwrap()).collect();
+        assert!(at.is_sorted(), "{at:?}");
+        for (title, _) in Section::SETTINGS {
+            assert!(listed.contains(&format!(">{title}</div>")), "{title}");
+        }
+        // Back and the search are above the part that scrolls.
+        let (fixed, _) = listed.split_once("data-name=\"SidenavContent\"").unwrap();
+        assert!(fixed.contains(">Back</span>") && fixed.contains("id=\"settings-search\""));
+        // Collapsed to icons every page still has its name.
+        let icons = html(SidebarState { nav: Nav::starting(Some(Section::Agents)), ..state() }, false);
+        assert!(icons.contains("title=\"Back\"") && icons.contains("title=\"Writing keys\""));
+    }
 
-        let opened = SidebarState { nav: Nav::starting(Some(Section::Agents)), settings_menu: true, ..state() };
-        let listed = html(opened.clone(), true);
-        let mut last = 0;
-        for section in Section::SETTINGS {
-            let at = listed.find(&format!(">{}</span>", section.name())).unwrap_or_else(|| panic!("{section:?}"));
-            assert!(at > last, "{section:?} is out of order");
-            last = at;
+    #[test]
+    fn back_and_a_settings_page_each_ask_for_their_own_page() {
+        use crate::app::shared_sample::activate;
+        use dioxus::core::{AttributeValue, Mutation};
+        use dioxus::html::{set_event_converter, SerializedHtmlEventConverter};
+        use std::{cell::RefCell, rc::Rc};
+        type Asked = Rc<RefCell<Vec<String>>>;
+        fn fixture() -> Element {
+            let (shown, back) = (use_context::<Asked>(), use_context::<Asked>());
+            rsx! {
+                SidenavWrapper { default_open: true,
+                    Sidebar {
+                        state: SidebarState { nav: Nav::starting(Some(Section::Agents)), ..state() },
+                        on_show: move |section: Section| shown.borrow_mut().push(section.argument().into()),
+                        on_back: move |_| back.borrow_mut().push("back".into()),
+                        on_settings: |_| {}, on_open_chat: |_| {}, on_new_chat: |_| {}, on_footer: |_| {}, on_delete_chat: |_| {}
+                    }
+                }
+            }
         }
-        assert_eq!(current(&listed), ["Agents"]);
-        // Collapsed to icons the list is hidden, so the Settings icon carries the mark.
-        assert_eq!(current(&html(opened, false)), ["Settings"]);
+        set_event_converter(Box::new(SerializedHtmlEventConverter));
+        let asked = Asked::default();
+        let mut dom = VirtualDom::new(fixture);
+        dom.insert_any_root_context(Box::new(asked.clone()));
+        let first = dom.rebuild_to_vec();
+        let titled = |title: &str| {
+            first.edits.iter().find_map(|edit| match edit {
+                Mutation::SetAttribute { name: "title", value: AttributeValue::Text(text), id, .. } if text == title => Some(*id),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{title}"))
+        };
+        activate(&mut dom, titled("Writing keys"));
+        activate(&mut dom, titled("Back"));
+        assert_eq!(*asked.borrow(), ["writing-keys", "back"]);
+    }
+
+    #[test]
+    fn a_settings_search_finds_pages_and_the_settings_on_them() {
+        let pages: Vec<Section> = Section::settings().collect();
+        let words = state().settings_words;
+        assert_eq!(search("strength", &pages, &words), [(Section::Writing, vec!["Suggestion strength".to_string()])]);
+        assert_eq!(search("STRENGTH sugg", &pages, &words).len(), 1);
+        assert_eq!(search("agents", &pages, &words), [(Section::Agents, Vec::new())]);
+        assert_eq!(search("typo", &pages, &words), [(Section::WritingAids, vec!["Offer typo fixes".to_string()])]);
+        assert!(search("zebra", &pages, &words).is_empty());
+        assert!(search("strength", &[Section::App], &words).is_empty(), "a hidden page is not found");
+        for typed in ["opacity", "strength"] {
+            let found = search(typed, &pages, &crate::pages::writing::search_words());
+            assert_eq!(found.first().map(|(page, _)| *page), Some(Section::Writing), "{typed}");
+        }
     }
 
     #[test]

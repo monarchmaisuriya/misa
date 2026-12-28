@@ -64,7 +64,7 @@ impl Default for Suggestions {
             model: String::new(),
             max_words: 12,
             draft_max_words: 80,
-            delay_ms: 350,
+            delay_ms: 150,
             min_chars: 3,
             in_middle_of_line: true,
             in_terminals: false,
@@ -831,5 +831,12 @@ mod tests {
         assert_eq!(settings.apps.mode, AppsMode::OnlyListed);
         assert_eq!(settings.apps.rules["com.x"].insert, Insert::Paste);
         assert!(WritingSettings::from_toml("[battery]\non_battery = \"never\"\n").is_err());
+    }
+
+    #[test]
+    fn a_new_file_waits_150_ms_and_a_saved_wait_is_kept() {
+        assert_eq!(WritingSettings::default().suggestions.delay_ms, 150);
+        let saved: WritingSettings = toml::from_str("[suggestions]\ndelay_ms = 350\n").unwrap();
+        assert_eq!(saved.suggestions.delay_ms, 350);
     }
 }

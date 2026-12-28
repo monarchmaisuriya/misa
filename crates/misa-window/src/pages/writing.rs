@@ -1,5 +1,5 @@
-//! The Writing page: every writing help setting, its state, and the things
-//! done at once (pause, add-ons, counts, what Misa learned).
+//! The five writing help pages: every setting, its state, and the things done
+//! at once (pause, add-ons, counts, what Misa learned). They share one state.
 //!
 //! Settings are edited as one object and saved whole, as soon as one changes.
 //! Misa checks them and either saves all of them or refuses with the setting
@@ -46,6 +46,8 @@ pub struct Field {
     pub kind: Kind,
     /// Drawn beside the label.
     pub icon: Option<IconType>,
+    /// Kept under Advanced, closed until it is opened.
+    pub advanced: bool,
 }
 
 /// One section of the settings, in page order.
@@ -53,6 +55,8 @@ pub struct Field {
 pub struct Part {
     /// The section's name in the settings object.
     pub name: &'static str,
+    /// The page that shows it.
+    pub page: Section,
     pub title: &'static str,
     pub icon: IconType,
     pub about: &'static str,
@@ -60,11 +64,15 @@ pub struct Part {
 }
 
 const fn field(path: &'static str, label: &'static str, hint: &'static str, kind: Kind) -> Field {
-    Field { path, label, hint, kind, icon: None }
+    Field { path, label, hint, kind, icon: None, advanced: false }
 }
 
 const fn with_icon(icon: IconType, field: Field) -> Field {
     Field { icon: Some(icon), ..field }
+}
+
+const fn advanced(field: Field) -> Field {
+    Field { advanced: true, ..field }
 }
 
 const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
@@ -74,24 +82,26 @@ const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
 pub const PARTS: [Part; 15] = [
     Part {
         name: "suggestions",
+        page: Section::Writing,
         title: "Suggestions",
         icon: IconType::Sparkles,
         about: "Misa suggests the next words as you type, in any app.",
         fields: &[
-            field("/suggestions/enabled", "Suggest as I type", "Shows the next words in grey at the cursor.", Kind::Switch),
+            field("/suggestions/enabled", "Suggest as I type", "Shows the next words in faint text at the cursor.", Kind::Switch),
             field("/suggestions/model", "Suggestion model", "The Ollama model that writes suggestions. Without one, no suggestions appear.", Kind::Text),
             field("/suggestions/max_words", "Suggestion length", "The most words in one suggestion.", number(1, 40, "words")),
             field("/suggestions/draft_max_words", "Longer draft length", "The most words when you ask for a longer draft.", number(20, 300, "words")),
-            field("/suggestions/delay_ms", "Wait before suggesting", "How long you stop typing before Misa suggests.", number(100, 2_000, "ms")),
-            field("/suggestions/min_chars", "Characters before suggesting", "How much text must be before the cursor.", number(1, 50, "characters")),
-            field("/suggestions/in_middle_of_line", "Suggest in the middle of a line", "Also suggests when text follows the cursor on the same line.", Kind::Switch),
-            field("/suggestions/in_terminals", "Suggest in terminals", "Also suggests in the apps listed as terminals under Privacy.", Kind::Switch),
+            advanced(field("/suggestions/delay_ms", "Wait before suggesting", "How long you stop typing before Misa suggests.", number(100, 2_000, "ms"))),
+            advanced(field("/suggestions/min_chars", "Characters before suggesting", "How much text must be before the cursor.", number(1, 50, "characters"))),
+            field("/suggestions/in_middle_of_line", "Suggest in the middle of a line", "Works with the Label style, because inline text would cover the words after the cursor. The Suggest now key works with either style.", Kind::Switch),
+            field("/suggestions/in_terminals", "Suggest in terminals", "Also suggests in the apps listed as terminals in Writing apps.", Kind::Switch),
             field("/suggestions/pause_minutes", "Pause in one app for", "How long the pause key stops suggestions in the app you are in.", number(1, 240, "minutes")),
-            field("/suggestions/timeout_ms", "Give up after", "How long Misa waits for the model before it drops a suggestion.", number(1_000, 30_000, "ms")),
+            advanced(field("/suggestions/timeout_ms", "Give up after", "How long Misa waits for the model before it drops a suggestion.", number(1_000, 30_000, "ms"))),
         ],
     },
     Part {
         name: "appearance",
+        page: Section::Writing,
         title: "Look",
         icon: IconType::Paintbrush,
         about: "How a suggestion and the action bar are drawn at the cursor.",
@@ -143,6 +153,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "typos",
+        page: Section::WritingAids,
         title: "Typos",
         icon: IconType::SpellCheck,
         about: "",
@@ -154,6 +165,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "emoji",
+        page: Section::WritingAids,
         title: "Emoji",
         icon: IconType::Smile,
         about: "",
@@ -164,13 +176,15 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "snippets",
+        page: Section::WritingAids,
         title: "Snippets",
         icon: IconType::Scissors,
         about: "",
-        fields: &[field("/snippets/triggers", "Expand snippet triggers", "Typing a snippet's trigger, for example ;addr, puts in its text. Triggers are set with the snippets, in Settings.", Kind::Switch)],
+        fields: &[field("/snippets/triggers", "Expand snippet triggers", "Typing a snippet's trigger, for example ;addr, puts in its text. Triggers are set with the snippets, in Notes and memory.", Kind::Switch)],
     },
     Part {
         name: "context",
+        page: Section::WritingApps,
         title: "Context",
         icon: IconType::ScanText,
         about: "What the model is given besides the text you are typing.",
@@ -182,6 +196,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "personal",
+        page: Section::WritingApps,
         title: "Personal",
         icon: IconType::UserRound,
         about: "",
@@ -192,6 +207,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "keys",
+        page: Section::WritingKeys,
         title: "Keys",
         icon: IconType::Keyboard,
         about: "Press a key's button, then the new key. The first four work only while a suggestion or a fix is showing; the others work whenever writing help is on.",
@@ -211,6 +227,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "action_bar",
+        page: Section::WritingSelection,
         title: "Action bar",
         icon: IconType::PanelTop,
         about: "A small bar of actions next to the text you select.",
@@ -222,6 +239,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "actions",
+        page: Section::WritingSelection,
         title: "Actions",
         icon: IconType::Zap,
         about: "What can be done with selected text.",
@@ -232,6 +250,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "extensions",
+        page: Section::WritingSelection,
         title: "Add-ons",
         icon: IconType::Puzzle,
         about: "Extra actions from files on this Mac. An add-on runs only after you switch it on.",
@@ -242,6 +261,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "apps",
+        page: Section::WritingApps,
         title: "Apps",
         icon: IconType::AppWindow,
         about: "",
@@ -254,6 +274,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "privacy",
+        page: Section::WritingApps,
         title: "Privacy",
         icon: IconType::ShieldCheck,
         about: "",
@@ -265,6 +286,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "stats",
+        page: Section::WritingApps,
         title: "Statistics",
         icon: IconType::ChartColumn,
         about: "",
@@ -272,6 +294,7 @@ pub const PARTS: [Part; 15] = [
     },
     Part {
         name: "battery",
+        page: Section::Writing,
         title: "Battery",
         icon: IconType::Battery,
         about: "",
@@ -283,6 +306,35 @@ pub const PARTS: [Part; 15] = [
         )],
     },
 ];
+
+/// What the settings search finds besides the fields in `PARTS`: rows with
+/// controls of their own, and other words for two settings.
+const OTHER_ROWS: [(Section, &str); 14] = [
+    (Section::Writing, "Writing help"),
+    (Section::Writing, "Practice field"),
+    (Section::Writing, "Pause suggestions"),
+    (Section::Writing, "Models on this Mac"),
+    (Section::Writing, "Suggestion opacity"),
+    (Section::Writing, "Suggestion font size"),
+    (Section::WritingSelection, "Actions on the bar"),
+    (Section::WritingSelection, "Built-in actions"),
+    (Section::WritingSelection, "Your own actions"),
+    (Section::WritingSelection, "Add-ons on this Mac"),
+    (Section::WritingApps, "Rules per app"),
+    (Section::WritingApps, "What Misa learned"),
+    (Section::WritingApps, "Counts so far"),
+    (Section::WritingApps, "Forget what Misa learned"),
+];
+
+/// Each setting's page and label, for the settings search.
+pub fn search_words() -> Vec<(Section, String)> {
+    PARTS.iter().flat_map(|part| part.fields.iter().map(|field| {
+            let under = if field.advanced { "Advanced: " } else { "" };
+            (part.page, format!("{under}{}", field.label))
+        }))
+        .chain(OTHER_ROWS.into_iter().map(|(page, label)| (page, label.to_string())))
+        .collect()
+}
 
 fn spec(path: &str) -> Option<Field> {
     PARTS.iter().flat_map(|part| part.fields).find(|field| field.path == path).copied()
@@ -344,7 +396,8 @@ pub enum Act {
 /// Work for the running Misa.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Do {
-    Read,
+    /// Carries `Writing::saves` from when it began.
+    Read(u64),
     /// Reads the settings and status only.
     ReadSettings,
     Save(WritingSettings),
@@ -369,7 +422,7 @@ pub struct Read {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Done {
     /// `Ok(None)` when Misa is not running.
-    Read(Result<Option<Box<Read>>, String>),
+    Read(u64, Result<Option<Box<Read>>, String>),
     Settings(Result<Option<WritingState>, String>),
     /// The settings that were sent, and Misa's answer.
     Saved(WritingSettings, Result<WritingState, String>),
@@ -382,7 +435,7 @@ pub enum Done {
 pub async fn perform(todo: Do, data_dir: &Path) -> Done {
     let words = |error: anyhow::Error| error.to_string();
     match todo {
-        Do::Read => {
+        Do::Read(saves) => {
             let read = async {
                 let Some(state) = recorder::writing(data_dir).await? else { return Ok(None) };
                 let Some(extensions) = recorder::writing_extensions(data_dir).await? else { return Ok(None) };
@@ -390,7 +443,7 @@ pub async fn perform(todo: Do, data_dir: &Path) -> Done {
                 let models = recorder::models(data_dir).await.ok().flatten().map(|models| models.ollama_models).unwrap_or_default();
                 anyhow::Ok(Some(Box::new(Read { state, extensions, stats, models })))
             };
-            Done::Read(read.await.map_err(words))
+            Done::Read(saves, read.await.map_err(words))
         }
         Do::ReadSettings => Done::Settings(recorder::writing(data_dir).await.map_err(words)),
         Do::Save(settings) => {
@@ -438,6 +491,9 @@ pub struct Writing {
     touched: Option<String>,
     /// The last save reached Misa.
     kept: bool,
+    /// Goes up when a save is sent and when it ends, so an answer read before
+    /// either is known to be older.
+    saves: u64,
     /// What went wrong with something done at once, by its place on the page.
     pub said: BTreeMap<&'static str, String>,
     pub saving: bool,
@@ -475,7 +531,7 @@ impl Writing {
     /// Called each time the page opens.
     pub fn opened(&mut self) -> Vec<Do> {
         self.removal = None;
-        vec![Do::Read]
+        vec![Do::Read(self.saves)]
     }
 
     pub fn unsaved(&self) -> bool {
@@ -561,6 +617,7 @@ impl Writing {
             return Vec::new();
         }
         self.saving = true;
+        self.saves += 1;
         vec![Do::Save(self.edited.clone())]
     }
 
@@ -820,26 +877,30 @@ impl Writing {
     }
 
     pub fn done(&mut self, done: Done) -> Vec<Do> {
-        if matches!(done, Done::Read(_) | Done::Settings(_) | Done::Saved(..) | Done::Cleared(_) | Done::Forgot(_)) {
+        if matches!(done, Done::Read(_, Ok(None) | Err(_)) | Done::Settings(_) | Done::Saved(..) | Done::Cleared(_) | Done::Forgot(_)) {
             self.asking = None;
             self.removal = None;
         }
         match done {
-            Done::Read(Ok(Some(read))) => {
-                let Read { state, extensions, stats, models } = *read;
+            Done::Read(saves, Ok(Some(read))) => {
+                let Read { mut state, extensions, stats, models } = *read;
+                if saves != self.saves {
+                    state.settings = self.saved.clone();
+                }
                 self.take(state);
                 self.extensions = Some(extensions);
                 self.stats = Some(stats);
                 self.models = models;
                 self.shown = Shown::Live;
             }
-            Done::Read(Ok(None)) | Done::Settings(Ok(None)) => self.shown = Shown::NotRunning,
-            Done::Read(Err(error)) => self.shown = Shown::Failed(error),
+            Done::Read(_, Ok(None)) | Done::Settings(Ok(None)) => self.shown = Shown::NotRunning,
+            Done::Read(_, Err(error)) => self.shown = Shown::Failed(error),
             Done::Settings(Ok(Some(state))) => self.take(state),
             // The page keeps what it has; the next opening reads again.
             Done::Settings(Err(_)) => {}
             Done::Saved(sent, saved) => {
                 self.saving = false;
+                self.saves += 1;
                 match saved {
                     Ok(state) => {
                         self.saved = sent;
@@ -1508,22 +1569,64 @@ fn AppRuleRows(saving: bool, app: String, rule: AppRule, instructions: String, o
     }
 }
 
-/// The settings, the pause control and the practice field of a running Misa.
+/// Rows few people change, closed until they are opened or one of them is
+/// wrong. Closed, the rows stay on the page, so typed text is kept.
 #[component]
-fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
+fn Advanced(wrong: bool, children: Element) -> Element {
+    let mut opened = use_signal(|| false);
+    if wrong && !*opened.peek() {
+        opened.set(true);
+    }
+    let open = opened();
+    rsx! {
+        div { class: "flex flex-col gap-row",
+            button {
+                r#type: "button",
+                class: "flex min-h-6 items-center gap-1.5 self-start rounded-md text-sm font-medium",
+                "aria-expanded": "{open}",
+                onclick: move |_| opened.toggle(),
+                icons::ChevronRight { class: if open { "size-4 rotate-90" } else { "size-4" } }
+                "Advanced"
+            }
+            div { class: if open { "flex flex-col gap-4" } else { "hidden" }, {children} }
+        }
+    }
+}
+
+/// One page of a running Misa's writing help settings.
+#[component]
+fn Live(page: Writing, section: Section, now: i64, on: EventHandler<Act>) -> Element {
     let values = serde_json::to_value(&page.edited).unwrap_or_default();
     let status = page.status.clone();
     let paused = status.as_ref().and_then(|status| status.paused_until_ms).is_some_and(|until| until > now);
     let steps = status.as_ref().map(|status| checklist(&page.saved, status).to_vec()).unwrap_or_default();
     // A refusal is shown with the setting it is kept with: in that setting's
-    // row, else at the top of its group, else at the top of the page.
+    // row, else at the top of its group, else at the top of the open page.
     let refused = page.refused.clone().map(|words| (page.refused_at.clone().unwrap_or_default(), words));
     let refused_at = |path: &str| refused.as_ref().filter(|(at, _)| at == path).map(|(_, words)| words.clone());
     let refused_in = |part: &Part| {
         let inside = |at: &str| at.split('/').nth(1) == Some(part.name) && !part.fields.iter().any(|field| field.path == at);
         refused.as_ref().filter(|(at, _)| inside(at)).map(|(_, words)| words.clone())
     };
-    let refused_elsewhere = refused.as_ref().filter(|(at, _)| at != "/enabled" && !PARTS.iter().any(|part| at.split('/').nth(1) == Some(part.name)));
+    let parts: Vec<Part> = PARTS.into_iter().filter(|part| part.page == section).collect();
+    let main = section == Section::Writing;
+    let refused_elsewhere = refused
+        .as_ref()
+        .filter(|(at, _)| !(main && at == "/enabled") && !parts.iter().any(|part| at.split('/').nth(1) == Some(part.name)));
+    let row = |field: Field| rsx! {
+        FieldRow {
+            saving: page.saving,
+            key: "{field.path}",
+            field,
+            value: values.pointer(field.path).cloned().unwrap_or_default(),
+            text: page.text(field.path),
+            problem: page.problem(field.path),
+            refused: refused_at(field.path),
+            draft: page.draft(field.path),
+            on,
+        }
+    };
+    let wrong = |field: &Field| page.problem(field.path).is_some() || refused_at(field.path).is_some();
     rsx! {
         if let Some(status) = &status {
             p { id: "writing-status", role: "status", class: "text-sm font-medium", {status_words(status, now)} }
@@ -1532,7 +1635,7 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
             Failed { "Not saved: {words}" }
         }
         // The steps go once all are done, and come back when one is undone.
-        if steps.iter().any(|step| !step.done) {
+        if main && steps.iter().any(|step| !step.done) {
             Group { title: "Set up", icon: IconType::ListChecks, about: "Writing help works once all four are done.".to_string(),
                 for step in steps {
                     Row { key: "{step.label}", label: step.label, hint: step.hint.to_string(),
@@ -1543,88 +1646,99 @@ fn Live(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                 }
             }
         }
-        Group { title: "Writing help", icon: IconType::PenLine,
-            Row {
-                label: "Writing help",
-                hint: "While off, Misa does not listen to the keyboard.".to_string(),
-                below: refused_at("/enabled").map(|words| rsx! { Failed { "Not saved: {words}" } }),
-                Flag { path: "/enabled", label: "Writing help", checked: page.edited.enabled, on }
+        if main {
+            Group { title: "Writing help", icon: IconType::PenLine,
+                Row {
+                    label: "Writing help",
+                    hint: "While off, Misa does not listen to the keyboard.".to_string(),
+                    below: refused_at("/enabled").map(|words| rsx! { Failed { "Not saved: {words}" } }),
+                    Flag { path: "/enabled", label: "Writing help", checked: page.edited.enabled, on }
+                }
+            }
+            Group { title: "Try it", icon: IconType::FlaskConical,
+                Row {
+                    label: "Practice field",
+                    hint: "Type here to try writing help with the saved settings. Nothing typed here is kept.".to_string(),
+                    below: rsx! {
+                        Textarea {
+                            id: "practice",
+                            placeholder: "Type a sentence and stop for a moment",
+                            aria_label: "Practice field",
+                            rows: 4,
+                            value: page.draft("practice"),
+                            oninput: move |event: FormEvent| on.call(Act::Draft { name: "practice".into(), text: event.value() }),
+                        }
+                    },
+                }
             }
         }
-        for part in PARTS {
+        for part in parts.iter().copied() {
             Group { key: "{part.name}", title: part.title, icon: part.icon, about: (!part.about.is_empty()).then(|| part.about.to_string()),
                 if let Some(words) = refused_in(&part) {
                     Failed { "Not saved: {words}" }
                 }
-                for field in part.fields.iter().copied() {
-                    FieldRow {
-                        saving: page.saving,
-                        key: "{field.path}",
-                        field,
-                        value: values.pointer(field.path).cloned().unwrap_or_default(),
-                        text: page.text(field.path),
-                        problem: page.problem(field.path),
-                        refused: refused_at(field.path),
-                        draft: page.draft(field.path),
-                        on,
-                    }
+                for field in part.fields.iter().copied().filter(|field| !field.advanced) {
+                    {row(field)}
                 }
                 Extras { name: part.name, page: page.clone(), on }
-            }
-        }
-        Group { title: "Pause", icon: IconType::Pause,
-            Row {
-                label: "Pause suggestions",
-                hint: "Stops suggestions in every app for a while. Nothing else changes.".to_string(),
-                below: page.said.get("pause").cloned().map(|words| rsx! { Failed { "{words}" } }),
-                if paused {
-                    Button { id: "resume", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Resume),
-                        icons::Play {}
-                        "Resume"
-                    }
-                } else {
-                    Drafted {
-                        label: "Pause for (minutes)",
-                        name: "pause_minutes",
-                        id: "pause-minutes",
-                        text: page.drafts.get("pause_minutes").cloned().unwrap_or_else(|| PAUSE_MINUTES.to_string()),
-                        class: "h-8 w-20",
-                        placeholder: "Minutes",
-                        on,
-                    }
-                    span { class: "text-sm text-muted-foreground", "minutes" }
-                    Button { id: "pause", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Pause),
-                        icons::Pause {}
-                        "Pause"
+                if part.fields.iter().any(|field| field.advanced) {
+                    Advanced { wrong: part.fields.iter().any(|field| field.advanced && wrong(field)),
+                        for field in part.fields.iter().copied().filter(|field| field.advanced) {
+                            {row(field)}
+                        }
                     }
                 }
             }
         }
-        Group { title: "Try it", icon: IconType::FlaskConical,
-            Row {
-                label: "Practice field",
-                hint: "Type here to try writing help with the saved settings. Nothing typed here is kept.".to_string(),
-                below: rsx! {
-                    Textarea {
-                        id: "practice",
-                        placeholder: "Type a sentence and stop for a moment",
-                        aria_label: "Practice field",
-                        rows: 4,
-                        value: page.draft("practice"),
-                        oninput: move |event: FormEvent| on.call(Act::Draft { name: "practice".into(), text: event.value() }),
+        if main {
+            Group { title: "Pause", icon: IconType::Pause,
+                Row {
+                    label: "Pause suggestions",
+                    hint: "Stops suggestions in every app for a while. Nothing else changes.".to_string(),
+                    below: page.said.get("pause").cloned().map(|words| rsx! { Failed { "{words}" } }),
+                    if paused {
+                        Button { id: "resume", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Resume),
+                            icons::Play {}
+                            "Resume"
+                        }
+                    } else {
+                        Drafted {
+                            label: "Pause for (minutes)",
+                            name: "pause_minutes",
+                            id: "pause-minutes",
+                            text: page.drafts.get("pause_minutes").cloned().unwrap_or_else(|| PAUSE_MINUTES.to_string()),
+                            class: "h-8 w-20",
+                            placeholder: "Minutes",
+                            on,
+                        }
+                        span { class: "text-sm text-muted-foreground", "minutes" }
+                        Button { id: "pause", variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| on.call(Act::Pause),
+                            icons::Pause {}
+                            "Pause"
+                        }
                     }
-                },
+                }
             }
         }
     }
 }
 
+fn about(section: Section) -> &'static str {
+    match section {
+        Section::WritingAids => "Typo fixes, emoji by name and snippets.",
+        Section::WritingSelection => "What Misa can do with text you select.",
+        Section::WritingKeys => "The keys for suggestions, fixes and actions.",
+        Section::WritingApps => "Where writing help works and what it keeps.",
+        _ => "The next words, offered in any app while you type.",
+    }
+}
+
 #[component]
-pub fn WritingView(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
+pub fn WritingView(page: Writing, section: Section, now: i64, on: EventHandler<Act>) -> Element {
     rsx! {
         Page {
-            title: "Writing",
-            about: "Help with text in any app: suggestions, typo fixes, emoji, snippets and actions on selected text.".to_string(),
+            title: section.name(),
+            about: about(section).to_string(),
             action: rsx! { SaveStatus { state: page.save_state() } },
             for review in page.removal.iter() {
                 Confirm {
@@ -1640,7 +1754,7 @@ pub fn WritingView(page: Writing, now: i64, on: EventHandler<Act>) -> Element {
                 Shown::Reading => rsx! { Says { "Reading writing help" } },
                 Shown::NotRunning => rsx! { Says { "Misa isn't running. Open Misa to see and change writing help." } },
                 Shown::Failed(error) => rsx! { Failed { "Writing help could not be read: {error}" } },
-                Shown::Live => rsx! { Live { page: page.clone(), now, on } },
+                Shown::Live => rsx! { Live { page: page.clone(), section, now, on } },
             }
         }
     }
@@ -1662,6 +1776,9 @@ pub fn WritingPage() -> Element {
         state.asking = None;
     });
     let data_dir = use_signal(|| start.data_dir.clone());
+    // Hidden while any other page is open, so the section then does not matter.
+    let open = (shell.nav)().open;
+    let section = if open.is_writing() { open } else { Section::Writing };
 
     let carry_out = move |work: Vec<Do>| {
         for first in work {
@@ -1674,8 +1791,9 @@ pub fn WritingPage() -> Element {
             });
         }
     };
+    let entered = use_memo(move || (shell.nav)().open.is_writing());
     use_effect(move || {
-        if (shell.nav)().open == Section::Writing {
+        if entered() {
             let work = page.write().opened();
             carry_out(work);
         }
@@ -1684,6 +1802,7 @@ pub fn WritingPage() -> Element {
     rsx! {
         WritingView {
             page: page.read().clone(),
+            section,
             now: now_ms(),
             on: move |act: Act| {
                 if shell.nav.peek().generation != generation || *shell.get_started.peek() {

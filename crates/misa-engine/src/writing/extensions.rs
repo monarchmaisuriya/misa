@@ -280,7 +280,7 @@ fn private_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String>
 pub async fn run(hub: &Hub, programs: &Programs, identifier: &str, index: usize, text: &str) -> Result<String, String> {
     let settings = hub.settings();
     if !settings.extensions.enabled {
-        return Err("add-ons are switched off in Settings, Writing".into());
+        return Err("add-ons are switched off in Settings, Selected text".into());
     }
     let (_, checked) = find(&hub.data_dir, identifier)?;
     match state_of(&settings, &checked) {

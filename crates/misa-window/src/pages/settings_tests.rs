@@ -772,7 +772,7 @@ fn a_refused_press_is_said_on_the_row_that_holds_the_pressed_control_and_on_no_o
 #[test]
 fn about_has_its_own_page_and_says_what_misa_is_its_version_and_who_made_it() {
     assert_eq!(SettingsPage::About.groups(), ["About"]);
-    assert_eq!(Section::SETTINGS.last(), Some(&Section::About), "About ends the Settings list");
+    assert_eq!(Section::settings().last(), Some(Section::About), "About ends the Settings list");
     let (_, rows) = layout(&values()).into_iter().find(|(title, _)| *title == "About").unwrap();
     assert_eq!(rows.iter().map(|row| row.label).collect::<Vec<_>>(), ["Version", "Made by", "Source"]);
     assert_eq!(rows[0].control, Control::Words(format!("Misa {}", env!("CARGO_PKG_VERSION"))));

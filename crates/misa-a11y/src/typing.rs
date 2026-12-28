@@ -24,6 +24,66 @@ pub struct ScreenRect {
     pub height: f64,
 }
 
+/// What a field is for, as far as the app says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Purpose {
+    Prose,
+    /// A search or find box.
+    Search,
+    /// A browser's address bar.
+    Address,
+    #[default]
+    Unknown,
+}
+
+/// What an app says about a field besides its text.
+#[derive(Debug, Clone, Default)]
+pub struct FieldLabels {
+    pub role: String,
+    pub subrole: String,
+    /// Placeholder, title and description. Read for `purpose` only, and
+    /// never kept: a label can hold private text.
+    pub names: Vec<String>,
+    /// A browser's own control, outside any web page.
+    pub browser_control: bool,
+}
+
+/// True for a field that holds one line whatever its height.
+pub fn is_one_line(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXComboBox")
+}
+
+pub fn purpose(field: &FieldLabels) -> Purpose {
+    if field.subrole == "AXSearchField" {
+        return Purpose::Search;
+    }
+    if is_one_line(&field.role) {
+        if field.browser_control {
+            return Purpose::Address;
+        }
+        let asks = |name: &String| {
+            name.split(|c: char| !c.is_alphanumeric())
+                .any(|word| word.eq_ignore_ascii_case("search") || word.eq_ignore_ascii_case("find"))
+        };
+        return if field.names.iter().any(asks) { Purpose::Search } else { Purpose::Prose };
+    }
+    if field.role == "AXTextArea" {
+        Purpose::Prose
+    } else {
+        Purpose::Unknown
+    }
+}
+
+/// How the text before the cursor is drawn, as far as the app says.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextStyle {
+    pub font: Option<String>,
+    /// In points.
+    pub size: Option<f64>,
+    /// Red, green, blue and opacity, each 0 to 1.
+    pub colour: Option<[f64; 4]>,
+}
+
 /// What is known about the element with keyboard focus.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FocusedField {
@@ -32,6 +92,7 @@ pub struct FocusedField {
     pub app_id: String,
     pub app_name: String,
     pub role: String,
+    pub purpose: Purpose,
     /// A password field. Its text is never read.
     pub secure: bool,
     pub private_window: bool,
@@ -55,6 +116,7 @@ pub struct FocusedField {
     pub selection_rect: Option<ScreenRect>,
     /// The whole field.
     pub frame: Option<ScreenRect>,
+    pub style: TextStyle,
 }
 
 /// Whether a box an app gave for text near the cursor can be a real place.
@@ -1238,6 +1300,52 @@ mod tests {
         assert_eq!(estimated_caret(over_two_lines).y, 104.0);
         let tiny = ScreenRect { height: 10.0, ..one_line };
         assert_eq!(estimated_caret(tiny), ScreenRect { x: 204.0, y: 100.0, width: 0.0, height: 10.0 });
+    }
+
+    fn labels(role: &str, names: &[&str]) -> FieldLabels {
+        FieldLabels { role: role.into(), names: names.iter().map(|name| name.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_search_field_is_told_from_its_subrole_or_its_labels() {
+        let native = FieldLabels { subrole: "AXSearchField".into(), ..labels("AXTextField", &[]) };
+        assert_eq!(purpose(&native), Purpose::Search);
+        for name in ["Search", "Find in page", "find", "Quick search\u{2026}"] {
+            assert_eq!(purpose(&labels("AXTextField", &[name])), Purpose::Search, "{name}");
+            assert_eq!(purpose(&labels("AXComboBox", &["", name])), Purpose::Search, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_label_that_only_contains_the_letters_is_not_a_search_field() {
+        for name in ["Findings", "Research notes", "Title", ""] {
+            assert_eq!(purpose(&labels("AXTextField", &[name])), Purpose::Prose, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_text_area_is_for_prose_whatever_its_label_says() {
+        assert_eq!(purpose(&labels("AXTextArea", &["Search or ask anything"])), Purpose::Prose);
+    }
+
+    #[test]
+    fn a_browsers_own_one_line_field_is_its_address_bar() {
+        let bar = FieldLabels { browser_control: true, ..labels("AXTextField", &["Search or enter address"]) };
+        assert_eq!(purpose(&bar), Purpose::Address);
+        let area = FieldLabels { browser_control: true, ..labels("AXTextArea", &[]) };
+        assert_eq!(purpose(&area), Purpose::Prose);
+    }
+
+    #[test]
+    fn a_field_that_reports_no_text_role_stays_unknown() {
+        assert_eq!(purpose(&labels("AXGroup", &["Search"])), Purpose::Unknown);
+        assert_eq!(purpose(&FieldLabels::default()), Purpose::Unknown);
+    }
+
+    #[test]
+    fn only_text_fields_and_combo_boxes_hold_one_line() {
+        assert!(is_one_line("AXTextField") && is_one_line("AXComboBox"));
+        assert!(!is_one_line("AXTextArea") && !is_one_line("AXWebArea") && !is_one_line(""));
     }
 
     #[test]

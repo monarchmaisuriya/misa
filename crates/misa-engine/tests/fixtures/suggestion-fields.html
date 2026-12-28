@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Suggestion fields</title>
+<style>
+  body { background: #111; color: #eee; font: 18px sans-serif; margin: 30px; }
+  label, p { display: block; font-size: 14px; color: #999; margin: 24px 0 6px; }
+  #hug { display: inline-block; min-width: 20px; white-space: pre; font-size: 26px; outline: 1px dotted #555; }
+  input { box-sizing: border-box; width: 220px; height: 40px; padding: 0 8px; border: 2px solid #46c; border-radius: 8px; background: #111; color: #eee; font-size: 16px; }
+  textarea { width: 800px; height: 120px; background: #222; color: #eee; font: 18px sans-serif; }
+</style>
+<!-- Open with #hug, #find, #plain or #wide to start in that field. -->
+<p id="hug-name">Box as wide as its text</p>
+<div id="hug" contenteditable="true" role="textbox" aria-labelledby="hug-name"></div>
+<label for="find">Find in page</label>
+<input id="find" type="text" placeholder="Find">
+<label for="plain">Title</label>
+<input id="plain" type="text">
+<label for="wide">Message</label>
+<textarea id="wide"></textarea>
+<script>
+  const start = document.getElementById(location.hash.slice(1));
+  if (start) start.focus();
+</script>
+</html>

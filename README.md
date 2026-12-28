@@ -108,7 +108,7 @@ The sidebar lists the five pages you use every day, then Settings, then your sav
 | Notes | Daily notes, newest first |
 | Goals | Individual goals, tasks, progress, conversations and check-ins |
 
-Everything else is under **Settings** in the sidebar (Cmd+,), which lists the settings pages under it. Everything the menu and the `misa` commands do can be done from these pages:
+Everything else is under **Settings** (Cmd+,). While a settings page is open, the sidebar lists the settings pages in groups. Search finds a page by its name or by the settings on it. Back, Cmd+1 to Cmd+5, or Escape in the empty search box returns to the daily pages. Everything the menu and the `misa` commands do can be done from these pages:
 
 | Settings page | What it holds |
 | --- | --- |
@@ -116,6 +116,11 @@ Everything else is under **Settings** in the sidebar (Cmd+,), which lists the se
 | Calls and voice | Call detection and transcript language, dictation and spoken replies, notifications |
 | Notes and memory | Daily notes, memory notes and goals, the selected-text popup and snippets |
 | App | Menu bar icons, start at login, and the Misa data folder |
+| Suggestions | Writing help on or off, a practice field, the suggestion model, length and look, battery and pause. Wait times are under Advanced |
+| Typing aids | Typo fixes, emoji by name and snippet triggers |
+| Selected text | The action bar, actions and add-ons |
+| Writing keys | Every writing help key |
+| Writing apps | Where writing help works, private windows, context, what Misa learned and the counts |
 | AI models | The runner and model for daily notes, Ask and chat; the speech-to-text model; the search-by-meaning model (shown, not changeable). Speech models already downloaded are marked "on this Mac", the one that fits this Mac is marked "suggested", and Ollama's installed models are offered as choices |
 | Agents | Install or remove agent skills, the API token, the agent read log, and skill drafts |
 | Plugins and jobs | Turn each plugin on or off, and see background jobs, with Retry or Cancel |
@@ -228,7 +233,7 @@ Select text in any app and press Ctrl Option S. Misa copies the selection (Cmd-C
 
 Press Ctrl Option V to pick a saved snippet: type to filter, use the arrow keys and Enter, or click. Misa pastes it into the app in front with the same clipboard steps as dictation.
 
-- Add, change and remove snippets in Settings, under "Selected text and snippets". At most 200 snippets; names up to 60 characters, text up to 10,000.
+- Add, change and remove snippets in Settings, Notes and memory, under "Snippets". At most 200 snippets; names up to 60 characters, text up to 10,000.
 - Snippets live in `~/.misa/snippets.json`, encrypted like notes.
 - The selection stays only in Misa's memory, for at most 60 seconds, and is handed to the popup once.
 - Copying the selection and pasting both need Accessibility.
@@ -237,13 +242,13 @@ Press Ctrl Option V to pick a saved snippet: type to filter, use the arrow keys 
 
 ## Writing help
 
-Writing help is off until you switch it on in the window, under Writing. Every option below has a control on that page, and every key can be changed there.
+Writing help is off until you switch it on in the window, in Settings, Suggestions. Every option below has a control on one of the five pages under Writing, and every key can be changed in Writing keys.
 
 **While you type, in any app**
 
 | What | How it works | Default keys |
 | --- | --- | --- |
-| Suggestions | After a short pause (350 ms), a local Ollama model proposes the next words (at most 12) in a small panel at the cursor. Typing clears stale suggestions. Misa checks for repeats against the following text before offering a suggestion. Before later paragraphs, automatic inline text stays on the current row or stays hidden. | Tab takes one word, the key above Tab takes all, Option+Tab types a real Tab, Escape hides it |
+| Suggestions | After a short pause (150 ms unless changed), a local Ollama model proposes the next words, at most 12. They continue your line in the field's own font and colour, when the app reports them. Only whole words that fit are shown, and the accept keys type only those. A one-line field gets one line. Search, find and address fields, and a field with a single word, get none until you press Suggest now. With the Inline style the same goes for a cursor whose place the app does not report, and one with text after it on the line. | Tab takes one word, the key above Tab takes all, Option+Tab types a real Tab, Escape hides it |
 | Suggest now, longer draft | Ask at once, or ask for a draft of up to 80 words. | Control+`, Option+` |
 | Spelling fixes | When you finish a word that macOS marks as misspelt, a card shows the fix. Names Misa has learned and words on your ignore list are left alone. "Fix without asking" applies fixes at once. | Tab applies, Escape keeps your word |
 | Emoji | Type `:` and a name, for example `:smile`. The best match shows at the cursor; ones you used recently come first. | Tab inserts |
@@ -262,19 +267,19 @@ Writing help is off until you switch it on in the window, under Writing. Every o
 **Rules and privacy**
 
 - Run in all apps or only chosen apps. Per app: suggestions on or off, insert by typing or by pasting, a compatibility mode, and your own instructions.
-- Misa never reads the text of a password field, of an app on the Writing page's excluded list (password managers are on it from the start), or of a private browser window. A private window gets no help at all unless you switch that rule off. Terminals get no suggestions unless you allow them, nothing typed there is learned, and anything Misa inserts or pastes there is put on one line.
+- Misa never reads the text of a password field, of an app on the excluded list in Writing apps (password managers are on it from the start), or of a private browser window. A private window gets no help at all unless you switch that rule off. Terminals get no suggestions unless you allow them, nothing typed there is learned, and anything Misa inserts or pastes there is put on one line.
 - In a password field every key goes to the app untouched, the writing help keys included.
-- Switching the Writing help plugin off on the Plugins page stops Misa reading keys, the same as the switch on the Writing page.
+- Switching the Writing help plugin off on the Plugins page stops Misa reading keys, the same as the switch in Suggestions.
 - A copy that its app marked as a secret or as short-lived (password managers do this) is never used as context or in `{clipboard}`.
 - Before Misa inserts a suggestion or a fix, it reads the field again. If the text or the cursor moved meanwhile, nothing is inserted.
-- A settings, counts or learned file that Misa could not read at start is never written over. The Writing page shows which file, and saving works again once the file is fixed or removed.
-- "Learn from my writing" keeps phrases and name spellings you use often in `~/.misa/writing-learned.json`, encrypted. Clear them on the Writing page.
-- Suggestions use Ollama only, with the model you choose on the Writing page. The AI actions use the model chosen for Writing in Settings, AI models. If that is a cloud model, the page says so, because the selected text is then sent to it.
+- A settings, counts or learned file that Misa could not read at start is never written over. The writing pages show which file, and saving works again once the file is fixed or removed.
+- "Learn from my writing" keeps phrases and name spellings you use often in `~/.misa/writing-learned.json`, encrypted. Clear them in Writing apps.
+- Suggestions use Ollama only, with the model you choose in Suggestions. The AI actions use the model chosen for Writing in Settings, AI models. If that is a cloud model, the page says so, because the selected text is then sent to it.
 - Optional context for suggestions: the text you last copied, and the text of the window you just left (kept in memory for 10 minutes).
 - On battery, suggestions can run as usual, slower, or not at all.
-- Counts of suggestions shown and taken, fixes, snippets and actions are kept per day in `~/.misa/writing-stats.json`, encrypted, and shown on the Writing page. Switch them off or clear them there.
+- Counts of suggestions shown and taken, fixes, snippets and actions are kept per day in `~/.misa/writing-stats.json`, encrypted, and shown in Writing apps. Switch them off or clear them there.
 - Settings live in `~/.misa/writing.toml`. The popup keys live under `[shortcuts]` in `config.toml`.
-- Writing help needs Accessibility and Input Monitoring. Until macOS allows them, the page shows which one is missing and Misa tries again every 10 seconds.
+- Writing help needs Accessibility and Input Monitoring. Until macOS allows them, Suggestions shows which one is missing and Misa tries again every 10 seconds.
 
 **Limits**
 

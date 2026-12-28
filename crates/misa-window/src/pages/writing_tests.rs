@@ -9,12 +9,20 @@ const NOW: i64 = 1_800_000_000_000;
 const OWN_CONTROLS: [&str; 6] =
     ["/enabled", "/action_bar/actions", "/actions/disabled", "/actions/custom", "/extensions/allowed", "/apps/rules"];
 
+const PAGES: [Section; 5] =
+    [Section::Writing, Section::WritingAids, Section::WritingSelection, Section::WritingKeys, Section::WritingApps];
+
+/// All five pages, one after another.
 fn html(page: Writing) -> String {
+    PAGES.into_iter().map(|section| html_of(section, page.clone())).collect()
+}
+
+fn html_of(section: Section, page: Writing) -> String {
     #[component]
-    fn Shown(page: Writing) -> Element {
-        rsx! { WritingView { page, now: NOW, on: |_| {} } }
+    fn Shown(page: Writing, section: Section) -> Element {
+        rsx! { WritingView { page, section, now: NOW, on: |_| {} } }
     }
-    let mut dom = VirtualDom::new_with_props(Shown, ShownProps { page });
+    let mut dom = VirtualDom::new_with_props(Shown, ShownProps { page, section });
     dom.rebuild_in_place();
     crate::page::keep_sample(dioxus_ssr::render(&dom))
 }
@@ -237,7 +245,10 @@ fn a_refused_save_shows_misa_s_words_and_keeps_the_edits() {
     assert!(shown.contains("British spelling."));
     // The refusal sits in the row of the setting that caused it.
     let row = shown.split("id=\"/suggestions/model\"").nth(1).unwrap().split("id=\"/suggestions/").next().unwrap();
-    assert!(row.contains("Not saved: The model") && shown.matches("Not saved:").count() == 1, "{row}");
+    assert!(row.contains("Not saved: The model"), "{row}");
+    for section in PAGES {
+        assert_eq!(html_of(section, page.clone()).matches("Not saved:").count(), 1, "{section:?} says it once");
+    }
 
     // A change to another setting is refused for the same reason, which stays where it was.
     misa.all_sent();
@@ -264,7 +275,8 @@ fn a_refusal_of_a_setting_without_a_row_of_its_own_shows_at_the_top_of_its_group
     page.act(draft("app", "com.apple.mail"));
     page.act(Act::AddApp);
     page.done(Done::Saved(page.edited.clone(), Err("That app cannot be listed.".into())));
-    let shown = html(page);
+    assert!(html_of(Section::WritingKeys, page.clone()).contains("Not saved: That app cannot be listed."), "another page still says it");
+    let shown = html_of(Section::WritingApps, page);
     let group = shown.split("aria-label=\"Apps\"").nth(1).unwrap_or_else(|| panic!("{shown}"));
     let before_rows = group.split("Rules per app").next().unwrap();
     assert!(before_rows.contains("Not saved: That app cannot be listed.") && shown.matches("Not saved:").count() == 1, "{before_rows}");
@@ -494,7 +506,7 @@ fn reading_again_keeps_unsaved_edits_but_takes_misa_s_allowed_add_ons() {
     let mut allowed = defaults();
     allowed["extensions"]["allowed"] = json!({ "com.example.count": "abc" });
     let mut page = Writing::default();
-    let read = |settings: &Value| Done::Read(Ok(Some(Box::new(Read { state: serde_json::from_str(&state(settings)).unwrap(), extensions: serde_json::from_str(&add_ons("on")).unwrap(), stats: serde_json::from_str(&stats(1)).unwrap(), models: Vec::new() }))));
+    let read = |settings: &Value| Done::Read(0, Ok(Some(Box::new(Read { state: serde_json::from_str(&state(settings)).unwrap(), extensions: serde_json::from_str(&add_ons("on")).unwrap(), stats: serde_json::from_str(&stats(1)).unwrap(), models: Vec::new() }))));
     page.done(read(&defaults()));
     page.act(typed("/personal/instructions", "Short sentences."));
     page.done(read(&allowed));
@@ -575,7 +587,7 @@ fn the_set_up_steps_are_shown_only_while_one_is_left_to_do() {
         let mut status = status();
         status["accessibility"] = json!(accessibility);
         let state = serde_json::from_value(json!({ "settings": settings, "status": status, "key_names": [] })).unwrap();
-        Done::Read(Ok(Some(Box::new(Read { state, extensions: serde_json::from_str(&add_ons("on")).unwrap(), stats: serde_json::from_str(&stats(1)).unwrap(), models: Vec::new() }))))
+        Done::Read(0, Ok(Some(Box::new(Read { state, extensions: serde_json::from_str(&add_ons("on")).unwrap(), stats: serde_json::from_str(&stats(1)).unwrap(), models: Vec::new() }))))
     };
     let mut page = Writing::default();
     page.done(read(true));
@@ -610,10 +622,70 @@ fn a_stopped_misa_and_a_failed_read_are_said_in_plain_words() {
 }
 
 #[test]
-fn writing_is_one_of_the_settings_pages() {
-    assert!(Section::SETTINGS.contains(&Section::Writing));
-    assert_eq!(Section::Writing.name(), "Writing");
+fn the_writing_pages_are_settings_pages_and_the_old_name_opens_the_first() {
+    for page in PAGES {
+        assert!(page.is_settings() && page.is_writing(), "{page:?}");
+    }
+    assert_eq!(Section::settings().filter(|page| page.is_writing()).collect::<Vec<_>>(), PAGES);
     assert_eq!(Section::from_argument("writing"), Some(Section::Writing));
+}
+
+#[test]
+fn every_setting_is_on_exactly_one_page() {
+    let state = opened(&misa());
+    let drawn: Vec<String> = PAGES.into_iter().map(|section| html_of(section, state.clone())).collect();
+    for path in fields().iter().map(|field| field.path).chain(OWN_CONTROLS) {
+        let id = format!("id=\"{path}\"");
+        assert_eq!(drawn.iter().filter(|page| page.contains(&id)).count(), 1, "{path}");
+    }
+}
+
+#[test]
+fn a_read_that_began_before_a_save_does_not_undo_it() {
+    let misa = misa();
+    let mut page = opened(&misa);
+    let work = page.opened();
+    let [reading] = work.as_slice() else { panic!("{work:?}") };
+    let late = run(perform(reading.clone(), &misa.data_dir()));
+    press(&mut page, Act::Flip("/enabled".into()), &misa);
+    assert!(page.saved.enabled);
+    page.act(Act::Ask(Ask::Forget));
+    page.done(late);
+    assert!(page.saved.enabled && page.edited.enabled, "the older answer replaced the saved change");
+    assert_eq!(page.asking, Some(Ask::Forget), "a question asked since stays open");
+}
+
+#[test]
+fn every_row_the_search_names_is_on_its_page() {
+    let state = opened(&misa());
+    for (section, label) in search_words() {
+        if ["Suggestion opacity", "Suggestion font size", "Models on this Mac"].contains(&label.as_str()) {
+            continue;
+        }
+        let label = label.trim_start_matches("Advanced: ").to_string();
+        assert!(html_of(section, state.clone()).contains(&label), "{label} is not on {section:?}");
+    }
+}
+
+#[test]
+fn advanced_settings_are_closed_until_one_is_wrong() {
+    let mut state = opened(&misa());
+    let shown = html_of(Section::Writing, state.clone());
+    assert!(shown.contains("aria-expanded=\"false\""));
+    let (before, inside) = shown.split_once("aria-expanded").unwrap();
+    for path in ["/suggestions/delay_ms", "/suggestions/min_chars", "/suggestions/timeout_ms"] {
+        assert!(!before.contains(&format!("id=\"{path}\"")) && inside.contains(&format!("id=\"{path}\"")), "{path}");
+    }
+    state.act(typed("/suggestions/delay_ms", "5"));
+    assert!(html_of(Section::Writing, state).contains("aria-expanded=\"true\""));
+}
+
+#[test]
+fn the_practice_field_comes_right_after_the_main_switch() {
+    let shown = html_of(Section::Writing, opened(&misa()));
+    let at = |title: &str| shown.find(&format!("aria-label=\"{title}\"")).unwrap_or_else(|| panic!("{title}"));
+    let order = ["Set up", "Writing help", "Try it", "Suggestions", "Look", "Battery", "Pause"].map(at);
+    assert!(order[..3].is_sorted() && order[4..].is_sorted(), "{order:?}");
 }
 
 #[test]
@@ -621,12 +693,12 @@ fn the_status_line_carries_the_helper_reason_and_the_cloud_notice() {
     let mut value = status();
     value["running"] = json!(true);
     value["accessibility"] = json!(true);
-    value["reason"] = json!("Choose a suggestion model in Writing settings");
+    value["reason"] = json!("Choose a suggestion model in Settings, Suggestions");
     value["cloud_notice"] = json!("AI actions send the selected text to a cloud model.");
     let mut status: WritingStatus = serde_json::from_value(value).unwrap();
     assert_eq!(
         status_words(&status, NOW),
-        "Writing help is running. Choose a suggestion model in Writing settings. AI actions send the selected text to a cloud model."
+        "Writing help is running. Choose a suggestion model in Settings, Suggestions. AI actions send the selected text to a cloud model."
     );
     status.running = false;
     status.reason = Some(String::new());

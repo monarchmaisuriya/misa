@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -7,12 +8,12 @@ use std::time::{Duration, Instant};
 use cidre::{arc, ax, cf, cg, ns};
 
 use super::{
-    caret_from_bounds, caret_from_pieces, cursor_in_value, estimated_caret, is_own_event,
-    plausible_bounds, split_at_utf16, text_tree_ask, web_engine_at, CaretLookups, FocusedField,
-    Held, PieceTree, ScreenRect, TapEvent, TextTreeAsk, TextTreeRetry, TreePieces, Unread, Verdict,
+    caret_from_bounds, caret_from_pieces, cursor_in_value, estimated_caret, is_one_line, is_own_event, purpose,
+    plausible_bounds, split_at_utf16, text_tree_ask, web_engine_at, CaretLookups, FieldLabels, FocusedField, Purpose,
+    Held, PieceTree, ScreenRect, TapEvent, TextStyle, TextTreeAsk, TextTreeRetry, TreePieces, Unread, Verdict,
     OWN_EVENT_MARK,
 };
-use crate::incognito::window::is_element_private;
+use crate::incognito::window::{is_browser, is_element_private};
 use crate::tree::macos_lines::AXUIElementCopyParameterizedAttributeValue;
 
 /// `kCGEventSourceUserData`.
@@ -477,9 +478,11 @@ pub fn read_focused_field(
     if *last != (field.pid, field.caret_step) {
         *last = (field.pid, field.caret_step);
         tracing::info!(
-            "typing: pid {} role {} caret step {:?}",
+            "typing: app {} pid {} role {} purpose {:?} caret step {:?}",
+            field.app_id,
             field.pid,
             field.role,
+            field.purpose,
             field.caret_step
         );
     }
@@ -511,6 +514,127 @@ pub fn paste_target() -> Option<impl Fn() -> bool> {
     }
     let (element, selection) = target()?;
     Some(move || target().is_some_and(|(now, range)| element.equal(&now) && range.equal(&selection)))
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFAttributedStringGetAttributes(
+        text: &cf::AttrString,
+        location: isize,
+        effective: *mut cf::Range,
+    ) -> Option<&cf::Dictionary>;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorGetTypeID() -> usize;
+    fn CGColorGetNumberOfComponents(colour: &cf::Type) -> usize;
+    fn CGColorGetComponents(colour: &cf::Type) -> *const f64;
+}
+
+/// Red, green, blue and opacity of a grey or RGB colour.
+fn colour_of(value: &cf::Type) -> Option<[f64; 4]> {
+    // SAFETY: the type id is checked first, and the count says how many
+    // numbers the pointer leads to.
+    unsafe {
+        if value.get_type_id() != CGColorGetTypeID() {
+            return None;
+        }
+        let parts = CGColorGetComponents(value);
+        if parts.is_null() {
+            return None;
+        }
+        match std::slice::from_raw_parts(parts, CGColorGetNumberOfComponents(value)) {
+            [grey, alpha] => Some([*grey, *grey, *grey, *alpha]),
+            [red, green, blue, alpha] => Some([*red, *green, *blue, *alpha]),
+            _ => None,
+        }
+    }
+}
+
+/// The style of the character before `end`.
+fn style_before(element: &ax::UiElement, end: usize) -> Option<TextStyle> {
+    let range = ax::Value::with_cf_range(&cf::Range { loc: end.checked_sub(1)? as isize, len: 1 });
+    let parameter: &cf::Type = unsafe { std::mem::transmute(&*range) };
+    let answer = param_value(element, cf::str!(c"AXAttributedStringForRange"), parameter)?;
+    if answer.get_type_id() != cf::AttrString::type_id() {
+        return None;
+    }
+    // SAFETY: the type id above says what the answer is.
+    let text: &cf::AttrString = unsafe { std::mem::transmute(&*answer) };
+    if text.is_empty() {
+        return None;
+    }
+    // SAFETY: the text is not empty, so it has a first character.
+    let attributes = unsafe { CFAttributedStringGetAttributes(text, 0, std::ptr::null_mut()) }?;
+    let font = attributes
+        .value(cf::str!(c"AXFont"))
+        .filter(|value| value.get_type_id() == cf::Dictionary::type_id())
+        // SAFETY: the type id was just checked.
+        .map(|value| unsafe { std::mem::transmute::<&cf::Type, &cf::Dictionary>(value) });
+    Some(TextStyle {
+        font: font.and_then(|font| text_of(font.value(cf::str!(c"AXFontName"))?)),
+        size: font
+            .and_then(|font| font.value(cf::str!(c"AXFontSize")))
+            .filter(|value| value.get_type_id() == cf::Number::type_id())
+            // SAFETY: the type id was just checked.
+            .and_then(|value| unsafe { std::mem::transmute::<&cf::Type, &cf::Number>(value) }.to_f64()),
+        colour: attributes.value(cf::str!(c"AXForegroundColor")).and_then(colour_of),
+    })
+}
+
+/// How many parents are asked before a field counts as outside a web page.
+const MOST_PARENTS: usize = 40;
+
+/// Whether the element sits in a web page. `None` when the app stopped
+/// answering before that was settled.
+fn in_web_page(element: &ax::UiElement) -> Option<bool> {
+    let deadline = Instant::now() + Duration::from_secs_f32(ANSWER_WITHIN_SECS);
+    let mut at = element.parent().ok()?;
+    for _ in 0..MOST_PARENTS {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let _ = at.set_messaging_timeout_secs(left.as_secs_f32());
+        match text_attr(&at, ax::attr::role())?.as_str() {
+            "AXWebArea" => return Some(true),
+            "AXWindow" | "AXApplication" => return Some(false),
+            _ => at = at.parent().ok()?,
+        }
+    }
+    None
+}
+
+/// The field's purpose, asked once for each field that gets the focus.
+fn purpose_of(element: &ax::UiElement, role: &str, subrole: String, app_name: &str) -> Purpose {
+    thread_local! {
+        static LAST: RefCell<Option<(arc::R<ax::UiElement>, Purpose)>> = const { RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| match last {
+        Some((asked, purpose)) if asked.equal(element) => *purpose,
+        _ => {
+            let (purpose, settled) = read_purpose(element, role, subrole, app_name);
+            *last = settled.then(|| (element.retained(), purpose));
+            purpose
+        }
+    })
+}
+
+/// The purpose, and false when the app did not answer in time.
+fn read_purpose(element: &ax::UiElement, role: &str, subrole: String, app_name: &str) -> (Purpose, bool) {
+    let one_line = is_one_line(role);
+    let names = if one_line {
+        [ax::attr::placeholder_value(), ax::attr::title(), ax::attr::desc()]
+            .into_iter()
+            .filter_map(|attr| text_attr(element, attr))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let in_page = if one_line && is_browser(app_name) { in_web_page(element) } else { Some(true) };
+    let labels = FieldLabels { role: role.to_string(), subrole, names, browser_control: in_page == Some(false) };
+    (purpose(&labels), in_page.is_some())
 }
 
 fn focused_field(
@@ -546,6 +670,7 @@ fn focused_field(
         app_id,
         app_name,
         role,
+        purpose: Purpose::Unknown,
         secure,
         private_window: is_element_private(element),
         readable: false,
@@ -557,10 +682,12 @@ fn focused_field(
         caret_step: "",
         selection_rect: None,
         frame: None,
+        style: TextStyle::default(),
     };
     if secure || !may_read(&field.app_id, field.private_window) {
         return Some(field);
     }
+    field.purpose = purpose_of(element, &field.role, subrole, &field.app_name);
     field.frame = frame_of(element);
     field.caret = field.frame.map(estimated_caret);
     field.caret_estimated = field.caret.is_some();
@@ -630,6 +757,7 @@ fn focused_field(
         field.caret_estimated = false;
         field.caret_step = step;
     }
+    field.style = style_before(element, location + length).unwrap_or_default();
     if length > 0 {
         field.selection_rect = bounds_for_range(element, location as isize, length as isize)
             .filter(|rect| plausible_bounds(*rect, false))

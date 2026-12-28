@@ -155,7 +155,7 @@ pub fn SidenavMenuSubItem(#[props(into, optional)] class: Option<String>, childr
 #[component]
 pub fn SidenavContent(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
     let merged_class = tw_merge!(
-        "scrollbar__on_hover flex min-h-0 flex-1 flex-col gap-2 overflow-auto group-data-[collapsible=Icon]:overflow-hidden",
+        "scrollbar__on_hover flex min-h-0 flex-1 flex-col gap-2 overflow-auto group-data-[collapsible=Icon]:overflow-x-hidden",
         class.as_deref().unwrap_or("")
     );
     rsx! { div { "data-name": "SidenavContent", class: "{merged_class}", {children} } }

@@ -15,6 +15,8 @@ pub struct FieldFacts<'a> {
     /// A password field, or a field not yet known to be safe.
     pub secure: bool,
     pub private_window: bool,
+    /// A search, find or address field: it holds a query, not prose.
+    pub lookup: bool,
 }
 
 /// What may happen in the field right now.
@@ -23,6 +25,8 @@ pub struct Allowed {
     /// Read what is typed at all. False means the key tap passes every key.
     pub watch: bool,
     pub suggestions: bool,
+    /// Suggest after a pause in typing. False means only when asked by key.
+    pub automatic: bool,
     pub typos: bool,
     pub snippets: bool,
     pub emoji: bool,
@@ -123,11 +127,12 @@ pub fn allowed(
     Allowed {
         watch: suggestions || typos || snippets || emoji,
         suggestions,
+        automatic: suggestions && !field.lookup,
         typos,
         snippets,
         emoji,
         learn: typing_help && settings.personal.learn && !terminal,
-        keep_as_context: settings.context.use_previous_window && !terminal,
+        keep_as_context: settings.context.use_previous_window && !terminal && !field.lookup,
         actions: settings.action_bar.enabled,
         line_breaks: !terminal,
         insert: rule.map(|rule| rule.insert).unwrap_or_default(),
@@ -198,7 +203,7 @@ mod tests {
     }
 
     fn field(app_id: &str) -> FieldFacts<'_> {
-        FieldFacts { app_id, secure: false, private_window: false }
+        FieldFacts { app_id, secure: false, private_window: false, lookup: false }
     }
 
     fn check(settings: &WritingSettings, app_id: &str) -> Allowed {
@@ -288,6 +293,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_field_gets_suggestions_only_when_asked() {
+        let lookup = FieldFacts { lookup: true, ..field(MAIL) };
+        let got = allowed(&on(), lookup, false, false);
+        assert!(got.watch && got.suggestions && !got.automatic);
+        let mut settings = on();
+        settings.context.use_previous_window = true;
+        assert!(check(&settings, MAIL).keep_as_context);
+        assert!(!allowed(&settings, lookup, false, false).keep_as_context, "a query is not writing to go on from");
+        assert!(check(&on(), MAIL).automatic);
+        let mut settings = on();
+        settings.suggestions.enabled = false;
+        assert!(!check(&settings, MAIL).automatic);
+    }
+
+    #[test]
     fn a_pause_stops_suggestions_only() {
         let got = allowed(&on(), field(MAIL), true, false);
         assert!(!got.suggestions && got.typos && got.snippets && got.watch);
@@ -368,7 +388,7 @@ mod tests {
     fn the_text_tree_is_asked_for_only_where_typing_may_be_read() {
         let mut s = WritingSettings::default();
         s.enabled = true;
-        let facts = |app_id| FieldFacts { app_id, secure: false, private_window: false };
+        let facts = |app_id| FieldFacts { app_id, secure: false, private_window: false, lookup: false };
         assert!(may_ask_for_text_tree(&s, facts("com.example.chat")));
         assert!(!may_ask_for_text_tree(&s, FieldFacts { secure: true, ..facts("com.example.chat") }), "a password field");
         assert!(!may_ask_for_text_tree(&s, FieldFacts { private_window: true, ..facts("com.example.chat") }));

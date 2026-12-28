@@ -179,7 +179,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -190,7 +190,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2791,7 +2791,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3948,7 +3948,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -4257,7 +4257,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5185,7 +5185,7 @@ dependencies = [
 
 [[package]]
 name = "misa-audio"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5263,7 +5263,7 @@ dependencies = [
 
 [[package]]
 name = "misa-config"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "misa-core",
  "misa-writing",
@@ -5279,7 +5279,7 @@ dependencies = [
 
 [[package]]
 name = "misa-core"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "accessibility",
  "accessibility-sys",
@@ -5305,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "misa-db"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -5336,7 +5336,7 @@ dependencies = [
 
 [[package]]
 name = "misa-engine"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5417,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "misa-events"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "misa-jobs"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -5454,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "misa-meaning"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -5473,14 +5473,14 @@ dependencies = [
 
 [[package]]
 name = "misa-mic"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "cidre 0.15.1 (git+https://github.com/yury/cidre.git?rev=8481f3f0dc7dd39bb5be80d9424bfac0cad3801a)",
 ]
 
 [[package]]
 name = "misa-plugin"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -5494,7 +5494,7 @@ dependencies = [
 
 [[package]]
 name = "misa-redact"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5514,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "misa-screen"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "accessibility-sys",
  "anyhow",
@@ -5574,7 +5574,7 @@ dependencies = [
 
 [[package]]
 name = "misa-time"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "iana-time-zone",
  "serde",
@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "misa-wasm"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "misa-config",
@@ -5600,7 +5600,7 @@ dependencies = [
 
 [[package]]
 name = "misa-window"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -5636,7 +5636,7 @@ dependencies = [
 
 [[package]]
 name = "misa-writing"
-version = "0.7.14"
+version = "0.8.0"
 dependencies = [
  "emojis",
  "nucleo-matcher",
@@ -5903,7 +5903,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6022,7 +6022,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
- "proc-macro-crate 3.5.0",
+ "proc-macro-crate 1.3.1",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -7260,7 +7260,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.2",
  "rustls",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7299,9 +7299,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7853,7 +7853,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7920,7 +7920,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8440,7 +8440,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9211,10 +9211,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9919,7 +9919,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10943,7 +10943,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -11964,9 +11964,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.15.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3bcbf15c8708d7fc1be0c993622e0a5cbd5e8b52bfa40afa4c3e0cd8d724ac1"
+checksum = "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -12024,17 +12024,17 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.15.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51fa5406ad9175a8c825a931f8cf347116b531b3634fcb0b627c290f1f2516ff"
+checksum = "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.10",
  "zbus_names",
  "zvariant",
- "zvariant_utils 3.3.1",
+ "zvariant_utils",
 ]
 
 [[package]]
@@ -12226,7 +12226,7 @@ dependencies = [
  "winnow 1.0.2",
  "zcheapstr",
  "zvariant_derive",
- "zvariant_utils 4.2.0",
+ "zvariant_utils",
 ]
 
 [[package]]
@@ -12239,20 +12239,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
- "zvariant_utils 4.2.0",
-]
-
-[[package]]
-name = "zvariant_utils"
-version = "3.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d464f5733ffa07a3164d656f18533caace9d0638596721355d73256a410d691"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde",
- "syn 2.0.117",
- "winnow 1.0.2",
+ "zvariant_utils",
 ]
 
 [[package]]
