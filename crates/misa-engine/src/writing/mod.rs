@@ -152,8 +152,25 @@ impl Hub {
         }
     }
 
-    fn may_write(&self, file: &str) -> bool {
-        !locked(&self.faults).contains_key(file)
+    /// Reads `file` again when it could not be read before, and says whether
+    /// it may be written now. Misa opens these files at start, which can be
+    /// before the keychain hands over the key they are encrypted with.
+    fn readable<T: serde::de::DeserializeOwned + Default>(&self, file: &'static str, held: &Mutex<T>) -> bool {
+        let mut faults = locked(&self.faults);
+        if !faults.contains_key(file) {
+            return true;
+        }
+        match store::load_json(&self.data_dir, file) {
+            Ok(saved) => {
+                *locked(held) = saved;
+                faults.remove(file);
+                true
+            }
+            Err(e) => {
+                faults.insert(file, e);
+                false
+            }
+        }
     }
 
     /// While the helper is not running, a file that could not be read is
@@ -206,7 +223,7 @@ impl Hub {
 
     /// Counts one event when counting is on. Only numbers are kept.
     pub fn count(&self, event: Event) {
-        if !self.settings().stats.enabled || !self.may_write(store::STATS_FILE) {
+        if !self.settings().stats.enabled || !self.readable(store::STATS_FILE, &self.stats) {
             return;
         }
         let mut stats = locked(&self.stats);
@@ -217,6 +234,7 @@ impl Hub {
     }
 
     pub fn stats(&self) -> Stats {
+        self.readable(store::STATS_FILE, &self.stats);
         locked(&self.stats).clone()
     }
 
@@ -229,12 +247,13 @@ impl Hub {
     }
 
     pub fn learned(&self) -> Learned {
+        self.readable(store::LEARNED_FILE, &self.learned);
         locked(&self.learned).clone()
     }
 
     /// Learns phrases and name spellings from text the person typed.
     pub fn learn(&self, text: &str) {
-        if !self.may_write(store::LEARNED_FILE) {
+        if !self.readable(store::LEARNED_FILE, &self.learned) {
             return;
         }
         let mut learned = locked(&self.learned);
@@ -255,11 +274,12 @@ impl Hub {
     }
 
     pub fn recent_emoji(&self) -> Vec<String> {
+        self.readable(store::EMOJI_FILE, &self.recent_emoji);
         locked(&self.recent_emoji).clone()
     }
 
     pub fn remember_emoji(&self, glyph: &str) {
-        if !self.may_write(store::EMOJI_FILE) {
+        if !self.readable(store::EMOJI_FILE, &self.recent_emoji) {
             return;
         }
         let mut recent = locked(&self.recent_emoji);
@@ -403,5 +423,36 @@ mod tests {
         assert!(hub.paused_until_ms() > 0);
         assert_eq!(hub.pause(0), 0);
         assert_eq!(hub.paused_until_ms(), 0);
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_at_start_is_used_once_it_reads() {
+        // At start Misa opens these files before the keychain hands over the key.
+        let dir = tempfile::tempdir().unwrap();
+        let mut stats = Stats::default();
+        stats.record("2026-12-25", Event::ActionRun);
+        let mut learned = Learned::default();
+        for _ in 0..5 {
+            learned.observe("Thanks for the quick reply, Priyanka. Thanks for the quick reply, Priyanka.");
+        }
+        let files = [store::STATS_FILE, store::LEARNED_FILE, store::EMOJI_FILE];
+        for file in files {
+            std::fs::write(dir.path().join(file), "not readable yet").unwrap();
+        }
+        let hub = Hub::open(dir.path());
+        hub.count(Event::ActionRun);
+        hub.learn("Something else entirely.");
+        hub.remember_emoji("A");
+        for file in files {
+            assert_eq!(std::fs::read_to_string(dir.path().join(file)).unwrap(), "not readable yet", "{file} was written over");
+        }
+        store::save_json(dir.path(), store::STATS_FILE, &stats).unwrap();
+        store::save_json(dir.path(), store::LEARNED_FILE, &learned).unwrap();
+        store::save_json(dir.path(), store::EMOJI_FILE, &vec!["B"]).unwrap();
+        assert_eq!(hub.stats().total().actions_run, 1);
+        assert_eq!(hub.learned(), learned);
+        assert_eq!(hub.recent_emoji(), ["B"]);
+        hub.count(Event::ActionRun);
+        assert_eq!(Hub::open(dir.path()).stats().total().actions_run, 2, "earlier counts are kept");
     }
 }
